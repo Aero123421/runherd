@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -90,6 +91,9 @@ func Open() (*Client, error) {
 		case errors.Is(err, fs.ErrPermission), errors.Is(err, wsaEACCES):
 			return nil, errors.New("there is a server on this machine, but only an administrator may use it: try again with sudo")
 		}
+	}
+	if runtime.GOOS == "darwin" && os.Geteuid() == 0 {
+		return nil, errors.New("on a Mac, the server belongs to the person who has set it up: call this without sudo")
 	}
 	return nil, errors.New("no server found: run this on the server's machine, or sign in with `runherd login` and an access token that `runherd token create` printed there")
 }

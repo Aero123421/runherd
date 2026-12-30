@@ -55,8 +55,8 @@ for part in server agent; do
 		if systemctl is-active --quiet "runherd-$part" 2>/dev/null; then
 			$sudo "$dir/runherd" service restart $part
 		fi
-	elif launchctl print "gui/$(id -u)/dev.runherd.$part" >/dev/null 2>&1; then
-		"$dir/runherd" service restart $part
+	elif launchctl print "gui/${SUDO_UID:-$(id -u)}/dev.runherd.$part" >/dev/null 2>&1; then
+		${SUDO_UID:+sudo -H -u "#$SUDO_UID"} "$dir/runherd" service restart $part
 	fi
 done
 

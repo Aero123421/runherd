@@ -50,6 +50,9 @@ func TestWrite(t *testing.T) {
 	if out, err := exec.Command("xorriso", "-read_fs", "norock", "-osirrox", "on", "-indev", image, "-extract", "/", to).CombinedOutput(); err != nil {
 		t.Fatalf("%v: %s", err, out)
 	}
+	if err := os.Chmod(to, 0o700); err != nil { // or only root could delete what is in it
+		t.Fatal(err)
+	}
 	for name, data := range want {
 		if got, err := os.ReadFile(filepath.Join(to, name)); err != nil || !bytes.Equal(got, data) {
 			t.Errorf("%s has the wrong content: %d bytes instead of %d, %v", name, len(got), len(data), err)

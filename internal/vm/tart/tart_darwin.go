@@ -19,6 +19,10 @@ import (
 // New prepares the directories. It succeeds without Tart; Probe says what is
 // missing.
 func New(o Options) (*Backend, error) {
+	// Commands over SSH often lack Homebrew's directories, where Tart looks for Softnet.
+	if err := os.Setenv("PATH", os.Getenv("PATH")+":/opt/homebrew/bin:/usr/local/bin"); err != nil {
+		return nil, err
+	}
 	b := newBackend(o)
 	b.look, b.console, b.throttle = look, openConsole, throttle
 	return b, nil

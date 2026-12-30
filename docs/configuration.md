@@ -9,6 +9,9 @@ into it.
 | macOS | `~/Library/Application Support/Runherd/server.yaml` | `~/Library/Application Support/Runherd/agent.yaml` |
 | Windows | `C:\ProgramData\Runherd\server.yaml` | `C:\ProgramData\Runherd\agent.yaml` |
 
+The data is in `/var/lib/runherd/server` and `/var/lib/runherd/agent` on Linux, and next to these files, in the
+directories `server` and `agent`, on macOS and Windows.
+
 `runherd config check server` finds mistakes, and `runherd config show server` prints every option with the value in
 effect. The same works for `agent`. Changes apply after `runherd service restart server` (or `agent`); running jobs go on.
 

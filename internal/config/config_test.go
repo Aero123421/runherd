@@ -163,6 +163,7 @@ cache:
   tiers:
     - {path: /fast, kind: ssd}
     - {path: /mnt/hdd, kind: hdd, max: 4TiB}
+network: {subnet: 10.213.0.0/16}
 `))
 	if err != nil {
 		t.Fatal(err)

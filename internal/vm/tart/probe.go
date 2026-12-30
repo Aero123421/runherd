@@ -21,7 +21,7 @@ const (
 
 // errKeychain says why macOS 15 and newer did not start a VM. Only a VM can find that
 // out: asking macOS puts a dialog on the screen or counts as a wrong password.
-var errKeychain = errors.New("macOS starts VMs only while the login keychain is unlocked: log in at the screen of this Mac, best with automatic login (System Settings > Users & Groups), or run `security unlock-keychain login.keychain`")
+var errKeychain = errors.New("macOS starts VMs only while the login keychain is unlocked: log in at the screen of this Mac, best with automatic login (System Settings > Users & Groups), or run `security unlock-keychain login.keychain` in Terminal there, not over SSH")
 
 // facts are what decides whether this Mac can run guests. The version of a program
 // that is not installed is empty.
@@ -42,7 +42,7 @@ func (f facts) problem() error {
 	case older(f.macOS, "14"):
 		return fmt.Errorf("this Mac has macOS %s, and guests need macOS 14 or newer: update macOS", f.macOS)
 	case f.tart == "":
-		return errors.New("Tart is not installed: run `brew install openai/tools/tart`")
+		return errors.New("Tart is not installed: run `brew install openai/tools/tart openai/tools/softnet`, with Homebrew from https://brew.sh")
 	case older(f.tart, minTart):
 		return fmt.Errorf("Tart %s is too old, at least %s is needed: run `brew upgrade openai/tools/tart`", f.tart, minTart)
 	}

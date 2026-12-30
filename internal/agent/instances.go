@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -219,7 +220,10 @@ func (a *Agent) destroy(ctx context.Context, i *instance) {
 // that never end.
 func (a *Agent) watch(ctx context.Context) {
 	const every = 2 * time.Second
-	problem := ""
+	problem, silent := "", "the guest did not report in time"
+	if runtime.GOOS == "darwin" {
+		silent += "; if the firewall of this Mac is on, allow connections to runherd in System Settings > Network > Firewall > Options"
+	}
 	for t := time.NewTicker(every); ; {
 		select {
 		case <-ctx.Done():
@@ -250,7 +254,7 @@ func (a *Agent) watch(ctx context.Context) {
 			case !running[id]:
 				changed = i.set(api.PhaseFailed, "the VM stopped by itself") || changed
 			case i.Status.Phase == api.PhaseBooting && now.Sub(i.CreatedAt) > time.Duration(i.Spec.BootSeconds)*time.Second:
-				changed = i.set(api.PhaseFailed, "the guest did not report in time") || changed
+				changed = i.set(api.PhaseFailed, silent) || changed
 			case !i.HandedAt.IsZero() && i.MaxSeconds > 0 && now.Sub(i.HandedAt) > time.Duration(i.MaxSeconds)*time.Second:
 				changed = i.set(api.PhaseFailed, "the job ran for longer than allowed") || changed
 			}

@@ -25,13 +25,37 @@ mini, a small PC or a VM that is always on makes a good server; it needs little.
 - macOS 26 or newer. VMs also run on macOS 14 and 15, but nothing keeps their jobs away from your network there, so you
   have to agree to that with `network: { unprotected: true }` in the agent's [configuration](configuration.md).
 - [Tart](https://tart.run) and Softnet: `brew install openai/tools/tart openai/tools/softnet`
-- Softnet keeps VMs away from your network and needs administrator rights for that. `runherd doctor` prints the command.
-  Repeat it after every update of Softnet.
+  (a Mac without `brew` needs [Homebrew](https://brew.sh) first).
+- Softnet keeps VMs away from your network and needs administrator rights for that. Give them to it now, and again after
+  every update of Softnet:
+
+  ```bash
+  sudo chown root "$(brew --prefix)/bin/softnet"
+  sudo chmod u+s "$(brew --prefix)/bin/softnet"
+  ```
+
 - Runherd runs as a program of the signed-in user, because macOS VMs need a user's session and an unlocked keychain. On a
   Mac without a person in front of it, turn on automatic login in System Settings → Users & Groups.
 - macOS asks once whether Runherd may find devices on the local network. Allow it, otherwise the VMs cannot be reached.
   If the firewall of macOS is on, let it accept connections for `runherd`.
 - Apple allows two macOS VMs at a time per Mac. Linux VMs do not count.
+
+A Mac that works in a corner by itself needs this as well:
+
+- FileVault is off (System Settings → Privacy & Security), because otherwise there is no automatic login. Whoever
+  carries this Mac away gets at everything on it, so keep nothing else there.
+- `sudo pmset -a sleep 0 autorestart 1` keeps it from falling asleep and switches it on again after a power cut.
+- With Screen Sharing (System Settings → General → Sharing) you can log in and answer what macOS asks from another
+  computer. SSH alone is not enough: `runherd setup` and `runherd join` need a user who is logged in at the screen.
+- If the firewall is on, let connections to Runherd in when it is installed, and again after every update:
+
+  ```bash
+  sudo /usr/libexec/ApplicationFirewall/socketfilterfw --add /usr/local/bin/runherd
+  sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp /usr/local/bin/runherd
+  ```
+
+A MacBook runs jobs only while you are logged in. Logging out breaks off those that run, and so does closing the lid
+unless power and a display are connected. Time Machine leaves out the agent's directory, where the disks of VMs are.
 
 ### Windows (x64)
 
@@ -71,7 +95,7 @@ gh attestation verify runherd-linux-x64 --repo runherd/runherd
 sudo runherd setup
 ```
 
-On a Mac leave out `sudo`; on Windows use a terminal with administrator rights.
+On a Mac leave out `sudo`, also in all other commands of `runherd`; on Windows use a terminal with administrator rights.
 
 `setup` starts the server, lets the machine run jobs, and connects GitHub in your browser. It can be repeated: what is
 done already is left alone. `--server-only` keeps jobs off this machine, `--no-github` skips GitHub.

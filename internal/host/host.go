@@ -9,8 +9,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -47,6 +49,9 @@ func Run(parent context.Context, cfg config.Agent, log *slog.Logger) error {
 	link, err := agent.OpenLink(cfg.DataDir)
 	if err != nil {
 		return err
+	}
+	if runtime.GOOS == "darwin" { // Time Machine would copy the disks of VMs and the cache again and again
+		go exec.CommandContext(parent, "/usr/bin/tmutil", "addexclusion", cfg.DataDir).Run()
 	}
 	peerTLS, err := link.PeerTLS()
 	if err != nil {
