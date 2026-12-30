@@ -3,8 +3,8 @@
 #
 #   docker run -d --name runherd -p 7443:7443 -v runherd:/var/lib/runherd/server \
 #     -v ./server.yaml:/etc/runherd/server.yaml:ro ghcr.io/runherd/runherd
-FROM alpine:3.24 AS files
-RUN apk add --no-cache ca-certificates && mkdir -p /var/lib/runherd/server && chown 65532:65532 /var/lib/runherd/server
+FROM --platform=$BUILDPLATFORM alpine:3.24 AS files
+RUN mkdir -p /var/lib/runherd/server && chown 65532:65532 /var/lib/runherd/server
 
 FROM scratch
 ARG TARGETARCH

@@ -128,7 +128,9 @@ other commands and the web interface work on the server that leads.
 Machines know every address in `urls` and find the one that leads. The database itself has to be highly available in the
 way you do this for your other systems.
 
-In Kubernetes or elsewhere, the server also runs as a container: `ghcr.io/runherd/runherd`. Machines that run VMs do not.
+The server also runs as a container, in Kubernetes for example: `ghcr.io/runherd/runherd`. Its data is in the volume
+`/var/lib/runherd/server`, and `/etc/runherd/server.yaml` has to give the address at which machines reach it as `urls`.
+Commands run inside of it, such as `docker exec runherd runherd status`. Machines that run VMs do not work in containers.
 
 ## Networks
 
