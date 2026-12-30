@@ -12,10 +12,14 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"runherd/internal/api"
@@ -28,9 +32,16 @@ type Helper struct {
 	Boot      api.Bootstrap
 	RunnerDir string // where GitHub's runner is unpacked
 	StateDir  string // for files that hooks need
+	User      string // whom jobs run as; empty: the user who runs the helper
 	Log       *slog.Logger
 
-	agent *httpjson.Client
+	agent   *httpjson.Client
+	account *account // of User, or nil
+	program string   // this program at a path where the job's user may run it
+	peak    atomic.Int64
+
+	mu       sync.Mutex
+	problems []string // for the top of the job's log
 }
 
 // ReadBootstrap reads bootstrap.json.
@@ -59,11 +70,38 @@ func newClient(b api.Bootstrap) *httpjson.Client {
 
 // Run serves one assignment and returns once it is over.
 func (h *Helper) Run(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var err error
+	if h.User != "" {
+		if h.account, err = findAccount(h.User); err != nil {
+			return err
+		}
+	}
+	if h.program, err = os.Executable(); err != nil {
+		return err
+	}
+	if err := h.connect(ctx); err != nil {
+		return err
+	}
 	h.agent = newClient(h.Boot)
 	if err := h.saveState(); err != nil {
 		return err
 	}
-	hello := api.HelloRequest{GuestVersion: version.Version, Platform: api.HostPlatform(), RunnerVersion: h.runnerVersion(ctx)}
+	hello := api.HelloRequest{GuestVersion: version.Version, Platform: api.HostPlatform(), RunnerVersion: h.runnerVersion()}
+	forwarder, err := h.startForwarder(ctx)
+	if err != nil {
+		h.problem("start the cache forwarder", err)
+	} else {
+		hello.Volumes = forwarder.volumes.unusable == nil
+	}
+
+	// The agent may already find work for this VM while it finishes.
+	prepared := make(chan struct{})
+	go func() {
+		defer close(prepared)
+		h.prepare(ctx, forwarder)
+	}()
 	if err := h.retry(ctx, "say hello", func() error {
 		_, err := h.agent.Do(ctx, http.MethodPost, "/guest/v1/hello", hello, nil)
 		return err
@@ -83,15 +121,84 @@ func (h *Helper) Run(ctx context.Context) error {
 			break
 		}
 	}
+	<-prepared
 	switch {
 	case a.Assignment.GitHub != nil:
-		code := h.runGitHub(ctx, a)
+		go h.watchMemory(ctx)
+		code := h.runGitHub(ctx, a.Assignment.GitHub.JITConfig)
 		return h.retry(ctx, "report the end", func() error {
-			_, err := h.agent.Do(ctx, http.MethodPost, "/guest/v1/exited", api.RunnerExitedRequest{ExitCode: code}, nil)
+			_, err := h.agent.Do(ctx, http.MethodPost, "/guest/v1/exited", api.RunnerExitedRequest{ExitCode: code, PeakMemoryMiB: h.peak.Load()}, nil)
+			return err
+		})
+	case a.Assignment.GitLab != nil:
+		return h.runGitLab(ctx, a.Assignment.GitLab)
+	}
+	return errors.New("the assignment is of an unknown kind, this image is too old")
+}
+
+// prepare does what has to be finished before a job starts, all at the same time.
+// A job may well work without some of it, so problems only end up in its log.
+func (h *Helper) prepare(ctx context.Context, f *forwarder) {
+	var steps sync.WaitGroup
+	step := func(what string, do func() error) {
+		steps.Go(func() {
+			if err := do(); err != nil {
+				h.problem(what, err)
+			}
+		})
+	}
+	if n := h.Boot.Network; n != nil {
+		step("finish the set-up of the network", func() error { return finishNetwork(ctx, *n) })
+	}
+	// If the agent is on a loopback address, this is no VM but a process on the
+	// agent's own machine, as in tests. Then that machine has to stay as it is.
+	if agent, err := url.Parse(h.Boot.AgentURL); err == nil && !isLoopback(agent.Hostname()) {
+		step("add the agent to the hosts file", func() error { return nameAgent(ctx, agent.Hostname()) })
+		step("use the whole disk", growDisk)
+	}
+	if f != nil {
+		step("redirect the cache", func() error {
+			program, err := h.installLauncher(f.forwarding)
+			if err == nil && program != "" {
+				h.program = program
+			}
 			return err
 		})
 	}
-	return errors.New("the assignment is of an unknown kind, this image is too old")
+	steps.Wait()
+}
+
+// problem remembers something that went wrong, for the job's log.
+func (h *Helper) problem(what string, err error) {
+	h.Log.Error("could not "+what, "error", err)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.problems = append(h.problems, fmt.Sprintf("Runherd could not %s: %v", what, err))
+}
+
+// watchMemory notes once a second how much memory is in use, and keeps the most.
+func (h *Helper) watchMemory(ctx context.Context) {
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for {
+		used, err := usedMiB()
+		if err != nil {
+			h.Log.Warn("could not find out how much memory is in use", "error", err)
+			return
+		}
+		if used > h.peak.Load() {
+			h.peak.Store(used)
+			// The job-completed hook is another process.
+			if err := replaceFile(filepath.Join(h.StateDir, peakFile), strconv.AppendInt(nil, used, 10), 0o644); err != nil {
+				h.Log.Warn("could not write down how much memory was in use", "error", err)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
 }
 
 // retry repeats fn until it works. The agent may be restarting. Only an answer
@@ -116,9 +223,7 @@ func (h *Helper) retry(ctx context.Context, what string, fn func() error) error 
 	}
 }
 
-func (h *Helper) runnerVersion(ctx context.Context) string {
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
+func (h *Helper) runnerVersion() string {
 	b, err := os.ReadFile(filepath.Join(h.RunnerDir, "runherd-version"))
 	if err != nil {
 		return ""
@@ -128,8 +233,8 @@ func (h *Helper) runnerVersion(ctx context.Context) string {
 
 func (h *Helper) statePath() string { return filepath.Join(h.StateDir, "bootstrap.json") }
 
-// saveState leaves the agent's address for the hooks, which run as separate
-// processes.
+// saveState leaves the agent's address and the VM's token for the hooks, which
+// run as separate processes and as the job's user.
 func (h *Helper) saveState() error {
 	b, err := json.Marshal(h.Boot)
 	if err != nil {
@@ -138,11 +243,17 @@ func (h *Helper) saveState() error {
 	if err := os.MkdirAll(h.StateDir, 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(h.statePath(), b, 0o600)
+	if err := replaceFile(h.statePath(), b, 0o600); err != nil {
+		return err
+	}
+	if h.account != nil {
+		return h.account.own(h.statePath())
+	}
+	return nil
 }
 
 // runGitHub runs GitHub's runner for one job.
-func (h *Helper) runGitHub(ctx context.Context, a api.GuestAssignment) int {
+func (h *Helper) runGitHub(ctx context.Context, config api.Secret) int {
 	hooks, err := h.writeHooks()
 	if err != nil {
 		h.Log.Error("could not write the hooks", "error", err)
@@ -155,8 +266,12 @@ func (h *Helper) runGitHub(ctx context.Context, a api.GuestAssignment) int {
 	cmd := exec.CommandContext(ctx, filepath.Join(h.RunnerDir, script))
 	cmd.Dir = h.RunnerDir
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	cmd.Env = append(os.Environ(),
-		"ACTIONS_RUNNER_INPUT_JITCONFIG="+a.Assignment.GitHub.JITConfig.Reveal(),
+	cmd.Env = os.Environ()
+	if h.account != nil {
+		h.account.use(cmd)
+	}
+	cmd.Env = append(cmd.Env,
+		"ACTIONS_RUNNER_INPUT_JITCONFIG="+config.Reveal(),
 		"ACTIONS_RUNNER_HOOK_JOB_STARTED="+hooks.started,
 		"ACTIONS_RUNNER_HOOK_JOB_COMPLETED="+hooks.completed,
 	)

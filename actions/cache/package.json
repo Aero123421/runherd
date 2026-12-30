@@ -1,0 +1,21 @@
+{
+  "name": "runherd-cache",
+  "version": "1.0.0",
+  "description": "Caches directories without packing and unpacking them on Runherd's runners",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "node build.js"
+  },
+  "dependencies": {
+    "@actions/cache": "6.3.0",
+    "@actions/core": "3.0.1"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

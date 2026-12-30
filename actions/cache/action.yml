@@ -1,0 +1,32 @@
+name: Runherd Cache
+description: Caches directories without packing and unpacking them on Runherd's runners, and works like actions/cache everywhere else
+author: Runherd
+inputs:
+  path:
+    description: Directories, files and patterns to cache, one per line
+    required: true
+  key:
+    description: The key under which to restore and save
+    required: true
+  restore-keys:
+    description: Beginnings of keys, one per line, to look for if there is nothing under the key itself
+    required: false
+  fail-on-cache-miss:
+    description: Fail the step if something is not found
+    required: false
+    default: 'false'
+  lookup-only:
+    description: Only find out whether there is something to restore
+    required: false
+    default: 'false'
+outputs:
+  cache-hit:
+    description: "'true' if everything was found under exactly this key, 'false' if only some of it or only under a restore key, empty if nothing was found"
+runs:
+  using: node24
+  main: dist/restore.js
+  post: dist/save.js
+  post-if: success()
+branding:
+  icon: archive
+  color: gray-dark
