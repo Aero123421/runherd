@@ -22,7 +22,9 @@ func Dir(path string) error {
 	}
 	err := os.MkdirAll(path, 0o700)
 	for _, p := range above {
-		err = errors.Join(err, os.Chmod(p, 0o755))
+		if e := os.Chmod(p, 0o755); err == nil {
+			err = e
+		}
 	}
 	return err
 }

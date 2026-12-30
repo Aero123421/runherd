@@ -35,6 +35,9 @@ sudo runherd image build linux-x64
 
 If the script fails, the old image stays in use, and `runherd status` shows the end of its output.
 
+A job that installs packages itself needs `sudo apt-get update` before `sudo apt-get install`, because the image has no
+lists of packages. They would soon be out of date.
+
 Every VM starts without container images. A job with `postgres` as a service downloads it each time, and Docker Hub
 limits how often one address may do that. Put the ones that you use a lot into the image:
 
@@ -89,15 +92,17 @@ images:
 
 ## Windows
 
-You need installation media and a licence for Windows 11 or Windows Server, and a machine with Hyper-V. Then it is one
-script, which runs for an hour or two without questions:
+You need installation media and a licence for Windows 11 or Windows Server, and a machine with Hyper-V. On that machine,
+download *Source code (zip)* of the newest [release](https://github.com/runherd/runherd/releases/latest), unpack it, and
+open PowerShell as an administrator in its folder `images\windows`. Then it is one script, which runs for an hour or two
+without questions:
 
 ```powershell
-.\images\windows\build.ps1 -Iso D:\windows-server-2025.iso -Output C:\images\windows.vhdx
+powershell -ExecutionPolicy Bypass -File build.ps1 -Iso D:\windows-server-2025.iso -Output D:\windows.vhdx
 ```
 
 ```powershell
-runherd image import windows-x64 C:\images\windows.vhdx
+runherd image import windows-x64 D:\windows.vhdx
 ```
 
 An imported image is only used after an administrator has agreed, because it decides what runs in every job. On the

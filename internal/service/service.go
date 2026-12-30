@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -29,7 +31,8 @@ func (r Role) name() string { return "runherd-" + string(r) }
 type Definition struct {
 	Role Role
 	Args []string // more arguments after the role, such as --config
-	// Writable are directories outside of the usual ones that the service needs.
+	// Writable are the directories that the server writes to. The first one is for
+	// its data.
 	Writable []string
 	// Files are the settings and what they name, which the service has to read.
 	Files []string
@@ -42,8 +45,13 @@ type State struct {
 	Detail    string // in the system's words
 }
 
-// ErrNotInstalled means there is no such service on this machine.
-var ErrNotInstalled = errors.New("the service is not installed on this machine")
+var (
+	// ErrNotInstalled means there is no such service on this machine.
+	ErrNotInstalled = errors.New("the service is not installed on this machine")
+	// ErrNoManager means that Runherd cannot install services on this machine, but
+	// runs without.
+	ErrNoManager = errors.New("this system does not use systemd; let the service manager it has run `runherd server` or `runherd agent`")
+)
 
 // Install creates the service or replaces its definition, and (re)starts it.
 func Install(ctx context.Context, d Definition) error {
@@ -51,6 +59,17 @@ func Install(ctx context.Context, d Definition) error {
 		return err
 	}
 	return settled(ctx, d.Role, install(ctx, d))
+}
+
+// Check finds out whether the server's directories are there and it can write to them.
+func Check(ctx context.Context, d Definition) error {
+	for _, dir := range d.Writable {
+		if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%s is missing. If it is not on a disk that has to be mounted first, "+
+				"`runherd service restart server` makes it anew, without what was in it", dir)
+		}
+	}
+	return check(ctx, d)
 }
 
 // Start starts the service.

@@ -261,6 +261,11 @@ type WhoAmI struct {
 	Name    string   `json:"name"`
 	Role    Role     `json:"role"`
 	Targets []string `json:"targets,omitempty"`
+
+	// Only for machines: what jobs may ask for, and what the machine has last said
+	// about its room for them.
+	Sizes []Size    `json:"sizes,omitempty"`
+	Room  Resources `json:"room,omitzero"`
 }
 
 // PurgeResponse says how much was dropped.
@@ -276,14 +281,16 @@ type AuditVerifyResponse struct {
 
 // App is a connected GitHub App without its key.
 type App struct {
-	ID        string    `json:"id,omitempty"` // empty: from the configuration file
-	Name      string    `json:"name"`
-	URL       string    `json:"url"`
-	ClientID  string    `json:"client_id"`
-	Slug      string    `json:"slug,omitempty"`
-	Targets   int       `json:"targets"`
-	Error     string    `json:"error,omitempty"` // why GitHub does not say where it is installed
-	CreatedAt time.Time `json:"created_at,omitzero"`
+	ID       string `json:"id,omitempty"` // empty: from the configuration file
+	Name     string `json:"name"`
+	URL      string `json:"url"`
+	ClientID string `json:"client_id"`
+	Slug     string `json:"slug,omitempty"`
+	// InstallURL is the page at GitHub where people choose what the App may serve.
+	InstallURL string    `json:"install_url,omitempty"`
+	Targets    int       `json:"targets"`
+	Error      string    `json:"error,omitempty"` // why GitHub does not say where it is installed
+	CreatedAt  time.Time `json:"created_at,omitzero"`
 	// Disconnecting is true from the request to forget an App until its last job
 	// has ended and nothing is left at GitHub.
 	Disconnecting bool `json:"disconnecting,omitempty"`
@@ -322,14 +329,12 @@ type LoginLinkResponse struct {
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
-// ConnectGitHubRequest stores a GitHub App made by `runherd github connect`.
+// ConnectGitHubRequest connects a GitHub App that a person has just made. The
+// server trades GitHub's code for the App's key, which nobody else gets to see.
 type ConnectGitHubRequest struct {
-	Name       string `json:"name"`
-	URL        string `json:"url"` // https://github.com or a GHES address
-	ClientID   string `json:"client_id"`
-	AppID      int64  `json:"app_id"`
-	Slug       string `json:"slug,omitempty"`
-	PrivateKey Secret `json:"private_key"`
+	Name string `json:"name,omitempty"` // default: the one at GitHub
+	URL  string `json:"url"`            // https://github.com or a GHES address
+	Code Secret `json:"code"`           // works once and for an hour
 }
 
 // GitLabInstancesRequest asks for more VMs for gitlab-runner.

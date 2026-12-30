@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -26,11 +27,20 @@ import (
 func (s *Server) agentRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /agent/v1/enroll", httpjson.Handle(s.log, s.enroll))
 	mux.Handle("GET /agent/v1/whoami", s.forAgents(func(_ *http.Request, a *store.Agent) (any, error) {
-		return api.WhoAmI{Name: a.Name}, nil
+		return api.WhoAmI{Name: a.Name, Sizes: s.sizes(), Room: a.State.Room}, nil
 	}))
 	mux.Handle("POST /agent/v1/renew", s.forAgents(s.renew))
 	mux.Handle("POST /agent/v1/sync", s.forAgents(s.sync))
 	mux.HandleFunc("GET /agent/v1/tunnels/{id}", s.tunnel)
+}
+
+// sizes tells a machine what jobs may ask for.
+func (s *Server) sizes() (out []api.Size) {
+	for _, name := range slices.Sorted(maps.Keys(s.cfg.Sizes)) {
+		size := s.cfg.Sizes[name]
+		out = append(out, api.Size{Name: name, Platform: size.Platform(), Resources: size.Resources(), Image: size.Image})
+	}
+	return out
 }
 
 // forAgents lets only enrolled machines through.

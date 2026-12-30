@@ -24,6 +24,9 @@ func TestUnit(t *testing.T) {
 	for _, r := range Roles {
 		files[r.name()+".service"] = unit("/bin/true", Definition{Role: r, Writable: []string{"/srv/my data"}})
 	}
+	if u := files["runherd-server.service"]; !strings.Contains(u, `ReadWritePaths="-/srv/my data"`+"\n") {
+		t.Errorf("a directory that is gone keeps the server from starting:\n%s", u)
+	}
 	for name, text := range files {
 		path := filepath.Join(t.TempDir(), name)
 		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
@@ -40,7 +43,7 @@ func TestUnit(t *testing.T) {
 func TestPlace(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "bin")
 	for range 2 {
-		path, err := place(dir, "runherd", private)
+		path, err := place(dir, "runherd", rootOnly)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -81,6 +84,48 @@ func TestLetRead(t *testing.T) {
 		}
 		if got := fmt.Sprintf("%#o %d", st.Mode().Perm(), st.Sys().(*syscall.Stat_t).Gid); got != want {
 			t.Errorf("%s: got %s, want %s", path, got, want)
+		}
+	}
+}
+
+func TestLetWrite(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("only root can give directories to an account")
+	}
+	as := &syscall.Credential{Uid: 12345, Gid: 12345}
+	dir := t.TempDir()
+	data, usual, logs, shared, foreign := dir+"/data", dir+"/usual", dir+"/log/runherd", dir+"/shared", dir+"/foreign"
+	if err := errors.Join(
+		os.Chmod(filepath.Dir(dir), 0o755), // it is made for its owner only
+		os.Mkdir(data, 0o700), os.Chown(data, 12345, 12345), os.Mkdir(usual, 0o700),
+		os.Mkdir(shared, 0o777), os.Chmod(shared, 0o777), os.Mkdir(foreign, 0o755),
+		os.WriteFile(data+"/runherd.db", nil, 0o600), os.WriteFile(dir+"/one", nil, 0o600), os.WriteFile(dir+"/two", nil, 0o600),
+		os.Symlink(dir+"/one", data+"/link"), os.Link(dir+"/two", data+"/hard"),
+	); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := letWrite(t.Context(), as, usual, []string{data, usual, logs, shared}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, want := range map[string]string{
+		data + "/runherd.db": "0600 12345", dir + "/one": "0600 0", dir + "/two": "0600 0", shared: "0777 0",
+		usual: "0700 12345", logs: "0700 12345", dir + "/log": "0755 0",
+	} {
+		st, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := fmt.Sprintf("%#o %d", st.Mode().Perm(), st.Sys().(*syscall.Stat_t).Uid); got != want {
+			t.Errorf("%s: got %s, want %s", path, got, want)
+		}
+	}
+	for want, dirs := range map[string][]string{
+		"does not own " + shared: {shared}, "`sudo chown runherd: " + foreign + "`": {data, foreign}, "home directories": {data, "/home"},
+	} {
+		if err := letWrite(t.Context(), as, usual, dirs); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v", dirs, err)
 		}
 	}
 }

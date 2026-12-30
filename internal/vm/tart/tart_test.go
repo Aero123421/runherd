@@ -135,7 +135,7 @@ func TestWithoutSoftnet(t *testing.T) {
 	b.o.Network = config.AgentNetwork{Unprotected: true}
 	b.look = func(context.Context) facts {
 		f := goodMac
-		f.macOS, f.softnet = "15.6", ""
+		f.softnet = ""
 		return f
 	}
 	b.image(t, "macos-arm64", "bld_1")

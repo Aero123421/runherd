@@ -53,7 +53,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y erofs-utils iptables nftables qemu-system-x86 qemu-utils
           sudo env "PATH=$PATH" "HOME=$HOME" RUNHERD_TEST_ROOT=1 \
-            go test ./internal/netiso/... ./internal/vm/qemu ./internal/guest ./internal/blob ./internal/disk
+            go test ./internal/netiso/... ./internal/vm/qemu ./internal/guest ./internal/blob ./internal/disk \
+            ./internal/service
 
   # GitHub's Linux machines have hardware virtualization, so this boots real VMs.
   vm:

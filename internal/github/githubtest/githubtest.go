@@ -47,8 +47,6 @@ type Server struct {
 	SessionTime time.Duration
 	// Manifest is the last App manifest that was submitted.
 	Manifest map[string]any
-	// Permissions of the App, if it does not have all that Runherd can use.
-	Permissions map[string]string
 
 	t         testing.TB
 	key       *rsa.PrivateKey
@@ -731,9 +729,6 @@ func (s *Server) routes() http.Handler {
 	}
 
 	// The App.
-	handle("GET /api/v3/app", s.asApp(func(w http.ResponseWriter, r *http.Request) {
-		reply(w, http.StatusOK, s.app())
-	}))
 	handle("GET /api/v3/app/installations", s.asApp(s.listInstallations))
 	handle("POST /api/v3/app/installations/{id}/access_tokens", s.asApp(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
@@ -1194,18 +1189,6 @@ func (s *Server) runnerResult(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// app is the App as GitHub describes it.
-func (s *Server) app() map[string]any {
-	permissions := s.Permissions
-	if permissions == nil {
-		permissions = map[string]string{"organization_self_hosted_runners": "write", "administration": "write", "actions": "read", "metadata": "read"}
-	}
-	return map[string]any{
-		"id": 4711, "slug": "runherd-test", "client_id": ClientID, "name": "Runherd test", "html_url": s.URL + "/github-apps/runherd-test",
-		"permissions": permissions,
-	}
-}
-
 // asApp lets requests through that are signed with the App's key.
 func (s *Server) asApp(fn http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -1239,6 +1222,14 @@ func (s *Server) submitManifest(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, back+"?"+url.Values{"code": {s.code}, "state": {r.URL.Query().Get("state")}}.Encode(), http.StatusFound)
 }
 
+// Code returns a code for a new App, as the browser of a person brings it back.
+func (s *Server) Code() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.code = uuid.NewString()
+	return s.code
+}
+
 func (s *Server) convertManifest(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1247,7 +1238,8 @@ func (s *Server) convertManifest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.code = "" // it works once
-	out := s.app()
-	out["pem"], out["client_secret"], out["webhook_secret"] = string(s.KeyPEM), "unused", nil
-	reply(w, http.StatusCreated, out)
+	reply(w, http.StatusCreated, map[string]any{
+		"id": 4711, "slug": "runherd-test", "client_id": ClientID, "name": "Runherd test", "html_url": s.URL + "/github-apps/runherd-test",
+		"pem": string(s.KeyPEM), "client_secret": "unused", "webhook_secret": nil,
+	})
 }

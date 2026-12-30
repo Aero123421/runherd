@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/actions/scaleset"
@@ -71,6 +72,11 @@ func New(ctx context.Context, cfg config.Server, log *slog.Logger) (*Server, err
 	if err != nil {
 		return nil, err
 	}
+	// Now, because a server that stands by would otherwise find out when it is needed.
+	if _, err := pki.Exists(ctx, db, box); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return &Server{cfg: cfg, log: log, db: db, box: box, Addr: make(chan string, 1), ready: make(chan struct{})}, nil
 }
 
@@ -123,7 +129,14 @@ func outbound(cfg config.Server) (*http.Client, error) {
 func (s *Server) Run(ctx context.Context) error {
 	defer s.db.Close()
 	s.log.Info("waiting to lead")
-	lost, release, err := s.db.Lead(ctx)
+	waits, leads := context.WithCancel(ctx)
+	var standby sync.WaitGroup
+	lost, release, err := s.db.Lead(ctx, func() {
+		s.log.Info("another server leads, this one stands by")
+		standby.Go(func() { s.standBy(waits) })
+	})
+	leads()
+	standby.Wait() // the leader needs the same socket
 	if err != nil {
 		return err
 	}

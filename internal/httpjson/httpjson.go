@@ -132,7 +132,7 @@ func (c *Client) Do(ctx context.Context, method, path string, in, out any) (bool
 	if resp.StatusCode/100 != 2 {
 		e := &api.Error{}
 		if json.NewDecoder(limited).Decode(e) != nil || e.Code == "" {
-			e = &api.Error{Code: api.CodeUnavailable, Message: "unexpected answer " + resp.Status}
+			e = &api.Error{Code: api.CodeUnavailable, Message: "the server gave an unexpected answer: " + resp.Status}
 		}
 		return false, e
 	}

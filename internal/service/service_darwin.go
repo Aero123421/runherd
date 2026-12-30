@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"runherd/internal/private"
 )
 
 // Both parts are launch agents of the person who installs them and start at login.
@@ -99,6 +101,11 @@ func install(ctx context.Context, d Definition) error {
 	}
 	for _, dir := range []string{filepath.Dir(p.plist), p.logs} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+	for _, dir := range d.Writable {
+		if err := private.Dir(dir); err != nil {
 			return err
 		}
 	}

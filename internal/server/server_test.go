@@ -194,13 +194,27 @@ func TestTunnel(t *testing.T) {
 	}
 }
 
+func TestOtherMasterKey(t *testing.T) {
+	s := startServer(t)
+	cfg := s.cfg
+	cfg.MasterKey.File = filepath.Join(t.TempDir(), "master.key")
+	if _, err := New(t.Context(), cfg, s.log); err == nil || !strings.Contains(err.Error(), "wrong master key") {
+		t.Errorf("a server that could never lead stands by: %v", err)
+	}
+}
+
 func TestAccess(t *testing.T) {
 	s := startServer(t)
 	m := s.machine("one", api.Facts{})
 	// A machine's certificate opens the machines' door only, a token only the
 	// people's one.
-	if _, err := m.Do(t.Context(), http.MethodPost, "/agent/v1/sync", api.SyncRequest{Session: "a", Seq: 1}, nil); err != nil {
+	room := api.Resources{CPU: 8, MemoryMiB: 12 << 10, DiskGiB: 96}
+	if _, err := m.Do(t.Context(), http.MethodPost, "/agent/v1/sync", api.SyncRequest{Session: "a", Seq: 1, State: api.AgentState{Room: room}}, nil); err != nil {
 		t.Errorf("sync: %v", err)
+	}
+	var who api.WhoAmI
+	if _, err := m.Do(t.Context(), http.MethodGet, "/agent/v1/whoami", nil, &who); err != nil || who.Name != "one" || who.Room != room || len(who.Sizes) != len(s.cfg.Sizes) {
+		t.Errorf("whoami = %+v, %v", who, err)
 	}
 	if _, err := s.person(api.RoleAdmin).Do(t.Context(), http.MethodPost, "/agent/v1/sync", api.SyncRequest{}, nil); !httpjson.IsCode(err, api.CodeUnauthorized) {
 		t.Errorf("a person may act as a machine: %v", err)

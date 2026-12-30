@@ -1,0 +1,111 @@
+package cli
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"maps"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"runherd/internal/api"
+	"runherd/internal/client"
+	"runherd/internal/config"
+	"runherd/internal/hostinfo"
+	"runherd/internal/httpjson"
+	"runherd/internal/service"
+)
+
+// To stand by is no failure, except for a program that wants to see the state.
+func TestStatusOfStandby(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), client.SocketName)
+	l, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: httpjson.Handle(slog.New(slog.DiscardHandler), func(*http.Request) (any, error) {
+		return nil, httpjson.Errorf(api.CodeNotLeader, "")
+	})}
+	go srv.Serve(l)
+	defer srv.Close()
+	var out strings.Builder
+	c := &cli{out: &out, open: func() (*client.Client, error) { return client.Local(socket), nil }}
+	cmd := c.statusCommand()
+	cmd.SetContext(t.Context())
+	if err := cmd.RunE(cmd, nil); err != nil || !strings.Contains(out.String(), "stands by") {
+		t.Errorf("%v, %q", err, &out)
+	}
+	c.json = true
+	if err := cmd.RunE(cmd, nil); err != client.ErrStandby {
+		t.Error(err)
+	}
+}
+
+// A place for the log that is gone or closed is no reason not to run.
+func TestRunWithoutLogFile(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ran := false
+	err := run(service.Server, config.Log{Level: "info", File: filepath.Join(file, "server.log")}, false, func(context.Context, *slog.Logger) error {
+		ran = true
+		return nil
+	})
+	if err != nil || !ran {
+		t.Errorf("ran: %v, %v", ran, err)
+	}
+}
+
+// Many computers at home have 8 GB of memory, of which the system shows a bit less.
+func TestSizesOfSmallComputers(t *testing.T) {
+	var sizes []api.Size
+	defaults := config.DefaultSizes()
+	for _, name := range slices.Sorted(maps.Keys(defaults)) {
+		s := defaults[name]
+		sizes = append(sizes, api.Size{Name: name, Platform: s.Platform(), Resources: s.Resources()})
+	}
+	linux, arm, mac := api.Platform{OS: api.Linux, Arch: api.X64}, api.Platform{OS: api.Linux, Arch: api.ARM64}, api.Platform{OS: api.MacOS, Arch: api.ARM64}
+	for name, tt := range map[string]struct {
+		memory      int64 // MiB
+		guests      []api.Platform
+		fit, others string
+	}{
+		"PC":     {7840, []api.Platform{linux}, "runherd-linux-small", "runherd-linux runherd-linux-large runherd-linux-medium"},
+		"Mac":    {8192, []api.Platform{mac, arm}, "runherd-linux-arm64-small runherd-macos-small", "runherd-linux-arm64 runherd-macos"},
+		"laptop": {15800, []api.Platform{linux}, "runherd-linux runherd-linux-small", "runherd-linux-large runherd-linux-medium"},
+	} {
+		most := hostinfo.Room(hostinfo.Info{CPUs: 8, MemoryMiB: tt.memory}, config.Limits{}, hostinfo.Disk{Total: 250 << 30, Free: 150 << 30})
+		fit, others := split(api.Facts{Backends: []api.BackendFacts{{Guests: tt.guests}}}, most, sizes)
+		names := func(sizes []api.Size) string {
+			var out []string
+			for _, s := range sizes {
+				out = append(out, s.Name)
+			}
+			return strings.Join(out, " ")
+		}
+		if names(fit) != tt.fit || names(others) != tt.others || !strings.Contains(others[0].Problem, "of memory for jobs") {
+			t.Errorf("%s: %s fit, others: %+v", name, names(fit), others)
+		}
+	}
+	riscV := api.Facts{Backends: []api.BackendFacts{{Guests: []api.Platform{{OS: api.Linux, Arch: "riscv64"}}}}}
+	if fit, others := split(riscV, api.Resources{}, sizes); len(fit) > 0 || len(others) != len(sizes) {
+		t.Errorf("a machine that suits none of the sizes hears of %d, %d", len(fit), len(others))
+	}
+}
+
+// Ctrl+C ends a command that waits for a token.
+func TestSecretInterrupted(t *testing.T) {
+	r, w := io.Pipe()
+	defer w.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if text, err := (&cli{in: r}).secret(ctx, "-"); err == nil {
+		t.Errorf("got %q", text)
+	}
+}

@@ -54,7 +54,7 @@ const adminMarkKey = "audit.mark"
 // there is a CA and no mark, somebody has removed the mark.
 func (l *adminAudit) begin(ctx context.Context, s *Server) error {
 	l.wake = make(chan struct{}, 1)
-	if old, err := pki.Exists(ctx, s.db); err != nil || old {
+	if old, err := pki.Exists(ctx, s.db, s.box); err != nil || old {
 		return err
 	}
 	return l.set(ctx, s, adminMark{})

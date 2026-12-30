@@ -5,6 +5,21 @@ mini, a small PC or a VM that is always on makes a good server; it needs little.
 
 ## What each system needs
 
+### Memory and disk
+
+A job gets a VM of a fixed [size](configuration.md#sizes-images-and-warm-vms), and the machine keeps a few GB for
+itself:
+
+| Memory of the machine | Jobs that it can run |
+|---|---|
+| 8 GB | `runherd-linux-small`, `runherd-linux-arm64-small`, `runherd-macos-small` |
+| 12 GB or more | also `runherd-linux`, `runherd-linux-arm64`, `runherd-macos`, `runherd-windows` |
+| 24 GB or more | also `runherd-linux-medium` |
+| 48 GB or more, 8 CPUs | also `runherd-linux-large` |
+
+Leave 60 GB of the disk free for Linux jobs, or 150 GB for jobs on macOS and Windows. `runherd setup` and `runherd join`
+end with the sizes that fit on the machine, and say what is in the way of the others.
+
 ### Linux (x64, arm64)
 
 - Hardware virtualization: `/dev/kvm` must exist. In a VM, turn on nested virtualization for it.
@@ -22,15 +37,15 @@ mini, a small PC or a VM that is always on makes a good server; it needs little.
 
 ### macOS (Apple silicon)
 
-- macOS 26 or newer. VMs also run on macOS 14 and 15, but nothing keeps their jobs away from your network there, so you
-  have to agree to that with `network: { unprotected: true }` in the agent's [configuration](configuration.md).
+- macOS 26 or newer.
 - [Tart](https://tart.run) and Softnet: `brew install openai/tools/tart openai/tools/softnet`
 - Softnet keeps VMs away from your network and needs administrator rights for that. `runherd doctor` prints the command.
   Repeat it after every update of Softnet.
 - Runherd runs as a program of the signed-in user, because macOS VMs need a user's session and an unlocked keychain. On a
   Mac without a person in front of it, turn on automatic login in System Settings → Users & Groups.
-- macOS asks once whether Runherd may find devices on the local network. Allow it, otherwise the VMs cannot be reached.
-  If the firewall of macOS is on, let it accept connections for `runherd`.
+- macOS asks whether Runherd may find devices on the local network, and does so [again after every update](#update).
+  Allow it, otherwise the Mac reaches neither the server nor its VMs. If the firewall of macOS is on, let it accept
+  connections for `runherd`.
 - Apple allows two macOS VMs at a time per Mac. Linux VMs do not count.
 
 ### Windows (x64)
@@ -73,11 +88,21 @@ sudo runherd setup
 
 On a Mac leave out `sudo`; on Windows use a terminal with administrator rights.
 
-`setup` starts the server, lets the machine run jobs, and connects GitHub in your browser. It can be repeated: what is
-done already is left alone. `--server-only` keeps jobs off this machine, `--no-github` skips GitHub.
+`setup` starts the server, lets the machine run jobs, and prints an address where you connect GitHub; on a Mac and on
+Windows it also opens your browser. In the end it shows what to write into a workflow. You can repeat it: what is done
+already is left alone. `--server-only` keeps jobs off this machine, `--no-github` skips GitHub.
 
-If the server has no browser, `setup` prints an address. Forward the port from your computer as it explains, or run
-`runherd github connect` there after `runherd login`.
+If your browser is on another computer, forward a port as `setup` explains. Or install the program there, sign in, and
+connect GitHub from there:
+
+```bash
+sudo runherd token create NAME --role admin    # on the server; prints a token
+```
+
+```bash
+runherd login             # on your computer; asks for the token
+runherd github connect
+```
 
 ## More machines
 
@@ -92,19 +117,40 @@ to say how much the machine gives:
 
 | | |
 |---|---|
-| `--shared` | only take jobs while nobody uses this computer |
-| `--hours "mon-fri 19:00-08:00"` | only at these times |
+| `--shared` | only take jobs while [nobody uses this computer](#a-computer-that-somebody-works-with) |
+| `--hours "mon-fri 19:00-08:00"` | only take jobs at these times |
 | `--cpu 4`, `--memory 8GiB` | no more than this for all VMs together |
 | `--name NAME` | instead of the host name |
 
 They are written to `agent.yaml`, where [more is possible](configuration.md#agent).
 
-When somebody returns to a computer that joined with `--shared`, jobs that run already go on with low priority, and no new
-ones start.
-
 For many machines at once, `sudo runherd machine add --uses 50 --valid 7d` makes one token for all of them. Let your
 deployment tool run `runherd join -` and write the token to its standard input: arguments of a command can be seen by
 everybody on the machine while it runs.
+
+### A computer that somebody works with
+
+With `--shared`, a computer takes jobs once nobody has used it for five minutes. The same time has to pass after it was
+switched on or has woken up. What counts as using it:
+
+| | |
+|---|---|
+| Linux | keyboard, mouse, terminals (also over SSH), sound that plays on a sound card |
+| macOS | keyboard, mouse, a program that keeps the display on, such as a film or a video call |
+| Windows | keyboard, mouse, a program that fills the screen, such as a film, a game or a presentation |
+
+When somebody returns, no new jobs start, and those that run go on with low priority. The same happens when the times of
+`--hours` end. Jobs get half of the memory at most, or 8 GiB if that is more.
+
+While a job runs and nobody is there, the computer does not fall asleep by itself. Whoever uses it can always send it to
+sleep, and then the job fails. To have the whole computer back at once:
+
+```bash
+sudo runherd service stop agent     # ends its jobs; "start" or the next start of the computer brings it back
+```
+
+`runherd service restart agent` and updates let jobs go on. To let a machine finish its jobs first, run
+`runherd machine drain NAME` on the server and `runherd machine resume NAME` afterwards.
 
 ### Ports
 
@@ -123,6 +169,18 @@ Run the installer again on every machine, the server first. The parts that run g
 GitHub do not notice. Jobs of [GitLab](gitlab.md#updates) would break off, so let them finish first. Machines may lag
 behind the server by a minor version.
 
+macOS takes the new version for another program, so it asks again whether Runherd may find devices on the local network.
+Until somebody clicks *Allow* on its screen, this Mac is offline. Where nobody sits in front of it, allow your network
+once for all programs, with the addresses that you use, and restart the Mac:
+
+```bash
+sudo defaults write com.apple.network.local-network AllowedEthernetLocalNetworkAddresses -array "192.168.0.0/16"
+sudo defaults write com.apple.network.local-network AllowedWiFiLocalNetworkAddresses -array "192.168.0.0/16"
+```
+
+[Apple describes](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy) these
+two settings. They are for Ethernet and Wi-Fi. Whether they also cover the network of the VMs has not been tried.
+
 ## Back up and restore
 
 The server's data directory holds everything: the database, the private CA and the master key.
@@ -134,9 +192,24 @@ sudo runherd backup /var/backups/runherd.db
 copies the database while the server runs. Keep a copy of `master.key` somewhere else: without it the secrets in the
 database cannot be read, and with both, somebody has all of them. With PostgreSQL use `pg_dump`.
 
-To restore, install the program, put the copy back as `runherd.db` together with `master.key` into the data directory,
-and run `runherd setup`. Machines find the server again if it has the same address. Tokens and machines that you removed
-after the copy was made are back, so remove them again. Cached data is on the machines and needs no backup.
+To restore, on the same machine or on a new one with the program installed, put both files into the data directory while
+no server runs there:
+
+```bash
+sudo runherd service stop server    # where one ran before
+sudo sh -c 'cd /var/lib/runherd/server && rm -f runherd.db runherd.db-wal runherd.db-shm'
+```
+
+```bash
+sudo mkdir -p /var/lib/runherd/server
+sudo cp runherd.db master.key /var/lib/runherd/server/
+sudo runherd setup
+```
+
+The three old files have to go together: SQLite would mix what is in them with the copy. On a Mac the directory is
+`~/Library/Application Support/Runherd/server`, on Windows `C:\ProgramData\Runherd\server`; otherwise the steps are the
+same. Machines find the server again if it has the same address. Tokens and machines that you removed after the copy was
+made are back, so remove them again. Cached data is on the machines and needs no backup.
 
 ## Remove
 
@@ -151,9 +224,25 @@ sudo runherd service remove agent    # on the machine; "server" for the server
 Removing the agent ends its VMs and takes back what they needed on the machine: on Linux the nftables tables
 `inet runherd` and `arp runherd`, the address 10.213.0.1 of the interface `lo`, the iptables rules with the comment
 `runherd` and the interfaces `rh+` in firewalld's zone `trusted`; on Windows the virtual switch, the NAT network and the
-firewall rules named `runherd`. IP forwarding stays on, because others may use it by now.
+firewall rules named `runherd`. IP forwarding stays on until the next start of the machine, because others may use it by
+now.
 
-The data stays in the directories named in [configuration.md](configuration.md) until you delete them.
+The data, the settings and the program stay. To have nothing left, delete these as well, together with the directories
+that you named in `server.yaml` or `agent.yaml`. If it is the server, [disconnect GitHub](github.md#connect) first.
+
+- Linux, after `sudo apt remove runherd` or `sudo dnf remove runherd` if it came as a package:
+
+  ```bash
+  sudo rm -rf /var/lib/runherd /etc/runherd /usr/local/bin/runherd /usr/bin/runherd
+  ```
+
+  ```bash
+  sudo userdel runherd    # the user that the server ran as
+  ```
+
+- macOS: `~/Library/Application Support/Runherd`, `~/Library/Logs/Runherd` and `/usr/local/bin/runherd`. For Tart and
+  Softnet there is `brew uninstall tart softnet`.
+- Windows: `C:\ProgramData\Runherd`, `C:\Program Files\Runherd`, and that folder in the environment variable `Path`.
 
 ## When something does not work
 

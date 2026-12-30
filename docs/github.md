@@ -6,9 +6,12 @@
 sudo runherd github connect
 ```
 
-opens your browser, where GitHub asks you to create a GitHub App and then to install it. For an organization add
-`--org NAME`; you need to be one of its owners. The App belongs to you: nobody else ever gets its key, which the server
-keeps encrypted.
+prints an address, and opens it where there is a browser. GitHub then asks you to create a GitHub App and to install it.
+For an organization add `--org NAME`; you need to be one of its owners. The App belongs to you: GitHub gives its key to
+your server and to nobody else, and the server keeps it encrypted.
+
+If the server has no browser, forward a port as the command explains, or run it
+[on your own computer](install.md#the-first-machine).
 
 | | Asked for | Why |
 |---|---|---|

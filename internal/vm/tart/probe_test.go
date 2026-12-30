@@ -18,8 +18,7 @@ func TestProblems(t *testing.T) {
 	}{
 		"fine":                 {change: func(*facts) {}},
 		"Intel":                {change: func(f *facts) { f.appleSilicon = false }, problem: "Intel"},
-		"macOS 13":             {change: func(f *facts) { f.macOS = "13.7.2" }, problem: "macOS 14 or newer", softnet: "macOS 26"},
-		"macOS 15":             {change: func(f *facts) { f.macOS = "15.7" }, softnet: "macOS 26 or newer"},
+		"macOS 15":             {change: func(f *facts) { f.macOS = "15.7" }, problem: "at least macOS 26"},
 		"no Tart":              {change: func(f *facts) { f.tart = "" }, problem: "brew install openai/tools/tart"},
 		"old Tart":             {change: func(f *facts) { f.tart = "2.9.1" }, problem: "Tart 2.9.1 is too old"},
 		"Tart from its source": {change: func(f *facts) { f.tart = "SNAPSHOT" }},

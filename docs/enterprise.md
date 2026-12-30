@@ -105,8 +105,26 @@ master_key:
   command: [vault, kv, get, -field=key, secret/runherd]
 ```
 
-All of them need the same master key. Machines know every address in `urls` and find the one that leads. The database
-itself has to be highly available in the way you do this for your other systems.
+Set up the first server [as usual](install.md#the-first-machine). On every further one, install the program and put the
+same `server.yaml` in place. They all need the same master key. Without `command` it is the file `master.key` in the
+data directory of the first one, so copy that:
+
+```bash
+sudo mkdir -p /var/lib/runherd/server
+sudo cp master.key /var/lib/runherd/server/
+```
+
+Then start the server:
+
+```bash
+sudo runherd setup --server-only --no-github
+```
+
+It says that this server stands by, and so do `runherd status`, `runherd service status` and `runherd doctor` there. All
+other commands and the web interface work on the server that leads.
+
+Machines know every address in `urls` and find the one that leads. The database itself has to be highly available in the
+way you do this for your other systems.
 
 In Kubernetes or elsewhere, the server also runs as a container: `ghcr.io/runherd/runherd`. Machines that run VMs do not.
 

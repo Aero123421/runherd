@@ -2,7 +2,6 @@ package github
 
 import (
 	"context"
-	"errors"
 	"html"
 	"io"
 	"maps"
@@ -21,7 +20,8 @@ import (
 // returns the page it ends on.
 type browser struct {
 	*testing.T
-	http *http.Client
+	http   *http.Client
+	github *githubtest.Server
 }
 
 func newBrowser(t *testing.T, g *githubtest.Server) *browser {
@@ -32,7 +32,7 @@ func newBrowser(t *testing.T, g *githubtest.Server) *browser {
 		}
 		return nil
 	}
-	return &browser{t, &c}
+	return &browser{t, &c, g}
 }
 
 func (b *browser) read(resp *http.Response, err error) (int, string) {
@@ -57,16 +57,22 @@ var (
 )
 
 // connect runs Connect with a person who does what fn says with the page.
-func (b *browser) connect(o ConnectOptions, fn func(page string)) (api.ConnectGitHubRequest, error) {
+func (b *browser) connect(o ConnectOptions, fn func(page string)) (api.App, error) {
 	ctx, cancel := context.WithTimeout(b.Context(), 10*time.Second)
 	defer cancel()
+	o.Save = func(ctx context.Context, req api.ConnectGitHubRequest) (api.App, error) {
+		made, err := Trade(ctx, req.URL, req.Code.Reveal(), b.http)
+		if err == nil && (made.ID != 4711 || made.ClientID != githubtest.ClientID || made.PEM.Reveal() != string(b.github.KeyPEM)) {
+			b.Errorf("%+v", made)
+		}
+		return api.App{Name: req.Name, URL: req.URL, Slug: made.Slug, InstallURL: made.HTMLURL + "/installations/new"}, err
+	}
 	done := make(chan struct{})
-	o.Open = func(page string) error {
+	o.Open = func(page string) {
 		go func() {
 			defer close(done)
 			fn(page)
 		}()
-		return errors.New("no display")
 	}
 	got, err := Connect(ctx, o)
 	<-done
@@ -98,7 +104,7 @@ func TestConnect(t *testing.T) {
 			g := githubtest.New(t)
 			b := newBrowser(t, g)
 			var out strings.Builder
-			o := ConnectOptions{URL: g.URL + "/", Organization: c.organization, Name: c.name, HTTP: g.HTTP(), Out: &out}
+			o := ConnectOptions{URL: g.URL + "/", Organization: c.organization, Name: c.name, Out: &out}
 			got, err := b.connect(o, func(page string) {
 				if status, to := b.submit(page); status != http.StatusSeeOther || to != g.URL+"/github-apps/runherd-test/installations/new" {
 					t.Errorf("the browser ends with %d at %s", status, to)
@@ -107,11 +113,8 @@ func TestConnect(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got.URL != g.URL || got.ClientID != githubtest.ClientID || got.AppID != 4711 || got.Slug != "runherd-test" || string(got.PrivateKey) != string(g.KeyPEM) {
+			if got.URL != g.URL || got.Slug != "runherd-test" || got.Name != c.name {
 				t.Errorf("%+v", got)
-			}
-			if c.name == "" && got.Name != "runherd-test" || c.name != "" && got.Name != c.name {
-				t.Errorf("name %q", got.Name)
 			}
 			if g.Manifest["name"] != c.wantName || g.Manifest["public"] != false || g.Manifest["url"] == "" {
 				t.Errorf("%v", g.Manifest)
@@ -124,7 +127,7 @@ func TestConnect(t *testing.T) {
 					t.Errorf("%s is %v", unwanted, v)
 				}
 			}
-			if s := out.String(); !strings.Contains(s, "ssh -N -L ") || strings.Contains(s, "PRIVATE KEY") {
+			if s := out.String(); !strings.Contains(s, "ssh -N -L ") || !strings.Contains(s, got.InstallURL) {
 				t.Error(s)
 			}
 		})
@@ -135,7 +138,8 @@ func TestConnect(t *testing.T) {
 func TestConnectSecondAttempt(t *testing.T) {
 	g := githubtest.New(t)
 	b := newBrowser(t, g)
-	_, err := b.connect(ConnectOptions{URL: g.URL, HTTP: g.HTTP(), Out: io.Discard}, func(page string) {
+	var out strings.Builder
+	_, err := b.connect(ConnectOptions{URL: g.URL, Out: &out}, func(page string) {
 		address, secret := page[:strings.LastIndex(page, "/")], page[strings.LastIndex(page, "/")+1:]
 		for path, want := range map[string]int{
 			"/": http.StatusNotFound, "/x" + secret: http.StatusNotFound,
@@ -152,23 +156,29 @@ func TestConnectSecondAttempt(t *testing.T) {
 			}
 			return 0
 		})
-		if status, body := b.submit(page); status != http.StatusBadGateway || !strings.Contains(body, "Reload this page") {
+		var last string // address of the browser
+		b.http.CheckRedirect = func(r *http.Request, _ []*http.Request) error { last = r.URL.String(); return nil }
+		if status, body := b.submit(page); status != http.StatusBadGateway || !strings.Contains(body, "made to fail") || !strings.Contains(body, "Reload this page") {
 			t.Errorf("%d %s", status, body)
 		}
 		g.Fail(nil)
-		if status, to := b.submit(page); status != http.StatusSeeOther {
+		b.http.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		if status, to := b.read(b.http.Get(last)); status != http.StatusSeeOther || !strings.HasSuffix(to, "/installations/new") {
 			t.Errorf("%d %s", status, to)
 		}
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	if s := out.String(); !strings.Contains(s, "not connected yet: GitHub answered 502: made to fail") {
+		t.Error(s)
+	}
 }
 
 func TestConnectGivesUp(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
-	if _, err := Connect(ctx, ConnectOptions{Out: io.Discard}); err == nil || !strings.Contains(err.Error(), "nobody") {
+	if _, err := Connect(ctx, ConnectOptions{Open: func(string) {}, Out: io.Discard}); err == nil || !strings.Contains(err.Error(), "nobody") {
 		t.Error(err)
 	}
 	for _, address := range []string{"http://github.com", "https://github.com/acme", "github.com", "https://me@github.com", "https://github.com?x=y", "https://"} {

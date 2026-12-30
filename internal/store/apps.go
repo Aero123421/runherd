@@ -12,15 +12,16 @@ CREATE TABLE apps (id TEXT PRIMARY KEY, doc TEXT NOT NULL, name TEXT NOT NULL UN
 // App is a GitHub App that was connected at run time instead of in the
 // configuration file.
 type App struct {
-	ID        string
-	Name      string
-	URL       string
-	ClientID  string
-	AppID     int64
-	Slug      string
-	KeySealed []byte
-	CreatedBy string
-	CreatedAt time.Time
+	ID         string
+	Name       string
+	URL        string
+	ClientID   string
+	AppID      int64
+	Slug       string
+	InstallURL string
+	KeySealed  []byte
+	CreatedBy  string
+	CreatedAt  time.Time
 	// Removed is set when an administrator disconnects the App. The record goes
 	// once nothing is left at GitHub that needs its key.
 	Removed time.Time

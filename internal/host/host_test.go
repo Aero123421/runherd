@@ -5,9 +5,12 @@ import (
 	"errors"
 	"io/fs"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -50,16 +53,37 @@ func TestTiers(t *testing.T) {
 type hypervisor struct {
 	vm.Backend
 	missing error
+	yields  atomic.Bool
+	vms     []vm.State
 }
 
 func (h *hypervisor) Probe(context.Context) (api.BackendFacts, error) {
 	return api.BackendFacts{Name: "test"}, h.missing
 }
 
+func (h *hypervisor) Yield(_ context.Context, yield bool) error {
+	h.yields.Store(yield)
+	return nil
+}
+
+func (h *hypervisor) List(context.Context) ([]vm.State, error) { return slices.Clone(h.vms), nil }
+
+func (h *hypervisor) Destroy(_ context.Context, id string) error {
+	h.vms = slices.DeleteFunc(h.vms, func(v vm.State) bool { return v.ID == id })
+	return nil
+}
+
 func newMachine(b vm.Backend, space func() (hostinfo.Disk, error)) *machine {
 	return &machine{
 		cfg: config.Agent{Mode: "dedicated"}, info: hostinfo.Info{Hostname: "one", CPUs: 8, MemoryMiB: 32 << 10},
-		backend: b, owner: &presence.Watcher{}, log: slog.New(slog.DiscardHandler), wake: make(chan struct{}, 1), space: space,
+		backend: b, idle: new(presence.Watcher).Idle, log: slog.New(slog.DiscardHandler), wake: make(chan struct{}, 1), space: space,
+	}
+}
+
+func TestEnd(t *testing.T) {
+	h := &hypervisor{vms: []vm.State{{ID: "one", Running: true}, {ID: "two"}, {ID: "three", Running: true}}}
+	if ran, err := end(t.Context(), h); err != nil || ran != 2 || len(h.vms) > 0 {
+		t.Errorf("%d were running, %v are left, %v", ran, h.vms, err)
 	}
 }
 
@@ -120,4 +144,48 @@ func TestRepairedHypervisor(t *testing.T) {
 	if s := m.currentState(); !s.Accepting || len(m.facts.Backends) != 1 || !news() {
 		t.Errorf("once it is repaired the server hears %+v, %+v", m.facts, s)
 	}
+}
+
+func TestSharedComputer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var idle, nap atomic.Int64
+		idle.Store(math.MaxInt64)
+		h := &hypervisor{}
+		m := newMachine(h, func() (hostinfo.Disk, error) {
+			time.Sleep(time.Duration(nap.Swap(0))) // the whole computer
+			return hostinfo.Disk{Total: 500 << 30, Free: 400 << 30}, nil
+		})
+		hours, err := config.ParseHours(time.Now().Format("15:04-") + time.Now().Add(6*time.Hour).Format("15:04"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.cfg = config.Agent{Mode: "shared", Hours: hours, Shared: config.Shared{IdleAfter: config.Duration(5 * time.Minute), OnBattery: true}}
+		m.idle = func() time.Duration { return time.Duration(idle.Load()) }
+		var awake atomic.Bool
+		m.stayAwake = func(ctx context.Context) error {
+			awake.Store(true)
+			<-ctx.Done()
+			awake.Store(false)
+			return nil
+		}
+		go m.watch(t.Context(), func() int { return 1 })
+		after := func(d time.Duration, what string, accepting, yields, staysAwake bool) {
+			t.Helper()
+			time.Sleep(d + 4*time.Second)
+			synctest.Wait()
+			if s := m.currentState(); s.Accepting != accepting || h.yields.Load() != yields || awake.Load() != staysAwake {
+				t.Errorf("%s: takes jobs: %v (%s), VMs step aside: %v, stays awake: %v", what, s.Accepting, s.Reason, h.yields.Load(), awake.Load())
+			}
+		}
+		after(0, "just switched on", false, false, true)
+		after(5*time.Minute, "nobody is there", true, false, true)
+		idle.Store(0)
+		after(0, "the owner is there", false, true, false)
+		idle.Store(int64(time.Hour))
+		after(0, "the owner has left", true, false, true)
+		nap.Store(int64(time.Hour))
+		after(time.Hour, "it was woken up", false, false, true)
+		after(5*time.Minute, "and nobody is there", true, false, true)
+		after(6*time.Hour, "outside of hours", false, true, true)
+	})
 }

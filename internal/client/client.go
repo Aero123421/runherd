@@ -60,6 +60,9 @@ func Local(socket string) *Client {
 // wsaEACCES is what Windows says instead of fs.ErrPermission.
 const wsaEACCES = syscall.Errno(10013)
 
+// ErrStandby means that the server on this machine is well but does not lead.
+var ErrStandby = errors.New("the server on this machine stands by, because another one leads; run this on that one")
+
 // Env names the variable that may hold an access token.
 const Env = "RUNHERD_ACCESS"
 
@@ -135,8 +138,7 @@ func (c *Client) Do(ctx context.Context, method, path string, in, out any) error
 		_, err := h.Do(ctx, method, "/api/v1/"+path, in, out)
 		if err == nil || httpjson.Decided(err) {
 			c.servers[0], c.servers[i] = c.servers[i], c.servers[0]
-			var e *api.Error
-			if errors.As(err, &e) {
+			if e, ok := errors.AsType[*api.Error](err); ok {
 				return errors.New(e.Message)
 			}
 			return nil
@@ -146,7 +148,14 @@ func (c *Client) Do(ctx context.Context, method, path string, in, out any) error
 		}
 		errs = append(errs, err)
 	}
-	return fmt.Errorf("cannot reach the server: %w", errors.Join(errs...))
+	err := errors.Join(errs...)
+	if httpjson.IsCode(err, api.CodeNotLeader) {
+		return ErrStandby
+	}
+	if e, ok := errors.AsType[*api.Error](err); ok {
+		return errors.New(e.Message)
+	}
+	return fmt.Errorf("cannot reach the server: %w", err)
 }
 
 // Get fetches an answer of type T.
