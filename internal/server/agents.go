@@ -51,12 +51,20 @@ func (s *Server) agent(r *http.Request) (*store.Agent, error) {
 		return nil, httpjson.Errorf(api.CodeUnauthorized, "this needs a machine's certificate")
 	}
 	a := s.fleet.Agent(agentID)
-	if a == nil || (serial != a.CertSerial && serial != a.PrevSerial) {
+	if a == nil {
 		return nil, httpjson.Errorf(api.CodeUnauthorized, "this machine is not enrolled")
 	}
-	if serial == a.CertSerial && a.PrevSerial != "" {
+	// A database that was restored from a copy does not know the latest one.
+	latest := serial == a.CertSerial || pki.Newer(serial, a.CertSerial)
+	if !latest && serial != a.PrevSerial {
+		return nil, httpjson.Errorf(api.CodeUnauthorized, "this machine's certificate was replaced")
+	}
+	if latest && (serial != a.CertSerial || a.PrevSerial != "") {
 		// The new certificate is in use, so the old one has served.
-		if _, err := s.fleet.UpdateAgent(r.Context(), agentID, func(a *store.Agent) error { a.PrevSerial = ""; return nil }); err != nil {
+		if _, err := s.fleet.UpdateAgent(r.Context(), agentID, func(a *store.Agent) error {
+			a.CertSerial, a.PrevSerial = serial, ""
+			return nil
+		}); err != nil {
 			return nil, err
 		}
 	}
@@ -95,9 +103,14 @@ func (s *Server) enroll(r *http.Request) (any, error) {
 	}
 	tokenID, secret, _ := strings.Cut(in.Token.Reveal(), ".")
 	refused := httpjson.Errorf(api.CodeUnauthorized, "the join token is wrong, used up or expired")
+	exists := httpjson.Errorf(api.CodeConflict, "there is already a machine named %s; remove it first or choose another name", in.Name)
+	taken := slices.ContainsFunc(s.fleet.Machines(), func(m api.Machine) bool { return m.Name == in.Name })
 	t, err := s.db.UseJoinToken(r.Context(), tokenID, func(t *store.JoinToken) error {
 		if subtle.ConstantTimeCompare([]byte(t.Hash), []byte(secrets.Hash(secret))) != 1 {
 			return refused
+		}
+		if taken { // the token stays good for the next attempt
+			return exists
 		}
 		return nil
 	})
@@ -114,7 +127,7 @@ func (s *Server) enroll(r *http.Request) (any, error) {
 	}
 	a.CertSerial = serial
 	if err := s.fleet.AddAgent(r.Context(), a); errors.Is(err, store.ErrExists) {
-		return nil, httpjson.Errorf(api.CodeConflict, "there is already a machine named %s; remove it first or choose another name", a.Name)
+		return nil, exists
 	} else if err != nil {
 		return nil, err
 	}
@@ -182,7 +195,7 @@ func (s *Server) renew(r *http.Request, a *store.Agent) (any, error) {
 	if err := httpjson.Read(r, &in); err != nil {
 		return nil, err
 	}
-	cert, serial, err := s.ca.IssueAgent(in.CSR, a.ID)
+	cert, serial, err := s.ca.RenewAgent(in.CSR, a.ID, a.CertSerial)
 	if err != nil {
 		return nil, httpjson.Errorf(api.CodeBadRequest, "the certificate request is not valid: %v", err)
 	}

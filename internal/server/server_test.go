@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"io"
 	"log/slog"
 	"net"
@@ -206,5 +207,88 @@ func TestAccess(t *testing.T) {
 	}
 	if _, err := m.Do(t.Context(), http.MethodPost, "/agent/v1/sync", api.SyncRequest{Session: "a", Seq: 2}, nil); !httpjson.IsCode(err, api.CodeUnauthorized) {
 		t.Errorf("a removed machine is still let in: %v", err)
+	}
+}
+
+// TestJoinAgain shows that a name that is taken does not use up the token.
+func TestJoinAgain(t *testing.T) {
+	s := startServer(t)
+	s.machine("one", api.Facts{})
+	join, err := s.JoinToken(t.Context(), "test", api.CreateJoinRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := agent.Join(t.Context(), t.TempDir(), join.Join.Reveal(), "one", api.Facts{}); !httpjson.IsCode(err, api.CodeConflict) {
+		t.Errorf("two machines have the same name: %v", err)
+	}
+	if err := agent.Join(t.Context(), t.TempDir(), join.Join.Reveal(), "two", api.Facts{}); err != nil {
+		t.Errorf("the token is gone: %v", err)
+	}
+	if err := agent.Join(t.Context(), t.TempDir(), join.Join.Reveal(), "three", api.Facts{}); !httpjson.IsCode(err, api.CodeUnauthorized) {
+		t.Errorf("the token works more than once: %v", err)
+	}
+}
+
+// TestCertificates follows a machine through a renewal, and through a database
+// that comes from an older copy.
+func TestCertificates(t *testing.T) {
+	s := startServer(t)
+	first := s.machine("one", api.Facts{})
+	id := first.AgentID()
+	old := s.fleet.Agent(id).CertSerial
+	whoami := func(c interface {
+		Do(ctx context.Context, method, path string, in, out any) (bool, error)
+	}) error {
+		_, err := c.Do(t.Context(), http.MethodGet, "/agent/v1/whoami", nil, nil)
+		return err
+	}
+	renew := func() *httpjson.Client {
+		t.Helper()
+		key, csr, err := pki.NewKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var resp api.RenewResponse
+		if _, err := first.Do(t.Context(), http.MethodPost, "/agent/v1/renew", api.RenewRequest{CSR: csr}, &resp); err != nil {
+			t.Fatal(err)
+		}
+		pair, err := tls.X509KeyPair([]byte(resp.Certificate), []byte(key))
+		if err != nil {
+			t.Fatal(err)
+		}
+		conf, err := pki.ClientTLS(resp.CA, func() (*tls.Certificate, error) { return &pair, nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr := &http.Transport{TLSClientConfig: conf}
+		t.Cleanup(tr.CloseIdleConnections)
+		return &httpjson.Client{HTTP: &http.Client{Transport: tr}, Base: s.base}
+	}
+
+	lost := renew() // the answer with this one never arrives
+	second := renew()
+	if err := whoami(first); err != nil {
+		t.Errorf("the old certificate stopped working before the new one was used: %v", err)
+	}
+	if err := whoami(lost); !httpjson.IsCode(err, api.CodeUnauthorized) {
+		t.Errorf("a certificate that was given up works: %v", err)
+	}
+	for range 2 {
+		if err := whoami(second); err != nil {
+			t.Errorf("the new certificate does not work: %v", err)
+		}
+	}
+	if err := whoami(first); !httpjson.IsCode(err, api.CodeUnauthorized) {
+		t.Errorf("the old certificate still works: %v", err)
+	}
+
+	if _, err := s.fleet.UpdateAgent(t.Context(), id, func(a *store.Agent) error { a.CertSerial = old; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := whoami(second); err != nil {
+		t.Errorf("the machine is locked out after the database was restored: %v", err)
+	}
+	if err := whoami(first); !httpjson.IsCode(err, api.CodeUnauthorized) {
+		t.Errorf("the old certificate works again: %v", err)
 	}
 }

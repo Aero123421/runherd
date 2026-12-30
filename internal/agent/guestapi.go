@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"runherd/internal/api"
@@ -17,17 +19,46 @@ import (
 	"runherd/internal/vm"
 )
 
+// A job may do what it likes in its VM, so what it can ask of this machine has
+// limits.
+const (
+	guestConnections = 512 // at a time, for each VM
+	guestMessage     = 64 << 10
+)
+
+// crowd counts the connections of each VM and closes those that are too many.
+type crowd struct {
+	mu   sync.Mutex
+	open map[string]int // by address
+}
+
+func (c *crowd) watch(conn net.Conn, state http.ConnState) {
+	from, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch state {
+	case http.StateNew:
+		if c.open[from]++; c.open[from] > guestConnections {
+			_ = conn.Close()
+		}
+	case http.StateClosed, http.StateHijacked:
+		if c.open[from]--; c.open[from] <= 0 {
+			delete(c.open, from)
+		}
+	}
+}
+
 // serveGuests answers the VMs on this machine.
 func (a *Agent) serveGuests(ctx context.Context, l net.Listener) error {
 	mux := http.NewServeMux()
 	handle := func(pattern string, fn func(r *http.Request, i *instance) (any, error)) {
-		mux.Handle(pattern, httpjson.Handle(a.Log, func(r *http.Request) (any, error) {
+		mux.Handle(pattern, http.MaxBytesHandler(httpjson.Handle(a.Log, func(r *http.Request) (any, error) {
 			i, err := a.caller(r)
 			if err != nil {
 				return nil, err
 			}
 			return fn(r, i)
-		}))
+		}), guestMessage))
 	}
 	handle("POST /guest/v1/hello", a.hello)
 	handle("GET /guest/v1/assignment", a.handOut)
@@ -51,7 +82,12 @@ func (a *Agent) serveGuests(ctx context.Context, l net.Listener) error {
 	if a.Cache != nil {
 		mux.Handle("/", a.Cache)
 	}
-	s := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
+	s := &http.Server{
+		Handler: mux, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 5 * time.Minute, MaxHeaderBytes: guestMessage,
+		ConnState:   (&crowd{open: map[string]int{}}).watch,
+		ErrorLog:    slog.NewLogLogger(a.Log.Handler(), slog.LevelDebug),
+		BaseContext: func(net.Listener) context.Context { return ctx },
+	}
 	go func() {
 		<-ctx.Done()
 		stop, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -134,7 +170,8 @@ func (a *Agent) authorized(r *http.Request, i *instance) (any, error) {
 
 // jobStarted decides whether the job may run. The hook calls it before anything
 // from the repository runs, so the first report is true; later ones may come
-// from the job itself and change nothing.
+// from the job itself and change nothing. The hook repeats a report whose answer
+// got lost.
 func (a *Agent) jobStarted(r *http.Request, i *instance) (any, error) {
 	var in api.JobReport
 	if err := httpjson.Read(r, &in); err != nil {
@@ -145,8 +182,11 @@ func (a *Agent) jobStarted(r *http.Request, i *instance) (any, error) {
 	if i.HandedAt.IsZero() {
 		return nil, httpjson.Errorf(api.CodeConflict, "no job was assigned")
 	}
-	if i.Status.Job != nil {
-		return nil, httpjson.Errorf(api.CodeConflict, "a job has started already")
+	if was := i.Status.Job; was != nil {
+		if !was.StartedAt.Equal(in.StartedAt) {
+			return nil, httpjson.Errorf(api.CodeConflict, "a job has started already")
+		}
+		return api.JobStartedResponse{Allow: was.Refused == "", Message: was.Refused, Lines: a.banner(i)}, nil
 	}
 	in.Refused = ""
 	if in.Fork() && !i.AllowForks {

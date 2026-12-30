@@ -2,6 +2,7 @@ package pki
 
 import (
 	"crypto/tls"
+	"math/big"
 	"net"
 	"path/filepath"
 	"strings"
@@ -42,7 +43,7 @@ func agentCertUntil(t *testing.T, ca *CA, id string, end time.Time) func() (*tls
 	if err != nil {
 		t.Fatal(err)
 	}
-	cert, _, err := ca.issueAgent(csr, id, end)
+	cert, _, err := ca.issueAgent(csr, id, "", end)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,5 +185,23 @@ func TestAccess(t *testing.T) {
 	}
 	if _, err := ParseAccess(Join{Servers: a.Servers, Fingerprint: "f", Secret: "s"}.String()); err == nil {
 		t.Error("a join token passes for an access token")
+	}
+}
+
+func TestSerials(t *testing.T) {
+	a := serial("").Text(16)
+	time.Sleep(2 * time.Millisecond)
+	b := serial(a).Text(16)
+	if !Newer(b, a) || Newer(a, b) || Newer(a, a) || Newer("", a) || Newer(a, "") {
+		t.Errorf("the order of %s and %s is wrong", a, b)
+	}
+	// The clock was a day ahead when this one was made.
+	ahead := new(big.Int).Lsh(big.NewInt(time.Now().Add(24*time.Hour).UnixMilli()), serialRandom).Text(16)
+	for last, i := ahead, 0; i < 3; i++ {
+		next := serial(last).Text(16)
+		if !Newer(next, last) {
+			t.Errorf("%s is not newer than %s", next, last)
+		}
+		last = next
 	}
 }

@@ -71,7 +71,7 @@ func Open(ctx context.Context, s *store.Store, box *secrets.Box) (*CA, error) {
 			return nil, err
 		}
 		tmpl := &x509.Certificate{
-			SerialNumber:          serial(),
+			SerialNumber:          serial(""),
 			Subject:               pkix.Name{CommonName: "Runherd CA"},
 			NotBefore:             time.Now().Add(-backdate),
 			NotAfter:              time.Now().Add(caLife),
@@ -135,12 +135,31 @@ func loadOrMake(ctx context.Context, s *store.Store, box *secrets.Box, name stri
 	return plain, s.Set(ctx, name, sealed)
 }
 
-func serial() *big.Int {
-	n, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 120))
+const serialRandom = 80 // bits
+
+// serial makes the number of a certificate. It begins with the time, so that
+// Newer can compare two of them, and is always greater than last, which may be
+// empty.
+func serial(last string) *big.Int {
+	random, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), serialRandom))
 	if err != nil {
 		panic(err)
 	}
-	return n.Add(n, big.NewInt(1))
+	n := big.NewInt(time.Now().UnixMilli())
+	if l, ok := new(big.Int).SetString(last, 16); ok { // a clock may have been set back
+		if l.Rsh(l, serialRandom); n.Cmp(l) <= 0 {
+			n.Add(l, big.NewInt(1))
+		}
+	}
+	return n.Lsh(n, serialRandom).Add(n, random)
+}
+
+// Newer reports whether the certificate with the serial number a was issued after
+// the one with b.
+func Newer(a, b string) bool {
+	x, okX := new(big.Int).SetString(a, 16)
+	y, okY := new(big.Int).SetString(b, 16)
+	return okX && okY && x.Cmp(y) > 0
 }
 
 // PEM is the CA's certificate, which is public.
@@ -154,13 +173,18 @@ func fingerprint(c *x509.Certificate) string {
 	return base64.RawURLEncoding.EncodeToString(h[:])
 }
 
-// IssueAgent signs a certificate for an agent. Only the public key is taken from
+// IssueAgent signs an agent's first certificate. Only the public key is taken from
 // the request; the agent does not get to choose its name.
 func (ca *CA) IssueAgent(csrPEM, agentID string) (certPEM, serialNumber string, err error) {
-	return ca.issueAgent(csrPEM, agentID, time.Now().Add(AgentLife))
+	return ca.issueAgent(csrPEM, agentID, "", time.Now().Add(AgentLife))
 }
 
-func (ca *CA) issueAgent(csrPEM, agentID string, end time.Time) (certPEM, serialNumber string, err error) {
+// RenewAgent signs the successor of the certificate with the serial number last.
+func (ca *CA) RenewAgent(csrPEM, agentID, last string) (certPEM, serialNumber string, err error) {
+	return ca.issueAgent(csrPEM, agentID, last, time.Now().Add(AgentLife))
+}
+
+func (ca *CA) issueAgent(csrPEM, agentID, last string, end time.Time) (certPEM, serialNumber string, err error) {
 	block, _ := pem.Decode([]byte(csrPEM))
 	if block == nil || block.Type != "CERTIFICATE REQUEST" {
 		return "", "", errors.New("not a certificate request")
@@ -176,7 +200,7 @@ func (ca *CA) issueAgent(csrPEM, agentID string, end time.Time) (certPEM, serial
 		return "", "", errors.New("only P-256 keys are accepted")
 	}
 	tmpl := &x509.Certificate{
-		SerialNumber: serial(),
+		SerialNumber: serial(last),
 		Subject:      pkix.Name{CommonName: agentID},
 		NotBefore:    end.Add(-AgentLife - backdate),
 		NotAfter:     end,
@@ -216,7 +240,7 @@ func (ca *CA) serverCert() (*tls.Certificate, error) {
 		return nil, err
 	}
 	tmpl := &x509.Certificate{
-		SerialNumber: serial(),
+		SerialNumber: serial(""),
 		Subject:      pkix.Name{CommonName: "Runherd server"},
 		NotBefore:    time.Now().Add(-backdate),
 		NotAfter:     time.Now().Add(serverLife),
