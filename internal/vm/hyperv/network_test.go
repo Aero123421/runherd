@@ -132,7 +132,7 @@ func TestListen(t *testing.T) {
 	b, m := testBackend(t)
 	l, address, err := b.Listen(t.Context(), 7470)
 	if err != nil {
-		t.Skip(err) // only Linux has all of 127.0.0.0/8
+		t.Skip(err) // Macs only have 127.0.0.1
 	}
 	defer l.Close()
 	if address != "http://127.77.0.1:7470" || l.Addr().String() != "127.77.0.1:7470" {

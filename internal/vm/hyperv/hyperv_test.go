@@ -384,7 +384,7 @@ func TestRestart(t *testing.T) {
 	b = openBackend(t, b.Options, m)
 	guest, err := net.Listen("tcp4", netip.AddrPortFrom(r.Address, 0).String())
 	if err != nil {
-		t.Skip(err) // only Linux has all of 127.0.0.0/8
+		t.Skip(err) // Macs only have 127.0.0.1
 	}
 	defer guest.Close()
 	c, err := b.Dial(t.Context(), "vm-1", guest.Addr().(*net.TCPAddr).Port)
