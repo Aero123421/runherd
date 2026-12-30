@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -16,6 +17,9 @@ import (
 // TestDocumentation keeps docs/configuration.md true: every option is in it, the
 // examples are valid, and what is not marked as an example is the default.
 func TestDocumentation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the paths are those of Linux")
+	}
 	text, err := os.ReadFile("../../docs/configuration.md")
 	if err != nil {
 		t.Fatal(err)
@@ -79,6 +83,9 @@ func TestDocumentation(t *testing.T) {
 
 // TestExamples checks everything in the guides that says which file it belongs to.
 func TestExamples(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the paths are those of Linux")
+	}
 	files, err := filepath.Glob("../../docs/*.md")
 	if err != nil {
 		t.Fatal(err)

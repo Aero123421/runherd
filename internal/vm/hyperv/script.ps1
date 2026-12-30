@@ -82,6 +82,17 @@ function Set-PortRule($id, $rules) {
     if ($count -ne @($rules).Count) { throw "Hyper-V has $count rules for the network instead of $(@($rules).Count)" }
 }
 
+# Lets VMs run only while nothing else needs the processors, or like everything else again.
+# Windows 11 does not go by the weight of a VM. There, the processors of a VM are threads of a
+# process called vmmem, which belongs to the account of the VM.
+function Set-Priority($ids, $weight) {
+    $priority = if ($weight -lt 100) { 'Idle' } else { 'Normal' }
+    foreach ($p in Get-Process -Name vmmem* -IncludeUserName) {
+        if (($p.UserName -split '\\')[-1] -notin $ids) { continue }
+        try { $p.PriorityClass = $priority } catch { if (-not $p.HasExited) { throw } }
+    }
+}
+
 $functions = @{
     # What is there for running VMs, see facts in probe.go. This works without Hyper-V.
     probe = {
@@ -199,6 +210,9 @@ $functions = @{
             Set-PortRule $vm.Id $a.rules
         }
         Start-VM -VM $vm
+        if ($a.weight -lt 100) {
+            try { Set-Priority "$($vm.Id)" $a.weight } catch { } # no reason to end the VM, and yield reports it
+        }
         @{}
     }
 
@@ -230,16 +244,18 @@ $functions = @{
         @{}
     }
 
-    # Sets the weight of all VMs when they compete for processors.
+    # Sets what all VMs get when there are not enough processors for everybody.
     yield = {
         param($a)
-        foreach ($vm in @(Get-OurVM)) {
+        $vms = @(Get-OurVM)
+        foreach ($vm in $vms) {
             try {
                 Set-VMProcessor -VMName $vm.ElementName -RelativeWeight $a.weight
             } catch {
                 if (Get-OurVM | Where-Object { $_.Name -eq $vm.Name }) { throw } # else it was just removed
             }
         }
+        Set-Priority $vms.Name $a.weight
         @{}
     }
 }

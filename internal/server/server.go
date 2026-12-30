@@ -57,7 +57,7 @@ type Server struct {
 
 // New prepares a server. It does not lead yet.
 func New(ctx context.Context, cfg config.Server, log *slog.Logger) (*Server, error) {
-	if err := private.Dir(cfg.DataDir); err != nil {
+	if err := private.Own(cfg.DataDir); err != nil {
 		return nil, err
 	}
 	dsn, err := databaseURL(cfg)

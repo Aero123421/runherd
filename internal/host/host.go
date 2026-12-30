@@ -55,6 +55,9 @@ func Run(parent context.Context, cfg config.Agent, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	if err := private.Own(cfg.DataDir); err != nil {
+		return err
+	}
 	peerTLS, err := link.PeerTLS()
 	if err != nil {
 		return err

@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"os"
 
 	"github.com/spf13/cobra"
 
@@ -12,8 +11,8 @@ import (
 // platformCommands adds what the service starts in the session of the person at
 // the keyboard.
 func platformCommands(root *cobra.Command) {
-	cmd := command(presence.HelperCommand, "", cobra.NoArgs, func(ctx context.Context, _ []string) error {
-		return presence.Helper(ctx, os.Stdout)
+	cmd := command(presence.HelperCommand, "", cobra.ExactArgs(1), func(ctx context.Context, args []string) error {
+		return presence.Helper(ctx, args[0])
 	})
 	cmd.Hidden = true
 	root.AddCommand(cmd)

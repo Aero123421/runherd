@@ -2,7 +2,9 @@ package presence
 
 import (
 	"bufio"
+	"cmp"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -41,21 +43,36 @@ func (w *Watcher) run(ctx context.Context) {
 		return
 	}
 	watched := map[uint32]bool{}
-	ended := make(chan uint32)
+	type end struct {
+		session uint32
+		err     error
+	}
+	ended := make(chan end)
+	problem := ""
+	// Whoever cannot be watched may well be at work.
+	blind := func(err error) {
+		w.seen(0)
+		if err.Error() != problem {
+			problem = err.Error()
+			w.log.Warn("cannot tell whether somebody uses this computer, so it takes no jobs", "error", err)
+		}
+	}
 	t := time.NewTicker(10 * time.Second)
 	defer t.Stop()
 	for {
-		for _, s := range activeSessions() {
+		sessions, err := activeSessions()
+		if err != nil {
+			blind(err)
+		}
+		for _, s := range sessions {
 			if watched[s] {
 				continue
 			}
 			watched[s] = true
 			go func() {
-				if err := w.follow(ctx, s); err != nil && ctx.Err() == nil {
-					w.log.Debug("cannot watch a session", "session", s, "error", err)
-				}
+				err := w.follow(ctx, s)
 				select {
-				case ended <- s:
+				case ended <- end{s, err}:
 				case <-ctx.Done():
 				}
 			}()
@@ -63,8 +80,11 @@ func (w *Watcher) run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case s := <-ended:
-			delete(watched, s)
+		case e := <-ended:
+			delete(watched, e.session)
+			if e.err != nil {
+				blind(e.err)
+			}
 			select { // not in a hurry when it fails at once
 			case <-ctx.Done():
 				return
@@ -78,8 +98,14 @@ func (w *Watcher) run(ctx context.Context) {
 // HelperCommand is the hidden command of this program that calls Helper.
 const HelperCommand = "watch-session"
 
-// Helper prints every few seconds for how many seconds its session has been idle.
-func Helper(ctx context.Context, out io.Writer) error {
+// Helper says every few seconds for how many seconds its session has been idle. It
+// writes that to the pipe that the service has opened for it.
+func Helper(ctx context.Context, pipe string) error {
+	out, err := os.OpenFile(pipe, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
 	for {
 		idle, err := sessionIdle()
 		if err != nil {
@@ -96,70 +122,121 @@ func Helper(ctx context.Context, out io.Writer) error {
 	}
 }
 
+// follow watches a session until its user signs out.
 func (w *Watcher) follow(ctx context.Context, session uint32) error {
-	r, process, err := startHelper(session)
+	h, err := startHelper(session)
+	if errors.Is(err, windows.ERROR_NO_TOKEN) {
+		return nil // nobody is signed in
+	}
 	if err != nil {
 		return err
 	}
-	defer windows.CloseHandle(process)
-	defer windows.TerminateProcess(process, 0)
-	defer r.Close()
-	stop := context.AfterFunc(ctx, func() { windows.TerminateProcess(process, 0) })
-	defer stop()
-	lines := bufio.NewScanner(io.LimitReader(r, 1<<30))
+	defer h.Close()
+	defer context.AfterFunc(ctx, h.end)()
+	heard := false
+	lines := bufio.NewScanner(h)
 	for lines.Scan() {
-		n, err := strconv.ParseInt(lines.Text(), 10, 32)
+		n, err := strconv.ParseUint(lines.Text(), 10, 32)
 		if err != nil {
 			return err
 		}
 		w.seen(time.Duration(n) * time.Second)
+		heard = true
 	}
-	return errors.New("the helper has ended")
+	if !heard {
+		return cmp.Or(lines.Err(), errors.New("the program that looks for input has ended"))
+	}
+	return nil
 }
 
-func startHelper(session uint32) (io.ReadCloser, windows.Handle, error) {
+// helper is this program in the session of somebody else.
+type helper struct {
+	*os.File // our end of its pipe
+	process  windows.Handle
+}
+
+// startHelper starts the helper in a session. Its pipe has a name, because a program
+// cannot inherit handles from another session.
+func startHelper(session uint32) (*helper, error) {
 	var token windows.Token
 	if err := windows.WTSQueryUserToken(session, &token); err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	defer token.Close()
+	user, err := token.GetTokenUser()
+	if err != nil {
+		return nil, err
+	}
+	name := `\\.\pipe\runherd-` + rand.Text()
+	pipe, err := newPipe(name, user.User.Sid)
+	if err != nil {
+		return nil, err
+	}
 	exe, err := os.Executable()
 	if err != nil {
-		return nil, 0, err
+		pipe.Close()
+		return nil, err
 	}
-	command, err := windows.UTF16PtrFromString(windows.ComposeCommandLine([]string{exe, HelperCommand}))
-	if err != nil {
-		return nil, 0, err
-	}
-	desktop, err := windows.UTF16PtrFromString(`winsta0\default`)
-	if err != nil {
-		return nil, 0, err
-	}
-	r, out, err := os.Pipe()
-	if err != nil {
-		return nil, 0, err
-	}
-	defer out.Close()
-	if err := windows.SetHandleInformation(windows.Handle(out.Fd()), windows.HANDLE_FLAG_INHERIT, windows.HANDLE_FLAG_INHERIT); err != nil {
-		r.Close()
-		return nil, 0, err
-	}
-	si := windows.StartupInfo{Desktop: desktop, Flags: windows.STARTF_USESTDHANDLES, StdOutput: windows.Handle(out.Fd())}
+	command, _ := windows.UTF16PtrFromString(windows.ComposeCommandLine([]string{exe, HelperCommand, name}))
+	desktop, _ := windows.UTF16PtrFromString(`winsta0\default`)
+	si := windows.StartupInfo{Desktop: desktop}
 	si.Cb = uint32(unsafe.Sizeof(si))
 	var pi windows.ProcessInformation
-	if err := windows.CreateProcessAsUser(token, nil, command, nil, nil, true, windows.CREATE_NO_WINDOW, nil, nil, &si, &pi); err != nil {
-		r.Close()
-		return nil, 0, err
+	if err := windows.CreateProcessAsUser(token, nil, command, nil, nil, false, windows.CREATE_NO_WINDOW, nil, nil, &si, &pi); err != nil {
+		pipe.Close()
+		return nil, os.NewSyscallError("CreateProcessAsUser", err)
 	}
 	windows.CloseHandle(pi.Thread)
-	return r, pi.Process, nil
+	return &helper{pipe, pi.Process}, nil
 }
 
-func activeSessions() []uint32 {
+// newPipe makes a pipe that one user can write to. Opening it takes the right to read
+// its attributes as well, but nobody can read what is in it.
+func newPipe(name string, user *windows.SID) (*os.File, error) {
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;;GA;;;SY)(A;;GRGW;;;" + user.String() + ")")
+	if err != nil {
+		return nil, err
+	}
+	sa := windows.SecurityAttributes{SecurityDescriptor: sd}
+	sa.Length = uint32(unsafe.Sizeof(sa))
+	p, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return nil, err
+	}
+	h, err := windows.CreateNamedPipe(p, windows.PIPE_ACCESS_INBOUND|windows.FILE_FLAG_FIRST_PIPE_INSTANCE,
+		windows.PIPE_TYPE_BYTE|windows.PIPE_REJECT_REMOTE_CLIENTS, 1, 0, 0, 0, &sa)
+	if err != nil {
+		return nil, os.NewSyscallError("CreateNamedPipe", err)
+	}
+	return os.NewFile(uintptr(h), name), nil
+}
+
+// Read waits until the helper has opened its end.
+func (h *helper) Read(b []byte) (int, error) {
+	for {
+		n, err := h.File.Read(b)
+		if !errors.Is(err, windows.ERROR_PIPE_LISTENING) {
+			return n, err
+		}
+		if e, _ := windows.WaitForSingleObject(h.process, 100); e != uint32(windows.WAIT_TIMEOUT) {
+			return 0, io.EOF
+		}
+	}
+}
+
+func (h *helper) end() { _ = windows.TerminateProcess(h.process, 0) }
+
+func (h *helper) Close() error {
+	h.end()
+	windows.CloseHandle(h.process)
+	return h.File.Close()
+}
+
+func activeSessions() ([]uint32, error) {
 	var list *windows.WTS_SESSION_INFO
 	var n uint32
 	if err := windows.WTSEnumerateSessions(0, 0, 1, &list, &n); err != nil {
-		return nil
+		return nil, os.NewSyscallError("WTSEnumerateSessions", err)
 	}
 	defer windows.WTSFreeMemory(uintptr(unsafe.Pointer(list)))
 	var out []uint32
@@ -168,7 +245,7 @@ func activeSessions() []uint32 {
 			out = append(out, s.SessionID)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // sessionIdle is how long ago the last input in this session was. A film, a game or

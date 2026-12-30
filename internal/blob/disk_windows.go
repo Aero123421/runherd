@@ -37,7 +37,7 @@ func preallocate(f *os.File, _, to int64) (done bool, err error) {
 	switch failed {
 	case nil:
 		return true, nil
-	case windows.ERROR_NOT_SUPPORTED, windows.ERROR_INVALID_PARAMETER, windows.ERROR_INVALID_FUNCTION:
+	case windows.ERROR_NOT_SUPPORTED, windows.ERROR_INVALID_PARAMETER, windows.ERROR_INVALID_FUNCTION, windows.ERROR_CALL_NOT_IMPLEMENTED:
 		return false, nil
 	}
 	return false, &os.PathError{Op: "SetFileInformationByHandle", Path: f.Name(), Err: failed}

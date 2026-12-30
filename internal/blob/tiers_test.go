@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -401,7 +402,8 @@ func TestDemotionThatFails(t *testing.T) {
 		if got := s.Tiers(); got[0].Blobs != 3 || got[1].Blobs != 0 {
 			t.Errorf("%+v", got)
 		}
-		if n := strings.Count(log.String(), "level=WARN"); n != 1 || !strings.Contains(log.String(), filepath.Join(slow, "tmp")) {
+		text := strings.ReplaceAll(log.String(), `\\`, `\`) // of Windows' paths
+		if n := strings.Count(text, "level=WARN"); n != 1 || !strings.Contains(text, filepath.Join(slow, "tmp")) {
 			t.Errorf("logged: %s", &log)
 		}
 	})
@@ -1091,7 +1093,7 @@ func TestServe(t *testing.T) {
 	if err != nil || !bytes.Equal(got, want) {
 		t.Errorf("got %d bytes, %v", len(got), err)
 	}
-	if n > 1000 {
+	if n > 1000 && runtime.GOOS != "windows" { // Windows 11 only sends two files at a time, so Go copies them
 		t.Errorf("net/http has copied %d bytes that the kernel could send", n)
 	}
 	got, err = get("bytes=5000000-6999999")

@@ -29,6 +29,15 @@ backup. Directories of yours that exist already stay as they are. So name ones t
 `/var/log/runherd`, and none in a home directory, which the service does not see. To move `data_dir`, stop the server,
 move the directory, change the setting and restart.
 
+On Windows the server runs as `NT SERVICE\runherd-server`. The same two commands give this account all rights to these
+directories, also to ones that exist already, so name some that only the server uses, such as
+`C:\ProgramData\Runherd\logs`. They also let it read the files directly in `C:\ProgramData\Runherd` that are named here.
+For files elsewhere, do that yourself:
+
+```powershell
+icacls D:\certs\ui.key /grant "NT SERVICE\runherd-server:R"
+```
+
 ```yaml server.yaml
 data_dir: /var/lib/runherd/server   # the database, the private CA and the master key
 
@@ -204,6 +213,13 @@ metrics:
 ```
 
 ## Agent
+
+On Windows, others who use the computer can often change what is in a new directory on another disk. Close one that you
+name here, for the cache or for VMs, before Runherd uses it:
+
+```powershell
+icacls D:\runherd /inheritance:r /grant "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"    # SYSTEM, administrators
+```
 
 ```yaml agent.yaml
 name: build-01                      # example. Default: the host name.

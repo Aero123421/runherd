@@ -20,6 +20,7 @@ import (
 
 	"runherd/internal/config"
 	"runherd/internal/hostinfo"
+	"runherd/internal/private"
 )
 
 // tier is a directory on one disk.
@@ -87,11 +88,13 @@ func (s *Store) openTier(ctx context.Context, c config.Tier) (_ *tier, err error
 	if t.path, err = filepath.Abs(c.Path); err != nil {
 		return nil, err
 	}
-	if _, err := os.Stat(t.path); errors.Is(err, fs.ErrNotExist) {
+	if info, err := os.Stat(t.path); errors.Is(err, fs.ErrNotExist) {
 		// Creating it would fill the disk below when its own is not mounted.
 		return nil, fmt.Errorf("%w; mount its disk, or create the directory if the disk is new", err)
 	} else if err != nil {
 		return nil, err
+	} else if !info.IsDir() {
+		return nil, errors.New("it is not a directory")
 	}
 	if t.unlock, err = lockFile(ctx, filepath.Join(t.path, "lock")); err != nil {
 		return nil, fmt.Errorf("another agent may be using it: %w", err)
@@ -100,7 +103,7 @@ func (s *Store) openTier(ctx context.Context, c config.Tier) (_ *tier, err error
 		return nil, err
 	}
 	for _, dir := range []string{"blobs", "tmp"} {
-		if err := t.root.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		if err := private.Dir(filepath.Join(t.path, dir)); err != nil {
 			return nil, err
 		}
 	}

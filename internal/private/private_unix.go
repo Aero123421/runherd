@@ -28,3 +28,18 @@ func Dir(path string) error {
 	}
 	return err
 }
+
+// Own is like Dir, but for a directory that nobody else has anything to do with. One
+// that exists loses the rights that others had.
+func Own(path string) error {
+	if err := Dir(path); err != nil {
+		return err
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm()&0o077 == 0 {
+		return err
+	}
+	return os.Chmod(path, 0o700)
+}
+
+func replace(from, to string) error { return os.Rename(from, to) }

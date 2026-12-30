@@ -175,7 +175,7 @@ func (i *images) base(ctx context.Context, spec api.ImageSpec, failed failure) (
 	if err != nil {
 		return file, err
 	}
-	if err := os.Rename(part, dst); err != nil {
+	if err := retry(ctx, func() error { return os.Rename(part, dst) }); err != nil {
 		return file, err
 	}
 	i.b.Log.Info("prepared an image for Hyper-V", "image", spec.Name, "took", time.Since(start).Round(time.Second))

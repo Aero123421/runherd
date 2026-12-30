@@ -89,6 +89,7 @@ func TestHours(t *testing.T) {
 func write(t *testing.T, text string) string {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "c.yaml")
+	text = strings.ReplaceAll(text, "path: /", "path: "+filepath.VolumeName(p)+"/") // only Windows has drives
 	if err := os.WriteFile(p, []byte(text), 0o600); err != nil {
 		t.Fatal(err)
 	}

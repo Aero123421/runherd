@@ -58,7 +58,7 @@ func Open(ctx context.Context, address, path string) (*Store, error) {
 			return nil, err
 		}
 		q := url.Values{"_pragma": {"busy_timeout(10000)", "journal_mode(WAL)", "synchronous(FULL)", "foreign_keys(1)"}, "_txlock": {"immediate"}}
-		s.db, err = sql.Open("sqlite", (&url.URL{Scheme: "file", Path: s.path, RawQuery: q.Encode()}).String())
+		s.db, err = sql.Open("sqlite", uri(s.path, q.Encode()))
 		if err == nil {
 			// SQLite has one writer anyway. One connection makes every method
 			// wait its turn here instead of failing with "database is locked".
@@ -77,6 +77,15 @@ func Open(ctx context.Context, address, path string) (*Store, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// uri names a database file in the way of SQLite. On Windows its path begins with
+// a drive, which would be taken for a host name without the slash.
+func uri(path, query string) string {
+	if path = filepath.ToSlash(path); filepath.VolumeName(path) != "" {
+		path = "/" + path
+	}
+	return (&url.URL{Scheme: "file", Path: path, RawQuery: query}).String()
 }
 
 // Close releases the connection.
@@ -104,7 +113,7 @@ func Copy(ctx context.Context, dir, path string) error {
 		return err
 	}
 	f.Close()
-	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: from, RawQuery: "mode=rw&_pragma=busy_timeout(10000)"}).String())
+	db, err := sql.Open("sqlite", uri(from, "mode=rw&_pragma=busy_timeout(10000)"))
 	if err == nil {
 		_, err = db.ExecContext(ctx, "VACUUM INTO ?", path) // an empty file is fine
 		err = errors.Join(err, db.Close())

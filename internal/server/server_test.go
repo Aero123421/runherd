@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -26,6 +25,16 @@ import (
 	"runherd/internal/store"
 	"runherd/internal/vm/vmtest"
 )
+
+// TestMain lets this program take the place of others that only have to be there: the
+// helper in a VM, and the command that signs for an App.
+func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && !strings.HasPrefix(os.Args[1], "-") {
+		time.Sleep(10 * time.Minute)
+		return
+	}
+	os.Exit(m.Run())
+}
 
 // testServer is a running server without any GitHub App.
 type testServer struct {
@@ -143,9 +152,8 @@ func TestTunnel(t *testing.T) {
 		}
 	}()
 
-	// A guest that never says anything is enough.
-	guest := filepath.Join(t.TempDir(), "guest")
-	if err := os.WriteFile(guest, []byte("#!/bin/sh\nexec sleep 60\n"), 0o755); err != nil {
+	guest, err := os.Executable() // see TestMain
+	if err != nil {
 		t.Fatal(err)
 	}
 	b := &vmtest.Backend{Dir: t.TempDir(), Guest: guest}

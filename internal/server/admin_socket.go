@@ -49,16 +49,14 @@ func (p *adminPart) api() *http.ServeMux {
 	return mux
 }
 
-// adminListen opens the socket for the server's own user only.
+// adminListen opens the socket for the server's own user only. dir is closed to
+// others, which is all that counts on Windows.
 func adminListen(ctx context.Context, dir string) (net.Listener, error) {
 	// macOS has room for 103 characters, the others for a few more.
 	const name, longest = "admin.sock", 103
 	path := filepath.Join(dir, name)
 	if len(path) > longest {
 		return nil, fmt.Errorf("%s is too long for the name of a socket; choose a data_dir with up to %d characters", path, longest-len(name)-1)
-	}
-	if err := adminPrivate(dir); err != nil {
-		return nil, fmt.Errorf("close %s to other users: %w", dir, err)
 	}
 	dialer := net.Dialer{Timeout: time.Second}
 	c, err := dialer.DialContext(ctx, "unix", path)
