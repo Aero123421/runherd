@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"runherd/internal/api"
 )
 
 // packet is one that passes the port of a guest. local is the guest's side.
@@ -41,11 +43,19 @@ func verdict(t *testing.T, rules []rule, p packet) bool {
 	return true
 }
 
+func prefixes(list ...string) []netip.Prefix {
+	out := make([]netip.Prefix, len(list))
+	for i, s := range list {
+		out[i] = netip.MustParsePrefix(s)
+	}
+	return out
+}
+
 func testPolicy() policy {
 	return policy{
 		subnet: netip.MustParsePrefix("10.213.0.0/16"), host: netip.MustParseAddr("10.213.0.1"), port: 7470,
 		dns: []netip.Addr{netip.MustParseAddr("192.168.1.1"), netip.MustParseAddr("9.9.9.9")},
-		own: []netip.Addr{netip.MustParseAddr("8.8.4.4")},
+		own: prefixes("192.168.1.20/24", "8.8.4.4/24"),
 	}
 }
 
@@ -53,7 +63,7 @@ func TestRules(t *testing.T) {
 	const self = "10.213.0.7"
 	plain := testPolicy().rules(netip.MustParseAddr(self), false)
 	open := testPolicy()
-	open.private = prefixes("10.0.0.0/8", "172.16.5.9/32")
+	open.reach = api.Reach{Allow: prefixes("10.0.0.0/8", "172.16.5.9/32", "192.168.1.0/24", "8.8.4.7/32"), Block: prefixes("130.92.0.0/16")}
 	private := open.rules(netip.MustParseAddr(self), false)
 	building := testPolicy().rules(netip.MustParseAddr(self), true)
 
@@ -89,7 +99,11 @@ func TestRules(t *testing.T) {
 		{"multicast", plain, out("UDP", "224.0.0.251", 5353), false},
 		{"broadcast", plain, out("UDP", "255.255.255.255", 67), false},
 		{"loopback", plain, out("TCP", "127.0.0.1", 80), false},
+		{"Azure's service for the machine", plain, out("TCP", "168.63.129.16", 80), false},
 		{"public address of this machine", plain, out("TCP", "8.8.4.4", 445), false},
+		{"public neighbour of this machine", plain, out("TCP", "8.8.4.5", 445), false},
+		{"from a public neighbour", plain, in("TCP", "8.8.4.5", 445), false},
+		{"a public address farther away", plain, out("TCP", "8.8.5.5", 445), true},
 		{"IPv6", plain, packet{outbound, "TCP", "fe80::1", "2606:4700::1111", 50000, 443}, false},
 		{"IPv6 inbound", plain, packet{inbound, "TCP", "fe80::1", "fe80::2", 50000, 443}, false},
 		{"forged source", plain, packet{outbound, "TCP", "10.213.0.8", "140.82.121.4", 50000, 443}, false},
@@ -106,7 +120,12 @@ func TestRules(t *testing.T) {
 		{"from another guest inside of an allowed network", private, in("TCP", "10.213.0.8", 22), false},
 		{"the host inside of an allowed network", private, out("TCP", "10.213.0.1", 445), false},
 		{"the guest port inside of an allowed network", private, out("TCP", "10.213.0.1", 7470), true},
-		{"other private network", private, out("TCP", "192.168.1.2", 80), false},
+		{"other private network", private, out("TCP", "192.168.2.2", 80), false},
+		{"neighbour in the allowed network of this machine", private, out("TCP", "192.168.1.2", 80), true},
+		{"this machine in an allowed network", private, out("TCP", "192.168.1.20", 445), false},
+		{"allowed public neighbour", private, out("TCP", "8.8.4.7", 443), true},
+		{"blocked network", private, out("TCP", "130.92.1.1", 443), false},
+		{"from a blocked network", private, in("TCP", "130.92.1.1", 443), false},
 
 		{"DHCP is for builds only", plain, packet{outbound, "UDP", "0.0.0.0", "255.255.255.255", 68, 67}, false},
 		{"DHCP request", building, packet{outbound, "UDP", "0.0.0.0", "255.255.255.255", 68, 67}, true},

@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"runherd/internal/api"
+	"runherd/internal/vm"
 )
 
 // Server is server.yaml.
@@ -168,7 +169,39 @@ type Jobs struct {
 
 // ServerNetwork is what guests may reach apart from the internet.
 type ServerNetwork struct {
-	AllowPrivate []string `yaml:"allow_private,omitempty"`
+	AllowPrivate []Network `yaml:"allow_private,omitempty"`
+	// Block is what jobs cannot reach although it has public addresses.
+	Block []Network `yaml:"block,omitempty"`
+	// Proxy is how guests reach the internet, where they need one. Jobs can read
+	// it. NoProxy lists names that they reach without it.
+	Proxy   string   `yaml:"proxy,omitempty"`
+	NoProxy []string `yaml:"no_proxy,omitempty"`
+}
+
+// GuestProxy returns what guests have to know about the proxy, or nil.
+func (n ServerNetwork) GuestProxy() *api.Proxy {
+	if n.Proxy == "" {
+		return nil
+	}
+	p := &api.Proxy{URL: n.Proxy, Direct: slices.Clone(n.NoProxy)}
+	for _, a := range n.AllowPrivate {
+		p.Direct = append(p.Direct, a.String())
+	}
+	return p
+}
+
+// Reach returns where guests may go.
+func (n ServerNetwork) Reach() api.Reach {
+	ipv4 := func(list []Network) (out []netip.Prefix) {
+		for _, p := range list {
+			if p.Addr().Is4() {
+				out = append(out, p.Prefix)
+			}
+		}
+		slices.SortFunc(out, netip.Prefix.Compare)
+		return slices.Compact(out)
+	}
+	return api.Reach{Allow: ipv4(n.AllowPrivate), Block: ipv4(n.Block)}
 }
 
 // Cache is the policy for cached data. Repositories cannot change it.
@@ -505,11 +538,25 @@ func (c *Server) validate() error {
 			bad("warm.%s.count: must be between 0 and 100", name)
 		}
 	}
-	for i, p := range c.Network.AllowPrivate {
-		if _, err := netip.ParsePrefix(p); err != nil {
-			if _, err := netip.ParseAddr(p); err != nil {
-				bad("network.allow_private[%d]: %q is not an address or network", i, p)
+	if c.Network.Proxy != "" {
+		// The address may hold a password, so it is not repeated.
+		u, err := url.Parse(c.Network.Proxy)
+		if err != nil || u.Scheme != "http" && u.Scheme != "https" || u.Hostname() == "" || strings.Trim(u.Path, "/")+u.RawQuery+u.Fragment != "" {
+			bad("network.proxy: must look like http://proxy.example.com:3128")
+		} else if isLoopbackName(u.Hostname()) {
+			bad("network.proxy: jobs cannot reach a proxy on the machine itself")
+		} else if addr, err := netip.ParseAddr(u.Hostname()); err == nil {
+			alone, reach := netip.PrefixFrom(addr, addr.BitLen()), c.Network.Reach()
+			if addr.Is6() {
+				bad("network.proxy: jobs only have IPv4, so give the proxy's IPv4 address or its name")
+			} else if vm.Within(alone, slices.Concat(vm.Reserved, reach.Block)) && !vm.Within(alone, reach.Allow) {
+				bad("network.proxy: jobs cannot reach %s, so name it in network.allow_private as well", addr)
 			}
+		}
+	}
+	for i, name := range c.Network.NoProxy {
+		if name == "" || strings.ContainsAny(name, ", \t\n\"'") {
+			bad("network.no_proxy[%d]: must be one name, such as .example.com", i)
 		}
 	}
 	if c.Cache.Scope == "group" && len(c.Cache.Groups) == 0 {

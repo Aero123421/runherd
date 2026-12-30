@@ -118,6 +118,24 @@ repository() {
 		> "/etc/apt/sources.list.d/runherd-${1%.*}.sources"
 }
 
+if [ -e "$medium/ca" ]; then
+	say "Trusting the certificates in ca_file"
+	# Some programs want each of them in a file of its own.
+	awk '/-----BEGIN CERTIFICATE-----/ { file = "/usr/local/share/ca-certificates/runherd-" ++n ".crt" }
+		file { print > file }' "$medium/ca"
+	update-ca-certificates
+	# Node.js brings its own list and has to be told.
+	install -m 644 "$medium/ca" /etc/ssl/runherd.pem
+	export NODE_EXTRA_CA_CERTS=/etc/ssl/runherd.pem
+fi
+if [ -e "$medium/proxy" ]; then
+	# Only until this VM ends. Jobs are told about their proxy when they start.
+	while read -r variable; do
+		export "${variable?}"
+		systemctl set-environment "$variable" # for Docker
+	done < "$medium/proxy"
+fi
+
 say "Preparing"
 export DEBIAN_FRONTEND=noninteractive HOME=/root LANG=C.UTF-8
 # shellcheck source=/dev/null
@@ -149,7 +167,7 @@ apt-get -qq purge --autoremove "${remove[@]}"
 
 say "Updating"
 # The kernel stays as it came, because a second one would only take up space.
-mapfile -t kernels < <(installed 'linux-image*' 'linux-modules*' 'linux-main-modules*')
+mapfile -t kernels < <(installed 'linux-image*' 'linux-modules*' 'linux-main-modules*' 'linux-headers*')
 apt-mark hold "${kernels[@]}"
 again apt-get -qq update --error-on=any
 again apt-get -qq dist-upgrade
@@ -188,7 +206,10 @@ install -m 755 /tmp/yq /usr/local/bin/yq
 say "Making the user that jobs run as"
 # The number is the one on GitHub's machines. Some containers rely on it.
 useradd --uid 1001 --create-home --shell /bin/bash --groups adm,docker,sudo runner
-echo 'runner ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/runner
+cat > /etc/sudoers.d/runner <<- 'END'
+	runner ALL=(ALL) NOPASSWD: ALL
+	Defaults env_keep += "http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY"
+END
 chmod 440 /etc/sudoers.d/runner
 # npm install --global and the like need no sudo, as on GitHub's machines, and many
 # tools for setup-* only work in /opt/hostedtoolcache.
@@ -201,6 +222,7 @@ cat > /etc/environment <<- END
 	ImageOS=$ID${VERSION_ID%%.*}
 	AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache
 	RUNNER_TOOL_CACHE=/opt/hostedtoolcache
+	${NODE_EXTRA_CA_CERTS:+NODE_EXTRA_CA_CERTS=$NODE_EXTRA_CA_CERTS}
 END
 printf '[global]\nbreak-system-packages = true\n' > /etc/pip.conf
 git config --system --add safe.directory '*'

@@ -123,7 +123,7 @@ func (m *Manager) make(ctx context.Context, spec api.ImageSpec) (man *api.ImageM
 
 	say("installing software in a VM")
 	seed, console := filepath.Join(dir, "seed.iso"), filepath.Join(dir, "console.log")
-	if err := iso.Write(seed, linux.SeedLabel, linux.Seed(spec.Build.ID, spec.Build.Provision)...); err != nil {
+	if err := iso.Write(seed, linux.SeedLabel, linux.Seed(*spec.Build)...); err != nil {
 		return nil, nil, err
 	}
 	err = m.builder.Build(ctx, vm.Build{ID: spec.Build.ID, Platform: spec.Platform, Resources: size, Disk: root, Seed: seed, Console: console})

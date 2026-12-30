@@ -116,6 +116,7 @@ type Job struct {
 	Ref    string            // default: refs/heads/main
 	Head   string            // repository of the pull request's branch
 	Script string            // run by the fake runner
+	Always string            // run after that in any case, like a step with the condition always()
 	Env    map[string]string // for the script
 
 	id       int
@@ -1131,6 +1132,7 @@ type JobMessage struct {
 	RunID    string            `json:"run_id"`
 	Workflow string            `json:"workflow"`
 	Script   string            `json:"script"`
+	Always   string            `json:"always"`
 	Env      map[string]string `json:"env"`
 }
 
@@ -1163,7 +1165,7 @@ func (s *Server) runnerJob(w http.ResponseWriter, r *http.Request) {
 		if j := n.job; j != nil {
 			reply(w, http.StatusOK, JobMessage{
 				ID: j.id, Repo: j.Repo, Head: j.Head, Name: j.Name, Event: j.Event, Ref: j.Ref, RunID: strconv.Itoa(j.id * 10),
-				Workflow: "CI", Script: j.Script, Env: j.Env,
+				Workflow: "CI", Script: j.Script, Always: j.Always, Env: j.Env,
 			})
 			return
 		}

@@ -26,7 +26,6 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -92,7 +91,7 @@ type Backend struct {
 
 	mu       sync.Mutex
 	port     int // of the agent's listener for guests
-	private  []netip.Prefix
+	reach    api.Reach
 	controls map[string]*control // by name of the VM
 	yielding bool
 }

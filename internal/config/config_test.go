@@ -1,12 +1,16 @@
 package config
 
 import (
+	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"runherd/internal/api"
 )
 
 func TestParseBytes(t *testing.T) {
@@ -143,6 +147,14 @@ func TestServerErrors(t *testing.T) {
 		"sso over http":         {"auth: {oidc: {issuer: 'http://i', client_id: x}}\n", "auth.oidc.issuer"},
 		"role for nothing":      {"auth: {roles: [{role: viewer, users: [a@b.c], targets: ['']}]}\n", "auth.roles[0].targets"},
 		"metrics without port":  {"metrics: {listen: localhost}\n", "metrics.listen"},
+		"proxy without scheme":  {"network: {proxy: 'proxy.lan:3128'}\n", "network.proxy"},
+		"proxy out of reach":    {"network: {proxy: 'http://10.0.0.9:3128', allow_private: [10.0.1.0/24]}\n", "allow_private"},
+		"proxy that is blocked": {"network: {proxy: 'http://130.92.0.9:3128', block: [130.92.0.0/16]}\n", "allow_private"},
+		"proxy in an overlay":   {"network: {proxy: 'http://100.64.0.9:3128'}\n", "allow_private"},
+		"proxy with IPv6":       {"network: {proxy: 'http://[fd00::9]:3128', allow_private: ['fd00::/8']}\n", "IPv4"},
+		"proxy on the machine":  {"network: {proxy: 'http://127.0.0.1:3128', allow_private: [127.0.0.1]}\n", "itself"},
+		"no network":            {"network:\n  block: [LAN]\n", `line 2: "LAN" is not an address or network`},
+		"no_proxy in one line":  {"network: {no_proxy: ['a.lan,b.lan']}\n", "network.no_proxy[0]"},
 		"gitlab role for users": {"auth: {roles: [{role: gitlab, users: [a]}]}\n", "auth.roles[0].role"},
 		"two documents":         {"data_dir: /a\n---\ndata_dir: /b\n", "one YAML document"},
 	} {
@@ -152,6 +164,35 @@ func TestServerErrors(t *testing.T) {
 				t.Errorf("error = %v, want it to mention %q", err, tt.want)
 			}
 		})
+	}
+}
+
+func TestReach(t *testing.T) {
+	c, err := LoadServer(write(t, "network: {allow_private: [192.168.1.5, 10.1.2.3/16, 'fd00::/8', 10.1.0.0/16], block: ['fd00::1']}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := api.Reach{Allow: []netip.Prefix{netip.MustParsePrefix("10.1.0.0/16"), netip.MustParsePrefix("192.168.1.5/32")}}
+	if got := c.Network.Reach(); !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestGuestProxy(t *testing.T) {
+	for file, want := range map[string]*api.Proxy{
+		"network: {allow_private: [10.0.0.0/8]}\n": nil,
+		"network: {proxy: 'http://me:secret@10.0.0.9:3128', no_proxy: [.lan], allow_private: [10.0.0.0/24, 10.0.1.1]}\n": {
+			URL: "http://me:secret@10.0.0.9:3128", Direct: []string{".lan", "10.0.0.0/24", "10.0.1.1"},
+		},
+		"network: {proxy: 'http://proxy.lan:3128'}\n": {URL: "http://proxy.lan:3128"}, // nobody knows its address here
+		"network: {proxy: 'http://8.8.8.8:3128'}\n":   {URL: "http://8.8.8.8:3128"},   // jobs reach it anyway
+	} {
+		c, err := LoadServer(write(t, file))
+		if err != nil {
+			t.Errorf("%s: %v", file, err)
+		} else if got := c.Network.GuestProxy(); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: got %+v, want %+v", file, got, want)
+		}
 	}
 }
 

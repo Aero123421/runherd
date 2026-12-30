@@ -41,7 +41,7 @@ func isolated(t *testing.T, namespaces ...string) bool {
 	if os.Getenv("RUNHERD_TEST_ISOLATED") != "" {
 		return true
 	}
-	cmd := exec.Command("unshare", append(namespaces, os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v", "-test.timeout=1m")...)
+	cmd := exec.Command("unshare", append(namespaces, os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v", "-test.timeout=5m")...)
 	cmd.Env = append(os.Environ(), "RUNHERD_TEST_ISOLATED=1")
 	out, err := cmd.CombinedOutput()
 	t.Logf("%s", out)
@@ -90,7 +90,16 @@ func TestNetwork(t *testing.T) {
 // TestJobUser runs a job with the real program, which starts as root and has the
 // job run as somebody else.
 func TestJobUser(t *testing.T) {
-	needRoot(t)
+	if !isolated(t, "--mount") {
+		return
+	}
+	// This machine's own settings have to stay as they are.
+	environment := filepath.Join(t.TempDir(), "environment")
+	if err := os.WriteFile(environment, []byte("FROM_THE_IMAGE=yes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run(t, exec.Command("mount", "--bind", environment, "/etc/environment"))
+	run(t, exec.Command("mount", "-t", "tmpfs", "tmpfs", "/run"))
 	const user = "nobody" // every system has it
 	dir, err := os.MkdirTemp("", "runherd-")
 	if err != nil {
@@ -109,9 +118,12 @@ func TestJobUser(t *testing.T) {
 	agent, github := newFakeAgent(t), newGitHub(t)
 	reports := map[string][]byte{}
 	for route, answer := range map[string]any{
-		"POST /guest/v1/hello":         nil,
-		"POST /guest/v1/listening":     nil,
-		"GET /guest/v1/assignment":     api.GuestAssignment{Assignment: api.Assignment{GitHub: &api.GitHubAssignment{JITConfig: "the-jit-config"}}},
+		"POST /guest/v1/hello":     nil,
+		"POST /guest/v1/listening": nil,
+		"GET /guest/v1/assignment": api.GuestAssignment{
+			Assignment: api.Assignment{GitHub: &api.GitHubAssignment{JITConfig: "the-jit-config"}},
+			Proxy:      &api.Proxy{URL: "http://proxy.lan:3128"},
+		},
 		"POST /guest/v1/job-started":   api.JobStartedResponse{Allow: true, Lines: []string{"Welcome."}},
 		"POST /guest/v1/job-completed": api.JobCompletedResponse{Lines: []string{"Goodbye."}},
 		"POST /guest/v1/exited":        nil,
@@ -152,6 +164,7 @@ exit 7
 	for _, want := range []string{
 		"Welcome.\nI am " + user + " of " + groups + " in " + dir + "\n",
 		"\nHOME=" + entry[5] + "\n", "\nUSER=" + user + "\n", "\nLOGNAME=" + user + "\n", "\nSHELL=" + entry[6] + "\n",
+		"\nFROM_THE_IMAGE=yes\n", "\nhttps_proxy=http://proxy.lan:3128\n",
 		"\nThe action sees http://127.0.0.1:", "\nGoodbye.\n",
 	} {
 		if !strings.Contains(log, want) {

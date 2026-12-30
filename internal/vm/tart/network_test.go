@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -15,46 +16,82 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"runherd/internal/api"
+	"runherd/internal/vm"
 )
 
-func TestPolicy(t *testing.T) {
-	prefixes := func(s ...string) (all []netip.Prefix) {
-		for _, p := range s {
-			all = append(all, netip.MustParsePrefix(p))
+func prefixes(s ...string) (all []netip.Prefix) {
+	for _, p := range s {
+		all = append(all, netip.MustParsePrefix(p))
+	}
+	return all
+}
+
+// decision applies a policy as Softnet does.
+func decision(p policy, address string, port int) bool {
+	a := netip.MustParseAddr(address)
+	ok := !vm.Within(netip.PrefixFrom(a, 32), prefixes("0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+		"169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "240.0.0.0/4")) || address == gateway
+	best := -1
+	for _, list := range []struct {
+		rules []string
+		ok    bool
+	}{{p.Allow, true}, {p.Block, false}} { // the block comes last, so that it wins
+		for _, rule := range list.rules {
+			var network, protocol string
+			weight, to := 0, port
+			if n, _ := fmt.Sscanf(rule, "out proto %s %s port %d", &protocol, &network, &to); n == 3 {
+				weight = 100
+			} else if n, _ := fmt.Sscanf(rule, "out %s", &network); n < 1 {
+				continue
+			}
+			n := netip.MustParsePrefix(strings.Replace(network, "@host", gateway+"/32", 1))
+			if n.Contains(a) && to == port && weight+n.Bits() >= best {
+				best, ok = weight+n.Bits(), list.ok
+			}
 		}
-		return all
 	}
-	always := policy{
-		Allow: []string{"out proto tcp @host port 7470", "out proto udp @host port 53", "out proto tcp @host port 53", "in proto tcp @host"},
-		Block: []string{
-			"in proto tcp 10.0.0.0/8", "in proto udp 10.0.0.0/8",
-			"in proto tcp 172.16.0.0/12", "in proto udp 172.16.0.0/12",
-			"in proto tcp 192.168.0.0/16", "in proto udp 192.168.0.0/16",
-		},
-	}
+	return ok
+}
+
+const gateway = "192.168.64.1"
+
+func TestPolicy(t *testing.T) {
+	const everybody = "140.82.121.4:443 " + gateway + ":7470 " + gateway + ":53"
+	const nobody = gateway + ":22 10.0.0.1:80 192.168.7.7:80 100.64.0.1:80 169.254.169.254:80 224.0.0.251:5353"
 	for name, c := range map[string]struct {
-		private, own []string
-		allow, block []string // besides the usual ones
+		allow, block, own []string
+		yes, no           string // besides the above
 	}{
-		"nothing is private":                     {own: []string{"192.168.1.5"}},
-		"public address of the Mac":              {own: []string{"192.168.1.5", "17.0.0.1"}, block: []string{"out 17.0.0.1/32"}},
-		"the Mac is in the network":              {private: []string{"192.168.1.0/24"}, own: []string{"192.168.1.5"}, allow: []string{"out 192.168.1.0/24"}, block: []string{"out 192.168.1.5/32"}},
-		"the Mac is not in the network":          {private: []string{"10.1.0.0/16"}, own: []string{"192.168.1.5"}, allow: []string{"out 10.1.0.0/16"}},
-		"somebody allowed the Mac's own address": {private: []string{"192.168.1.5/32"}, own: []string{"192.168.1.5"}, allow: []string{"out 192.168.1.5/32"}},
+		"nothing is allowed":                     {own: []string{"192.168.1.5/24"}, no: "192.168.1.5:22 192.168.1.1:80"},
+		"public addresses in the LAN":            {own: []string{"17.0.0.1/24"}, yes: "17.0.1.1:80", no: "17.0.0.1:22 17.0.0.9:80"},
+		"a public neighbour is allowed":          {own: []string{"17.0.0.1/24"}, allow: []string{"17.0.0.9/32"}, yes: "17.0.0.9:80", no: "17.0.0.1:22 17.0.0.8:80"},
+		"so is all of that network":              {own: []string{"17.0.0.1/24"}, allow: []string{"17.0.0.0/16"}, yes: "17.0.0.9:80", no: "17.0.0.1:22"},
+		"the Mac is in the network":              {own: []string{"192.168.1.5/24"}, allow: []string{"192.168.1.0/24"}, yes: "192.168.1.1:80", no: "192.168.1.5:22"},
+		"the Mac is not in the network":          {own: []string{"192.168.1.5/24"}, allow: []string{"10.1.0.0/16"}, yes: "10.1.2.3:80", no: "192.168.1.1:80"},
+		"somebody allowed the Mac's own address": {own: []string{"192.168.1.5/24"}, allow: []string{"192.168.1.5/32"}, yes: "192.168.1.5:22", no: "192.168.1.1:80"},
+		"a public network is blocked":            {block: []string{"130.92.0.0/16"}, allow: []string{"130.92.7.0/24"}, yes: "130.92.7.1:80 130.93.0.1:80", no: "130.92.8.1:80"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			var own []netip.Addr
-			for _, a := range c.own {
-				own = append(own, netip.MustParseAddr(a))
+			p := newPolicy(7470, api.Reach{Allow: prefixes(c.allow...), Block: prefixes(c.block...)}, prefixes(c.own...))
+			for list, want := range map[string]bool{everybody + " " + c.yes: true, nobody + " " + c.no: false} {
+				for _, s := range strings.Fields(list) {
+					to := netip.MustParseAddrPort(s)
+					if got := decision(p, to.Addr().String(), int(to.Port())); got != want {
+						t.Errorf("%s: %t with %q", s, got, p)
+					}
+				}
 			}
-			want := policy{
-				Allow: slices.Concat(always.Allow, c.allow),
-				Block: slices.Concat([]string{"out @host"}, c.block, always.Block),
-			}
-			if got := newPolicy(7470, prefixes(c.private...), own); !got.equal(want) {
-				t.Errorf("got  %q\nwant %q", got, want)
+			in := slices.DeleteFunc(slices.Clone(p.Allow), func(r string) bool { return !strings.HasPrefix(r, "in ") })
+			if !slices.Equal(in, []string{"in proto tcp @host"}) {
+				t.Errorf("only the agent may connect to guests, but the rules are %q", in)
 			}
 		})
+	}
+	all := newPolicy(7470, api.Reach{Allow: prefixes("10.1.2.3/32"), Block: prefixes("0.0.0.0/0")}, nil)
+	if decision(all, "140.82.121.4", 443) || !decision(all, "10.1.2.3", 80) || !decision(all, gateway, 7470) {
+		t.Errorf("when everything is blocked: %q", all)
 	}
 	if got := (policy{Allow: []string{"out proto tcp @host port 1", "out 10.0.0.0/8"}, Block: []string{"out @host"}}).flags(3); !slices.Equal(got, []string{
 		"--net-softnet", "--net-softnet-allow=out proto tcp @host port 1,out 10.0.0.0/8", "--net-softnet-block=out @host", "--net-softnet-control-fd=3",
@@ -110,10 +147,10 @@ func TestConfigureReachesRunningVMs(t *testing.T) {
 	good := add("good", answer, answer)
 	add("gone")
 	ctx := context.Background()
-	if err := b.Configure(ctx, nil); err != nil || len(b.controls) != 2 {
+	if err := b.Configure(ctx, api.Reach{}); err != nil || len(b.controls) != 2 {
 		t.Fatalf("nothing has changed, but: %v", err)
 	}
-	err := b.Configure(ctx, []string{"10.1.2.3/16", "192.168.7.7", "fd00::/8"})
+	err := b.Configure(ctx, api.Reach{Allow: prefixes("10.1.0.0/16", "192.168.7.7/32")})
 	if err == nil || !strings.Contains(err.Error(), "the VM gone keeps its network rules") || strings.Contains(err.Error(), "good") {
 		t.Errorf("got %v", err)
 	}
@@ -121,15 +158,12 @@ func TestConfigureReachesRunningVMs(t *testing.T) {
 		t.Errorf("Softnet got %q", p)
 	}
 	for range 2 { // the second time without a request
-		if err := b.Configure(ctx, nil); err != nil {
+		if err := b.Configure(ctx, api.Reach{}); err != nil {
 			t.Error(err)
 		}
 	}
 	if p := <-good; !p.equal(first) {
 		t.Errorf("Softnet got %q", p)
-	}
-	if err := b.Configure(ctx, []string{"everything"}); err == nil {
-		t.Error("nonsense was accepted")
 	}
 }
 
@@ -137,7 +171,7 @@ func TestSoftnetRefuses(t *testing.T) {
 	ours, theirs := net.Pipe()
 	softnet(t, theirs, `{"jsonrpc":"2.0","id":"1","error":{"code":-32602,"message":"bad rule"}}`)
 	c := &control{conn: ours}
-	if err := c.set(newPolicy(7470, nil, nil)); err == nil || err.Error() != "bad rule" {
+	if err := c.set(newPolicy(7470, api.Reach{}, nil)); err == nil || err.Error() != "bad rule" {
 		t.Errorf("got %v", err)
 	}
 }

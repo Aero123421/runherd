@@ -68,7 +68,7 @@ func (b *Backend) Listen(ctx context.Context, _ int) (net.Listener, string, erro
 	return l, "http://" + b.addr, nil
 }
 
-func (b *Backend) Configure(context.Context, []string) error { return nil }
+func (b *Backend) Configure(context.Context, api.Reach) error { return nil }
 
 func (b *Backend) Start(ctx context.Context, s vm.Spec) error {
 	if b.StartDelay > 0 {

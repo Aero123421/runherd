@@ -8,6 +8,7 @@ package netiso
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -16,7 +17,6 @@ import (
 	"os"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -37,12 +37,14 @@ type Network struct {
 	subnet  netip.Prefix
 	host    netip.Addr // this machine's address for all guests
 	servers []string   // for DNS, from the configuration
-	saved   string     // file with a copy of allowed
+	saved   string     // file with a copy of reach
 
-	mu      sync.Mutex
-	guests  map[int]bool   // numbers that may send
-	allowed []netip.Prefix // private networks that guests may reach
-	ports   ports
+	mu     sync.Mutex
+	guests map[int]bool // numbers that may send
+	reach  api.Reach
+	kept   bool           // whether reach is in the file as well
+	near   []netip.Prefix // networks that this machine is in
+	ports  ports
 	// listing is how nft prints our rules when they are as they should be. It is
 	// empty when they are not in place as far as we know.
 	listing string
@@ -51,8 +53,8 @@ type Network struct {
 // ports of this machine that guests reach. They are 0 before Listen.
 type ports struct{ Guest, DNSUDP, DNSTCP int }
 
-// New changes nothing on the machine. The file keeps what Allow was last told,
-// for guests that outlive the agent.
+// New changes nothing on the machine. The file keeps what Set was last told, for
+// guests that outlive the agent.
 func New(c config.AgentNetwork, file string, log *slog.Logger) (*Network, error) {
 	subnet, err := netip.ParsePrefix(c.Subnet)
 	if err != nil {
@@ -64,10 +66,11 @@ func New(c config.AgentNetwork, file string, log *slog.Logger) (*Network, error)
 	}
 	b, err := os.ReadFile(file)
 	if err == nil {
-		n.allowed, err = parseAllowed(strings.Fields(string(b)))
+		err = json.Unmarshal(b, &n.reach)
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		log.Warn("guests cannot reach private networks until the server says again which ones", "file", file, "error", err)
+		log.Warn("cannot read which networks guests may reach; until the server says it again, that is the internet only", "error", err)
+		n.reach = api.Reach{}
 	}
 	return n, nil
 }
@@ -119,10 +122,19 @@ func (n *Network) Listen(ctx context.Context, port int) (net.Listener, error) {
 // up puts everything in place that does not belong to one guest, as far as it is
 // missing. The rules come first, so that nothing is open without them.
 func (n *Network) up() error {
+	near, err := neighbours()
+	if err != nil {
+		return fmt.Errorf("cannot find out which networks this machine is in: %w", err)
+	}
+	moved := !slices.Equal(near, n.near)
+	n.near = near
 	if n.listing == "" {
-		if err := n.load(); err != nil {
-			return err
-		}
+		err = n.load()
+	} else if moved {
+		err = n.change(n.sets())
+	}
+	if err != nil {
+		return err
 	}
 	if sysctl("ip_forward") != "1" {
 		if err := os.WriteFile(sysctls+"ip_forward", []byte("1"), 0); err != nil {
@@ -133,6 +145,24 @@ func (n *Network) up() error {
 		return fmt.Errorf("cannot give this machine the address %s for guests: %w", n.host, err)
 	}
 	return nil
+}
+
+// neighbours returns the networks that this machine is in. Universities and older
+// companies have public addresses even for those, so they need not be reserved.
+func neighbours() ([]netip.Prefix, error) {
+	addresses, err := netlink.AddrList(nil, netlink.FAMILY_V4)
+	var out []netip.Prefix
+	for _, a := range addresses {
+		network := a.IPNet
+		if a.Peer != nil { // the other end of a point-to-point link
+			network = a.Peer
+		}
+		ip, _ := netip.AddrFromSlice(network.IP.To4())
+		bits, _ := network.Mask.Size()
+		out = append(out, netip.PrefixFrom(ip, bits).Masked())
+	}
+	slices.SortFunc(out, netip.Prefix.Compare)
+	return slices.Compact(out), err
 }
 
 // hostLabel is how ip(8) shows which address is ours.
@@ -176,60 +206,29 @@ func single(a netip.Addr) *net.IPNet {
 	return &net.IPNet{IP: a.AsSlice(), Mask: net.CIDRMask(32, 32)}
 }
 
-// Allow sets the private networks that guests may reach, also those that run
-// already. This machine and other guests stay closed even when their addresses
-// are in one of the networks.
-func (n *Network) Allow(networks []string) error {
-	allowed, err := parseAllowed(networks)
-	if err != nil {
-		return fmt.Errorf("network.allow_private: %w", err)
-	}
+// Set says what guests may reach, also those that run already. This machine and
+// other guests stay closed even when their addresses are in a network to allow.
+func (n *Network) Set(r api.Reach) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.listing != "" && slices.Equal(allowed, n.allowed) {
+	if n.kept && n.listing != "" && slices.Equal(r.Allow, n.reach.Allow) && slices.Equal(r.Block, n.reach.Block) {
 		return nil
 	}
-	n.allowed = allowed
-	err = os.WriteFile(n.saved+".new", []byte(joinPrefixes(allowed, "\n")), 0o600)
+	n.reach = r
+	b, err := json.Marshal(r)
+	if err == nil {
+		err = os.WriteFile(n.saved+".new", b, 0o600)
+	}
 	if err == nil {
 		err = os.Rename(n.saved+".new", n.saved)
 	}
-	if err != nil {
-		return err
+	if n.kept = err == nil; err != nil { // a full disk must not leave open what is closed now
+		err = fmt.Errorf("cannot write down which networks guests may reach: %w", err)
 	}
 	if n.listing == "" {
-		return n.up()
+		return errors.Join(err, n.up())
 	}
-	return n.change("flush set inet runherd allowed\n" + addAllowed(allowed))
-}
-
-// parseAllowed reads addresses and networks. Guests have no IPv6, so there is
-// nothing to allow for it.
-func parseAllowed(networks []string) ([]netip.Prefix, error) {
-	var out []netip.Prefix
-	for _, s := range networks {
-		p, err := netip.ParsePrefix(s)
-		if err != nil {
-			a, err := netip.ParseAddr(s)
-			if err != nil {
-				return nil, fmt.Errorf("%q is neither an address nor a network", s)
-			}
-			p = netip.PrefixFrom(a, a.BitLen())
-		}
-		if p.Addr().Is4() {
-			out = append(out, p.Masked())
-		}
-	}
-	slices.SortFunc(out, netip.Prefix.Compare)
-	return slices.Compact(out), nil
-}
-
-func joinPrefixes(list []netip.Prefix, separator string) string {
-	s := make([]string, len(list))
-	for i, p := range list {
-		s[i] = p.String()
-	}
-	return strings.Join(s, separator)
+	return errors.Join(err, n.change(n.sets()))
 }
 
 // Guest returns what a guest has to know about its network. The host's address is
@@ -387,13 +386,16 @@ func (n *Network) Leave() error {
 	return errors.Join(err, removeHost(), leaveOthers())
 }
 
-// watch calls repair when a rule on this machine has changed, and every minute.
+// watch calls repair when a rule or an address of this machine has changed, and
+// every minute.
 func (n *Network) watch(ctx context.Context) {
 	changed := make(chan struct{}, 1)
-	events, err := nl.Subscribe(unix.NETLINK_NETFILTER, unix.NFNLGRP_NFTABLES)
-	if err != nil {
-		n.log.Warn("cannot watch the firewall rules, checking them every minute", "error", err)
-	} else {
+	for protocol, group := range map[int]uint{unix.NETLINK_NETFILTER: unix.NFNLGRP_NFTABLES, unix.NETLINK_ROUTE: unix.RTNLGRP_IPV4_IFADDR} {
+		events, err := nl.Subscribe(protocol, group)
+		if err != nil {
+			n.log.Warn("cannot watch the network settings of this machine, checking them every minute", "error", err)
+			continue
+		}
 		defer events.Close()
 		go func() {
 			for ctx.Err() == nil {

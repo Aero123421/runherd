@@ -40,12 +40,12 @@ func TestMain(m *testing.M) {
 		}
 		defer os.RemoveAll(dir)
 		bin = dir
-		for _, p := range []string{"runherd/cmd/runherd-guest", "runherd/test/e2e/fakerunner"} {
-			if out, err := exec.Command("go", "build", "-o", dir, p).CombinedOutput(); err != nil {
+		for name, p := range map[string]string{"runherd-guest": "runherd/cmd/runherd-guest", "Runner.Listener": "runherd/test/e2e/fakerunner"} {
+			if out, err := exec.Command("go", "build", "-o", filepath.Join(dir, name), p).CombinedOutput(); err != nil {
 				panic(string(out))
 			}
 		}
-		if err := os.WriteFile(filepath.Join(dir, "run.sh"), []byte("#!/bin/sh\nexec "+dir+"/fakerunner\n"), 0o755); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "run.sh"), []byte("#!/bin/sh\nexec "+dir+"/Runner.Listener\n"), 0o755); err != nil {
 			panic(err)
 		}
 		return m.Run()
@@ -254,6 +254,20 @@ func TestJob(t *testing.T) {
 	eventually(t, "the runner to be gone", func() bool { return len(w.github.Runners()) == 0 })
 }
 
+func TestProxy(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t, func(c *config.Server) {
+		c.Network = config.ServerNetwork{Proxy: "http://proxy.lan:3128", NoProxy: []string{".lan"}}
+	})
+	w.github.Install("acme", "Organization")
+	w.machine("one", big, nil)
+	j := w.github.Queue(&githubtest.Job{Repo: "acme/site", Label: "runherd-linux", Name: "test", Script: "echo $https_proxy, but not for $no_proxy"})
+	if result, log := w.github.Wait(j, 15*time.Second); result != "succeeded" ||
+		!strings.Contains(log, "http://proxy.lan:3128, but not for localhost,127.0.0.1,::1,cache.runherd.internal,.lan\n") {
+		t.Errorf("result = %s, log:\n%s", result, log)
+	}
+}
+
 // ok waits for jobs and checks that they succeeded.
 func (w *world) ok(jobs ...*githubtest.Job) {
 	w.t.Helper()
@@ -324,11 +338,12 @@ func TestForks(t *testing.T) {
 		w := newWorld(t, func(c *config.Server) { c.GitHub[0].AllowForks = allow })
 		w.github.Install("acme", "Organization")
 		m := w.machine("one", big, nil)
-		fork := w.github.Queue(&githubtest.Job{Repo: "acme/site", Head: "stranger/site", Event: "pull_request", Label: "runherd-linux", Name: "fork", Script: "echo ran"})
+		fork := w.github.Queue(&githubtest.Job{Repo: "acme/site", Head: "stranger/site", Event: "pull_request", Label: "runherd-linux", Name: "fork", Script: "echo ran", Always: "echo even so"})
 		own := w.github.Queue(&githubtest.Job{Repo: "acme/site", Head: "acme/site", Event: "pull_request", Label: "runherd-linux", Name: "own", Script: "echo ran"})
 		w.ok(own)
 		result, log := w.github.Wait(fork, 20*time.Second)
-		if ran := strings.Contains(log, "ran\n"); ran != allow || (result == "succeeded") != allow {
+		ran, always := strings.Contains(log, "ran\n"), strings.Contains(log, "even so")
+		if ran != allow || always != allow || (result == "succeeded") != allow {
 			t.Errorf("allow=%v: result = %s, log:\n%s", allow, result, log)
 		}
 		if !allow && !strings.Contains(log, "comes from a fork") {

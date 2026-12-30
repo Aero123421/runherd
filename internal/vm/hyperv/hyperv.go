@@ -87,7 +87,7 @@ type Backend struct {
 	vms      map[string]record
 	next     uint32 // which address a guest gets, see nth
 	port     int    // the guest port
-	private  []netip.Prefix
+	reach    api.Reach
 	enforced *policy // what all VMs have, nil when that is unknown
 	noNAT    error
 	listener *listener
@@ -306,7 +306,10 @@ func (b *Backend) describe(id string, r record, platform api.Platform, size api.
 	if s.link == nil {
 		return m, p, 0, errors.New("the network of the guests is gone")
 	}
-	if p = b.policy(s); len(p.dns) == 0 {
+	if p, err = b.policy(s); err != nil {
+		return m, p, 0, err
+	}
+	if len(p.dns) == 0 {
 		return m, p, 0, errors.New("this machine has no DNS server that guests could ask: set network.dns")
 	}
 	mtu = 1500

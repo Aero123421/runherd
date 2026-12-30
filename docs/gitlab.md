@@ -38,6 +38,9 @@ fresh VM, from the same pool as the jobs of GitHub.
 
    The file contains secrets and must stay readable for root only.
 
+Jobs load their code from GitLab. If its address is private or in the network of your machines, name it in
+[`network.allow_private`](configuration.md#jobs-and-network) in `server.yaml`, or they cannot reach it.
+
 ## Use
 
 ```yaml

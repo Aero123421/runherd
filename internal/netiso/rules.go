@@ -8,32 +8,13 @@ import (
 	"fmt"
 	"net/netip"
 	"os/exec"
+	"slices"
 	"strings"
 	"text/template"
 	"time"
-)
 
-// private lists every IPv4 network whose addresses are not somebody's on the
-// internet: IANA's special-purpose registry, and one address that only looks
-// public.
-var private = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),
-	netip.MustParsePrefix("10.0.0.0/8"),
-	netip.MustParsePrefix("100.64.0.0/10"), // carrier-grade NAT; overlay networks use it, too
-	netip.MustParsePrefix("127.0.0.0/8"),
-	netip.MustParsePrefix("168.63.129.16/32"), // Azure's service for its own VMs
-	netip.MustParsePrefix("169.254.0.0/16"),   // link-local, and the metadata services of clouds
-	netip.MustParsePrefix("172.16.0.0/12"),
-	netip.MustParsePrefix("192.0.0.0/24"),
-	netip.MustParsePrefix("192.0.2.0/24"),
-	netip.MustParsePrefix("192.88.99.0/24"),
-	netip.MustParsePrefix("192.168.0.0/16"),
-	netip.MustParsePrefix("198.18.0.0/15"),
-	netip.MustParsePrefix("198.51.100.0/24"),
-	netip.MustParsePrefix("203.0.113.0/24"),
-	netip.MustParsePrefix("224.0.0.0/4"),
-	netip.MustParsePrefix("240.0.0.0/4"),
-}
+	"runherd/internal/vm"
+)
 
 // noRules deletes both tables, whether they are there or not. A table of the family
 // inet does not see ARP, so that needs one of its own.
@@ -54,10 +35,10 @@ table inet runherd {
 	set guests {
 		type ifname . ether_addr . ipv4_addr
 	}
-	set private {
+	set closed {
 		type ipv4_addr
 		flags interval
-		elements = { {{.Private}} }
+		auto-merge
 	}
 	set allowed {
 		type ipv4_addr
@@ -96,7 +77,7 @@ table inet runherd {
 	chain checked_guest {
 		ip daddr {{.Host}} accept
 		fib daddr type != unicast reject with icmp type admin-prohibited
-		ip daddr @private ip daddr != @allowed reject with icmp type admin-prohibited
+		ip daddr @closed ip daddr != @allowed reject with icmp type admin-prohibited
 	}
 	chain dstnat {
 		type nat hook prerouting priority dstnat - 10; policy accept;
@@ -132,7 +113,7 @@ table inet runherd {
 	}
 	chain outbound {
 		oifname "rh*" reject with icmp type admin-prohibited
-		ip daddr @private ip daddr != @allowed reject with icmp type admin-prohibited
+		ip daddr @closed ip daddr != @allowed reject with icmp type admin-prohibited
 		ct state invalid drop
 		ct state new add @to_internet { ip saddr ct count over 8192 } reject with icmp type admin-prohibited
 		tcp flags syn tcp option maxseg size set rt mtu
@@ -159,9 +140,9 @@ table arp runherd {
 func (n *Network) script() (string, error) {
 	var s strings.Builder
 	err := rules.Execute(&s, map[string]any{
-		"Private": joinPrefixes(private, ", "), "Subnet": n.subnet, "Host": n.host, "Ports": n.ports,
+		"Subnet": n.subnet, "Host": n.host, "Ports": n.ports,
 	})
-	s.WriteString(addAllowed(n.allowed))
+	s.WriteString(n.sets())
 	for number := range n.guests {
 		s.WriteString(n.element("add", number))
 	}
@@ -193,11 +174,25 @@ func (n *Network) change(script string) error {
 	return n.load()
 }
 
-func addAllowed(allowed []netip.Prefix) string {
-	if len(allowed) == 0 {
-		return ""
+// sets fills the sets of networks anew.
+func (n *Network) sets() string {
+	fill := func(set string, networks []netip.Prefix) string {
+		script := "flush set inet runherd " + set + "\n"
+		if len(networks) == 0 {
+			return script
+		}
+		list := make([]string, len(networks))
+		for i, p := range networks {
+			list[i] = p.String()
+		}
+		return script + "add element inet runherd " + set + " { " + strings.Join(list, ", ") + " }\n"
 	}
-	return "add element inet runherd allowed { " + joinPrefixes(allowed, ", ") + " }\n"
+	return fill("closed", n.closed()) + fill("allowed", n.reach.Allow)
+}
+
+// closed returns the networks that guests cannot reach unless they are allowed.
+func (n *Network) closed() []netip.Prefix {
+	return slices.Concat(vm.Reserved, n.near, n.reach.Block)
 }
 
 // element adds or deletes what a guest may send as.

@@ -102,7 +102,8 @@ func (a *Agent) serveGuests(ctx context.Context, l net.Listener) error {
 }
 
 // caller finds out which VM sent a request. Cache clients need the Authorization
-// header for themselves, so the token may come in one of its own.
+// header for themselves, so the token may come in one of its own. It ends with the
+// VM, because a job may have told it to another one.
 func (a *Agent) caller(r *http.Request) (*instance, error) {
 	token := r.Header.Get("X-Runherd-Token")
 	if token == "" {
@@ -112,7 +113,7 @@ func (a *Agent) caller(r *http.Request) (*instance, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for _, i := range a.instances {
-		if subtle.ConstantTimeCompare(hash, []byte(i.TokenHash)) == 1 {
+		if !i.gone && subtle.ConstantTimeCompare(hash, []byte(i.TokenHash)) == 1 {
 			return i, nil
 		}
 	}
@@ -155,16 +156,20 @@ func (a *Agent) handOut(r *http.Request, i *instance) (any, error) {
 		i.set(api.PhaseRunning, "")
 		a.poke()
 	}
-	return api.GuestAssignment{Assignment: *i.assignment}, nil
+	return api.GuestAssignment{Assignment: *i.assignment, Proxy: a.proxy}, nil
 }
 
 // listening is called once a job could come.
 func (a *Agent) listening(r *http.Request, i *instance) (any, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	i.Status.Listening = true
-	i.store()
-	a.poke()
+	// A job may say it again and again. Every poke makes the agent start over with
+	// its question to the server, so it would never get an answer.
+	if !i.Status.Listening {
+		i.Status.Listening = true
+		i.store()
+		a.poke()
+	}
 	return nil, nil
 }
 
@@ -177,9 +182,15 @@ func (a *Agent) jobStarted(r *http.Request, i *instance) (any, error) {
 	if err := httpjson.Read(r, &in); err != nil {
 		return nil, err
 	}
+	// Go can read times that it cannot write, and one of those would keep this
+	// machine from reporting anything to the server.
+	in.StartedAt = in.StartedAt.UTC()
+	if _, err := in.StartedAt.MarshalJSON(); err != nil {
+		return nil, httpjson.Errorf(api.CodeBadRequest, "started_at is not a time")
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if i.HandedAt.IsZero() {
+	if i.HandedAt.IsZero() || i.GitLab {
 		return nil, httpjson.Errorf(api.CodeConflict, "no job was assigned")
 	}
 	if was := i.Status.Job; was != nil {
@@ -191,6 +202,7 @@ func (a *Agent) jobStarted(r *http.Request, i *instance) (any, error) {
 	in.Refused = ""
 	if in.Fork() && !i.AllowForks {
 		in.Refused = "This pull request comes from a fork. Runherd does not run code from forks unless allow_forks is set for this GitHub App, because anyone could send some."
+		i.RefusedAt = time.Now()
 	}
 	i.Status.Job = &in
 	i.store()

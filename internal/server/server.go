@@ -271,7 +271,10 @@ func (s *Server) forget(ctx context.Context) {
 // settings is what every machine should know. The fleet calls it with its lock
 // held.
 func (s *Server) settings(a *store.Agent) api.AgentSettings {
-	return api.AgentSettings{AllowPrivate: s.cfg.Network.AllowPrivate, SigningKey: s.ca.SigningKey(), Images: s.images.specs(s, a)}
+	return api.AgentSettings{
+		Reach: s.cfg.Network.Reach(), Proxy: s.cfg.Network.GuestProxy(),
+		SigningKey: s.ca.SigningKey(), Images: s.images.specs(s, a),
+	}
 }
 
 func (s *Server) routes() http.Handler {

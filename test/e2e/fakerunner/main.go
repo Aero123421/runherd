@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"time"
@@ -104,12 +106,17 @@ func run() error {
 	for k, v := range job.Env {
 		env = append(env, k+"="+v)
 	}
+	// Like the real runner, this one ends the step at work when it gets Ctrl-C, and
+	// then skips all others.
+	running, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
 	var log bytes.Buffer
 	step := func(name string, args ...string) bool {
-		if name == "" {
+		if name == "" || running.Err() != nil {
 			return true
 		}
-		cmd := exec.Command(name, args...)
+		cmd := exec.CommandContext(running, name, args...)
+		cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
 		cmd.Dir, cmd.Env = work, env
 		cmd.Stdout, cmd.Stderr = &log, &log
 		if err := cmd.Run(); err != nil {
@@ -118,9 +125,9 @@ func run() error {
 		}
 		return true
 	}
-	// Like the real runner: a failed job-started hook skips the steps but not
-	// the job-completed hook.
+	// A failed job-started hook is no more than a failed step for it.
 	ok := step(os.Getenv("ACTIONS_RUNNER_HOOK_JOB_STARTED")) && step("/bin/sh", "-ec", job.Script)
+	ok = step("/bin/sh", "-ec", job.Always) && ok
 	ok = step(os.Getenv("ACTIONS_RUNNER_HOOK_JOB_COMPLETED")) && ok
 	result := "succeeded"
 	if !ok {

@@ -23,7 +23,9 @@ import (
 	"golang.org/x/net/ipv4"
 	"golang.org/x/sys/unix"
 
+	"runherd/internal/api"
 	"runherd/internal/config"
+	"runherd/internal/vm"
 )
 
 // listen starts the machine's side with an agent that echoes.
@@ -144,7 +146,7 @@ func TestGuestsReachOnlyTheInternet(t *testing.T) {
 			t.Errorf("%s: %v after %s", address, err, time.Since(start))
 		}
 	}
-	for _, p := range private {
+	for _, p := range vm.Reserved {
 		for _, to := range []string{p.Addr().String(), lastOf(p).String()} {
 			g.sendIP(udpPacket("10.213.0.6", to, 1000, 123, "x"))
 			g.sendIP(tcpPacket("10.213.0.6", to, 1000, 80, 0x02))
@@ -502,7 +504,7 @@ func TestAllowPrivate(t *testing.T) {
 		}
 	}
 	reach("10.1.2.3:80", false)
-	must(t, l.net.Allow([]string{"10.0.0.0/8", "10.1.0.0/16", "192.168.77.0/24", "172.20.0.5", "fd00::/8"}))
+	must(t, l.net.Set(api.Reach{Allow: networks("10.0.0.0/8", "10.1.0.0/16", "192.168.77.0/24", "172.20.0.5/32")}))
 	reach("10.1.2.3:80", true)
 	reach("192.168.77.1:80", true)
 	reach("172.20.0.5:80", true)
@@ -526,7 +528,7 @@ func TestAllowPrivate(t *testing.T) {
 	b := make([]byte, 100)
 	_, err = c.Read(b)
 	must(t, err)
-	must(t, again.Allow([]string{"172.20.0.0/16"}))
+	must(t, again.Set(api.Reach{Allow: networks("172.20.0.0/16")}))
 	_, _ = c.Write([]byte("anybody there?"))
 	_ = c.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
 	if n, err := c.Read(b); err == nil {
@@ -534,8 +536,57 @@ func TestAllowPrivate(t *testing.T) {
 	}
 	reach("10.1.2.3:80", false)
 	reach("172.20.0.6:80", true)
-	if err := again.Allow([]string{"LAN"}); err == nil || !strings.Contains(err.Error(), "LAN") {
-		t.Error(err)
+
+	// So does taking it back while the disk is full. The file is written later.
+	must(t, os.Mkdir(l.file+".new", 0o700)) // in the way
+	if err := again.Set(api.Reach{}); err == nil {
+		t.Error("nobody is told that the file is not up to date")
+	}
+	reach("172.20.0.6:80", false)
+	must(t, os.Remove(l.file+".new"))
+	must(t, again.Set(api.Reach{}))
+	if next := l.start(config.AgentNetwork{}); len(next.reach.Allow) != 0 {
+		t.Errorf("the next process of the agent allows %v", next.reach.Allow)
+	}
+}
+
+// TestNeighbours is a machine that comes into a network whose addresses are public.
+func TestNeighbours(t *testing.T) {
+	l := newLab(t, config.AgentNetwork{})
+	l.listen(l.net)
+	g := l.guest(5)
+	reach := func(address string) bool {
+		_, err := g.ask("tcp4", address)
+		return err == nil
+	}
+	if !reach("130.92.10.20:80") {
+		t.Error("a guest cannot reach an address on the internet")
+	}
+	eth0, err := netlink.LinkByName("eth0")
+	must(t, err)
+	addAddress(t, eth0, "130.92.10.5/24")
+	l.world.Do(t, func() error {
+		w0, err := netlink.LinkByName("w0")
+		if err == nil {
+			addAddress(t, w0, "130.92.10.1/24")
+		}
+		return err
+	})
+	for deadline := time.Now().Add(10 * time.Second); reach("130.92.10.20:80"); time.Sleep(100 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("a guest reaches the neighbours of its machine")
+		}
+	}
+	if reach("130.92.10.1:80") || !reach("130.92.11.20:80") {
+		t.Error("a guest reaches the router, or not what is behind it")
+	}
+	must(t, l.net.Set(api.Reach{Allow: networks("130.92.10.20/32"), Block: networks("130.92.0.0/16")}))
+	if !reach("130.92.10.20:80") || reach("130.92.10.21:80") || reach("130.92.11.20:80") || !reach("130.93.0.1:80") {
+		t.Error("a guest cannot reach the neighbour that it may reach, or others too")
+	}
+	must(t, l.net.Set(api.Reach{Allow: networks("130.92.10.20/32"), Block: networks("0.0.0.0/0")}))
+	if !reach("130.92.10.20:80") || reach("130.93.0.1:80") {
+		t.Error("a guest reaches more than what is allowed")
 	}
 }
 
@@ -832,7 +883,7 @@ func TestDNSForGuests(t *testing.T) {
 	stop()
 	done.Wait()
 
-	must(t, l.net.Allow([]string{"10.1.0.0/16"}))
+	must(t, l.net.Set(api.Reach{Allow: networks("10.1.0.0/16")}))
 	if got := resolve("udp", "corp.example."); got != "10.1.2.3" {
 		t.Errorf("a name in a permitted network: %q", got)
 	}

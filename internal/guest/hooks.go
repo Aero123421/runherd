@@ -53,7 +53,7 @@ func (h *Helper) writeHooks() (hookPaths, error) {
 	return p, err
 }
 
-// Hook is the other end of the scripts. A non-nil error fails the job.
+// Hook is the other end of the scripts. An error fails the job; see also Refuse.
 func Hook(ctx context.Context, event, statePath string, out io.Writer) error {
 	b, err := ReadBootstrap(statePath)
 	if err != nil {

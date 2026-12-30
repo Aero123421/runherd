@@ -11,6 +11,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"runherd/internal/api"
+	"runherd/internal/hostinfo"
 	"runherd/internal/httpjson"
 	"runherd/internal/id"
 	"runherd/internal/vm"
@@ -28,6 +29,8 @@ type Options struct {
 	State func() api.AgentState
 	// Wake is signalled when State has changed. It may be nil.
 	Wake <-chan struct{}
+	// Space measures the disk that the VMs write to. It may be nil.
+	Space func() (hostinfo.Disk, error)
 	// Cache serves guests below /guest/v1/cache/ and volumes. It may be nil.
 	Cache Cache
 	Log   *slog.Logger
@@ -56,12 +59,14 @@ type Cache interface {
 // Agent is a running agent.
 type Agent struct {
 	Options
-	wake chan struct{} // capacity 1
+	wake  chan struct{} // capacity 1
+	reach *api.Reach    // of the last response, nil before the first; only sync uses it
 
 	mu        sync.Mutex
 	instances map[string]*instance
 	revision  string          // of the last response that was applied
 	wanted    map[string]bool // instances in it; nil before the first
+	proxy     *api.Proxy      // for guests
 	tunnels   map[string]bool // being opened
 	guestURL  string
 }
@@ -81,10 +86,15 @@ func (a *Agent) poke() {
 }
 
 // VMs returns how many VMs there are.
-func (a *Agent) VMs() int {
+func (a *Agent) VMs() (n int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return len(a.instances)
+	for _, i := range a.instances {
+		if !i.gone {
+			n++
+		}
+	}
+	return n
 }
 
 // Run works until ctx ends. VMs go on without it.
@@ -167,6 +177,9 @@ func (a *Agent) sync(ctx context.Context) error {
 		}
 		a.Log.Warn("cannot work with the server, running jobs go on", "error", err, "retry_in", pause)
 		a.Link.reconnect() // a connection keeps the certificate that it began with
+		if a.reach != nil {
+			a.configure(ctx) // this machine may have come into another network
+		}
 		select {
 		case <-ctx.Done():
 		case <-time.After(pause):
@@ -253,12 +266,12 @@ func (a *Agent) request(ctx context.Context) (api.SyncRequest, error) {
 
 // apply works towards what the server wants.
 func (a *Agent) apply(ctx context.Context, resp *api.SyncResponse) {
-	if err := a.Backend.Configure(ctx, resp.Settings.AllowPrivate); err != nil {
-		a.Log.Error("could not apply the network settings", "error", err)
-	}
+	a.reach = &resp.Settings.Reach
+	a.configure(ctx)
 	a.Backend.Images().Want(resp.Settings)
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.proxy = resp.Settings.Proxy
 	a.wanted = make(map[string]bool, len(resp.Instances))
 	for _, spec := range resp.Instances {
 		a.wanted[spec.ID] = true
@@ -275,5 +288,11 @@ func (a *Agent) apply(ctx context.Context, resp *api.SyncResponse) {
 			a.tunnels[t.ID] = true
 			go a.openTunnel(ctx, t)
 		}
+	}
+}
+
+func (a *Agent) configure(ctx context.Context) {
+	if err := a.Backend.Configure(ctx, *a.reach); err != nil {
+		a.Log.Error("could not apply the network settings", "error", err)
 	}
 }

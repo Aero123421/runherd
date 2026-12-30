@@ -10,6 +10,7 @@ import (
 	"errors"
 	"hash/fnv"
 	"maps"
+	"os"
 	"reflect"
 	"slices"
 	"sync"
@@ -57,6 +58,7 @@ type imagesPart struct {
 	// fleet calls specs with its lock held, and mu is held while calling the
 	// fleet.
 	view atomic.Pointer[imagesView]
+	ca   string // the certificates in ca_file
 
 	mu    sync.Mutex
 	all   []*store.Image         // the table, by name and newest first
@@ -119,6 +121,13 @@ func (w *imagesWork) next() time.Time {
 
 func (p *imagesPart) open(ctx context.Context, s *Server) error {
 	p.work, p.lost = map[string]*imagesWork{}, map[string]time.Time{}
+	if s.cfg.CAFile != "" {
+		pem, err := os.ReadFile(s.cfg.CAFile)
+		if err != nil {
+			return err
+		}
+		p.ca = string(pem)
+	}
 	b, err := s.db.Get(ctx, imagesKey)
 	if err == nil {
 		p.saved, err = b, json.Unmarshal(b, &p.work)
@@ -281,7 +290,8 @@ func (p *imagesPart) update(ctx context.Context, s *Server) error {
 			}
 			continue
 		}
-		recipe := imagesRecipe(img)
+		build := p.instructions(s, img)
+		recipe := imagesRecipe(build)
 		plan := imagesPlan{}
 		if w.Recipe != recipe && (w.Failures > 0 || w.Machine != "" && p.build(w.ID) == nil) {
 			// Nobody wants the result any more, and what failed may work now.
@@ -314,8 +324,8 @@ func (p *imagesPart) update(ctx context.Context, s *Server) error {
 			}
 		}
 		if w.ID != "" {
-			plan.build = &api.ImageBuild{ID: w.ID, Source: img.Source, Provision: img.Provision}
-			plan.builder, plan.built = w.Machine, p.build(w.ID)
+			build.ID = w.ID
+			plan.build, plan.builder, plan.built = &build, w.Machine, p.build(w.ID)
 		}
 		view.plans[name] = plan
 		p.judge(report, name, img, builds, able, now)
@@ -561,9 +571,20 @@ func imagesPlatform(img config.Image) api.Platform { return api.Platform{OS: img
 // imagesBuilds reports whether a machine can build an image without a person.
 func imagesBuilds(img config.Image) bool { return img.OS == api.Linux && img.Source != "" }
 
+// instructions says how to make an image. Whatever changes in them leads to a new
+// build.
+func (p *imagesPart) instructions(s *Server, img config.Image) api.ImageBuild {
+	b := api.ImageBuild{Source: img.Source, Provision: img.Provision, Proxy: s.cfg.Network.GuestProxy()}
+	if img.OS == api.Linux {
+		b.CA = p.ca
+	}
+	return b
+}
+
 // imagesRecipe identifies what an image is made from.
-func imagesRecipe(img config.Image) string {
-	sum := sha256.Sum256([]byte(img.Source + "\x00" + img.Provision))
+func imagesRecipe(b api.ImageBuild) string {
+	doc, _ := json.Marshal(b) // cannot fail
+	sum := sha256.Sum256(doc)
 	return hex.EncodeToString(sum[:8])
 }
 

@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"runherd/internal/api"
+	"runherd/internal/hostinfo"
 	"runherd/internal/id"
 	"runherd/internal/private"
 	"runherd/internal/secrets"
@@ -25,8 +27,9 @@ type instance struct {
 	attached  map[string]api.AttachResponse // by serial
 	busy      bool                          // a goroutine starts or destroys the VM
 	started   time.Time                     // when this process had started it
-	destroyed bool
-	save      func(record) // nil in tests
+	gone      bool                          // the VM has been destroyed
+	destroyed bool                          // and so has the record
+	save      func(record)                  // nil in tests
 }
 
 // record is what survives a restart of the agent. It holds no secrets.
@@ -42,6 +45,11 @@ type record struct {
 	// AllowForks is the policy for the job that is about to start.
 	AllowForks bool  `json:"allow_forks,omitempty"`
 	Waited     int64 `json:"waited,omitempty"`
+	// RefusedAt is when a job heard that it may not run.
+	RefusedAt time.Time `json:"refused_at,omitzero"`
+	// GitLab has no hook that runs before the job, so whatever this VM says about
+	// one comes from the job itself.
+	GitLab bool `json:"gitlab,omitempty"`
 }
 
 func (i *instance) status() api.InstanceStatus { return i.Status }
@@ -67,7 +75,7 @@ func (i *instance) assign(a *api.Assignment) {
 		return
 	}
 	i.assignment = a
-	i.MaxSeconds = a.MaxSeconds
+	i.MaxSeconds, i.GitLab = a.MaxSeconds, a.GitLab != nil
 	if a.GitHub != nil {
 		i.AllowForks, i.Waited = a.GitHub.AllowForks, a.GitHub.WaitedSeconds
 	}
@@ -177,25 +185,29 @@ func (a *Agent) create(ctx context.Context, spec api.InstanceSpec) *instance {
 	return i
 }
 
-// sweep destroys the VMs the server does not want. The caller holds the lock.
+// sweep destroys the VMs that the server does not want, and those that are over:
+// the server may be out of reach just now. The caller holds the lock.
 func (a *Agent) sweep(ctx context.Context) {
-	if a.wanted == nil {
-		return // the server has not spoken yet
-	}
 	for id, i := range a.instances {
-		if !a.wanted[id] && !i.busy {
+		if !i.busy && (a.unwanted(id) || i.Status.Phase.Ended() && !i.gone) {
 			a.destroy(ctx, i)
 		}
 	}
 }
 
+// unwanted reports whether the server has said that a VM should not exist.
+func (a *Agent) unwanted(id string) bool { return a.wanted != nil && !a.wanted[id] }
+
 // destroy removes a VM in the background. The caller holds the lock. When it
 // fails, the next sweep tries again.
 func (a *Agent) destroy(ctx context.Context, i *instance) {
 	i.busy = true
-	id := i.Spec.ID
+	id, gone := i.Spec.ID, i.gone
 	go func() {
-		err := a.Backend.Destroy(context.WithoutCancel(ctx), id)
+		var err error
+		if !gone {
+			err = a.Backend.Destroy(context.WithoutCancel(ctx), id)
+		}
 		if err != nil {
 			a.Log.Error("could not destroy a VM, trying again", "instance", id, "error", err)
 			select {
@@ -209,23 +221,32 @@ func (a *Agent) destroy(ctx context.Context, i *instance) {
 		if err != nil {
 			return
 		}
+		i.gone = true
+		if !gone && a.Cache != nil {
+			go a.Cache.Ended(id)
+		}
+		if !a.unwanted(id) {
+			return // the server still has to hear how it ended
+		}
 		i.destroyed = true
 		if err := os.Remove(a.recordPath(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			a.Log.Error("could not remove a VM record", "instance", id, "error", err)
 		}
 		delete(a.instances, id)
-		if a.Cache != nil {
-			go a.Cache.Ended(id)
-		}
 		a.poke()
 	}()
 }
 
+// refusedFor is how long a refused job has to end by itself, which it does if its
+// runner is told to stop.
+const refusedFor = time.Minute
+
 // watch notices what nobody reports: VMs that stopped, starts that hang, jobs
-// that never end.
+// that never end or fill the disk.
 func (a *Agent) watch(ctx context.Context) {
 	const every = 2 * time.Second
 	problem := ""
+	var made time.Time // when makeRoom last saw a VM go
 	for t := time.NewTicker(every); ; {
 		select {
 		case <-ctx.Done():
@@ -247,6 +268,10 @@ func (a *Agent) watch(ctx context.Context) {
 		for _, v := range vms {
 			running[v.ID] = v.Running
 		}
+		var disk hostinfo.Disk
+		if a.Space != nil {
+			disk, _ = a.Space() // without an answer nothing is reserved
+		}
 		a.mu.Lock()
 		changed := false
 		now := time.Now()
@@ -259,7 +284,16 @@ func (a *Agent) watch(ctx context.Context) {
 				changed = i.set(api.PhaseFailed, "the guest did not report in time") || changed
 			case !i.HandedAt.IsZero() && i.MaxSeconds > 0 && now.Sub(i.HandedAt) > time.Duration(i.MaxSeconds)*time.Second:
 				changed = i.set(api.PhaseFailed, "the job ran for longer than allowed") || changed
+			case !i.RefusedAt.IsZero() && now.Sub(i.RefusedAt) > refusedFor:
+				changed = i.set(api.PhaseFailed, "a job that may not run did not end") || changed
 			}
+		}
+		reserve := hostinfo.DiskReserve(disk.Total)
+		if now.Sub(made) < 45*time.Second {
+			reserve /= 2 // because the room may still be on its way: Btrfs takes half a minute
+		}
+		if disk.Free < reserve && a.makeRoom(vms) {
+			made = now
 		}
 		a.sweep(ctx)
 		a.mu.Unlock()
@@ -267,4 +301,29 @@ func (a *Agent) watch(ctx context.Context) {
 			a.poke()
 		}
 	}
+}
+
+// makeRoom gives up the VM that has written the most, so that a job cannot take
+// the disk away from everything else on this machine. It leaves it at that if one
+// is going already, and returns false if none can. The caller holds the lock.
+func (a *Agent) makeRoom(vms []vm.State) bool {
+	const worth = 1 << 30 // to end a job for less would not help
+	var most *instance
+	var written int64
+	for _, v := range vms {
+		switch i := a.instances[v.ID]; {
+		case i == nil:
+		case i.Status.Phase.Ended() || a.unwanted(v.ID):
+			return true // its room is about to come back, or has since the disk was measured
+		case !i.busy && v.Written > max(written, worth):
+			most, written = i, v.Written
+		}
+	}
+	if most == nil {
+		return false
+	}
+	most.set(api.PhaseFailed,
+		fmt.Sprintf("the disk of the machine was almost full, and this VM had written the most, %d GiB", written>>30))
+	a.poke()
+	return true
 }
