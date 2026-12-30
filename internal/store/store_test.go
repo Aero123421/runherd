@@ -185,6 +185,41 @@ func TestAudit(t *testing.T) {
 	})
 }
 
+// TestAuditWrongClock has a clock that was wrong for a while. The events of that time
+// must not take others with them when old ones go.
+func TestAuditWrongClock(t *testing.T) {
+	const day = 24 * time.Hour
+	for name, tt := range map[string]struct {
+		days []time.Duration // when the events happened, from today
+		drop int64           // the last of those older than 400 days
+	}{
+		"right":                 {[]time.Duration{-500, -450, -399, 0}, 2},
+		"all old":               {[]time.Duration{-500, -450, -430}, 2},
+		"behind":                {[]time.Duration{-300, -200, -2000, -100, 0}, 0},
+		"behind, after old":     {[]time.Duration{-500, -450, -300, -2000, -100, 0}, 2},
+		"ahead":                 {[]time.Duration{-500, 3000, -450, -300, 0}, 3},
+		"ahead, long ago":       {[]time.Duration{3000, -500, -450, -430}, 3},
+		"ahead, nothing is old": {[]time.Duration{-300, 3000, -200, 0}, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			storetest.Each(t, func(t *testing.T, s *store.Store) {
+				today := time.Now()
+				now := today
+				s.SetNow(func() time.Time { return now })
+				for _, d := range tt.days {
+					now = today.Add(d * day)
+					check(t, s.AppendAudit(t.Context(), &api.AuditEvent{Actor: "me", Action: "drain"}))
+				}
+				now = today
+				seq, _, err := s.AuditBefore(t.Context(), now.Add(-400*day))
+				if errors.Is(err, store.ErrNotFound) != (tt.drop == 0) || seq != tt.drop {
+					t.Errorf("drops up to event %d (%v), not %d", seq, err, tt.drop)
+				}
+			})
+		})
+	}
+}
+
 func TestReopenAndCopy(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()

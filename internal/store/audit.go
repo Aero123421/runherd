@@ -115,10 +115,15 @@ func (s *Store) VerifyAudit(ctx context.Context, last int64, prev string) (check
 	}
 }
 
-// AuditBefore returns number and hash of the newest event older than a time, or
-// ErrNotFound. The newest of all never counts, so that numbering can go on from it.
+// AuditBefore returns number and hash of the newest event that is older than a time
+// and has only such events before it, or ErrNotFound. A clock that was far behind for
+// a while has left an old date among new ones, and one that was ahead has left dates
+// in the future, which do not count. The newest of all never counts either, so that
+// numbering can go on from it.
 func (s *Store) AuditBefore(ctx context.Context, t time.Time) (seq int64, hash string, err error) {
-	err = s.db.QueryRowContext(ctx, s.sql("SELECT seq, hash FROM audit WHERE at < ? AND seq < (SELECT MAX(seq) FROM audit) ORDER BY seq DESC LIMIT 1"), ms(t)).Scan(&seq, &hash)
+	err = s.db.QueryRowContext(ctx, s.sql(`SELECT seq, hash FROM audit WHERE at < ? AND seq < COALESCE(
+		(SELECT MIN(seq) FROM audit WHERE at BETWEEN ? AND ?), (SELECT MAX(seq) FROM audit)) ORDER BY seq DESC LIMIT 1`),
+		ms(t), ms(t), ms(s.now())).Scan(&seq, &hash)
 	return seq, hash, s.wrap(err)
 }
 
