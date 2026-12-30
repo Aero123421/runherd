@@ -51,8 +51,8 @@ end with the sizes that fit on the machine, and say what is in the way of the ot
 - Runherd runs as a program of the signed-in user, because macOS VMs need a user's session and an unlocked keychain. On a
   Mac without a person in front of it, turn on automatic login in System Settings → Users & Groups.
 - macOS asks whether Runherd may find devices on the local network, and does so [again after every update](#update).
-  Allow it, otherwise the Mac reaches neither the server nor its VMs. If the firewall of macOS is on, let it accept
-  connections for `runherd`.
+  Allow it, otherwise this Mac reaches no server on another machine, and jobs of GitLab do not start on it. If the
+  firewall of macOS is on, let it accept connections for `runherd`.
 - Apple allows two macOS VMs at a time per Mac. Linux VMs do not count.
 
 A Mac that works in a corner by itself needs this as well:
@@ -183,8 +183,8 @@ switched on or has woken up. What counts as using it:
 When somebody returns, no new jobs start, and those that run go on with low priority. The same happens when the times of
 `--hours` end. Jobs get half of the memory at most, or 8 GiB if that is more.
 
-While a job runs and nobody is there, the computer does not fall asleep by itself. Whoever uses it can always send it to
-sleep, and then the job fails. To have the whole computer back at once:
+While a job runs and nobody is there, the computer does not fall asleep by itself. Between jobs it does, as usual.
+Whoever uses it can always send it to sleep, and then the job fails. To have the whole computer back at once:
 
 ```bash
 sudo runherd service stop agent     # ends its jobs; "start" or the next start of the computer brings it back
@@ -216,8 +216,8 @@ GitHub do not notice. Jobs of [GitLab](gitlab.md#updates) would break off, so le
 behind the server by a minor version.
 
 macOS takes the new version for another program, so it asks again whether Runherd may find devices on the local network.
-Until somebody clicks *Allow* on its screen, this Mac is offline. Where nobody sits in front of it, allow your network
-once for all programs, with the addresses that you use, and restart the Mac:
+Until somebody clicks *Allow* on its screen, this Mac does not reach a server on another machine. Where nobody sits in
+front of it, allow your network once for all programs, with the addresses that you use, and restart the Mac:
 
 ```bash
 sudo defaults write com.apple.network.local-network AllowedEthernetLocalNetworkAddresses -array "192.168.0.0/16"
