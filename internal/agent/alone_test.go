@@ -154,12 +154,12 @@ func TestWithoutServer(t *testing.T) {
 // TestClockSetWhileAway restarts the agent after its machine's clock was hours ahead.
 func TestClockSetWhileAway(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		h := &herd{written: map[string]int64{"fork": 0, "late": 0, "fine": 0}}
+		h := &herd{written: map[string]int64{"ins-fork": 0, "ins-late": 0, "ins-fine": 0}}
 		a, _ := alone(t, h)
 		a.mu.Lock()
 		ahead := time.Now().Add(9 * time.Hour)
-		a.instances["late"].MaxSeconds = 3600
-		a.instances["fork"].RefusedAt = ahead
+		a.instances["ins-late"].MaxSeconds = 3600
+		a.instances["ins-fork"].RefusedAt = ahead
 		for _, i := range a.instances {
 			i.CreatedAt, i.HandedAt = ahead, ahead
 			i.store()
@@ -173,7 +173,7 @@ func TestClockSetWhileAway(t *testing.T) {
 		for _, step := range []struct {
 			after time.Duration
 			ends  string
-		}{{30 * time.Second, ""}, {time.Minute, "fork"}, {time.Hour, "late"}, {24 * time.Hour, ""}} {
+		}{{30 * time.Second, ""}, {time.Minute, "ins-fork"}, {time.Hour, "ins-late"}, {24 * time.Hour, ""}} {
 			time.Sleep(step.after)
 			if got := strings.Join(h.take(), " "); got != step.ends {
 				t.Errorf("%v later these VMs were destroyed: %q, not %q", step.after, got, step.ends)

@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"errors"
 	"log/slog"
 	"net/http"
 	"net/netip"
@@ -25,12 +24,6 @@ func (s *strict) Configure(_ context.Context, r api.Reach) error {
 	return nil
 }
 
-type nowhere struct{}
-
-func (nowhere) RoundTrip(*http.Request) (*http.Response, error) {
-	return nil, errors.New("no way to the server")
-}
-
 // TestAwayFromServer is a machine that was taken along into another network. Guests
 // must not reach that one either, and only the backend sees where the machine is.
 func TestAwayFromServer(t *testing.T) {
@@ -38,7 +31,7 @@ func TestAwayFromServer(t *testing.T) {
 		b := &strict{}
 		a := &Agent{
 			Options: Options{
-				Link:    &Link{http: &http.Client{Transport: nowhere{}}, id: &Identity{Servers: []string{"https://server"}}},
+				Link:    &Link{http: http.DefaultClient, id: &Identity{Servers: []string{"https://127.0.0.1:0"}}}, // nothing can be there
 				Backend: b, Log: slog.New(slog.DiscardHandler),
 				Facts: func(context.Context) (api.Facts, error) { return api.Facts{}, nil },
 				State: func() api.AgentState { return api.AgentState{} },
