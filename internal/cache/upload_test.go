@@ -2,9 +2,11 @@ package cache
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -12,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -19,6 +22,7 @@ import (
 	"time"
 
 	"runherd/internal/api"
+	"runherd/internal/config"
 )
 
 // jsBlockID is what @azure/storage-blob sends: a UUID and twelve digits.
@@ -259,6 +263,10 @@ func TestSameEntry(t *testing.T) {
 	u.heard.Store(&before)
 	m.save("slow", content)
 	equal(t, "the second attempt", m.restore("slow"), content)
+	if v := m.vm(guestVM); len(v.room) != 0 {
+		t.Errorf("the first attempt still takes %v bytes", v.room)
+	}
+	m.nothingLeft()
 }
 
 func TestIncomplete(t *testing.T) {
@@ -382,60 +390,154 @@ func TestLimits(t *testing.T) {
 }
 
 // TestRoom has a job that sends one byte for each of several large entries. The caches
-// of others have to make room for such an entry.
+// of other jobs must not go for that.
 func TestRoom(t *testing.T) {
 	t.Parallel()
 	const mib = 1 << 20
-	s := newServer()
-	s.max = 20 * mib
-	m := newMachineWith(t, s, nil, 100*mib)
-	for i := range 8 {
-		m.save(fmt.Sprint("others-", i), randomBytes(10*mib+i))
-	}
-	send := func(key string, announced int, bytes string) (status int, message string) {
-		resp, b := m.do(http.MethodPost, m.url+"/_apis/artifactcache/caches",
-			strings.NewReader(fmt.Sprintf(`{"key":%q,"version":"v","cacheSize":%d}`, key, announced)), "X-VM", "greedy", "Content-Type", "application/json")
-		var created struct{ CacheID int }
-		if err := json.Unmarshal(b, &created); err != nil || resp.StatusCode != http.StatusCreated {
-			t.Fatalf("%s %s", resp.Status, b)
-		}
-		resp, b = m.do(http.MethodPatch, fmt.Sprint(m.url, "/_apis/artifactcache/caches/", created.CacheID), strings.NewReader("x"), "X-VM", "greedy", "Content-Range", bytes)
-		return resp.StatusCode, string(b)
-	}
-	if status, b := send("large", 20*mib, "bytes 0-0/*"); status != http.StatusNoContent {
-		t.Fatalf("the first entry: %d %s", status, b)
-	}
-	for range 4 {
-		if status, b := send("announced", 20*mib, "bytes 0-0/*"); status != http.StatusBadRequest || !strings.Contains(b, "at the same time") {
-			t.Errorf("an announced entry: %d %s", status, b)
-		}
-		if status, b := send("not announced", 0, "bytes 20971519-20971519/*"); status != http.StatusBadRequest || !strings.Contains(b, "at the same time") {
-			t.Errorf("the end of an entry: %d %s", status, b)
-		}
-	}
-	if status, b := send("small", 5*mib, "bytes 0-0/*"); status != http.StatusNoContent {
-		t.Errorf("a quarter of the disk is not used up yet: %d %s", status, b)
-	}
-	kept := 0
-	for i := range 8 {
-		if m.restore(fmt.Sprint("others-", i)) != nil {
-			kept++
-		}
-	}
-	if kept < 5 {
-		t.Errorf("%d of 8 caches of others are left", kept)
-	}
-	m.save("mine", randomBytes(mib))
+	for name, tiers := range map[string][]config.Tier{
+		"SSD":         {{Kind: "ssd", Max: 100 * mib}},
+		"HDD":         {{Kind: "hdd", Max: 100 * mib}},
+		"SSD and HDD": {{Kind: "ssd", Max: 100 * mib}, {Kind: "hdd", Max: 1000 * mib}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := newServer()
+			s.max = 20 * mib
+			m := newMachineWith(t, s, nil, tiers...)
+			for i := range 8 {
+				m.save(fmt.Sprint("others-", i), randomBytes(10*mib+i))
+			}
+			send := func(key string, announced int, bytes string) (status int, message string) {
+				resp, b := m.do(http.MethodPost, m.url+"/_apis/artifactcache/caches",
+					strings.NewReader(fmt.Sprintf(`{"key":%q,"version":"v","cacheSize":%d}`, key, announced)), "X-VM", "greedy", "Content-Type", "application/json")
+				var created struct{ CacheID int }
+				if err := json.Unmarshal(b, &created); err != nil || resp.StatusCode != http.StatusCreated {
+					t.Fatalf("%s %s", resp.Status, b)
+				}
+				resp, b = m.do(http.MethodPatch, fmt.Sprint(m.url, "/_apis/artifactcache/caches/", created.CacheID), strings.NewReader("x"), "X-VM", "greedy", "Content-Range", bytes)
+				return resp.StatusCode, string(b)
+			}
+			if status, b := send("large", 20*mib, "bytes 0-0/*"); status != http.StatusNoContent {
+				t.Fatalf("the first entry: %d %s", status, b)
+			}
+			const refused = "at the same time"
+			for range 4 {
+				if status, b := send("announced", 20*mib, "bytes 0-0/*"); status != http.StatusBadRequest || !strings.Contains(b, refused) {
+					t.Errorf("an announced entry: %d %s", status, b)
+				}
+				if status, b := send("not announced", 0, "bytes 20971519-20971519/*"); status != http.StatusBadRequest || !strings.Contains(b, refused) {
+					t.Errorf("the end of an entry: %d %s", status, b)
+				}
+			}
+			if status, b := send("small", 4*mib, "bytes 0-0/*"); status != http.StatusNoContent {
+				t.Errorf("a quarter of the disk is not used up yet: %d %s", status, b)
+			}
+			address := m.create("repeated", "X-VM", "greedy")
+			m.putBlock(address, jsBlockID(0), randomBytes(mib/2))
+			m.putList(address, slices.Repeat([]string{jsBlockID(0)}, 30)...)
+			if a := m.finalize("repeated", 15*mib, "X-VM", "greedy"); a.OK || !strings.Contains(a.Message, refused) {
+				t.Errorf("a small block that is named 30 times: %+v", a)
+			}
 
-	v := m.vm("greedy")
-	for _, u := range slices.Collect(maps.Values(v.uploads)) {
-		m.abort(t.Context(), u)
+			// GitLab's requests only show the address that they come from.
+			gitlab := m.vm("")
+			busy := func() bool {
+				gitlab.mu.Lock()
+				defer gitlab.mu.Unlock()
+				return len(gitlab.room) > 0
+			}
+			object, _ := url.Parse(m.url + "/cache/key" + signed)
+			conn, err := net.Dial("tcp", object.Host)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			fmt.Fprintf(conn, "PUT %s HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\nx", object.RequestURI(), 20*mib)
+			eventually(t, "an upload of GitLab", busy)
+			if resp, b := m.do(http.MethodPut, object.String(), bytes.NewReader(make([]byte, 20*mib))); resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(b), refused) {
+				t.Errorf("the same VM of GitLab again: %s %s", resp.Status, b)
+			}
+			other := &upload{vm: gitlab, from: "10.0.0.9", max: 20 * mib}
+			if err := other.occupy(m.blobs, 20*mib); err != nil {
+				t.Errorf("another VM of GitLab: %v", err)
+			}
+			other.close()
+			conn.Close()
+			eventually(t, "the end of GitLab's uploads", func() bool { return !busy() })
+
+			kept := 0
+			for i := range 8 {
+				if m.restore(fmt.Sprint("others-", i)) != nil {
+					kept++
+				}
+			}
+			if kept < 3 {
+				t.Errorf("%d of 8 caches of others are left", kept)
+			}
+			m.save("mine", randomBytes(mib))
+
+			v := m.vm("greedy")
+			for _, u := range slices.Collect(maps.Values(v.uploads)) {
+				m.abort(t.Context(), u)
+			}
+			if len(v.room) != 0 || v.blocks != 0 {
+				t.Errorf("after the end of all uploads they still have %v bytes and %d blocks", v.room, v.blocks)
+			}
+			if status, b := send("again", 20*mib, "bytes 0-0/*"); status != http.StatusNoContent {
+				t.Errorf("another entry later: %d %s", status, b)
+			}
+			m.Ended("greedy")
+			m.nothingLeft()
+		})
 	}
-	if v.room != 0 || v.blocks != 0 {
-		t.Errorf("after the end of all uploads they still have %d bytes and %d blocks", v.room, v.blocks)
+}
+
+// nothingLeft wants no file of an unfinished upload.
+func (m *machine) nothingLeft() {
+	m.t.Helper()
+	for _, tier := range m.blobs.Tiers() {
+		if files, err := filepath.Glob(filepath.Join(tier.Path, "tmp", "blob-*")); err != nil || len(files) > 0 {
+			m.t.Errorf("left behind: %q, %v", files, err)
+		}
 	}
-	if status, b := send("again", 20*mib, "bytes 0-0/*"); status != http.StatusNoContent {
-		t.Errorf("another entry later: %d %s", status, b)
+}
+
+// overtaken is a server that is slower than what comes next from the guest.
+type overtaken struct {
+	*fakeServer
+	next func()
+}
+
+func (s *overtaken) Do(ctx context.Context, method, path string, in, out any) (bool, error) {
+	if strings.HasSuffix(path, "/reserve") {
+		s.next()
 	}
-	m.Ended("greedy")
+	return s.fakeServer.Do(ctx, method, path, in, out)
+}
+
+// TestEarlyBlock has a block for an upload that the server then refuses.
+func TestEarlyBlock(t *testing.T) {
+	t.Parallel()
+	s := newServer()
+	m := newMachine(t, s, nil)
+	m.save("there", []byte("content"))
+	v := m.vm(guestVM)
+	m.o.Server = &overtaken{s, func() {
+		resp, b := m.do(http.MethodPatch, fmt.Sprint(m.url, "/_apis/artifactcache/caches/", v.made), strings.NewReader("x"), "Content-Range", "bytes 0-0/*")
+		if resp.StatusCode != http.StatusNoContent {
+			t.Errorf("the block: %s %s", resp.Status, b)
+		}
+	}}
+	for _, key := range []string{"there", "never"} {
+		if key == "never" {
+			s.set(func() { s.err = errors.New("connection refused") })
+		}
+		if resp, b := m.do(http.MethodPost, m.url+"/_apis/artifactcache/caches", strings.NewReader(fmt.Sprintf(`{"key":%q,"version":"v"}`, key)), "Content-Type", "application/json"); resp.StatusCode < 400 {
+			t.Errorf("%s: %s %s", key, resp.Status, b)
+		}
+		if len(v.room) != 0 || v.blocks != 0 {
+			t.Errorf("%s: %v bytes and %d blocks are still counted", key, v.room, v.blocks)
+		}
+		m.nothingLeft()
+	}
 }

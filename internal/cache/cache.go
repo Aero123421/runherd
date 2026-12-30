@@ -102,7 +102,7 @@ type vm struct {
 	uploads map[string]*upload   // by number
 	made    int                  // the last upload's number
 	blocks  int                  // of all unfinished uploads
-	room    int64                // that they take on the disk
+	room    map[string]int64     // that they take on the disk, by what upload.from says
 	pins    map[string]func()    // by digest, volumes that the VM may have attached
 	entries []entry              // for the job's log, at most maxLines
 	count   int                  // of all entries
@@ -116,7 +116,7 @@ func (c *Cache) vm(id string) *vm {
 	v := c.vms[id]
 	if v == nil {
 		v = &vm{id: id, slots: make(chan struct{}, maxRequests), looks: make(chan struct{}, maxLookups), held: map[string]*held{},
-			uploads: map[string]*upload{}, pins: map[string]func(){}, logged: map[string]time.Time{},
+			uploads: map[string]*upload{}, room: map[string]int64{}, pins: map[string]func(){}, logged: map[string]time.Time{},
 			// A number that was given out before the agent restarted must not mean a new upload.
 			made: mathrand.IntN(1 << 30)}
 		v.ctx, v.end = context.WithCancel(context.Background())

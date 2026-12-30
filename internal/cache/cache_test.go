@@ -172,15 +172,18 @@ const guestVM = "vm-1"
 
 func newMachine(t testing.TB, s *fakeServer, peer *tls.Config) *machine {
 	t.Helper()
-	return newMachineWith(t, s, peer, 0)
+	return newMachineWith(t, s, peer, config.Tier{Kind: "ssd"})
 }
 
-// newMachineWith limits what the cache may use of the disk.
-func newMachineWith(t testing.TB, s *fakeServer, peer *tls.Config, most config.Bytes) *machine {
+// newMachineWith has other disks. They need no path.
+func newMachineWith(t testing.TB, s *fakeServer, peer *tls.Config, tiers ...config.Tier) *machine {
 	t.Helper()
+	for i := range tiers {
+		tiers[i].Path = t.TempDir()
+	}
 	log := slog.New(slog.NewTextHandler(t.Output(), nil))
 	blobs, err := blob.Open(t.Context(), blob.Options{
-		Tiers: []config.Tier{{Path: t.TempDir(), Kind: "ssd", Max: most}}, Log: log,
+		Tiers: tiers, Log: log,
 		Space: func(string) (hostinfo.Disk, error) { return hostinfo.Disk{Total: 1 << 40, Free: 1 << 40}, nil },
 	})
 	if err != nil {

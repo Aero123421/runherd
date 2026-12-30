@@ -37,6 +37,7 @@ type client struct {
 type upload struct {
 	number       int // for the guest
 	vm           *vm
+	from         string // the address of the VM if it is one of GitLab's
 	kind         api.CacheKind
 	key, version string
 	strict       bool
@@ -164,9 +165,11 @@ func (v *vm) claim(n int) bool {
 // reserve asks the server whether an entry may be saved. A strict client is not told
 // about a refusal, unless the entry exists already or is being saved.
 func (c *Cache) reserve(ctx context.Context, j client, key, version string, size int64) (*upload, error) {
-	u := j.newUpload(key, version, size)
+	u, last := j.newUpload(key, version, size), j.find(key, version)
 	err := j.vm.add(u)
 	if err == nil {
+		last.over.Store(true)
+		c.abort(context.WithoutCancel(ctx), last) // one that has just stopped still has its room
 		err = c.allow(ctx, u, j.token)
 	}
 	if err == nil {
@@ -179,6 +182,7 @@ func (c *Cache) reserve(ctx context.Context, j client, key, version string, size
 		}
 	}
 	j.vm.forget(u)
+	c.abort(context.WithoutCancel(ctx), u) // a block can come before the answer: numbers are easy to guess
 	return nil, err
 }
 
@@ -250,7 +254,9 @@ func (u *upload) close() {
 	}
 	u.vm.mu.Lock()
 	defer u.vm.mu.Unlock()
-	u.vm.room -= u.room
+	if u.vm.room[u.from] -= u.room; u.vm.room[u.from] == 0 {
+		delete(u.vm.room, u.from)
+	}
 	u.room = 0
 }
 
@@ -374,21 +380,25 @@ func (u *upload) fits(size int64) error {
 // occupy counts what the unfinished uploads of a VM take on the disk. Other caches
 // have to make room for them, and one byte is enough for that when it belongs to the
 // end of a large entry. So together they get no more than the largest entry may have,
-// or a quarter of the largest disk. The caller holds the lock.
+// or a quarter of the largest disk of those that new entries go to first. The caller
+// holds the lock.
 func (u *upload) occupy(blobs *blob.Store, room int64) error {
-	if room <= u.room || u.vm.id == "" { // an address for GitLab's runner is only good for one entry
+	if room <= u.room {
 		return nil
 	}
-	most := u.max
-	for _, t := range blobs.Tiers() {
-		most = max(most, t.Capacity/4)
+	most, tiers := u.max, blobs.Tiers()
+	ssd := slices.ContainsFunc(tiers, func(t api.TierState) bool { return t.Kind == "ssd" })
+	for _, t := range tiers {
+		if t.Kind == "ssd" || !ssd {
+			most = max(most, t.Capacity/4)
+		}
 	}
 	u.vm.mu.Lock()
 	defer u.vm.mu.Unlock()
-	if u.vm.room+room-u.room > most {
+	if u.vm.room[u.from]+room-u.room > most {
 		return httpjson.Errorf(api.CodeForbidden, "this job saves too much at the same time")
 	}
-	u.vm.room += room - u.room
+	u.vm.room[u.from] += room - u.room
 	u.room = room
 	return nil
 }
@@ -538,6 +548,9 @@ func (u *upload) store(blobs *blob.Store, size int64) (api.BlobState, error) {
 	}
 	if inPlace {
 		return u.w.Commit(total)
+	}
+	if err := u.occupy(blobs, total); err != nil {
+		return api.BlobState{}, err // a list that names a small block often makes a large entry
 	}
 	return u.assemble(blobs, total)
 }

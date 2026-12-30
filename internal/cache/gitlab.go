@@ -37,7 +37,7 @@ func (c *Cache) object(w http.ResponseWriter, r *http.Request) {
 	case httpjson.IsCode(err, api.CodeForbidden):
 		refuse(w, r, http.StatusForbidden, "AccessDenied", reason(err))
 	case r.Method == http.MethodPut && err == nil:
-		c.putObject(w, r, out)
+		c.putObject(w, r, address, out)
 	case r.Method == http.MethodPut:
 		// The runner tries again after this one, and goes on without a cache then.
 		refuse(w, r, http.StatusServiceUnavailable, "ServiceUnavailable", reason(err))
@@ -95,10 +95,10 @@ func (c *Cache) getObject(w http.ResponseWriter, r *http.Request, o api.ObjectRe
 	return true
 }
 
-func (c *Cache) putObject(w http.ResponseWriter, r *http.Request, o api.ObjectResponse) {
+func (c *Cache) putObject(w http.ResponseWriter, r *http.Request, address string, o api.ObjectResponse) {
 	size := r.ContentLength
 	u := client{vm: c.vm(""), kind: api.CacheObject}.newUpload(r.URL.Path, "", size)
-	u.reservation, u.max = o.Upload, o.MaxBytes
+	u.from, u.reservation, u.max = address, o.Upload, o.MaxBytes
 	body := newIncoming(w, r)
 	err := c.take(u, body, func() error {
 		if size < 0 || size > maxBlock {
