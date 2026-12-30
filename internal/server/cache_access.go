@@ -95,7 +95,7 @@ func (s *Server) cacheFind(ctx context.Context, j *cacheJob, in *api.CacheLookup
 		return nil, store.ErrNotFound
 	}
 	// Names decide who is related, and only the hook has told this one so far.
-	if err := s.cacheConfirm(ctx, j, s.cache.patience/5); httpjson.IsCode(err, api.CodeForbidden) {
+	if err := s.cacheConfirm(ctx, j, s.cache.patience/5, "finds nothing of other repositories"); httpjson.IsCode(err, api.CodeForbidden) {
 		return nil, store.ErrNotFound
 	} else if err != nil {
 		return nil, err
@@ -130,7 +130,7 @@ func (s *Server) cacheWritable(ctx context.Context, j *cacheJob) (ref, shared st
 			"repository", j.Report.Repository, "ref", j.Report.Ref, "token_ref", ref)
 		return "", "", httpjson.Errorf(api.CodeForbidden, "this job belongs to %s and may not save caches for %s", j.Report.Ref, ref)
 	}
-	if err := s.cacheConfirm(ctx, j, s.cache.patience); err != nil {
+	if err := s.cacheConfirm(ctx, j, s.cache.patience, "could not save a cache"); err != nil {
 		return "", "", err
 	}
 	// GitHub does not tell scheduled jobs the default branch: they run on no other.
@@ -141,8 +141,9 @@ func (s *Server) cacheWritable(ctx context.Context, j *cacheJob) (ref, shared st
 }
 
 // cacheConfirm compares what the hook reported with GitHub's own message that the
-// job has started. That message may still be on its way.
-func (s *Server) cacheConfirm(ctx context.Context, j *cacheJob, limit time.Duration) error {
+// job has started. That message may still be on its way. otherwise says what the job
+// goes without if it does not come in time.
+func (s *Server) cacheConfirm(ctx context.Context, j *cacheJob, limit time.Duration, otherwise string) error {
 	var job *store.Job
 	ok, err := s.cacheAwait(ctx, &j.Instance, limit, func() (_ bool, err error) {
 		if job, err = s.db.JobByInstance(ctx, j.ID); errors.Is(err, store.ErrNotFound) {
@@ -154,8 +155,7 @@ func (s *Server) cacheConfirm(ctx context.Context, j *cacheJob, limit time.Durat
 		return err
 	}
 	if !ok {
-		s.cacheWarn(j.ID, "GitHub has not said in time that a job is running, so it can save nothing and finds nothing of other repositories",
-			"machine", j.machine, "repository", j.Report.Repository)
+		s.cacheWarn(j.ID, "GitHub has not said in time that a job is running, so it "+otherwise, "machine", j.machine, "repository", j.Report.Repository)
 		return httpjson.Errorf(api.CodeForbidden, "GitHub has not confirmed yet that this job is running")
 	}
 	if !strings.EqualFold(job.Repo, j.Report.Repository) || job.Event != j.Report.Event {
