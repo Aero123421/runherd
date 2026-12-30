@@ -43,6 +43,11 @@ const (
 	lingerAfter = time.Minute
 	// lastSeenEvery limits how often LastSeen is written to the database.
 	lastSeenEvery = time.Minute
+	// holdAfter is how long a job waits before a machine is kept free for it.
+	holdAfter = 2 * time.Minute
+	// warmFor is how long a VM waits for a job before a fresh one replaces it,
+	// which then has the current image.
+	warmFor = 24 * time.Hour
 
 	keyPaused = "paused"
 )
@@ -89,6 +94,11 @@ type agent struct {
 
 func (a *agent) online(now time.Time) bool {
 	return a.polls > 0 || now.Sub(a.seen) < offlineAfter
+}
+
+// free reports whether the machine takes jobs at the moment, room or not.
+func (a *agent) free(now time.Time) bool {
+	return a.online(now) && !a.row.Drained && a.row.State.Accepting
 }
 
 // Open loads the fleet from the database.
@@ -256,7 +266,7 @@ func (f *Fleet) warm(l Launch) *store.Instance {
 			continue
 		}
 		a := f.agents[i.AgentID]
-		if a == nil || !a.online(f.now()) || !hasLabels(a.row.Labels, l.Machines) {
+		if a == nil || !a.free(f.now()) || !hasLabels(a.row.Labels, l.Machines) {
 			continue
 		}
 		if best == nil || (i.State == api.InstanceReady) != (best.State == api.InstanceReady) && i.State == api.InstanceReady ||
@@ -359,13 +369,33 @@ func (f *Fleet) place(ctx context.Context, prefer ...string) error {
 	if len(pending) == 0 {
 		return nil
 	}
-	machines := f.machines()
+	now, machines := f.now(), f.machines()
+	helped := map[api.Platform]bool{}
+	wanted := map[string]bool{} // machines that a job waits for
 	for _, i := range f.queue(pending) {
-		m, _ := scheduler.Pick(f.now(), machines, request(i), prefer...)
+		r, from := request(i), machines
+		if i.Purpose == api.PurposeWarm {
+			from = slices.DeleteFunc(slices.Clone(machines), func(m *scheduler.Machine) bool { return wanted[m.ID] })
+		}
+		m, _ := scheduler.Pick(now, from, r, prefer...)
+		if m == nil && i.Purpose != api.PurposeWarm {
+			possible := false
+			for _, m := range machines {
+				if m.Could(now, r) {
+					wanted[m.ID], possible = true, true
+				}
+			}
+			if possible && !helped[i.Platform] {
+				helped[i.Platform] = true
+				if err := f.makeRoom(ctx, machines, i); err != nil {
+					return err
+				}
+			}
+		}
 		if m == nil {
 			continue
 		}
-		m.Reserve(request(i))
+		m.Reserve(r)
 		if err := f.save(ctx, i, func(i *store.Instance) {
 			i.AgentID, i.State, i.PlacedAt = m.ID, api.InstanceBooting, f.now().UTC()
 			i.BootBefore = i.PlacedAt.Add(f.cfg.Jobs.BootTimeout.D())
@@ -373,6 +403,47 @@ func (f *Fleet) place(ctx context.Context, prefer ...string) error {
 			return err
 		}
 		f.log.Info("placed VM", "instance", i.ID, "size", i.Size, "machine", m.Name)
+	}
+	return nil
+}
+
+// makeRoom helps the job whose turn it is when it fits nowhere. VMs that wait for
+// a job of another size give way. If that is not enough, a machine is kept free
+// for it after a while. Otherwise smaller jobs could go on filling every gap.
+func (f *Fleet) makeRoom(ctx context.Context, machines []*scheduler.Machine, i *store.Instance) error {
+	now, r := f.now(), request(i)
+	var hold *scheduler.Machine
+	var give []*store.Instance // the fewest that are enough
+	for _, m := range machines {
+		plan := m.Clone()
+		var warm []*store.Instance
+		for _, v := range f.live {
+			switch {
+			case v.AgentID != m.ID:
+			case v.State == api.InstanceEnding:
+				plan.Release(request(v))
+			case v.Purpose == api.PurposeWarm:
+				warm = append(warm, v)
+			}
+		}
+		n := 0
+		for ; !plan.Fits(now, r) && n < len(warm); n++ {
+			plan.Release(request(warm[n]))
+		}
+		if plan.Fits(now, r) && (hold == nil || n < len(give)) {
+			hold, give = m, warm[:n]
+		}
+	}
+	for _, v := range give {
+		if err := f.end(ctx, v, "it made room for a job"); err != nil {
+			return err
+		}
+	}
+	if hold == nil && now.Sub(i.CreatedAt) > holdAfter {
+		hold = scheduler.Hold(now, machines, r)
+	}
+	if hold != nil {
+		hold.Reserve(r) // or others would be faster
 	}
 	return nil
 }
@@ -388,8 +459,8 @@ func (f *Fleet) Capacity(l Launch, limit int) int {
 	}
 	n := 0
 	for _, i := range f.live {
-		if i.Purpose == api.PurposeWarm && i.Size == l.Size && (i.State == api.InstanceReady || i.State == api.InstanceBooting) &&
-			f.agents[i.AgentID] != nil && hasLabels(f.agents[i.AgentID].row.Labels, l.Machines) {
+		if a := f.agents[i.AgentID]; i.Purpose == api.PurposeWarm && i.Size == l.Size && (i.State == api.InstanceReady || i.State == api.InstanceBooting) &&
+			a != nil && a.free(f.now()) && hasLabels(a.row.Labels, l.Machines) {
 			n++
 		}
 	}
@@ -408,6 +479,7 @@ func (f *Fleet) Capacity(l Launch, limit int) int {
 }
 
 // Offered reports whether at least one enrolled machine could ever run a size.
+// Its disk does not matter here, because free space comes and goes.
 func (f *Fleet) Offered(size string, labels map[string]string) bool {
 	s, ok := f.cfg.Sizes[size]
 	if !ok {
@@ -415,7 +487,9 @@ func (f *Fleet) Offered(size string, labels map[string]string) bool {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	impossible, _ := scheduler.Impossible(f.now(), f.machines(), scheduler.Request{Platform: s.Platform(), Resources: s.Resources(), Labels: labels})
+	need := s.Resources()
+	need.DiskGiB = 0
+	impossible, _ := scheduler.Impossible(f.now(), f.machines(), scheduler.Request{Platform: s.Platform(), Resources: need, Labels: labels})
 	return !impossible
 }
 
@@ -640,7 +714,7 @@ func (f *Fleet) desiredLocked(a *agent) (api.SyncResponse, error) {
 		}
 		spec := api.InstanceSpec{
 			ID: i.ID, Purpose: i.Purpose, Size: i.Size, Platform: i.Platform, Resources: i.Resources,
-			Image: i.Image, BootBefore: i.BootBefore,
+			Image: i.Image, BootSeconds: int64(i.BootBefore.Sub(i.PlacedAt) / time.Second),
 		}
 		if i.Assignment != nil {
 			plain, err := f.box.Open("assignment/"+i.ID, i.Assignment)
@@ -864,11 +938,19 @@ func (f *Fleet) Tick(ctx context.Context) error {
 
 // keepWarm starts and ends waiting VMs to match the configuration.
 func (f *Fleet) keepWarm(ctx context.Context) error {
+	now := f.now()
 	have := map[string][]*store.Instance{}
-	for _, i := range f.live {
-		if i.Purpose == api.PurposeWarm && i.State != api.InstanceEnding {
-			have[i.Size] = append(have[i.Size], i)
+	for _, i := range slices.Collect(maps.Values(f.live)) {
+		if i.Purpose != api.PurposeWarm || i.State == api.InstanceEnding {
+			continue
 		}
+		if a := f.agents[i.AgentID]; a != nil && a.online(now) && !a.free(now) {
+			if err := f.end(ctx, i, "its machine takes no jobs at the moment"); err != nil {
+				return err
+			}
+			continue
+		}
+		have[i.Size] = append(have[i.Size], i)
 	}
 	sizes := slices.Sorted(maps.Keys(f.cfg.Warm))
 	for s := range have {
@@ -879,15 +961,27 @@ func (f *Fleet) keepWarm(ctx context.Context) error {
 	for _, name := range sizes {
 		w, size := f.cfg.Warm[name], f.cfg.Sizes[name]
 		want := w.Count
-		if !w.Hours.Contains(f.now()) || f.paused != nil {
+		if !w.Hours.Contains(now) || f.paused != nil {
 			want = 0
 		}
+		// The most useful ones first.
 		waiting := have[name]
+		order := []api.InstanceState{api.InstanceReady, api.InstanceBooting, api.InstancePending}
+		slices.SortFunc(waiting, func(a, b *store.Instance) int {
+			return cmp.Or(cmp.Compare(slices.Index(order, a.State), slices.Index(order, b.State)), a.CreatedAt.Compare(b.CreatedAt))
+		})
+		// One at a time, so that there is always one.
+		if n := len(waiting); n > 0 && n == want && waiting[n-1].State == api.InstanceReady && now.Sub(waiting[0].ReadyAt) > warmFor {
+			if err := f.end(ctx, waiting[0], "a fresh one replaces it"); err != nil {
+				return err
+			}
+			waiting = waiting[1:]
+		}
 		for n := len(waiting); n < want; n++ {
 			i := &store.Instance{
 				ID: id.New("ins"), Purpose: api.PurposeWarm, Size: name,
 				Platform: size.Platform(), Resources: size.Resources(), Image: size.Image,
-				State: api.InstancePending, CreatedAt: f.now().UTC(),
+				State: api.InstancePending, CreatedAt: now.UTC(),
 			}
 			if err := f.save(ctx, i, func(*store.Instance) {}); err != nil {
 				return err

@@ -204,8 +204,9 @@ type InstanceSpec struct {
 	Platform  Platform  `json:"platform"`
 	Resources Resources `json:"resources"`
 	Image     string    `json:"image"`
-	// BootBefore is when a guest that has not reported counts as failed.
-	BootBefore time.Time `json:"boot_before"`
+	// BootSeconds is how long the guest may take to report. Then it counts as
+	// failed.
+	BootSeconds int64 `json:"boot_seconds"`
 	// Assignment is nil until the server knows that the guest is ready.
 	Assignment *Assignment `json:"assignment,omitempty"`
 }

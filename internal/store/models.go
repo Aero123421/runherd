@@ -110,7 +110,7 @@ type Instance struct {
 	// RunnerDone is set once GitHub has nothing left of the runner: its job is
 	// finished, or it was removed.
 	RunnerDone bool
-	// Assignment is sealed; it is dropped once the agent has it.
+	// Assignment is sealed, and dropped when the VM ends.
 	Assignment []byte
 	JobID      string
 	Report     *api.JobReport

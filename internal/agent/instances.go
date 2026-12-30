@@ -33,6 +33,7 @@ type record struct {
 	Spec      api.InstanceSpec   `json:"spec"` // without the assignment
 	TokenHash string             `json:"token_hash"`
 	Status    api.InstanceStatus `json:"status"`
+	CreatedAt time.Time          `json:"created_at"`
 	// HandedAt is when the guest first received its assignment.
 	HandedAt   time.Time `json:"handed_at,omitzero"`
 	MaxSeconds int64     `json:"max_seconds,omitempty"`
@@ -139,7 +140,7 @@ func (a *Agent) create(ctx context.Context, spec api.InstanceSpec) *instance {
 	token := id.Secret()
 	spec.Assignment = nil
 	i := a.newInstance(record{
-		Spec: spec, TokenHash: secrets.Hash(token),
+		Spec: spec, TokenHash: secrets.Hash(token), CreatedAt: time.Now().UTC(),
 		Status: api.InstanceStatus{ID: spec.ID, Phase: api.PhaseBooting},
 	})
 	a.instances[spec.ID] = i
@@ -237,7 +238,7 @@ func (a *Agent) watch(ctx context.Context) {
 			case i.busy || i.Status.Phase.Ended():
 			case !running[id]:
 				changed = i.set(api.PhaseFailed, "the VM stopped by itself") || changed
-			case i.Status.Phase == api.PhaseBooting && now.After(i.Spec.BootBefore):
+			case i.Status.Phase == api.PhaseBooting && now.Sub(i.CreatedAt) > time.Duration(i.Spec.BootSeconds)*time.Second:
 				changed = i.set(api.PhaseFailed, "the guest did not report in time") || changed
 			case !i.HandedAt.IsZero() && i.MaxSeconds > 0 && now.Sub(i.HandedAt) > time.Duration(i.MaxSeconds)*time.Second:
 				changed = i.set(api.PhaseFailed, "the job ran for longer than allowed") || changed

@@ -97,6 +97,34 @@ func TestFit(t *testing.T) {
 	}
 }
 
+func TestHold(t *testing.T) {
+	used := func(cpu int, memGiB int64) func(*Machine) {
+		return func(m *Machine) { m.CPURatio, m.Used = 1, api.Resources{CPU: cpu, MemoryMiB: memGiB * 1024} }
+	}
+	tests := []struct {
+		name     string
+		machines []*Machine
+		want     string
+	}{
+		{"least is missing", []*Machine{machine("a", 16, 64, used(14, 8)), machine("b", 16, 64, used(10, 8))}, "b"},
+		{"memory counts too", []*Machine{machine("a", 16, 64, used(8, 63)), machine("b", 16, 64, used(12, 8))}, "b"},
+		{"always the same one", []*Machine{machine("b", 16, 64, used(12, 8)), machine("a", 16, 64, used(12, 8))}, "a"},
+		{"one that is too small", []*Machine{machine("a", 4, 64, used(1, 8)), machine("b", 16, 64, used(16, 64))}, "b"},
+		{"one that takes no jobs", []*Machine{machine("a", 16, 64, used(12, 8), func(m *Machine) { m.Accepting = false })}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := ""
+			if m := Hold(now, tt.machines, vm(8, 16)); m != nil {
+				got = m.ID
+			}
+			if got != tt.want {
+				t.Errorf("Hold = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestImpossible(t *testing.T) {
 	small := machine("small", 4, 8)
 	if bad, why := Impossible(now, []*Machine{small}, vm(8, 32)); !bad || why[0].Reason != "has 4 CPUs, 8 needed" {

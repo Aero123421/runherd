@@ -67,7 +67,6 @@ func judge(now time.Time, m *Machine, r Request) (Verdict, bool) {
 	if i < 0 {
 		return no(true, "cannot run %s", r.Platform)
 	}
-	cpus := int(float64(m.Room.CPU) * max(m.CPURatio, 1))
 	// A guest never gets more CPUs than the machine has: its threads would only
 	// wait for each other.
 	if r.Resources.CPU > m.Room.CPU {
@@ -88,7 +87,7 @@ func judge(now time.Time, m *Machine, r Request) (Verdict, bool) {
 		return no(false, "already runs %d %s VMs", m.Count[r.Platform.OS], r.Platform.OS)
 	case m.MaxVMs > 0 && m.vms() >= m.MaxVMs:
 		return no(false, "already runs %d VMs", m.vms())
-	case m.Used.CPU+r.Resources.CPU > cpus, m.Used.MemoryMiB+r.Resources.MemoryMiB > m.Room.MemoryMiB, m.Used.DiskGiB+r.Resources.DiskGiB > m.Room.DiskGiB:
+	case m.Used.CPU+r.Resources.CPU > m.cpus(), m.Used.MemoryMiB+r.Resources.MemoryMiB > m.Room.MemoryMiB, m.Used.DiskGiB+r.Resources.DiskGiB > m.Room.DiskGiB:
 		return no(false, "is full")
 	case r.Image != "" && !slices.Contains(m.Images, r.Image):
 		return no(false, "does not have the image %s yet", r.Image)
@@ -157,6 +156,52 @@ func (m *Machine) Reserve(r Request) {
 	}
 	m.Count[r.Platform.OS]++
 }
+
+// Release undoes Reserve.
+func (m *Machine) Release(r Request) {
+	m.Used.CPU -= r.Resources.CPU
+	m.Used.MemoryMiB -= r.Resources.MemoryMiB
+	m.Used.DiskGiB -= r.Resources.DiskGiB
+	m.Count[r.Platform.OS]--
+}
+
+// Fits reports whether m can take r right now.
+func (m *Machine) Fits(now time.Time, r Request) bool {
+	_, ok := judge(now, m, r)
+	return ok
+}
+
+// Could reports whether m would take r if it had nothing else to do.
+func (m *Machine) Could(now time.Time, r Request) bool {
+	idle := *m
+	idle.Used, idle.Count = api.Resources{}, nil
+	return idle.Fits(now, r)
+}
+
+// Hold returns the machine to keep free for a VM that fits nowhere at the moment:
+// the one that lacks the least. Nothing new starts there from then on, so it lacks
+// less and less, and only a machine that is even closer can take its place.
+func Hold(now time.Time, machines []*Machine, r Request) *Machine {
+	var best *Machine
+	for _, m := range machines {
+		if m.Could(now, r) && (best == nil || cmp.Or(cmp.Compare(m.lacks(r), best.lacks(r)), cmp.Compare(m.ID, best.ID)) < 0) {
+			best = m
+		}
+	}
+	return best
+}
+
+// lacks returns how much room is missing for r, as a share of what r needs.
+func (m *Machine) lacks(r Request) float64 {
+	share := func(used, need, room int64) float64 { return float64(used+need-room) / float64(max(need, 1)) }
+	return max(0,
+		share(int64(m.Used.CPU), int64(r.Resources.CPU), int64(m.cpus())),
+		share(m.Used.MemoryMiB, r.Resources.MemoryMiB, m.Room.MemoryMiB),
+		share(m.Used.DiskGiB, r.Resources.DiskGiB, m.Room.DiskGiB))
+}
+
+// cpus is how many CPUs all guests together may have.
+func (m *Machine) cpus() int { return int(float64(m.Room.CPU) * max(m.CPURatio, 1)) }
 
 // Clone copies a machine so that plans can be tried on it.
 func (m *Machine) Clone() *Machine {
