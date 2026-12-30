@@ -391,7 +391,7 @@ func TestImagesRollback(t *testing.T) {
 	}
 
 	// The third one is bad. Going back must not start another build of the same.
-	if err := s.db.PutInventory(t.Context(), m.id(), true, []api.BlobState{{Digest: second, Size: 100, Tier: "ssd"}}, nil); err != nil {
+	if err := s.db.PutInventory(t.Context(), m.id(), api.InventoryRequest{Full: true, Blobs: []api.BlobState{{Digest: second, Size: 100, Tier: "ssd"}}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := do(secondID + "/activate"); err != nil {
@@ -425,7 +425,7 @@ func TestImagesRollback(t *testing.T) {
 		t.Errorf("order = %+v", b)
 	}
 	build("5")
-	if err := s.db.PutInventory(t.Context(), m.id(), true, []api.BlobState{{Digest: fourth, Size: 100, Tier: "ssd"}}, nil); err != nil {
+	if err := s.db.PutInventory(t.Context(), m.id(), api.InventoryRequest{Full: true, Blobs: []api.BlobState{{Digest: fourth, Size: 100, Tier: "ssd"}}}); err != nil {
 		t.Fatal(err)
 	}
 	for _, i := range s.imagesList() {
@@ -542,7 +542,7 @@ func TestImagesImport(t *testing.T) {
 	if _, err := admin.Do(t.Context(), http.MethodPost, path, nil, nil); !httpjson.IsCode(err, api.CodeConflict) {
 		t.Errorf("a build that nobody has was activated: %v", err)
 	}
-	if err := s.db.PutInventory(t.Context(), one.id(), true, []api.BlobState{{Digest: man.Digest, Size: 100, Tier: "hdd"}}, nil); err != nil {
+	if err := s.db.PutInventory(t.Context(), one.id(), api.InventoryRequest{Full: true, Blobs: []api.BlobState{{Digest: man.Digest, Size: 100, Tier: "hdd"}}}); err != nil {
 		t.Fatal(err)
 	}
 	var active api.Image
@@ -560,7 +560,8 @@ func TestImagesImport(t *testing.T) {
 	for _, e := range events {
 		done = append(done, e.Actor+" "+e.Action+" "+e.Object)
 	}
-	if want := []string{"machine:one image.import windows-x64", "token:admin image.activate windows-x64"}; !slices.Equal(done, want) {
+	want := []string{"test machine.join one", "test machine.join two", "machine:one image.import windows-x64", "token:admin image.activate windows-x64"}
+	if !slices.Equal(done, want) {
 		t.Errorf("audit log = %q", done)
 	}
 }

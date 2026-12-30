@@ -108,9 +108,10 @@ type Build struct {
 
 // Builder is a backend that can prepare images.
 type Builder interface {
-	// Build boots a VM and returns once its guest has powered it off. Disk then
-	// holds what the guest wrote. The VM gets its address by DHCP or from the
-	// seed, whatever Seed says, and has the same access to the network as any
-	// other. When ctx ends, the VM is destroyed.
+	// Build boots a VM and returns once its guest has powered it off; a restart is
+	// not the end. Disk then holds what the guest wrote, without what it discarded.
+	// The VM gets its address by DHCP or from the seed, whatever Seed says, and has
+	// the same access to the network as any other. When ctx ends, the VM is
+	// destroyed.
 	Build(ctx context.Context, b Build) error
 }

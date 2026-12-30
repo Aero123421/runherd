@@ -168,7 +168,7 @@ func (p *imagesPart) activate(ctx context.Context, s *Server, who auth.Identity,
 	b := p.build(id)
 	switch {
 	case b == nil:
-		return nil, httpjson.Errorf(api.CodeNotFound, "there is no finished build %s; `runherd images` lists what there is", id)
+		return nil, httpjson.Errorf(api.CodeNotFound, "there is no finished build %s; `runherd image list` shows what there is", id)
 	case b.Active:
 		return imagesDescribe(b), nil
 	case p.task(b.Name).ID == id:
@@ -289,7 +289,7 @@ func (p *imagesPart) judge(report func(string, api.Problem), name string, img co
 			fix = imagesHow(name, img)
 		}
 		report("old/"+name, api.Problem{
-			Subject: name, Message: fmt.Sprintf("The image is %d days old. GitHub refuses runners that are more than about a month old.", int(now.Sub(active.CreatedAt).Hours()/24)),
+			Subject: name, Message: fmt.Sprintf("The image is %d days old. GitHub stops giving jobs to a runner some weeks after there is a newer one.", int(now.Sub(active.CreatedAt).Hours()/24)),
 			Fix: fix,
 		})
 	}
@@ -317,7 +317,7 @@ func imagesHow(name string, img config.Image) string {
 	if img.OS == api.Windows {
 		how = "Make one with images/windows/build.ps1"
 	}
-	return fmt.Sprintf("%s, run `runherd image import %s <file>` on a machine that runs %s VMs, and activate it with `runherd image activate`.", how, name, imagesPlatform(img))
+	return fmt.Sprintf("%s, run `runherd image import %s <file>` on a machine that runs %s VMs, and then `runherd image list` and `runherd image activate <id>`.", how, name, imagesPlatform(img))
 }
 
 func imagesDescribe(b *store.Image) api.Image {

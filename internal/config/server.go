@@ -485,6 +485,14 @@ func (c *Server) validate() error {
 			}
 		}
 	}
+	for name, img := range c.Images {
+		if !labelPattern.MatchString(name) {
+			bad("images.%s: an image name may have up to 40 lower case letters, digits, dots, dashes and underscores", name)
+		}
+		if img.OS == api.Linux && !strings.HasPrefix(img.Source, "https://") {
+			bad("images.%s.source: must start with https://", name)
+		}
+	}
 	for name, s := range c.Sizes {
 		errs = append(errs, c.validateSize(name, s))
 	}

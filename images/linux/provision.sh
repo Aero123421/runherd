@@ -272,6 +272,10 @@ cat > /etc/systemd/network/50-runherd.network <<- 'END'
 	[Network]
 	DHCP=yes
 	KeepConfiguration=static
+
+	# Tart finds a VM by the MAC address in the lease.
+	[DHCPv4]
+	ClientIdentifier=mac
 END
 printf '[Network]\nManageForeignRoutes=no\nManageForeignRoutingPolicyRules=no\n' > /etc/systemd/networkd.conf.d/runherd.conf
 echo runherd > /etc/hostname
@@ -302,8 +306,9 @@ cat > /etc/sysctl.d/60-runherd.conf <<- 'END'
 	kernel.apparmor_restrict_unprivileged_userns = 0
 END
 
-# No file system check, no access times, and /boot only when somebody looks.
-fstab=$(awk '$2 == "/" { $4 = "noatime,commit=30,errors=remount-ro"; $6 = 0 }
+# No file system check, no access times, nothing written in the background after the
+# disk has grown, and /boot only when somebody looks.
+fstab=$(awk '$2 == "/" { $4 = "noatime,commit=30,noinit_itable,errors=remount-ro"; $6 = 0 }
 	$2 == "/boot" { $4 = "noauto,x-systemd.automount"; $6 = 0 }
 	$2 == "/boot/efi" { $4 = $4 ",noauto"; $6 = 0 }
 	{ print }' /etc/fstab)

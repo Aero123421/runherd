@@ -60,7 +60,7 @@ func newMachine(t *testing.T) *machine {
 	if _, x.key, err = ed25519.GenerateKey(nil); err != nil {
 		t.Fatal(err)
 	}
-	x.blobs, err = blob.Open(t.Context(), blob.Options{Tiers: []config.Tier{{Path: filepath.Join(x.dir, "blobs")}}, Log: slog.New(slog.DiscardHandler)})
+	x.blobs, err = blob.Open(t.Context(), blob.Options{Tiers: []config.Tier{{Path: t.TempDir()}}, Log: slog.New(slog.DiscardHandler)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -622,9 +622,14 @@ func TestImport(t *testing.T) {
 		t.Fatalf("reports = %+v", r)
 	}
 	man := r[0].Manifest
-	if info, err := disk.Stat(filepath.Join(x.dir, "blobs", strings.TrimPrefix(man.Digest, "sha256:"))); err != nil || info.Format != disk.VHDX {
+	path, release, err := x.blobs.Pin(t.Context(), man.Digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info, err := disk.Stat(path); err != nil || info.Format != disk.VHDX {
 		t.Errorf("Windows starts from VHDX, not %+v, %v", info, err)
 	}
+	release()
 	spec := x.signed("windows", windowsX64, man.Digest, man.Size)
 	spec.Sources = nil
 	x.want(spec, linux)

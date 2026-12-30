@@ -35,8 +35,9 @@ const (
 	// need before a new one is made.
 	imagesLostTime = 15 * time.Minute
 	imagesMaxPause = 6 * time.Hour
-	// imagesOld is when it is high time for a new image: GitHub refuses runners
-	// that are more than about a month behind.
+	// imagesOld is when it is high time for a new image. GitHub Enterprise Server
+	// gives no jobs to runners for which there has been a newer version for 30 days;
+	// github.com waits for 63.
 	imagesOld = 25 * 24 * time.Hour
 	// imagesSources bounds the machines that others copy from at the same time.
 	imagesSources = 8

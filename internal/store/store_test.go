@@ -139,6 +139,9 @@ func TestActivateImage(t *testing.T) {
 		active := map[string]bool{}
 		for _, i := range all {
 			active[i.ID] = i.Active
+			if i.RetiredAt.IsZero() != (i.ID != "1") {
+				t.Errorf("image %s was retired at %v", i.ID, i.RetiredAt)
+			}
 		}
 		if active["1"] || !active["2"] || !active["3"] {
 			t.Errorf("active = %v", active)

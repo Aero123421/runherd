@@ -68,6 +68,7 @@ func (a adminAPI) problems(ctx context.Context, v *adminView, o *api.Overview) (
 		return nil, err
 	}
 	out = append(out, setup...)
+	out = append(out, a.images.problems(a.Server)...)
 	out = append(out, a.admin.watch.problems(o.Machines)...)
 	out = append(out, a.admin.audit.problems()...)
 	out = append(out, a.admin.outside.problems()...)

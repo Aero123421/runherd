@@ -181,6 +181,9 @@ func TestAdminRoles(t *testing.T) {
 		{"POST", "apps", api.ConnectGitHubRequest{}, api.RoleAdmin, true, api.CodeBadRequest},
 		{"DELETE", "apps/none", nil, api.RoleAdmin, true, api.CodeNotFound},
 		{"GET", "gitlab/cache", nil, api.RoleAdmin, true, ""},
+		{"GET", "images", nil, api.RoleViewer, true, ""},
+		{"POST", "images/none/build", nil, api.RoleAdmin, true, api.CodeNotFound},
+		{"POST", "images/none/activate", nil, api.RoleAdmin, true, api.CodeNotFound},
 	}
 	for _, c := range []struct {
 		role    api.Role
