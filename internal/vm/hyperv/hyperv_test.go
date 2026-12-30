@@ -29,11 +29,10 @@ import (
 type machineForTest struct {
 	dir string // of the stand-in, see standIn
 
-	mu       sync.Mutex
-	list     []adapter
-	shared   []string
-	console  string
-	noScript bool
+	mu      sync.Mutex
+	list    []adapter
+	shared  []string
+	console string
 }
 
 const testSubnet = "127.77.0.0/16"

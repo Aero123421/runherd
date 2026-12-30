@@ -8,7 +8,6 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -358,5 +357,3 @@ func (c *cli) cacheCommand() *cobra.Command {
 	clear.Flags().BoolVar(&all, "all", false, "of all repositories")
 	return group("cache", "The cache of all jobs", summary, list, clear)
 }
-
-func sortedKeys[V any](m map[string]V) []string { return slices.Sorted(maps.Keys(m)) }

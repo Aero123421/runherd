@@ -22,12 +22,6 @@ import (
 //go:embed script.ps1
 var script string
 
-// bootstrap is the command that the PowerShell processes start with. The script
-// comes in the first line of standard input and not from a file, so that nobody can
-// change it on the way and policies about script files do not matter.
-const bootstrap = `$in = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false)); ` +
-	`. ([ScriptBlock]::Create((ConvertFrom-Json ($in.ReadLine())).script))`
-
 // shell runs the functions of the script in a few long-lived Windows PowerShell
 // processes. Starting one takes a second or two, calling a function in it only as
 // long as Hyper-V needs.

@@ -43,6 +43,12 @@ func (m thisMachine) bind(p *os.Process) error {
 	return os.NewSyscallError("AssignProcessToJobObject", err)
 }
 
+// bootstrap is the command that the PowerShell processes start with. The script
+// comes in the first line of standard input and not from a file, so that nobody can
+// change it on the way and policies about script files do not matter.
+const bootstrap = `$in = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false)); ` +
+	`. ([ScriptBlock]::Create((ConvertFrom-Json ($in.ReadLine())).script))`
+
 func (thisMachine) powershell() *exec.Cmd {
 	system, err := windows.GetSystemDirectory()
 	cmd := exec.Command(filepath.Join(system, `WindowsPowerShell\v1.0\powershell.exe`),
