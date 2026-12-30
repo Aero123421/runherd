@@ -35,20 +35,6 @@ type JoinToken struct {
 	ExpiresAt time.Time
 }
 
-// App is a GitHub App that was connected at run time instead of in the
-// configuration file.
-type App struct {
-	ID        string
-	Name      string
-	URL       string
-	ClientID  string
-	AppID     int64
-	Slug      string
-	KeySealed []byte
-	CreatedBy string
-	CreatedAt time.Time
-}
-
 // Target is an account or repository that sends jobs.
 type Target struct {
 	ID             string
@@ -111,6 +97,7 @@ type Instance struct {
 	TargetID   string            // empty while warm
 	ScaleSetID string
 	Group      string // GitLab fleet
+	SSHKey     string // GitLab: the public key that may enter
 	AgentID    string
 	State      api.InstanceState
 	Reason     string
@@ -149,42 +136,9 @@ func (i *Instance) Leftover() bool {
 // HadJob reports whether a job started in the VM.
 func (i *Instance) HadJob() bool { return !i.StartedAt.IsZero() || i.Report != nil || i.JobID != "" }
 
-// Token is an API token.
-type Token struct {
-	api.Token
-	Hash string
-}
-
-// Session is a signed-in browser. Its ID is the hash of the cookie.
-type Session struct {
-	ID        string
-	User      string
-	Name      string
-	Role      api.Role
-	Targets   []string
-	CSRF      string
-	CreatedAt time.Time
-	ExpiresAt time.Time
-}
-
-// Image is one build of an image.
-type Image struct {
-	ID        string
-	Name      string
-	Platform  api.Platform
-	Digest    string
-	Size      int64
-	Manifest  string
-	Signature string
-	Active    bool // new VMs use it
-	BuiltOn   string
-	CreatedAt time.Time
-}
-
 var (
 	agents     = table[Agent]{"agents", func(v *Agent) string { return v.ID }, []string{"name"}, func(v *Agent) []any { return []any{v.Name} }}
 	joinTokens = table[JoinToken]{"join_tokens", func(v *JoinToken) string { return v.ID }, []string{"expires_at"}, func(v *JoinToken) []any { return []any{ms(v.ExpiresAt)} }}
-	apps       = table[App]{"apps", func(v *App) string { return v.ID }, []string{"name"}, func(v *App) []any { return []any{v.Name} }}
 	targets    = table[Target]{"targets", func(v *Target) string { return v.ID }, []string{"url"}, func(v *Target) []any { return []any{v.URL} }}
 	scaleSets  = table[ScaleSet]{"scale_sets", func(v *ScaleSet) string { return v.ID }, []string{"target_id", "label"}, func(v *ScaleSet) []any { return []any{v.TargetID, v.Label} }}
 	jobs       = table[Job]{"jobs", func(v *Job) string { return v.ID },
@@ -201,9 +155,6 @@ var (
 			}
 			return []any{string(v.State), v.AgentID, v.ScaleSetID, v.Runner, leftover, ms(v.CreatedAt)}
 		}}
-	tokens   = table[Token]{"tokens", func(v *Token) string { return v.ID }, []string{"hash"}, func(v *Token) []any { return []any{v.Hash} }}
-	sessions = table[Session]{"sessions", func(v *Session) string { return v.ID }, []string{"expires_at"}, func(v *Session) []any { return []any{ms(v.ExpiresAt)} }}
-	images   = table[Image]{"images", func(v *Image) string { return v.ID }, []string{"name", "created_at"}, func(v *Image) []any { return []any{v.Name, ms(v.CreatedAt)} }}
 )
 
 // Get returns a value from the small key-value area: keys, settings, markers.
@@ -269,20 +220,6 @@ func (s *Store) UseJoinToken(ctx context.Context, id string, check func(*JoinTok
 		return nil
 	})
 	return t, err
-}
-
-// GitHub Apps.
-
-func (s *Store) Apps(ctx context.Context) ([]*App, error) {
-	return apps.list(ctx, s, s.db, "ORDER BY name")
-}
-func (s *Store) PutApp(ctx context.Context, a *App) error { return apps.put(ctx, s, s.db, a) }
-func (s *Store) DeleteApp(ctx context.Context, id string) error {
-	n, err := apps.delete(ctx, s, s.db, "id = ?", id)
-	if err == nil && n == 0 {
-		return ErrNotFound
-	}
-	return err
 }
 
 // Targets and scale sets.
@@ -424,77 +361,4 @@ func (s *Store) Prune(ctx context.Context, before time.Time) error {
 		_, err := sessions.delete(ctx, s, q, "expires_at < ?", now)
 		return err
 	})
-}
-
-// API tokens and sessions.
-
-func (s *Store) Tokens(ctx context.Context) ([]*Token, error) {
-	return tokens.list(ctx, s, s.db, "ORDER BY id")
-}
-func (s *Store) TokenByHash(ctx context.Context, hash string) (*Token, error) {
-	return tokens.get(ctx, s, s.db, "hash = ?", hash)
-}
-func (s *Store) PutToken(ctx context.Context, t *Token) error { return tokens.put(ctx, s, s.db, t) }
-func (s *Store) DeleteToken(ctx context.Context, id string) error {
-	n, err := tokens.delete(ctx, s, s.db, "id = ?", id)
-	if err == nil && n == 0 {
-		return ErrNotFound
-	}
-	return err
-}
-func (s *Store) Session(ctx context.Context, id string) (*Session, error) {
-	v, err := sessions.get(ctx, s, s.db, "id = ?", id)
-	if err == nil && !s.now().Before(v.ExpiresAt) {
-		return nil, ErrNotFound
-	}
-	return v, err
-}
-func (s *Store) PutSession(ctx context.Context, v *Session) error {
-	return sessions.put(ctx, s, s.db, v)
-}
-func (s *Store) DeleteSession(ctx context.Context, id string) error {
-	_, err := sessions.delete(ctx, s, s.db, "id = ?", id)
-	return err
-}
-
-// Images.
-
-func (s *Store) Images(ctx context.Context) ([]*Image, error) {
-	return images.list(ctx, s, s.db, "ORDER BY name, created_at DESC")
-}
-func (s *Store) PutImage(ctx context.Context, i *Image) error { return images.put(ctx, s, s.db, i) }
-func (s *Store) DeleteImage(ctx context.Context, id string) error {
-	n, err := images.delete(ctx, s, s.db, "id = ?", id)
-	if err == nil && n == 0 {
-		return ErrNotFound
-	}
-	return err
-}
-
-// ActivateImage makes one build the one that new VMs of its name use.
-func (s *Store) ActivateImage(ctx context.Context, id string) (*Image, error) {
-	var out *Image
-	err := s.tx(ctx, func(q querier) error {
-		chosen, err := images.get(ctx, s, q, "id = ?", id)
-		if err != nil {
-			return err
-		}
-		all, err := images.list(ctx, s, q, "WHERE name = ?", chosen.Name)
-		if err != nil {
-			return err
-		}
-		for _, i := range all {
-			if want := i.ID == id; i.Active != want {
-				i.Active = want
-				if err := images.put(ctx, s, q, i); err != nil {
-					return err
-				}
-			}
-			if i.ID == id {
-				out = i
-			}
-		}
-		return nil
-	})
-	return out, err
 }

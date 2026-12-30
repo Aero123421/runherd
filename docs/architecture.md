@@ -225,7 +225,8 @@ of the signed-in person, so it can never do more than the API allows.
 | `DELETE gitlab/instances/{id}` | gitlab | |
 | `GET gitlab/instances/{id}/ssh` | gitlab | upgrade to raw bytes, as for tunnels |
 
-Every change is written to the audit log before it happens.
+Every change is written to the audit log before it happens. Images are served by `images.go`, apps by `apps.go`,
+`gitlab/instances` by `gitlab.go`, `gitlab/cache` by `cache.go`, everything else by `admin.go`.
 
 ## Things that were left out on purpose
 

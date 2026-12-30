@@ -106,6 +106,13 @@ func TestServerDefaults(t *testing.T) {
 	}
 }
 
+func TestPolicyForConnectedApp(t *testing.T) {
+	c, err := LoadServer(write(t, "github: [{name: a, max_jobs: 3}]\n"))
+	if err != nil || c.GitHub[0].MaxJobs != 3 || c.GitHub[0].RunnerGroup != "default" {
+		t.Errorf("got %+v, %v", c.GitHub, err)
+	}
+}
+
 func TestServerErrors(t *testing.T) {
 	for name, tt := range map[string]struct{ yaml, want string }{
 		"unknown option":        {"retentoin: 3d\n", "retentoin"},
@@ -113,6 +120,7 @@ func TestServerErrors(t *testing.T) {
 		"plain http":            {"urls: ['http://a:1']\n", "urls[0]"},
 		"account in url":        {"github: [{name: a, url: 'https://github.com/me', client_id: x, private_key_file: /k}]\n", "github[0].url"},
 		"key missing":           {"github: [{name: a, client_id: x}]\n", "private_key_file or sign_command"},
+		"client id missing":     {"github: [{name: a, private_key_file: /k}]\n", "github[0].client_id"},
 		"reserved label":        {"sizes: {ubuntu-latest: {}}\n", "belongs to GitHub"},
 		"bad label":             {"sizes: {'Big One': {}}\n", "sizes.Big One"},
 		"unknown image":         {"sizes: {big: {image: nope}}\n", "no image"},

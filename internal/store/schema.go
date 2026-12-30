@@ -8,14 +8,14 @@ import (
 )
 
 // migrations run once each, in order. Never change one that has been released;
-// add another.
+// add another. Tables that belong to one part of the server stand next to the
+// methods for them.
 var migrations = []string{
 	`
 CREATE TABLE kv (id TEXT PRIMARY KEY, value BYTES NOT NULL);
 
 CREATE TABLE agents      (id TEXT PRIMARY KEY, doc TEXT NOT NULL, name TEXT NOT NULL UNIQUE);
 CREATE TABLE join_tokens (id TEXT PRIMARY KEY, doc TEXT NOT NULL, expires_at BIGINT NOT NULL);
-CREATE TABLE apps        (id TEXT PRIMARY KEY, doc TEXT NOT NULL, name TEXT NOT NULL UNIQUE);
 CREATE TABLE targets     (id TEXT PRIMARY KEY, doc TEXT NOT NULL, url TEXT NOT NULL UNIQUE);
 CREATE TABLE scale_sets  (id TEXT PRIMARY KEY, doc TEXT NOT NULL, target_id TEXT NOT NULL, label TEXT NOT NULL, UNIQUE (target_id, label));
 
@@ -40,46 +40,7 @@ CREATE INDEX instances_state ON instances (state);
 CREATE INDEX instances_runner ON instances (runner);
 CREATE INDEX instances_leftover ON instances (leftover, scale_set_id);
 CREATE INDEX instances_created ON instances (created_at);
-
-CREATE TABLE tokens      (id TEXT PRIMARY KEY, doc TEXT NOT NULL, hash TEXT NOT NULL UNIQUE);
-CREATE TABLE sessions    (id TEXT PRIMARY KEY, doc TEXT NOT NULL, expires_at BIGINT NOT NULL);
-CREATE TABLE images      (id TEXT PRIMARY KEY, doc TEXT NOT NULL, name TEXT NOT NULL, created_at BIGINT NOT NULL);
-
-CREATE TABLE audit (
-	seq BIGINT PRIMARY KEY, at BIGINT NOT NULL,
-	actor TEXT NOT NULL, action TEXT NOT NULL, object TEXT NOT NULL, detail TEXT NOT NULL,
-	prev TEXT NOT NULL, hash TEXT NOT NULL
-);
-
-CREATE TABLE cache_entries (
-	id SERIALKEY,
-	kind TEXT NOT NULL, repo TEXT NOT NULL, scope TEXT NOT NULL, key TEXT NOT NULL, version TEXT NOT NULL,
-	digest TEXT NOT NULL, size BIGINT NOT NULL, meta TEXT NOT NULL,
-	created_at BIGINT NOT NULL, used_at BIGINT NOT NULL,
-	UNIQUE (kind, repo, scope, version, key)
-);
-CREATE INDEX cache_entries_digest ON cache_entries (digest);
-CREATE INDEX cache_entries_used ON cache_entries (used_at);
-
-CREATE TABLE cache_uploads (
-	id TEXT PRIMARY KEY, instance_id TEXT NOT NULL,
-	kind TEXT NOT NULL, repo TEXT NOT NULL, scope TEXT NOT NULL, key TEXT NOT NULL, version TEXT NOT NULL,
-	meta TEXT NOT NULL, expires_at BIGINT NOT NULL,
-	UNIQUE (kind, repo, scope, version, key)
-);
-
-CREATE TABLE cache_blobs (
-	digest TEXT NOT NULL, agent_id TEXT NOT NULL,
-	tier TEXT NOT NULL, size BIGINT NOT NULL, added_at BIGINT NOT NULL,
-	PRIMARY KEY (digest, agent_id)
-);
-CREATE INDEX cache_blobs_agent ON cache_blobs (agent_id);
-
-CREATE TABLE cache_days (
-	day TEXT NOT NULL, repo TEXT NOT NULL, hits BIGINT NOT NULL, misses BIGINT NOT NULL,
-	PRIMARY KEY (day, repo)
-);
-`,
+` + schemaApps + schemaAuth + schemaAudit + schemaCache + schemaImages,
 }
 
 func (s *Store) migrate(ctx context.Context) error {

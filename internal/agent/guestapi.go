@@ -248,7 +248,7 @@ func (a *Agent) openTunnel(ctx context.Context, t api.TunnelOffer) {
 		return
 	}
 	defer guest.Close()
-	server, err := a.link.dialTunnel(ctx, t.ID)
+	server, err := a.Link.dialTunnel(ctx, t.ID)
 	if err != nil {
 		a.Log.Warn("could not open a tunnel", "instance", t.Instance, "error", err)
 		return

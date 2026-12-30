@@ -13,6 +13,14 @@ import (
 	"runherd/internal/api"
 )
 
+const schemaAudit = `
+CREATE TABLE audit (
+	seq BIGINT PRIMARY KEY, at BIGINT NOT NULL,
+	actor TEXT NOT NULL, action TEXT NOT NULL, object TEXT NOT NULL, detail TEXT NOT NULL,
+	prev TEXT NOT NULL, hash TEXT NOT NULL
+);
+`
+
 const auditAnchor = "audit.anchor" // hash of the newest event that retention removed
 
 // auditHash covers every field and the previous hash. Lengths keep fields from

@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -14,13 +13,12 @@ import (
 	"runherd/internal/api"
 	"runherd/internal/httpjson"
 	"runherd/internal/id"
-	"runherd/internal/pki"
 	"runherd/internal/vm"
 )
 
 // Options are the parts an agent is made of.
 type Options struct {
-	DataDir string // identity
+	Link    *Link
 	VMDir   string // records of running VMs
 	Backend vm.Backend
 	// GuestBinary returns the runherd-guest program for a platform.
@@ -61,7 +59,6 @@ type Cache interface {
 // Agent is a running agent.
 type Agent struct {
 	Options
-	link *link
 	wake chan struct{} // capacity 1
 
 	mu        sync.Mutex
@@ -72,38 +69,10 @@ type Agent struct {
 	guestURL  string
 }
 
-// New loads the machine's identity and adopts VMs that a previous process left
-// running.
+// New adopts VMs that a previous process left running.
 func New(ctx context.Context, o Options) (*Agent, error) {
-	l, err := newLink(o.DataDir)
-	if err != nil {
-		return nil, err
-	}
-	a := &Agent{Options: o, link: l, wake: make(chan struct{}, 1), instances: map[string]*instance{}, tunnels: map[string]bool{}}
+	a := &Agent{Options: o, wake: make(chan struct{}, 1), instances: map[string]*instance{}, tunnels: map[string]bool{}}
 	return a, a.adopt(ctx)
-}
-
-// Server gives other parts of the agent a way to call the server.
-func (a *Agent) Server() interface {
-	Do(ctx context.Context, method, path string, in, out any) (bool, error)
-} {
-	return a.link
-}
-
-// PeerTLS is for connections between agents of the same server, both ways.
-func (a *Agent) PeerTLS() (*tls.Config, error) {
-	a.link.mu.Lock()
-	ca := a.link.id.CA
-	a.link.mu.Unlock()
-	return pki.PeerTLS(ca, a.link.certificate)
-}
-
-// GuestURL is the address of this agent as guests see it. It is empty until Run
-// has opened the port.
-func (a *Agent) GuestURL() string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.guestURL
 }
 
 // poke makes the sync loop report again.
@@ -145,7 +114,7 @@ func (a *Agent) Run(ctx context.Context) error {
 
 func (a *Agent) keepIdentity(ctx context.Context) {
 	for t := time.NewTicker(10 * time.Minute); ; {
-		if err := a.link.renew(ctx); err != nil && ctx.Err() == nil {
+		if err := a.Link.renew(ctx); err != nil && ctx.Err() == nil {
 			a.Log.Warn("could not renew the certificate, trying again", "error", err)
 		}
 		select {
@@ -209,7 +178,7 @@ func (a *Agent) poll(ctx context.Context, req api.SyncRequest) (*api.SyncRespons
 		ctx, stop := context.WithTimeout(ctx, api.MaxPoll+20*time.Second)
 		defer stop()
 		resp := &api.SyncResponse{}
-		_, err := a.link.Do(ctx, http.MethodPost, "/agent/v1/sync", req, resp)
+		_, err := a.Link.Do(ctx, http.MethodPost, "/agent/v1/sync", req, resp)
 		done <- result{resp, err}
 	}()
 	select {

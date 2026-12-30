@@ -10,6 +10,37 @@ import (
 	"runherd/internal/api"
 )
 
+const schemaCache = `
+CREATE TABLE cache_entries (
+	id SERIALKEY,
+	kind TEXT NOT NULL, repo TEXT NOT NULL, scope TEXT NOT NULL, key TEXT NOT NULL, version TEXT NOT NULL,
+	digest TEXT NOT NULL, size BIGINT NOT NULL, meta TEXT NOT NULL,
+	created_at BIGINT NOT NULL, used_at BIGINT NOT NULL,
+	UNIQUE (kind, repo, scope, version, key)
+);
+CREATE INDEX cache_entries_digest ON cache_entries (digest);
+CREATE INDEX cache_entries_used ON cache_entries (used_at);
+
+CREATE TABLE cache_uploads (
+	id TEXT PRIMARY KEY, instance_id TEXT NOT NULL,
+	kind TEXT NOT NULL, repo TEXT NOT NULL, scope TEXT NOT NULL, key TEXT NOT NULL, version TEXT NOT NULL,
+	meta TEXT NOT NULL, expires_at BIGINT NOT NULL,
+	UNIQUE (kind, repo, scope, version, key)
+);
+
+CREATE TABLE cache_blobs (
+	digest TEXT NOT NULL, agent_id TEXT NOT NULL,
+	tier TEXT NOT NULL, size BIGINT NOT NULL, added_at BIGINT NOT NULL,
+	PRIMARY KEY (digest, agent_id)
+);
+CREATE INDEX cache_blobs_agent ON cache_blobs (agent_id);
+
+CREATE TABLE cache_days (
+	day TEXT NOT NULL, repo TEXT NOT NULL, hits BIGINT NOT NULL, misses BIGINT NOT NULL,
+	PRIMARY KEY (day, repo)
+);
+`
+
 // CacheScope is a place entries can be read from: what one ref of one
 // repository wrote.
 type CacheScope struct {

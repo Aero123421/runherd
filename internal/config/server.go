@@ -64,10 +64,12 @@ type UI struct {
 }
 
 // GitHub is one GitHub App. Every account it is installed on becomes a target.
+// An App that was connected with `runherd github connect` needs no entry; one
+// with its name and without a client ID sets its policy.
 type GitHub struct {
 	Name           string `yaml:"name"`
 	URL            string `yaml:"url,omitempty"` // https://github.com or a GHES address
-	ClientID       string `yaml:"client_id"`
+	ClientID       string `yaml:"client_id,omitempty"`
 	PrivateKeyFile string `yaml:"private_key_file,omitempty"`
 	// SignCommand signs instead of a key file, for keys in a KMS or HSM. It gets
 	// the bytes to sign on standard input and prints the RS256 signature in
@@ -434,11 +436,11 @@ func (c *Server) validate() error {
 		if u, err := url.Parse(g.URL); err != nil || u.Scheme != "https" || u.Host == "" || strings.Trim(u.Path, "/") != "" {
 			bad("%s.url: %q must be https://github.com or the address of your GitHub Enterprise Server; accounts go into `only`", where, g.URL)
 		}
-		if g.ClientID == "" {
-			bad("%s.client_id: missing", where)
-		}
-		if (g.PrivateKeyFile == "") == (len(g.SignCommand) == 0) {
+		switch hasKey, hasCommand := g.PrivateKeyFile != "", len(g.SignCommand) > 0; {
+		case hasKey && hasCommand, g.ClientID != "" && !hasKey && !hasCommand:
 			bad("%s: set private_key_file or sign_command", where)
+		case g.ClientID == "" && (hasKey || hasCommand):
+			bad("%s.client_id: missing", where)
 		}
 		if g.MaxJobs < 0 {
 			bad("%s.max_jobs: must not be negative", where)

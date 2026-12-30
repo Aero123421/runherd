@@ -154,8 +154,12 @@ func (w *world) machine(name string, room api.Resources, labels map[string]strin
 	m := &machine{Backend: b, name: name}
 	m.run = func() {
 		ctx, cancel := context.WithCancel(context.Background())
+		link, err := agent.OpenLink(dir)
+		if err != nil {
+			w.t.Fatal(err)
+		}
 		a, err := agent.New(ctx, agent.Options{
-			DataDir: dir, VMDir: filepath.Join(dir, "records"), Backend: b, Facts: facts,
+			Link: link, VMDir: filepath.Join(dir, "records"), Backend: b, Facts: facts,
 			GuestBinary: func(api.Platform) (string, error) { return b.Guest, nil },
 			State: func() api.AgentState {
 				return api.AgentState{Mode: "dedicated", Accepting: true, Room: room, CPURatio: 2}
@@ -405,12 +409,12 @@ func TestWarmVMs(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t, func(c *config.Server) { c.Warm = map[string]config.Warm{"runherd-linux": {Count: 2}} })
 	w.github.Install("acme", "Organization")
-	m := w.machine("one", big, nil, func(b *vmtest.Backend) { b.StartDelay = 1500 * time.Millisecond })
+	m := w.machine("one", big, nil, func(b *vmtest.Backend) { b.StartDelay = 4 * time.Second })
 	eventually(t, "two VMs to wait", func() bool { return m.Count() == 2 })
 	time.Sleep(200 * time.Millisecond)
 	began := time.Now()
 	w.ok(w.github.Queue(&githubtest.Job{Repo: "acme/site", Label: "runherd-linux", Name: "quick", Script: "true"}))
-	if took := time.Since(began); took > time.Second {
+	if took := time.Since(began); took > 3*time.Second {
 		t.Errorf("a job took %v although a VM was ready", took)
 	}
 	eventually(t, "the used VM to be replaced", func() bool { return m.Count() == 2 && len(m.Specs) == 3 })

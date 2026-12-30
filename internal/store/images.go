@@ -1,0 +1,68 @@
+package store
+
+import (
+	"context"
+	"time"
+
+	"runherd/internal/api"
+)
+
+const schemaImages = `
+CREATE TABLE images (id TEXT PRIMARY KEY, doc TEXT NOT NULL, name TEXT NOT NULL, created_at BIGINT NOT NULL);
+`
+
+// Image is one build of an image.
+type Image struct {
+	ID        string
+	Name      string
+	Platform  api.Platform
+	Digest    string
+	Size      int64
+	Manifest  string
+	Signature string
+	Active    bool // new VMs use it
+	BuiltOn   string
+	CreatedAt time.Time
+}
+
+var images = table[Image]{"images", func(v *Image) string { return v.ID }, []string{"name", "created_at"}, func(v *Image) []any { return []any{v.Name, ms(v.CreatedAt)} }}
+
+func (s *Store) Images(ctx context.Context) ([]*Image, error) {
+	return images.list(ctx, s, s.db, "ORDER BY name, created_at DESC")
+}
+func (s *Store) PutImage(ctx context.Context, i *Image) error { return images.put(ctx, s, s.db, i) }
+func (s *Store) DeleteImage(ctx context.Context, id string) error {
+	n, err := images.delete(ctx, s, s.db, "id = ?", id)
+	if err == nil && n == 0 {
+		return ErrNotFound
+	}
+	return err
+}
+
+// ActivateImage makes one build the one that new VMs of its name use.
+func (s *Store) ActivateImage(ctx context.Context, id string) (*Image, error) {
+	var out *Image
+	err := s.tx(ctx, func(q querier) error {
+		chosen, err := images.get(ctx, s, q, "id = ?", id)
+		if err != nil {
+			return err
+		}
+		all, err := images.list(ctx, s, q, "WHERE name = ?", chosen.Name)
+		if err != nil {
+			return err
+		}
+		for _, i := range all {
+			if want := i.ID == id; i.Active != want {
+				i.Active = want
+				if err := images.put(ctx, s, q, i); err != nil {
+					return err
+				}
+			}
+			if i.ID == id {
+				out = i
+			}
+		}
+		return nil
+	})
+	return out, err
+}

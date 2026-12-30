@@ -103,9 +103,9 @@ func Join(ctx context.Context, dir, joinToken, name string, facts api.Facts) err
 	return errors.Join(errs...)
 }
 
-// link is the authenticated way to the server. It renews its certificate and
+// Link is the authenticated way to the server. It renews its certificate and
 // moves on to another server when one does not answer.
-type link struct {
+type Link struct {
 	dir  string
 	http *http.Client
 
@@ -115,12 +115,14 @@ type link struct {
 	next int // index of the server that worked last
 }
 
-func newLink(dir string) (*link, error) {
+// OpenLink loads the machine's identity from dir. It fails with ErrNotJoined when
+// there is none.
+func OpenLink(dir string) (*Link, error) {
 	id, err := loadIdentity(dir)
 	if err != nil {
 		return nil, err
 	}
-	l := &link{dir: dir, id: id}
+	l := &Link{dir: dir, id: id}
 	if err := l.use(id); err != nil {
 		return nil, err
 	}
@@ -135,7 +137,7 @@ func newLink(dir string) (*link, error) {
 	return l, nil
 }
 
-func (l *link) use(id *Identity) error {
+func (l *Link) use(id *Identity) error {
 	pair, err := tls.X509KeyPair([]byte(id.Certificate), []byte(id.Key))
 	if err != nil {
 		return err
@@ -146,13 +148,21 @@ func (l *link) use(id *Identity) error {
 	return nil
 }
 
-func (l *link) certificate() (*tls.Certificate, error) {
+func (l *Link) certificate() (*tls.Certificate, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.cert, nil
 }
 
-func (l *link) servers() []string {
+// PeerTLS is for connections between agents of the same server, both ways.
+func (l *Link) PeerTLS() (*tls.Config, error) {
+	l.mu.Lock()
+	ca := l.id.CA
+	l.mu.Unlock()
+	return pki.PeerTLS(ca, l.certificate)
+}
+
+func (l *Link) servers() []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	n := len(l.id.Servers)
@@ -163,7 +173,7 @@ func (l *link) servers() []string {
 	return out
 }
 
-func (l *link) prefer(server string) {
+func (l *Link) prefer(server string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for i, s := range l.id.Servers {
@@ -174,7 +184,7 @@ func (l *link) prefer(server string) {
 }
 
 // Do calls the server that leads. Every server is tried once.
-func (l *link) Do(ctx context.Context, method, path string, in, out any) (bool, error) {
+func (l *Link) Do(ctx context.Context, method, path string, in, out any) (bool, error) {
 	var errs []error
 	for _, server := range l.servers() {
 		c := httpjson.Client{HTTP: l.http, Base: server}
@@ -197,7 +207,7 @@ func (l *link) Do(ctx context.Context, method, path string, in, out any) (bool, 
 }
 
 // renew gets a new certificate when a third of the current one's life is over.
-func (l *link) renew(ctx context.Context) error {
+func (l *Link) renew(ctx context.Context) error {
 	cert, _ := l.certificate()
 	life := cert.Leaf.NotAfter.Sub(cert.Leaf.NotBefore)
 	if time.Until(cert.Leaf.NotAfter) > life*2/3 {

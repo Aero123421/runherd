@@ -19,7 +19,7 @@ import (
 // dialTunnel opens /agent/v1/tunnels/{id} and returns the raw connection behind
 // it. It uses HTTP/1.1 on a connection of its own, because HTTP/2 cannot hand a
 // connection over.
-func (l *link) dialTunnel(ctx context.Context, id string) (io.ReadWriteCloser, error) {
+func (l *Link) dialTunnel(ctx context.Context, id string) (io.ReadWriteCloser, error) {
 	var errs []error
 	for _, server := range l.servers() {
 		c, err := l.dialTunnelAt(ctx, server, id)
@@ -31,7 +31,7 @@ func (l *link) dialTunnel(ctx context.Context, id string) (io.ReadWriteCloser, e
 	return nil, errors.Join(errs...)
 }
 
-func (l *link) dialTunnelAt(ctx context.Context, server, id string) (io.ReadWriteCloser, error) {
+func (l *Link) dialTunnelAt(ctx context.Context, server, id string) (io.ReadWriteCloser, error) {
 	u, err := url.Parse(server)
 	if err != nil {
 		return nil, err

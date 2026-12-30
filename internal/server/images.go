@@ -19,7 +19,12 @@ func (p *imagesPart) routes(s *Server, mux *http.ServeMux) {}
 
 func (p *imagesPart) run(ctx context.Context, s *Server) error { return nil }
 
-// specs lists the images a machine should have.
+// digests lists the blobs that belong to images. The cache must not clean them up.
+func (p *imagesPart) digests() []string { return nil }
+
+// specs lists the images a machine should have. The fleet calls it with its lock
+// held and hashes the result, so it must be quick, always in the same order, and
+// must not call the fleet or the database.
 func (p *imagesPart) specs(s *Server, a *store.Agent) []api.ImageSpec {
 	var out []api.ImageSpec
 	for name, img := range s.cfg.Images {
