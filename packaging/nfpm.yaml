@@ -7,9 +7,11 @@ priority: optional
 maintainer: The Runherd authors
 homepage: https://github.com/runherd/runherd
 license: Apache-2.0
+# The first line is the summary in lists of packages.
 description: |
-  Runs the jobs of GitHub Actions and GitLab CI on your own machines,
-  each in a virtual machine of its own.
+  Runs jobs of GitHub Actions and GitLab CI on your own machines
+  Every job gets a virtual machine of its own that is thrown away afterwards,
+  and what jobs cache stays on fast disks right next to them.
 
 contents:
   - src: ${PROGRAMS}/runherd
