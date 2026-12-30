@@ -17,6 +17,7 @@ import (
 )
 
 const (
+	prefix  = "runherd-"
 	unitDir = "/etc/systemd/system/"
 	// Account runs the server, which needs no rights on the machine except for
 	// ports such as 443.

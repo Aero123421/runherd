@@ -25,7 +25,8 @@ const (
 // Roles lists all roles.
 var Roles = []Role{Server, Agent}
 
-func (r Role) name() string { return "runherd-" + string(r) }
+// name is what the system calls the service.
+func (r Role) name() string { return prefix + string(r) }
 
 // Definition is how a service runs.
 type Definition struct {

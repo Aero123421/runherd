@@ -19,6 +19,8 @@ import (
 	"runherd/internal/private"
 )
 
+const prefix = "runherd-"
+
 // open connects to the service manager and finds the service. The error is
 // ErrNotInstalled, with a manager, when there is none.
 func open(r Role) (*mgr.Mgr, *mgr.Service, error) {

@@ -19,9 +19,9 @@ import (
 // VMs need the keychain of a user who is logged in, and Tart keeps images in that
 // user's home. On a Mac without a screen, automatic login has to be switched on.
 
-type location struct{ domain, plist, logs string }
+const prefix = "dev.runherd."
 
-func (r Role) label() string { return "dev.runherd." + string(r) }
+type location struct{ domain, plist, logs string }
 
 func where(r Role) (location, error) {
 	if os.Geteuid() == 0 {
@@ -31,7 +31,7 @@ func where(r Role) (location, error) {
 	if err != nil {
 		return location{}, err
 	}
-	return location{"gui/" + u.Uid, filepath.Join(u.HomeDir, "Library/LaunchAgents", r.label()+".plist"), filepath.Join(u.HomeDir, "Library/Logs/Runherd")}, nil
+	return location{"gui/" + u.Uid, filepath.Join(u.HomeDir, "Library/LaunchAgents", r.name()+".plist"), filepath.Join(u.HomeDir, "Library/Logs/Runherd")}, nil
 }
 
 // installed is where, or ErrNotInstalled.
@@ -85,7 +85,7 @@ func plist(program string, d Definition, logs string) string {
 <plist version="1.0">
 <dict>
 	<key>Label</key>
-	` + text(d.Role.label()) + `
+	` + text(d.Role.name()) + `
 	<key>ProgramArguments</key>
 	<array>
 		` + args + `
@@ -152,7 +152,7 @@ func install(ctx context.Context, d Definition) error {
 
 // load starts a service now and at every login.
 func load(ctx context.Context, p location, r Role) error {
-	target := p.domain + "/" + r.label()
+	target := p.domain + "/" + r.name()
 	// launchd refuses what somebody has switched off, until it is switched on again.
 	if err := launchctl(ctx, "enable", target); err != nil {
 		return err
@@ -176,7 +176,7 @@ func load(ctx context.Context, p location, r Role) error {
 // bootout stops a service if it runs and waits until launchd has let go of it.
 // Before that, launchd refuses to take it in again.
 func bootout(ctx context.Context, p location, r Role) error {
-	target := p.domain + "/" + r.label()
+	target := p.domain + "/" + r.name()
 	loaded := func() bool { return launchctl(ctx, "print", target) == nil }
 	if !loaded() {
 		return nil
@@ -184,7 +184,7 @@ func bootout(ctx context.Context, p location, r Role) error {
 	err := launchctl(ctx, "bootout", target)
 	for deadline := time.Now().Add(time.Minute); loaded(); time.Sleep(200 * time.Millisecond) {
 		if time.Now().After(deadline) || ctx.Err() != nil {
-			return errors.Join(fmt.Errorf("%s does not stop", r.label()), err)
+			return errors.Join(fmt.Errorf("%s does not stop", r.name()), err)
 		}
 	}
 	return nil
@@ -228,7 +228,7 @@ func Status(ctx context.Context, r Role) (State, error) {
 	if err != nil {
 		return State{}, err
 	}
-	out, err := output(ctx, "launchctl", "print", p.domain+"/"+r.label())
+	out, err := output(ctx, "launchctl", "print", p.domain+"/"+r.name())
 	switch {
 	case err == nil:
 		return parsePrint(out), nil
