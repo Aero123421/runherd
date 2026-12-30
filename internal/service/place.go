@@ -33,7 +33,8 @@ func place(dir, name string, safe func(path string) bool) (string, error) {
 		return "", err
 	}
 	_, err = io.Copy(next, src)
-	if err = errors.Join(err, next.Close()); err != nil {
+	// A file that was left there keeps its old rights, and a umask takes some away.
+	if err = errors.Join(err, next.Chmod(0o755), next.Close()); err != nil {
 		return "", err
 	}
 	// Windows cannot replace or remove a program that runs, only rename it, and the one

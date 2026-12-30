@@ -42,12 +42,19 @@ func TestUnit(t *testing.T) {
 // TestPlace copies this test's own program.
 func TestPlace(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "bin")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// What install.sh leaves there after a damaged download.
+	if err := os.WriteFile(filepath.Join(dir, "runherd.new"), make([]byte, 1), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	for range 2 {
 		path, err := place(dir, "runherd", rootOnly)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if st, err := os.Stat(path); err != nil || st.Size() == 0 || st.Mode()&0o111 == 0 || filepath.Dir(path) != dir {
+		if st, err := os.Stat(path); err != nil || st.Size() <= 1 || st.Mode() != 0o755 || filepath.Dir(path) != dir {
 			t.Errorf("got %s, %v, %v", path, st, err)
 		}
 	}

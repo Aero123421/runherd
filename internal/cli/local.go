@@ -381,7 +381,7 @@ func (c *cli) setupCommand() *cobra.Command {
 			}
 			if err != nil {
 				c.line("This machine does not run jobs itself: %v", err)
-				c.line("Run `runherd setup` again when that is solved, or add other machines with `runherd machine add`.\n")
+				c.line("Run `runherd setup` again when that is solved, or add other machines with `runherd machine add`.")
 			} else {
 				offer = func() bool { return c.offer(ctx, cfg, facts, most) }
 			}
@@ -392,6 +392,7 @@ func (c *cli) setupCommand() *cobra.Command {
 				return err
 			}
 			if len(apps) == 0 {
+				c.line("")
 				if err := c.connectGitHub(ctx, o); err != nil {
 					return err
 				}

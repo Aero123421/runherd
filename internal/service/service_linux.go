@@ -340,7 +340,8 @@ func writable(ctx context.Context, as *syscall.Credential, dir string, data bool
 }
 
 func lastWords(ctx context.Context, r Role) string {
-	out, _ := output(ctx, "journalctl", "--no-pager", "--output=cat", "--lines=1", "_SYSTEMD_UNIT="+r.name()+".service")
+	// Nothing from before this start: a program that cannot be run at all says nothing.
+	out, _ := output(ctx, "journalctl", "--no-pager", "--output=cat", "--lines=1", "--since=-3s", "_SYSTEMD_UNIT="+r.name()+".service")
 	return strings.TrimSpace(out)
 }
 

@@ -99,7 +99,11 @@ func settled(ctx context.Context, r Role, err error) error {
 	}
 	s, err := Status(ctx, r)
 	if err == nil && !s.Running {
-		err = fmt.Errorf("the service does not stay up, its last words are: %s (see `%s`)", lastWords(ctx, r), Logs(r))
+		said := ""
+		if w := lastWords(ctx, r); w != "" {
+			said = ", its last words are: " + w
+		}
+		err = fmt.Errorf("the service does not stay up%s (see `%s`)", said, Logs(r))
 	}
 	return err
 }
