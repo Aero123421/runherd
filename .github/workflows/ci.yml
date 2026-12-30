@@ -82,5 +82,13 @@ jobs:
         with:
           go-version-file: go.mod
       - run: make release
-      - run: sudo apt-get install -y ./dist/release/runherd-linux-x64.deb
-      - run: runherd version && runherd doctor || true
+      - name: Install the package, set up a server, update it and remove it
+        run: |
+          sudo apt-get install -y ./dist/release/runherd-linux-x64.deb
+          sudo runherd setup --server-only --no-github
+          sudo runherd machine add
+          sudo apt-get install -y --reinstall ./dist/release/runherd-linux-x64.deb
+          sudo runherd service status
+          sudo runherd status
+          sudo apt-get remove -y runherd
+          test ! -e /etc/systemd/system/runherd-server.service
