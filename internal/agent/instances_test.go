@@ -2,14 +2,19 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"runherd/internal/api"
+	"runherd/internal/httpjson"
 	"runherd/internal/vm"
 )
 
@@ -37,6 +42,57 @@ func (b *slowBackend) List(context.Context) (out []vm.State, err error) {
 		out = append(out, vm.State{ID: id, Running: running})
 	}
 	return out, nil
+}
+
+func (b *slowBackend) Destroy(_ context.Context, id string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.vms, id)
+	return nil
+}
+
+func (b *slowBackend) Images() vm.Images { return noImages{} }
+
+type noImages struct{}
+
+func (noImages) Want(api.AgentSettings)   {}
+func (noImages) States() []api.ImageState { return nil }
+
+// TestRefusals has a server that refuses a machine in one way or another.
+func TestRefusals(t *testing.T) {
+	log := slog.New(slog.DiscardHandler)
+	var requests, gone atomic.Int32
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Connection", "close") // time stands still while one is open
+		code := api.CodeRemoved
+		if requests.Add(1)%3 == 0 && gone.Load() == 0 {
+			code = api.CodeUnauthorized
+		}
+		httpjson.WriteError(log, w, r, httpjson.Errorf(code, "go away"))
+	}))
+	defer s.Close()
+	synctest.Test(t, func(t *testing.T) {
+		a := &Agent{
+			Options: Options{
+				Link: &Link{id: &Identity{Servers: []string{s.URL}}}, Backend: &slowBackend{}, VMDir: t.TempDir(), Log: log,
+				Facts: func(context.Context) (api.Facts, error) { return api.Facts{}, nil },
+				State: func() api.AgentState { return api.AgentState{} },
+			},
+			wake: make(chan struct{}, 1), instances: map[string]*instance{},
+		}
+		a.Link.reconnect()
+		a.instances["ins-1"] = a.newInstance(record{Spec: api.InstanceSpec{ID: "ins-1"}, Status: api.InstanceStatus{ID: "ins-1", Phase: api.PhaseRunning}})
+		done := make(chan error, 1)
+		go func() { done <- a.sync(t.Context()) }()
+		time.Sleep(time.Hour)
+		if a.VMs() != 1 || len(done) > 0 {
+			t.Fatal("a refusal that may pass has ended the VMs")
+		}
+		gone.Store(1)
+		if err := <-done; !errors.Is(err, ErrRemoved) || a.VMs() != 0 {
+			t.Errorf("a machine that was removed has %d VMs, %v", a.VMs(), err)
+		}
+	})
 }
 
 // TestStartWhileListing starts a VM while a list is made that does not have it yet.

@@ -26,6 +26,7 @@ type Handler func(r *http.Request) (any, error)
 var statuses = map[string]int{
 	api.CodeBadRequest:   http.StatusBadRequest,
 	api.CodeUnauthorized: http.StatusUnauthorized,
+	api.CodeRemoved:      http.StatusGone,
 	api.CodeForbidden:    http.StatusForbidden,
 	api.CodeNotFound:     http.StatusNotFound,
 	api.CodeConflict:     http.StatusConflict,

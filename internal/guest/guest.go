@@ -6,6 +6,7 @@
 package guest
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -265,7 +266,8 @@ func (h *Helper) runGitHub(ctx context.Context, config api.Secret) int {
 	}
 	cmd := exec.CommandContext(ctx, filepath.Join(h.RunnerDir, script))
 	cmd.Dir = h.RunnerDir
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	cmd.Stdout, cmd.Stderr = &runnerOutput{listening: func() { go h.listening(ctx) }}, os.Stderr
+	cmd.WaitDelay = 5 * time.Second // what the job left behind may hold on to the output
 	cmd.Env = os.Environ()
 	if h.account != nil {
 		h.account.use(cmd)
@@ -278,11 +280,41 @@ func (h *Helper) runGitHub(ctx context.Context, config api.Secret) int {
 	err = cmd.Run()
 	var exit *exec.ExitError
 	switch {
-	case err == nil:
+	case err == nil || errors.Is(err, exec.ErrWaitDelay):
 		return 0
 	case errors.As(err, &exit):
 		return exit.ExitCode()
 	}
 	h.Log.Error("could not run the runner", "error", err)
 	return 1
+}
+
+// listening tells the agent that a job could come.
+func (h *Helper) listening(ctx context.Context) error {
+	return h.retry(ctx, "report that the VM waits for its job", func() error {
+		_, err := h.agent.Do(ctx, http.MethodPost, "/guest/v1/listening", nil, nil)
+		return err
+	})
+}
+
+// runnerOutput passes on what the runner says and waits for the words that mean
+// that GitHub has accepted it. Until then the runner tries without end.
+type runnerOutput struct {
+	listening func() // nil once they came
+	last      []byte
+}
+
+func (o *runnerOutput) Write(b []byte) (int, error) {
+	const words = "Listening for Jobs"
+	if o.listening != nil {
+		o.last = append(o.last, b...)
+		if bytes.Contains(o.last, []byte(words)) {
+			o.listening()
+			o.listening, o.last = nil, nil
+		} else {
+			o.last = o.last[max(0, len(o.last)-len(words)):]
+		}
+	}
+	_, _ = os.Stdout.Write(b)
+	return len(b), nil // the runner must not get stuck when nobody takes our output
 }

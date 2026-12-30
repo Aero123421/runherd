@@ -355,12 +355,10 @@ func (a adminAPI) waiting(j *store.Job, v *adminView) []string {
 	}
 	app := v.app(j.TargetID)
 	policy := a.policy(app)
-	if policy.MaxJobs > 0 {
-		used := a.fleet.Instances(func(i *store.Instance) bool {
-			return i.TargetID != "" && v.app(i.TargetID) == app && i.State != api.InstanceEnding
-		})
-		if len(used) >= policy.MaxJobs {
-			out = append(out, fmt.Sprintf("the App %s may run %d jobs at a time (max_jobs), and does", app, policy.MaxJobs))
+	if most := policy.MaxJobs; most > 0 {
+		used := a.fleet.Instances(func(i *store.Instance) bool { return i.App == app && i.Placed() })
+		if len(used) >= most {
+			out = append(out, fmt.Sprintf("the App %s has %d VMs, and max_jobs allows no more", app, len(used)))
 		}
 	}
 	verdicts, never := a.fleet.Blocked(j.Label, policy.Machines)
@@ -439,7 +437,7 @@ func adminInstance(i *store.Instance, machines map[string]string) api.Instance {
 	return api.Instance{
 		ID: i.ID, Purpose: i.Purpose, Size: i.Size, Platform: i.Platform, Resources: i.Resources,
 		Machine: cmp.Or(machines[i.AgentID], i.AgentID), State: i.State, Reason: i.Reason, Job: i.JobID,
-		CreatedAt: i.CreatedAt, ReadyAt: i.ReadyAt, StartedAt: i.StartedAt, FinishedAt: i.FinishedAt,
+		CreatedAt: i.CreatedAt.UTC(), ReadyAt: i.ReadyAt.UTC(), StartedAt: i.StartedAt.UTC(), FinishedAt: i.FinishedAt.UTC(),
 	}
 }
 

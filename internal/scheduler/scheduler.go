@@ -213,22 +213,6 @@ func (m *Machine) Clone() *Machine {
 	return &c
 }
 
-// Fit returns how many VMs like r could start right now, at most limit.
-func Fit(now time.Time, machines []*Machine, r Request, limit int) int {
-	plan := make([]*Machine, len(machines))
-	for i, m := range machines {
-		plan[i] = m.Clone()
-	}
-	for n := range limit {
-		m, _ := Pick(now, plan, r)
-		if m == nil {
-			return n
-		}
-		m.Reserve(r)
-	}
-	return limit
-}
-
 // Impossible reports whether no machine could run r even if all were idle, and
 // says why for each.
 func Impossible(now time.Time, machines []*Machine, r Request) (bool, []Verdict) {

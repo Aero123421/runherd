@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/go-hclog"
+	"gitlab.com/gitlab-org/fleeting/fleeting"
 	"gitlab.com/gitlab-org/fleeting/fleeting/provider"
 	"golang.org/x/crypto/ssh"
 
@@ -44,6 +45,7 @@ type fake struct {
 	made    int
 	most    int             // VMs that one request makes, 0 for all
 	lose    bool            // the answers to launches
+	forget  bool            // new VMs, as when the server starts anew
 	begun   []string        // keys of the plugins that took over
 	refused map[string]bool // VMs that cannot be reached
 }
@@ -127,6 +129,9 @@ func (f *fake) handler(n int) http.Handler {
 			vm := api.GitLabInstance{ID: fmt.Sprintf("vm%d", f.made), State: api.InstancePending, Platform: f.size}
 			f.vms[vm.ID] = &vm
 			out = append(out, vm)
+		}
+		if f.forget {
+			clear(f.vms)
 		}
 		if f.lose {
 			panic(http.ErrAbortHandler)
@@ -218,7 +223,7 @@ func TestScale(t *testing.T) {
 		delete(f.vms, "vm3")
 	})
 	f.increases(g, 2, 1)
-	f.sees(g, "vm1 running", "vm2 creating", "vm3 deleted", "vm4 creating")
+	f.sees(g, "vm1 running", "vm2 creating", "vm3 deleting", "vm4 creating")
 	if done, err := g.Decrease(t.Context(), []string{"vm1", "vm3"}); err != nil || len(done) != 2 {
 		t.Error("ended only", done, err)
 	}
@@ -257,6 +262,29 @@ func TestLostAnswer(t *testing.T) {
 	}
 	f.sees(g, "vm1 creating", "vm2 creating", "vm3 creating")
 	f.sees(g, "vm1 creating", "vm2 creating", "vm3 creating", "vm4 creating")
+}
+
+// VMs that are gone before gitlab-runner has heard of them do not keep their
+// place in its books.
+func TestForgotten(t *testing.T) {
+	t.Parallel()
+	f := newFake(t, 1)
+	f.forget = true
+	const often = 10 * time.Millisecond
+	p, err := fleeting.Init(t.Context(), hclog.NewNullLogger(), &InstanceGroup{Access: f.access.String(), Group: "group", Size: "size"},
+		fleeting.WithMaxSize(1), fleeting.WithUpdateInterval(often), fleeting.WithUpdateIntervalWhenExpecting(often))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Shutdown(context.Background())
+	p.Request(2)
+	made := 0
+	for deadline := time.Now().Add(10 * time.Second); made < 2; time.Sleep(often) {
+		if time.Now().After(deadline) {
+			t.Fatal("gitlab-runner waits for a VM that is gone")
+		}
+		f.change(func() { made = f.made })
+	}
 }
 
 func TestFailover(t *testing.T) {
@@ -340,7 +368,7 @@ func TestConnect(t *testing.T) {
 	}
 
 	f.change(func() { delete(f.vms, "vm1") })
-	f.sees(g, "vm1 deleted", "vm2 creating")
+	f.sees(g, "vm1 deleting", "vm2 creating")
 	if c, err := net.Dial("tcp", addresses["vm1"]); err == nil {
 		c.Close()
 		t.Error("still takes connections for a VM that is gone")

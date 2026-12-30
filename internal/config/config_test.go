@@ -167,7 +167,7 @@ cache:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Mode != "schedule" || c.Cache.Tiers[1].Max != 4*TiB || c.Network.Subnet != "10.213.0.0/16" {
+	if c.Mode != "schedule" || c.Cache.Tiers[1].Max != 4*TiB || c.Network.Subnet != "10.213.0.0/16" || c.CPURatio != 1 {
 		t.Errorf("got %+v", c)
 	}
 	for yaml, want := range map[string]string{

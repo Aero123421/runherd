@@ -90,7 +90,7 @@ func gitlabStart(t *testing.T, edit ...func(*config.Server)) (*testServer, *gitl
 	wg.Go(func() { _ = a.Run(ctx) })
 	wg.Go(func() { v.boot(ctx) })
 	wg.Go(func() { v.serve(t, l) })
-	eventually(t, "the machine", func() bool { return s.fleet.Capacity(fleet.Launch{Size: "runherd-linux"}, 1) == 1 })
+	eventually(t, "the machine", s.room)
 	return s, v
 }
 
@@ -123,7 +123,7 @@ func (v *gitlabVMs) help(ctx context.Context, b api.Bootstrap) {
 			v.mu.Lock()
 			v.keys[a.Assignment.GitLab.AuthorizedKey] = true
 			v.mu.Unlock()
-			_, _ = c.Do(ctx, http.MethodPost, "/guest/v1/authorized", nil, nil)
+			_, _ = c.Do(ctx, http.MethodPost, "/guest/v1/listening", nil, nil)
 			return
 		}
 	}
@@ -464,6 +464,15 @@ func TestGitLabUpkeep(t *testing.T) {
 		t.Error(err)
 	}
 
+	// Only a job goes on during a pause.
+	if err := s.fleet.Pause(t.Context(), &api.Pause{}); err != nil {
+		t.Fatal(err)
+	}
+	later(0)
+	if got := gitlabUsable(t, g, 1); got[0] != ids[0] {
+		t.Error("the pause has ended the VM with the job")
+	}
+
 	// The connections of a plugin that crashes break.
 	c.Close()
 	eventually(t, "the connection's end", func() bool {
@@ -473,20 +482,6 @@ func TestGitLabUpkeep(t *testing.T) {
 	})
 	later(2*gitlabSilence + 2*time.Minute)
 	eventually(t, "the end of the VMs", func() bool { return v.Count() == 0 })
-
-	// The server stops before it stores the key.
-	i, err := s.fleet.Launch(t.Context(), fleet.Launch{Purpose: api.PurposeGitLab, Size: "runherd-linux", Group: "g"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	later(0)
-	if i, _ := s.fleet.Instance(i.ID); i.State == api.InstanceEnding {
-		t.Error("ended a VM that is being made")
-	}
-	later(2 * time.Minute)
-	if i, ok := s.fleet.Instance(i.ID); ok && i.State != api.InstanceEnding {
-		t.Errorf("a VM without a key is %s", i.State)
-	}
 }
 
 // TestGitLabStop stops the server while a job is connected.

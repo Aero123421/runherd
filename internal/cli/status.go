@@ -68,7 +68,9 @@ func machineStatus(m api.Machine) string {
 	case !m.State.Accepting:
 		return "not now" + reason(m.State.Reason)
 	case time.Now().Before(m.RestingUntil):
-		return "resting for " + span(time.Until(m.RestingUntil))
+		return "resting for " + span(time.Until(m.RestingUntil)) + reason(m.RestReason)
+	case !m.NoGitHubSince.IsZero():
+		return "its VMs do not reach GitHub"
 	}
 	return "ready"
 }

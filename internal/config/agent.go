@@ -22,8 +22,8 @@ type Agent struct {
 	// Limits bound what all guests together may use. Zero means: everything
 	// except a reserve for the machine itself.
 	Limits Limits `yaml:"limits,omitempty"`
-	// CPURatio is how many guest CPUs may share one real one. Most jobs wait
-	// for disk and network much of the time.
+	// CPURatio is how many guest CPUs may share one real one. Default: 2, because
+	// most jobs wait for disk and network much of the time, but 1 with Limits.CPU.
 	CPURatio float64 `yaml:"cpu_ratio,omitempty"`
 	// VMDir holds the disks of running VMs. It must be on an SSD.
 	VMDir string `yaml:"vm_dir,omitempty"`
@@ -130,6 +130,9 @@ func (c *Agent) Finish() error {
 	}
 	if c.CPURatio == 0 {
 		c.CPURatio = 2
+		if c.Limits.CPU > 0 {
+			c.CPURatio = 1 // guests get no more CPUs than the limit says
+		}
 	}
 	if c.VMDir == "" {
 		c.VMDir = filepath.Join(c.DataDir, "vms")

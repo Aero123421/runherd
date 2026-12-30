@@ -53,7 +53,7 @@ type world struct {
 	fleet  *fleet.Fleet
 	c      *Controller
 	stop   func()                      // ends fleet and controller
-	online atomic.Pointer[fleet.Fleet] // for the machines, which outlive a server
+	online atomic.Pointer[fleet.Fleet] // for the machines, which outlive a server; nil: out of reach
 }
 
 // inWorld runs fn in fake time with a controller and one Linux machine.
@@ -177,14 +177,17 @@ func (m *machine) run(ctx context.Context) {
 			case <-answered:
 			}
 		}()
-		resp, err := m.w.online.Load().Sync(poll, m.id, req)
+		resp, err := api.SyncResponse{}, errors.New("no way to the server")
+		if server := m.w.online.Load(); server != nil {
+			resp, err = server.Sync(poll, m.id, req)
+		}
 		close(answered)
 		end()
 		if errors.Is(err, context.Canceled) {
 			continue
 		}
 		if err != nil {
-			_ = sleep(ctx, 5*time.Second) // as while the server restarts
+			_ = sleep(ctx, 5*time.Second)
 			continue
 		}
 		req.Revision = resp.Revision
@@ -272,17 +275,18 @@ func (m *machine) guest(ctx context.Context, v *vm) {
 		return resp.StatusCode
 	}
 	var job githubtest.JobMessage
-	for {
-		status := call("/runner/job", nil, &job)
-		if status == http.StatusOK {
-			break
-		}
-		if status == http.StatusUnauthorized { // the registration was deleted
+	for status, listening := 0, false; status != http.StatusOK; {
+		switch status = call("/runner/job", nil, &job); {
+		case status == http.StatusUnauthorized: // the registration was deleted
 			code = 1
 			return
-		}
-		if status == 0 && sleep(ctx, time.Second) != nil {
-			return
+		case status == 0 || status >= 500:
+			if sleep(ctx, time.Second) != nil {
+				return
+			}
+		case !listening:
+			listening = true
+			m.report(v, func(s *api.InstanceStatus) { s.Phase, s.Listening = api.PhaseRunning, true })
 		}
 	}
 	m.report(v, func(s *api.InstanceStatus) {
@@ -331,6 +335,9 @@ func (w *world) describe() string {
 	jobs, _ := w.db.Jobs(context.Background(), store.JobFilter{})
 	for _, v := range jobs {
 		line("job", v)
+		if i, err := w.db.Instance(context.Background(), v.InstanceID); err == nil && v.State != api.JobCompleted {
+			line("its VM", i)
+		}
 	}
 	for _, v := range w.fleet.Instances(nil) {
 		line("VM", v)
@@ -351,13 +358,12 @@ func (w *world) succeeds(d time.Duration, jobs ...*githubtest.Job) {
 	}
 }
 
-// quiet waits until no VM and no runner is left, and checks the records.
+// quiet waits until no VM, no runner and no record of an open job is left.
 func (w *world) quiet(d time.Duration) {
 	w.Helper()
-	w.within(d, "nothing to be left", func() bool { return len(w.fleet.Instances(nil)) == 0 && len(w.github.Runners()) == 0 })
-	w.within(time.Minute, "all jobs to be over", func() bool {
+	w.within(d, "nothing to be left", func() bool {
 		open, err := w.db.Jobs(w.Context(), store.JobFilter{States: []api.JobState{api.JobQueued, api.JobAssigned, api.JobRunning}})
-		return err == nil && len(open) == 0
+		return err == nil && len(open) == 0 && len(w.fleet.Instances(nil)) == 0 && len(w.github.Runners()) == 0
 	})
 }
 

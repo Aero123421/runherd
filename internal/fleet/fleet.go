@@ -64,11 +64,12 @@ type Config struct {
 
 // Fleet is safe for concurrent use.
 type Fleet struct {
-	db  *store.Store
-	box *secrets.Box
-	cfg Config
-	log *slog.Logger
-	now func() time.Time
+	db     *store.Store
+	box    *secrets.Box
+	cfg    Config
+	log    *slog.Logger
+	now    func() time.Time
+	opened time.Time
 
 	mu      sync.Mutex
 	agents  map[string]*agent
@@ -87,8 +88,11 @@ type agent struct {
 	saved   time.Time // last write of LastSeen
 	wake    chan struct{}
 
-	failures  int // failed starts in a row
+	failures  int       // since a job started here
+	failedAt  time.Time // the last of them
+	failure   string    // and its reason
 	restUntil time.Time
+	noGitHub  time.Time         // since when runners here do not get through to GitHub
 	messages  map[string]string // last message per instance, for people
 }
 
@@ -104,7 +108,7 @@ func (a *agent) free(now time.Time) bool {
 // Open loads the fleet from the database.
 func Open(ctx context.Context, db *store.Store, box *secrets.Box, cfg Config, log *slog.Logger) (*Fleet, error) {
 	f := &Fleet{
-		db: db, box: box, cfg: cfg, log: log, now: time.Now,
+		db: db, box: box, cfg: cfg, log: log, now: time.Now, opened: time.Now(),
 		agents: map[string]*agent{}, live: map[string]*store.Instance{},
 		wakes: map[string]chan struct{}{}, tunnels: map[string]*tunnel{},
 	}
@@ -121,6 +125,13 @@ func Open(ctx context.Context, db *store.Store, box *secrets.Box, cfg Config, lo
 	}
 	for _, i := range live {
 		f.live[i.ID] = i
+		if i.State == api.InstancePending {
+			// It has the image, size and labels of an earlier configuration.
+			// Whoever wants it asks again.
+			if err := f.end(ctx, i, "the server started anew before a machine had room"); err != nil {
+				return nil, err
+			}
+		}
 	}
 	b, err := db.Get(ctx, keyPaused)
 	if err == nil {
@@ -134,7 +145,18 @@ func Open(ctx context.Context, db *store.Store, box *secrets.Box, cfg Config, lo
 func newAgent(row *store.Agent) *agent {
 	// Give agents time to come back after a server restart before their VMs are
 	// given up.
-	return &agent{row: row, seen: time.Now(), saved: row.LastSeen, wake: make(chan struct{}), messages: map[string]string{}}
+	return &agent{row: row, seen: time.Now(), wake: make(chan struct{}), messages: map[string]string{}}
+}
+
+// Since returns how long ago t was, counted from the start of this process at most:
+// what an earlier one wrote may come from a clock that was wrong, or this one is.
+// Times from this process keep the monotonic clock, so they are not in UTC.
+func (f *Fleet) Since(t time.Time) time.Duration {
+	now := f.now()
+	if t.After(now) || t.Before(f.opened) {
+		t = f.opened
+	}
+	return now.Sub(t)
 }
 
 // Machines is the Changed key for machines that come, go, or become able to run
@@ -204,10 +226,17 @@ func (f *Fleet) save(ctx context.Context, i *store.Instance, change func(*store.
 	if err := f.db.PutInstance(ctx, &c); err != nil {
 		return err
 	}
+	a := f.agents[i.AgentID]
+	if a != nil && c.HadJob() && !i.HadJob() {
+		a.failures, a.restUntil = 0, time.Time{}
+	}
+	if a != nil && reached(&c) && !reached(i) {
+		a.noGitHub = time.Time{}
+	}
 	*i = c
 	if c.State == api.InstanceGone {
 		delete(f.live, i.ID)
-		if a := f.agents[i.AgentID]; a != nil {
+		if a != nil {
 			delete(a.messages, i.ID)
 		}
 		if err := f.db.AbortUploads(ctx, i.ID); err != nil {
@@ -218,15 +247,25 @@ func (f *Fleet) save(ctx context.Context, i *store.Instance, change func(*store.
 	return nil
 }
 
+// reached reports whether a VM's runner got through to GitHub.
+func reached(i *store.Instance) bool {
+	return i.Purpose == api.PurposeGitHub && (i.Listening || i.HadJob())
+}
+
 // Launch is a request for one VM.
 type Launch struct {
 	Purpose    api.Purpose
 	Size       string
 	TargetID   string
 	ScaleSetID string
+	App        string
 	Group      string
+	SSHKey     string
 	Machines   map[string]string
 	Prefer     []string // machine IDs
+	// Max is how many VMs of the App, or of GitLab, may have a machine at a time.
+	// More of them wait. 0: any number.
+	Max int
 }
 
 // Launch asks for a VM. It takes a warm one when there is one, and otherwise
@@ -238,17 +277,15 @@ func (f *Fleet) Launch(ctx context.Context, l Launch) (store.Instance, error) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if w := f.warm(l); w != nil {
-		err := f.save(ctx, w, func(i *store.Instance) {
-			i.Purpose, i.TargetID, i.ScaleSetID, i.Group = l.Purpose, l.TargetID, l.ScaleSetID, l.Group
-		})
-		return *w, err
-	}
 	i := &store.Instance{
 		ID: id.New("ins"), Purpose: l.Purpose, Size: l.Size,
 		Platform: size.Platform(), Resources: size.Resources(), Image: size.Image,
-		Machines: l.Machines, TargetID: l.TargetID, ScaleSetID: l.ScaleSetID, Group: l.Group,
-		State: api.InstancePending, CreatedAt: f.now().UTC(),
+		Machines: l.Machines, TargetID: l.TargetID, ScaleSetID: l.ScaleSetID, App: l.App, Group: l.Group,
+		SSHKey: l.SSHKey, Max: l.Max, State: api.InstancePending, CreatedAt: f.now(),
+	}
+	if w := f.warm(i); w != nil && !f.full(i) {
+		err := f.claim(ctx, w, i)
+		return *w, err
 	}
 	if err := f.save(ctx, i, func(*store.Instance) {}); err != nil {
 		return store.Instance{}, err
@@ -258,15 +295,17 @@ func (f *Fleet) Launch(ctx context.Context, l Launch) (store.Instance, error) {
 	return *i, err
 }
 
-// warm finds a waiting VM for l: ready ones first, then the oldest.
-func (f *Fleet) warm(l Launch) *store.Instance {
+// warm finds a VM that may stand in for one that has yet to start: ready ones
+// first, then the oldest.
+func (f *Fleet) warm(pending *store.Instance) *store.Instance {
+	now := f.now()
 	var best *store.Instance
 	for _, i := range f.live {
-		if i.Purpose != api.PurposeWarm || i.Size != l.Size || (i.State != api.InstanceReady && i.State != api.InstanceBooting) {
+		if i.Purpose != api.PurposeWarm || i.Size != pending.Size || (i.State != api.InstanceReady && i.State != api.InstanceBooting) {
 			continue
 		}
 		a := f.agents[i.AgentID]
-		if a == nil || !a.free(f.now()) || !hasLabels(a.row.Labels, l.Machines) {
+		if a == nil || !a.free(now) || now.Before(a.restUntil) || !hasLabels(a.row.Labels, pending.Machines) {
 			continue
 		}
 		if best == nil || (i.State == api.InstanceReady) != (best.State == api.InstanceReady) && i.State == api.InstanceReady ||
@@ -275,6 +314,25 @@ func (f *Fleet) warm(l Launch) *store.Instance {
 		}
 	}
 	return best
+}
+
+// claim gives a warm VM to whoever waits for the pending one.
+func (f *Fleet) claim(ctx context.Context, warm, pending *store.Instance) error {
+	return f.save(ctx, warm, func(i *store.Instance) {
+		i.Purpose, i.TargetID, i.ScaleSetID, i.App = pending.Purpose, pending.TargetID, pending.ScaleSetID, pending.App
+		i.Group, i.SSHKey, i.Max = pending.Group, pending.SSHKey, pending.Max
+	})
+}
+
+// full reports whether as many VMs have a machine as the limit for i allows.
+func (f *Fleet) full(i *store.Instance) bool {
+	n := 0
+	for _, v := range f.live {
+		if v.Placed() && v.Purpose == i.Purpose && v.App == i.App {
+			n++
+		}
+	}
+	return i.Max > 0 && n >= i.Max
 }
 
 func hasLabels(have, want map[string]string) bool {
@@ -336,7 +394,7 @@ func (f *Fleet) machines() []*scheduler.Machine {
 func (f *Fleet) queue(pending []*store.Instance) []*store.Instance {
 	has := map[string]int{}
 	for _, i := range f.live {
-		if i.State != api.InstancePending && i.State != api.InstanceEnding {
+		if i.Placed() {
 			has[owner(i)]++
 		}
 	}
@@ -373,6 +431,20 @@ func (f *Fleet) place(ctx context.Context, prefer ...string) error {
 	helped := map[api.Platform]bool{}
 	wanted := map[string]bool{} // machines that a job waits for
 	for _, i := range f.queue(pending) {
+		if f.full(i) {
+			continue
+		}
+		// It had to wait for its turn, so there may be a warm one by now.
+		// gitlab-runner has the ID of its VM already and cannot use another.
+		if w := f.warm(i); w != nil && i.Purpose == api.PurposeGitHub {
+			if err := f.claim(ctx, w, i); err != nil {
+				return err
+			}
+			if err := f.end(ctx, i, "a VM that was ready took its place"); err != nil {
+				return err
+			}
+			continue
+		}
 		r, from := request(i), machines
 		if i.Purpose == api.PurposeWarm {
 			from = slices.DeleteFunc(slices.Clone(machines), func(m *scheduler.Machine) bool { return wanted[m.ID] })
@@ -397,8 +469,7 @@ func (f *Fleet) place(ctx context.Context, prefer ...string) error {
 		}
 		m.Reserve(r)
 		if err := f.save(ctx, i, func(i *store.Instance) {
-			i.AgentID, i.State, i.PlacedAt = m.ID, api.InstanceBooting, f.now().UTC()
-			i.BootBefore = i.PlacedAt.Add(f.cfg.Jobs.BootTimeout.D())
+			i.AgentID, i.State, i.PlacedAt = m.ID, api.InstanceBooting, f.now()
 		}); err != nil {
 			return err
 		}
@@ -446,36 +517,6 @@ func (f *Fleet) makeRoom(ctx context.Context, machines []*scheduler.Machine, i *
 		hold.Reserve(r) // or others would be faster
 	}
 	return nil
-}
-
-// Capacity returns how many more VMs of a size could start right now, at most
-// limit, after everything that is already waiting for a place.
-func (f *Fleet) Capacity(l Launch, limit int) int {
-	size, ok := f.cfg.Sizes[l.Size]
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if !ok || f.paused != nil {
-		return 0
-	}
-	n := 0
-	for _, i := range f.live {
-		if a := f.agents[i.AgentID]; i.Purpose == api.PurposeWarm && i.Size == l.Size && (i.State == api.InstanceReady || i.State == api.InstanceBooting) &&
-			a != nil && a.free(f.now()) && hasLabels(a.row.Labels, l.Machines) {
-			n++
-		}
-	}
-	machines := f.machines()
-	for _, i := range f.live {
-		if i.State == api.InstancePending && i.Purpose != api.PurposeWarm {
-			if m, _ := scheduler.Pick(f.now(), machines, request(i)); m != nil {
-				m.Reserve(request(i))
-			}
-		}
-	}
-	if n < limit {
-		n += scheduler.Fit(f.now(), machines, scheduler.Request{Platform: size.Platform(), Resources: size.Resources(), Image: size.Image, Labels: l.Machines}, limit-n)
-	}
-	return min(n, limit)
 }
 
 // Offered reports whether at least one enrolled machine could ever run a size.
@@ -550,7 +591,7 @@ func (f *Fleet) Assign(ctx context.Context, id string, a api.Assignment) error {
 		return ErrState
 	}
 	return f.save(ctx, i, func(i *store.Instance) {
-		i.Assignment, i.State, i.AssignedAt = sealed, api.InstanceAssigned, f.now().UTC()
+		i.Assignment, i.State, i.AssignedAt = sealed, api.InstanceAssigned, f.now()
 	})
 }
 
@@ -565,14 +606,20 @@ func (f *Fleet) Started(ctx context.Context, id, jobID string) error {
 	}
 	return f.save(ctx, i, func(i *store.Instance) {
 		i.JobID = jobID
-		lost := i.State == api.InstanceEnding && f.agents[i.AgentID] != nil && !f.agents[i.AgentID].online(f.now())
-		if i.State == api.InstanceAssigned || lost {
+		if i.Silent {
+			revive(i)
+		} else if i.State == api.InstanceAssigned {
 			i.State = api.InstanceRunning
 		}
 		if i.StartedAt.IsZero() {
-			i.StartedAt = f.now().UTC()
+			i.StartedAt = f.now()
 		}
 	})
+}
+
+// revive takes back that a VM was given up.
+func revive(i *store.Instance) {
+	i.State, i.Failed, i.Silent, i.Reason, i.FinishedAt = api.InstanceRunning, false, false, "", time.Time{}
 }
 
 // Finished records that GitHub regards the job in the VM as done. The VM normally
@@ -581,7 +628,7 @@ func (f *Fleet) Finished(ctx context.Context, id string) error {
 	return f.update(ctx, id, func(i *store.Instance) {
 		i.RunnerDone = true
 		if i.FinishedAt.IsZero() {
-			i.FinishedAt = f.now().UTC()
+			i.FinishedAt = f.now()
 		}
 	})
 }
@@ -615,7 +662,11 @@ func (f *Fleet) End(ctx context.Context, id, reason string) error {
 
 func (f *Fleet) end(ctx context.Context, i *store.Instance, reason string) error {
 	if i.State == api.InstanceEnding {
-		return nil
+		if !i.Silent {
+			return nil
+		}
+		// Not only its silent machine speaks against it, so it does not come back.
+		return f.save(ctx, i, func(i *store.Instance) { i.Silent = false })
 	}
 	return f.save(ctx, i, func(i *store.Instance) {
 		i.State, i.Assignment = api.InstanceEnding, nil
@@ -626,9 +677,28 @@ func (f *Fleet) end(ctx context.Context, i *store.Instance, reason string) error
 			i.Reason = reason
 		}
 		if i.FinishedAt.IsZero() {
-			i.FinishedAt = f.now().UTC()
+			i.FinishedAt = f.now()
 		}
 	})
+}
+
+// GiveUp ends a VM whose runner got no job although some waited. When the runner
+// never got through to GitHub, the next one on that machine would not either.
+func (f *Fleet) GiveUp(ctx context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	i, ok := f.live[id]
+	if !ok {
+		return store.ErrNotFound
+	}
+	a := f.agents[i.AgentID]
+	if a == nil || i.State == api.InstanceEnding || reached(i) {
+		return f.end(ctx, i, "GitHub gave its runner no job")
+	}
+	if a.noGitHub.IsZero() {
+		a.noGitHub = f.now()
+	}
+	return f.broken(ctx, a, i, "its runner did not get through to GitHub")
 }
 
 // Pause stops new VMs everywhere, or lets them start again when p is nil.
@@ -709,12 +779,14 @@ func (f *Fleet) desiredLocked(a *agent) (api.SyncResponse, error) {
 		resp.Settings = f.cfg.Settings(a.row)
 	}
 	for _, i := range f.live {
-		if i.AgentID != a.row.ID || i.State == api.InstanceEnding {
+		// Until GitHub has let go of its runner, a job may start in a VM that was
+		// given up because its machine was silent.
+		if i.AgentID != a.row.ID || i.State == api.InstanceEnding && !(i.Silent && i.Leftover()) {
 			continue
 		}
 		spec := api.InstanceSpec{
 			ID: i.ID, Purpose: i.Purpose, Size: i.Size, Platform: i.Platform, Resources: i.Resources,
-			Image: i.Image, BootSeconds: int64(i.BootBefore.Sub(i.PlacedAt) / time.Second),
+			Image: i.Image, BootSeconds: int64(f.cfg.Jobs.BootTimeout.D() / time.Second),
 		}
 		if i.Assignment != nil {
 			plain, err := f.box.Open("assignment/"+i.ID, i.Assignment)
@@ -823,7 +895,15 @@ func (f *Fleet) follow(ctx context.Context, a *agent, i *store.Instance, s *api.
 		f.log.Info("VM reports", "instance", i.ID, "machine", a.row.Name, "phase", s.Phase, "message", s.Message)
 	}
 	if i.State == api.InstanceEnding {
-		return nil
+		switch {
+		case !i.Silent, s.Job == nil && i.Leftover():
+			return nil
+		case s.Job == nil:
+			return f.end(ctx, i, "") // the machine hears of it now
+		}
+		if err := f.save(ctx, i, revive); err != nil {
+			return err
+		}
 	}
 	if s.Job != nil && i.Report == nil {
 		if err := f.save(ctx, i, func(i *store.Instance) { i.Report = s.Job }); err != nil {
@@ -833,17 +913,23 @@ func (f *Fleet) follow(ctx context.Context, a *agent, i *store.Instance, s *api.
 	switch s.Phase {
 	case api.PhaseReady, api.PhaseRunning:
 		if i.State == api.InstanceBooting {
-			a.failures, a.restUntil = 0, time.Time{}
-			if err := f.save(ctx, i, func(i *store.Instance) { i.State, i.ReadyAt = api.InstanceReady, f.now().UTC() }); err != nil {
+			if err := f.save(ctx, i, func(i *store.Instance) { i.State, i.ReadyAt = api.InstanceReady, f.now() }); err != nil {
 				return err
 			}
 		}
-		if s.GitLabAuthorized && !i.SSHReady {
-			return f.save(ctx, i, func(i *store.Instance) { i.SSHReady = true })
+		if s.Listening && !i.Listening {
+			return f.save(ctx, i, func(i *store.Instance) { i.Listening = true })
 		}
 	case api.PhaseExited:
 		if err := f.save(ctx, i, func(i *store.Instance) { i.Result = s.Result }); err != nil {
 			return err
+		}
+		if !i.HadJob() && !i.RunnerDone {
+			why := "its runner ended without a job"
+			if s.Result != nil && s.Result.ExitCode != 0 {
+				why += fmt.Sprintf(" (exit code %d)", s.Result.ExitCode)
+			}
+			return f.broken(ctx, a, i, why)
 		}
 		return f.end(ctx, i, "")
 	case api.PhaseFailed:
@@ -853,15 +939,21 @@ func (f *Fleet) follow(ctx context.Context, a *agent, i *store.Instance, s *api.
 }
 
 // broken ends a VM that failed by itself. When no job had started in it, the
-// machine rests a little so that the replacement goes elsewhere.
+// machine rests a little so that the replacement goes elsewhere, and longer each
+// time until a job starts there. VMs that were there at the last failure may have
+// failed for the same reason, so they do not count.
 func (f *Fleet) broken(ctx context.Context, a *agent, i *store.Instance, why string) error {
-	early := !i.HadJob()
-	if early {
+	now, early := f.now(), !i.HadJob()
+	if early && i.PlacedAt.After(a.failedAt) {
 		a.failures++
-		a.restUntil = f.now().Add(min(time.Minute<<min(a.failures-1, 4), 15*time.Minute))
+		a.failedAt, a.failure = now, why
+		a.restUntil = now.Add(min(time.Minute<<min(a.failures-1, 4), 15*time.Minute))
 	}
 	f.log.Warn("VM failed", "instance", i.ID, "machine", a.row.Name, "reason", why, "before_job", early)
-	if err := f.save(ctx, i, func(i *store.Instance) { i.Failed, i.Reason = early, why }); err != nil {
+	if err := f.save(ctx, i, func(i *store.Instance) {
+		i.Failed, i.Reason = early, why
+		i.Silent = !a.online(now) && !i.AssignedAt.IsZero() // no job starts before that
+	}); err != nil {
 		return err
 	}
 	return f.end(ctx, i, why)
@@ -904,6 +996,10 @@ func (f *Fleet) Tick(ctx context.Context) error {
 		if a.polls > 0 {
 			silent = 0
 		}
+		began := i.AssignedAt
+		if i.Purpose == api.PurposeGitLab {
+			began = i.StartedAt // it may have waited long for a job
+		}
 		switch {
 		case silent > forgetAfter:
 			if err := f.save(ctx, i, func(i *store.Instance) {
@@ -915,16 +1011,16 @@ func (f *Fleet) Tick(ctx context.Context) error {
 			if err := f.broken(ctx, a, i, "the machine stopped answering"); err != nil {
 				return err
 			}
-		case i.State == api.InstanceBooting && now.After(i.BootBefore.Add(30*time.Second)):
+		case i.State == api.InstanceBooting && a.session != "" && f.Since(i.PlacedAt) > f.cfg.Jobs.BootTimeout.D()+30*time.Second:
 			// The agent notices first; this is for one that does not.
 			if err := f.broken(ctx, a, i, "the VM did not start in time"); err != nil {
 				return err
 			}
-		case (i.State == api.InstanceAssigned || i.State == api.InstanceRunning) && !i.FinishedAt.IsZero() && now.Sub(i.FinishedAt) > lingerAfter:
+		case (i.State == api.InstanceAssigned || i.State == api.InstanceRunning) && !i.FinishedAt.IsZero() && f.Since(i.FinishedAt) > lingerAfter:
 			if err := f.end(ctx, i, "the job was finished, the VM was not"); err != nil {
 				return err
 			}
-		case i.Purpose == api.PurposeGitHub && !i.AssignedAt.IsZero() && now.Sub(i.AssignedAt) > f.cfg.Jobs.MaxDuration.D()+time.Minute:
+		case !began.IsZero() && f.Since(began) > f.cfg.Jobs.MaxDuration.D()+time.Minute:
 			if err := f.end(ctx, i, "the job ran for too long"); err != nil {
 				return err
 			}
@@ -981,7 +1077,7 @@ func (f *Fleet) keepWarm(ctx context.Context) error {
 			i := &store.Instance{
 				ID: id.New("ins"), Purpose: api.PurposeWarm, Size: name,
 				Platform: size.Platform(), Resources: size.Resources(), Image: size.Image,
-				State: api.InstancePending, CreatedAt: now.UTC(),
+				State: api.InstancePending, CreatedAt: now,
 			}
 			if err := f.save(ctx, i, func(*store.Instance) {}); err != nil {
 				return err

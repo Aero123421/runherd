@@ -102,7 +102,7 @@ func TestInVM(t *testing.T) {
 	assignments := make(chan api.Assignment, 2)
 	assignments <- api.Assignment{GitHub: &api.GitHubAssignment{JITConfig: "x"}}
 	assignments <- api.Assignment{GitLab: &api.GitLabAssignment{AuthorizedKey: string(public)}}
-	exited, authorized := make(chan api.RunnerExitedRequest, 1), make(chan bool, 1)
+	exited, listening := make(chan api.RunnerExitedRequest, 1), make(chan bool, 1)
 	for route, answer := range map[string]func(*http.Request) any{
 		"POST /guest/v1/hello": func(r *http.Request) any {
 			var hello api.HelloRequest
@@ -120,7 +120,7 @@ func TestInVM(t *testing.T) {
 			exited <- e
 			return nil
 		},
-		"POST /guest/v1/authorized": func(*http.Request) any { authorized <- true; return nil },
+		"POST /guest/v1/listening": func(*http.Request) any { listening <- true; return nil },
 	} {
 		agent.mux.HandleFunc(route, func(w http.ResponseWriter, r *http.Request) {
 			if a := answer(r); a != nil {
@@ -220,7 +220,7 @@ func TestInVM(t *testing.T) {
 		t.Fatal("the job did not end")
 	}
 	select {
-	case <-authorized:
+	case <-listening:
 	case <-timeout:
 		t.Fatal("the VM did not accept GitLab's key")
 	}

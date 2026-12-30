@@ -57,6 +57,9 @@ test:
 On Linux a job runs in the container that `image:` names, on a Docker of its own, and `cache:` is kept by
 [Runherd's cache](cache.md). On macOS and Windows a job runs directly in the VM.
 
+Runherd ends a VM six hours after its job began, even if GitLab gives the job more time. `jobs.max_duration` in
+[`server.yaml`](configuration.md#jobs-and-network) changes that.
+
 ## More sizes
 
 One gitlab-runner serves any number of sizes. For each, create another runner in GitLab, and add the `[[runners]]`
@@ -76,8 +79,9 @@ reads the part about VMs only when it starts.
 - `gitlab.max_vms` in `server.yaml` is the most that all of GitLab gets, so that something is left for GitHub.
 - `[[runners.autoscaler.policy]]` says how many VMs wait for jobs, and when. `warm` in `server.yaml` is only for GitHub.
 
-If the machines are full, gitlab-runner waits for up to three times `instance_acquire_timeout`, which is 45 minutes unless
-you change it. Then the job fails. GitLab can [repeat](https://docs.gitlab.com/ci/yaml/#retry) it.
+If the machines are full or Runherd is paused, gitlab-runner waits for up to three times `instance_acquire_timeout`,
+which is 45 minutes unless you change it. Then the job fails. GitLab can
+[repeat](https://docs.gitlab.com/ci/yaml/#retry) it.
 
 ## Faster jobs
 

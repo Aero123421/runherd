@@ -173,7 +173,8 @@ function machineState(m) {
   if (!m.online) return state('bad', 'offline ', since(m.last_seen, 'for {}'));
   if (m.drained) return state('warn', 'drained');
   if (!m.state.accepting) return state('', m.state.reason || 'not now');
-  if (m.resting_until && new Date(m.resting_until) > Date.now()) return state('warn', 'resting after a failure');
+  if (m.resting_until && new Date(m.resting_until) > Date.now()) return state('warn', `resting: ${m.rest_reason}`);
+  if (m.no_github_since) return state('bad', 'its VMs do not reach GitHub');
   return state('good', 'ready');
 }
 
@@ -211,7 +212,7 @@ const pages = {
         ['Use it with', t => t.labels?.map(l => h('div', null, h('code', null, `runs-on: ${l}`)))],
         ['', t => may('operator') && (t.paused
           ? action('Resume', `Take jobs from ${t.name} again?`, 'Jobs that wait at GitHub start right away.', () => api('PATCH', `targets/${part(t.id)}`, { paused: false }))
-          : action('Pause', `Pause ${t.name}?`, 'Its jobs wait at GitHub, for up to a day.', () => api('PATCH', `targets/${part(t.id)}`, { paused: true }))), 'actions'],
+          : action('Pause', `Pause ${t.name}?`, 'Running jobs go on, and the others wait at GitHub for up to a day.', () => api('PATCH', `targets/${part(t.id)}`, { paused: true }))), 'actions'],
       ], o.targets, 'GitHub is not connected yet. Run “runherd github connect”.')),
     ];
   },

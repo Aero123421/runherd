@@ -110,6 +110,7 @@ func TestJobUser(t *testing.T) {
 	reports := map[string][]byte{}
 	for route, answer := range map[string]any{
 		"POST /guest/v1/hello":         nil,
+		"POST /guest/v1/listening":     nil,
 		"GET /guest/v1/assignment":     api.GuestAssignment{Assignment: api.Assignment{GitHub: &api.GitHubAssignment{JITConfig: "the-jit-config"}}},
 		"POST /guest/v1/job-started":   api.JobStartedResponse{Allow: true, Lines: []string{"Welcome."}},
 		"POST /guest/v1/job-completed": api.JobCompletedResponse{Lines: []string{"Goodbye."}},
@@ -128,6 +129,7 @@ func TestJobUser(t *testing.T) {
 	b, _ := json.Marshal(api.Bootstrap{Version: 1, Instance: "i", AgentURL: agent.URL, Token: vmToken})
 	// This is what GitHub's runner does with hooks and actions.
 	script := `#!/bin/bash
+echo "2026-12-30 14:00:00Z: Listening for Jobs"
 "$ACTIONS_RUNNER_HOOK_JOB_STARTED" || exit 1
 echo "I am $(id -un) of $(id -Gn) in $PWD"
 env
@@ -168,6 +170,9 @@ exit 7
 	}
 	if exited.ExitCode != 7 || completed.PeakMemoryMiB < 10 || exited.PeakMemoryMiB < completed.PeakMemoryMiB {
 		t.Errorf("reported %+v and %+v", completed, exited)
+	}
+	if _, ok := reports["listening"]; !ok {
+		t.Error("nobody heard that the runner waited for its job")
 	}
 }
 

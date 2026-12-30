@@ -97,13 +97,18 @@ type Instance struct {
 	Machines   map[string]string // labels the machine must have
 	TargetID   string            // empty while warm
 	ScaleSetID string
+	App        string // the GitHub App that serves the target
 	Group      string // GitLab fleet
 	SSHKey     string // GitLab: the public key that may enter
+	Max        int    // VMs of the App, or of GitLab, that may have a machine; 0: any number
 	AgentID    string
 	State      api.InstanceState
 	Reason     string
 	// Failed is set when the VM broke before any job started in it.
 	Failed bool
+	// Silent is set when the VM was given up because its machine was silent, and may
+	// have a job by now. It ends when the machine is told to end the VM.
+	Silent bool
 	// Runner is the name at GitHub, set before the runner is registered there so
 	// that a crash in between cannot hide it. RunnerID follows.
 	Runner   string
@@ -116,11 +121,10 @@ type Instance struct {
 	JobID      string
 	Report     *api.JobReport
 	Result     *api.RunResult
-	SSHReady   bool
+	Listening  bool // see api.InstanceStatus
 
 	CreatedAt  time.Time
 	PlacedAt   time.Time
-	BootBefore time.Time
 	ReadyAt    time.Time
 	AssignedAt time.Time
 	StartedAt  time.Time
@@ -136,6 +140,9 @@ func (i *Instance) Leftover() bool {
 
 // HadJob reports whether a job started in the VM.
 func (i *Instance) HadJob() bool { return !i.StartedAt.IsZero() || i.Report != nil || i.JobID != "" }
+
+// Placed reports whether the VM has a machine and will keep it.
+func (i *Instance) Placed() bool { return i.AgentID != "" && i.State != api.InstanceEnding }
 
 var (
 	agents     = table[Agent]{"agents", func(v *Agent) string { return v.ID }, []string{"name"}, func(v *Agent) []any { return []any{v.Name} }}

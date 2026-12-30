@@ -31,16 +31,19 @@ crosses a package boundary. [threat-model.md](threat-model.md) covers what is pr
 3. **One VM, one job.** VMs are never reused. A job that started is never started again by Runherd.
 4. **The cache never fails a job.** An error or timeout anywhere on the cache path is a miss.
 5. **Credentials stay on the server.** Agents and guests only get what one job needs.
+6. **Clocks may be wrong**, and jump when somebody sets them. The limits of a job therefore count from the last start of
+   the server or agent at the earliest (`fleet.Since`), and a certificate that begins in the future is valid.
 
 ## A GitHub job, step by step
 
 1. The controller (`internal/github`) keeps one *runner scale set* per target and label. A target is an organization, or
    a single repository for personal accounts. A label is a size from `server.yaml`, such as `runherd-linux`.
-2. A worker long-polls each scale set. `Scale` stores the message, takes the offered jobs and starts VMs through
-   `fleet.Launch`. `reconcile` compares GitHub's number of assigned jobs with the VMs there are, and runs again on every
-   change and every ten seconds.
+2. A worker long-polls each scale set and stores every message before it acknowledges it. `reconcile` takes the offered
+   jobs, compares GitHub's number of assigned jobs with the VMs there are, and starts or ends VMs. It runs again on
+   every change and every ten seconds.
 3. The fleet (`internal/fleet`) places VMs with `internal/scheduler`, taking a warm one if there is one. Everyone waiting
-   gets a turn before anyone gets a second.
+   gets a turn before anyone gets a second. `max_jobs` and `gitlab.max_vms` only count VMs that have a machine. More of
+   them wait.
 4. The agent learns about the VM in the answer to its open `POST /agent/v1/sync`, starts it, and reports it ready when the
    guest says hello.
 5. Only now the worker registers a runner (JIT configuration) and hands it to the VM as an assignment. GitHub gives a job
@@ -50,8 +53,15 @@ crosses a package boundary. [threat-model.md](threat-model.md) covers what is pr
 7. The runner exits, the guest reports it, the agent reports it, the server drops the VM from the desired state, the agent
    destroys it. GitHub's *job completed* message settles the books.
 
-Instance states: `pending → booting → ready → assigned → running → ending → gone`. A VM that fails before a job started is
-replaced, and its machine rests for a while (1, 2, 4 … 15 minutes) so that the replacement goes elsewhere.
+Instance states: `pending → booting → ready → assigned → running → ending → gone`. What can go wrong on the way:
+
+- A VM or its runner ends before a job has started. It is replaced, and its machine rests for 1, 2, 4, 8 and then 15
+  minutes, so that the replacement goes elsewhere. This begins anew once a job has started there.
+- A runner has no job for ten minutes although some wait. The server takes it away at GitHub, which refuses if it has
+  one after all, and replaces the VM. Its machine rests only if the runner never said that it listens for jobs. Then
+  `runherd status` shows that VMs there do not get through to GitHub, until one does.
+- A machine does not answer for 90 seconds. Its VMs without a job are given up, and the server takes their runners away
+  at GitHub. Until that has worked the machine keeps them when it comes back. If a job has started in one, it stays.
 
 ## Packages
 
@@ -61,7 +71,7 @@ replaced, and its machine rests for a while (1, 2, 4 … 15 minutes) so that the
 | `internal/config` | `server.yaml` and `agent.yaml`: types, defaults, checks. |
 | `internal/store` | SQLite/PostgreSQL. The only package with SQL. |
 | `internal/secrets`, `internal/pki` | Sealing with the master key; the private CA, join and access strings, image signatures. |
-| `internal/scheduler` | Pure functions: which machine takes a VM, how many fit, why not. |
+| `internal/scheduler` | Pure functions: which machine takes a VM, and why the others do not. |
 | `internal/fleet` | Life of every VM, agent sync, tunnels into guests. |
 | `internal/github` | App credentials, discovery, scale sets, one worker per target and label. `githubtest` is a fake GitHub. |
 | `internal/gitlab` | The fleeting plugin for gitlab-runner (`cmd/fleeting-plugin-runherd`), and the section it needs in `config.toml`. |
@@ -103,7 +113,8 @@ with a client certificate that lives for 48 hours and renews itself. Bodies are 
 | `POST /agent/v1/images/built` | result of an image build |
 
 Sync has two properties worth knowing. The *revision* is a hash of the desired state, so it means the same before and
-after a server restart. And an agent that cannot reach the server keeps its VMs running.
+after a server restart. And an agent keeps its VMs running whatever goes wrong with the server. It ends them only when
+the server has said three times in a row that it does not know this machine, because somebody has removed it.
 
 ## Agent and guest
 
@@ -114,7 +125,7 @@ The agent listens on port 7470 of an address that only its guests can reach. `/g
 |---|---|
 | `POST /guest/v1/hello` | the VM is up |
 | `GET /guest/v1/assignment` | held until there is one; 204 means ask again |
-| `POST /guest/v1/authorized` | GitLab's SSH key is accepted |
+| `POST /guest/v1/listening` | GitHub's runner waits for jobs, or GitLab's SSH key is accepted |
 | `POST /guest/v1/job-started`, `job-completed` | hooks; the first report counts |
 | `POST /guest/v1/exited` | the runner ended |
 | `POST /guest/v1/attach` | plug in a cached volume |

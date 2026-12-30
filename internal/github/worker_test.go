@@ -1,6 +1,7 @@
 package github
 
 import (
+	"bytes"
 	"cmp"
 	"io"
 	"net/http"
@@ -8,9 +9,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"runherd/internal/api"
+	"runherd/internal/github/githubtest"
 	"runherd/internal/store"
 )
 
@@ -223,6 +226,47 @@ func TestDeadConnections(t *testing.T) {
 	}
 }
 
+// The server alone is cut off, from GitHub and from its machines. A runner that
+// waits gets a job just before its machine is back, or just after.
+func TestCutOff(t *testing.T) {
+	for _, first := range []string{"job", "machine"} {
+		t.Run(first+" first", func(t *testing.T) {
+			inWorld(t, func(w *world) {
+				is := func(state api.InstanceState) func() bool {
+					return func() bool {
+						return len(w.fleet.Instances(func(i *store.Instance) bool { return i.State == state })) == 1
+					}
+				}
+				w.github.Install("acme", "Organization")
+				w.github.Intercept(noJobs)
+				job := w.job("acme/site", "linux", 10*time.Minute)
+				w.within(time.Minute, "a runner", is(api.InstanceAssigned))
+				w.online.Store(nil)
+				var jobs atomic.Bool
+				w.github.Intercept(func(rw http.ResponseWriter, r *http.Request) bool {
+					if strings.HasPrefix(r.URL.Path, "/runner/") {
+						return !jobs.Load() && noJobs(rw, r)
+					}
+					rw.WriteHeader(http.StatusBadGateway)
+					return true
+				})
+				w.within(3*time.Minute, "the VM to be given up", is(api.InstanceEnding))
+				if first == "machine" {
+					w.online.Store(w.fleet)
+					time.Sleep(time.Minute)
+				}
+				jobs.Store(true)
+				w.within(time.Minute, "the job to start", func() bool { return w.github.State(job) == "running" })
+				w.online.Store(w.fleet)
+				w.within(time.Minute, "the VM to come back", is(api.InstanceRunning))
+				w.github.Intercept(nil)
+				w.succeeds(12*time.Minute, job)
+				w.quiet(3 * time.Minute)
+			})
+		})
+	}
+}
+
 // Somebody deletes a runner that waits for its job.
 func TestRunnerDeletedByHand(t *testing.T) {
 	inWorld(t, func(w *world) {
@@ -340,43 +384,170 @@ func TestScaleSetDeletedByHand(t *testing.T) {
 	})
 }
 
-func TestPause(t *testing.T) {
+// Two of three VMs get a runner and the third is too many. GitHub is slow with the
+// second runner, so the first has a job by the time the third VM ends.
+func TestSurplus(t *testing.T) {
 	inWorld(t, func(w *world) {
 		w.github.Install("acme", "Organization")
-		running := w.job("acme/site", "linux", 10*time.Minute)
-		time.Sleep(time.Minute)
-		if err := w.fleet.Pause(w.Context(), &api.Pause{Reason: "test"}); err != nil {
+		w.github.Fail(func(r *http.Request) int {
+			if strings.HasSuffix(r.URL.Path, "/generatejitconfig") {
+				return http.StatusServiceUnavailable
+			}
+			return 0
+		})
+		var jobs []*githubtest.Job
+		for range 3 {
+			jobs = append(jobs, w.job("acme/site", "linux", time.Minute))
+			time.Sleep(time.Second)
+		}
+		w.within(time.Minute, "three VMs", func() bool {
+			return len(w.fleet.Instances(func(i *store.Instance) bool { return i.State == api.InstanceReady })) == 3
+		})
+		synctest.Wait()
+		one := worker{c: w.c, target: w.target("acme"), limit: &limit{}, log: w.log, lock: make(chan struct{}, 1), surplusSince: time.Now()}
+		for one.duty = range w.c.running {
+		}
+		w.stop()
+		w.github.Fail(nil)
+		first := strings.TrimPrefix(w.fleet.Instances(nil)[0].ID, "ins-")
+		w.github.Intercept(func(_ http.ResponseWriter, r *http.Request) bool {
+			if strings.HasSuffix(r.URL.Path, "/generatejitconfig") {
+				body, _ := io.ReadAll(r.Body)
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				if !strings.Contains(string(body), first) {
+					time.Sleep(5 * time.Second)
+				}
+			}
+			return false
+		})
+		time.Sleep(surplusFor)
+		var err error
+		if one.set, err = w.db.ScaleSet(w.Context(), one.target.ID, "linux"); err != nil {
 			w.Fatal(err)
 		}
-		held := w.job("acme/site", "linux", time.Minute)
-		canceled := w.job("acme/site", "linux", time.Minute)
-		time.Sleep(time.Hour)
-		if s := w.github.State(held); s != "available" {
-			w.Errorf("a job was taken while paused: %s", s)
-		}
-		w.succeeds(time.Second, running)
-		w.github.Cancel(canceled)
-		if err := w.fleet.Pause(w.Context(), nil); err != nil {
+		if one.client, err = one.source.client(&one.target, w.http); err != nil {
 			w.Fatal(err)
 		}
-		w.succeeds(3*time.Minute, held)
-
-		// The same for one target.
-		if _, err := w.db.UpdateTarget(w.Context(), w.target("acme").ID, func(t *store.Target) error { t.Paused = true; return nil }); err != nil {
+		one.set.Assigned = 2
+		if _, err := one.reconcile(w.Context()); err != nil {
 			w.Fatal(err)
 		}
-		time.Sleep(time.Minute)
-		held = w.job("acme/site", "linux", time.Minute)
-		time.Sleep(time.Hour)
-		if s := w.github.State(held); s != "available" {
-			w.Errorf("a job was taken while its target was paused: %s", s)
-		}
-		if _, err := w.db.UpdateTarget(w.Context(), w.target("acme").ID, func(t *store.Target) error { t.Paused = false; return nil }); err != nil {
-			w.Fatal(err)
-		}
-		w.succeeds(3*time.Minute, held)
+		w.serve()
+		w.succeeds(3*time.Minute, jobs...)
 		w.quiet(3 * time.Minute)
 	})
+}
+
+// During a pause the jobs that run go on. All others are left to GitHub.
+func TestPause(t *testing.T) {
+	for name, pause := range map[string]func(w *world, on bool) error{
+		"everything": func(w *world, on bool) error {
+			if on {
+				return w.fleet.Pause(w.Context(), &api.Pause{Reason: "test"})
+			}
+			return w.fleet.Pause(w.Context(), nil)
+		},
+		"one target": func(w *world, on bool) error {
+			_, err := w.db.UpdateTarget(w.Context(), w.target("acme").ID, func(t *store.Target) error { t.Paused = on; return nil })
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			inWorld(t, func(w *world) {
+				w.github.Install("acme", "Organization")
+				running := w.job("acme/site", "linux", 10*time.Minute)
+				w.within(2*time.Minute, "a job", func() bool { return w.github.State(running) == "running" })
+				w.github.Intercept(noJobs)
+				registered := w.job("acme/site", "linux", time.Minute)
+				w.within(time.Minute, "a second runner", func() bool { return len(w.github.Runners()) == 2 })
+				var asked atomic.Bool
+				w.github.Intercept(func(rw http.ResponseWriter, r *http.Request) bool {
+					if !strings.HasSuffix(r.URL.Path, "/generatejitconfig") {
+						return noJobs(rw, r)
+					}
+					asked.Store(true)
+					rw.WriteHeader(http.StatusBadGateway)
+					return true
+				})
+				ready := w.job("acme/site", "linux", time.Minute)
+				w.within(time.Minute, "a VM that is ready for a runner", asked.Load)
+				time.Sleep(2 * time.Second) // the next attempt is due
+				asked.Store(false)
+
+				if err := pause(w, true); err != nil {
+					w.Fatal(err)
+				}
+				w.within(time.Minute, "the VMs without a job to end", func() bool {
+					return len(w.fleet.Instances(nil)) == 1 && len(w.github.Runners()) == 1
+				})
+				if asked.Load() {
+					w.Error("a VM was to get a runner")
+				}
+				w.github.Intercept(nil)
+				held, canceled := w.job("acme/site", "linux", time.Minute), w.job("acme/site", "linux", time.Minute)
+				time.Sleep(time.Hour)
+				w.succeeds(time.Second, running)
+				if n := len(w.fleet.Instances(nil)); n > 0 || w.github.State(held) != "available" || w.github.State(registered) != "assigned" || w.github.State(ready) != "assigned" {
+					w.Errorf("%d VMs, jobs %s, %s and %s", n, w.github.State(held), w.github.State(registered), w.github.State(ready))
+				}
+				w.github.Cancel(canceled)
+				if err := pause(w, false); err != nil {
+					w.Fatal(err)
+				}
+				w.succeeds(3*time.Minute, registered, ready, held)
+				w.quiet(3 * time.Minute)
+			})
+		})
+	}
+}
+
+// noJobs has GitHub give no jobs to runners.
+func noJobs(rw http.ResponseWriter, r *http.Request) bool {
+	if r.URL.Path != "/runner/job" {
+		return false
+	}
+	time.Sleep(time.Second)
+	rw.WriteHeader(http.StatusNoContent)
+	return true
+}
+
+// A runner gets no job although one waits. When it did not even get through to
+// GitHub, its machine is to blame.
+func TestNoJob(t *testing.T) {
+	for name, answer := range map[string]func(http.ResponseWriter, *http.Request) bool{
+		"none for it": noJobs,
+		"no way to GitHub": func(rw http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path != "/runner/job" {
+				return false
+			}
+			rw.WriteHeader(http.StatusBadGateway)
+			return true
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			inWorld(t, func(w *world) {
+				w.github.Install("acme", "Organization")
+				w.within(time.Minute, "a scale set", w.sets("acme linux"))
+				w.github.Intercept(answer)
+				job := w.job("acme/site", "linux", time.Minute)
+				time.Sleep(joblessFor)
+				if len(w.github.Runners()) != 1 {
+					w.Error("the runner was given up too early")
+				}
+				w.within(2*time.Minute, "the runner to go", func() bool { return len(w.github.Runners()) == 0 })
+				w.github.Intercept(nil)
+				blamed := name == "no way to GitHub"
+				if m := w.fleet.Machines()[0]; m.RestingUntil.IsZero() == blamed || m.NoGitHubSince.IsZero() == blamed {
+					w.Errorf("rests until %v (%s), no way to GitHub since %v", m.RestingUntil, m.RestReason, m.NoGitHubSince)
+				}
+				w.succeeds(4*time.Minute, job)
+				if m := w.fleet.Machines()[0]; !m.RestingUntil.IsZero() || !m.NoGitHubSince.IsZero() {
+					w.Error("a job was done, but the machine is still blamed")
+				}
+				w.quiet(3 * time.Minute)
+			})
+		})
+	}
 }
 
 // The database comes from a backup that knows nothing of what happened since.

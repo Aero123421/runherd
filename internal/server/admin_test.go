@@ -94,9 +94,9 @@ func adminWorld(t *testing.T, edit ...func(*config.Server)) *testServer {
 	for n, j := range []*store.Job{
 		{ID: "job_done", ScaleSetID: "set_acme", TargetID: "tgt_acme", Repo: "acme/app", State: api.JobCompleted, Result: "Failed", InstanceID: "ins_old", RunID: 7},
 		{ID: "job_run", ScaleSetID: "set_acme", TargetID: "tgt_acme", Repo: "acme/app", State: api.JobRunning,
-			InstanceID: launch(fleet.Launch{Purpose: api.PurposeGitHub, TargetID: "tgt_acme", ScaleSetID: "set_acme"}, "job_run")},
+			InstanceID: launch(fleet.Launch{Purpose: api.PurposeGitHub, App: "main", TargetID: "tgt_acme", ScaleSetID: "set_acme"}, "job_run")},
 		{ID: "job_site", ScaleSetID: "set_site", TargetID: "tgt_site", Repo: "me/site", State: api.JobRunning,
-			InstanceID: launch(fleet.Launch{Purpose: api.PurposeGitHub, TargetID: "tgt_site", ScaleSetID: "set_site"}, "job_site")},
+			InstanceID: launch(fleet.Launch{Purpose: api.PurposeGitHub, App: "main", TargetID: "tgt_site", ScaleSetID: "set_site"}, "job_site")},
 		{ID: "job_wait", ScaleSetID: "set_acme", TargetID: "tgt_acme", Repo: "acme/lib", State: api.JobQueued},
 		{ID: "job_mac", ScaleSetID: "set_mac", TargetID: "tgt_site", Repo: "me/site", State: api.JobAssigned, Label: "runherd-macos"},
 	} {
@@ -381,7 +381,10 @@ func TestAdminWaiting(t *testing.T) {
 	why := func(c *httpjson.Client, job string) string {
 		return strings.Join(adminGet[api.JobDetail](t, c, "jobs/"+job).Waiting, "\n")
 	}
-	if got, want := why(c, "job_wait"), "the App main may run 2 jobs at a time (max_jobs), and does\nbig is full"; got != want {
+	// One more waits for a machine, which does not count.
+	_, err := s.fleet.Launch(t.Context(), fleet.Launch{Purpose: api.PurposeGitHub, App: "main", Size: "runherd-linux", Max: 2})
+	adminCheck(t, err)
+	if got, want := why(c, "job_wait"), "the App main has 2 VMs, and max_jobs allows no more\nbig is full"; got != want {
 		t.Errorf("full: %s", got)
 	}
 	if got, want := why(s.person(api.RoleViewer, "acme"), "job_wait"), "a machine is full"; !strings.Contains(got, want) || strings.Contains(got, "big") {
@@ -404,7 +407,7 @@ func TestAdminWaiting(t *testing.T) {
 		t.Errorf("resumed: %+v", o)
 	}
 
-	_, err := s.db.UpdateTarget(t.Context(), "tgt_acme", func(row *store.Target) error { row.Paused, row.Error = false, "no permission"; return nil })
+	_, err = s.db.UpdateTarget(t.Context(), "tgt_acme", func(row *store.Target) error { row.Paused, row.Error = false, "no permission"; return nil })
 	adminCheck(t, err)
 	for _, i := range s.fleet.Instances(func(i *store.Instance) bool { return i.ScaleSetID == "set_acme" }) {
 		adminCheck(t, s.fleet.Update(t.Context(), i.ID, func(i *store.Instance) { i.State = api.InstanceBooting }))
@@ -602,9 +605,6 @@ func TestAdminProblems(t *testing.T) {
 }
 
 func TestAdminMachineProblems(t *testing.T) {
-	s := adminWorld(t)
-	i := s.fleet.Instances(func(i *store.Instance) bool { return i.AgentID != "" })[0]
-	adminCheck(t, s.fleet.Update(t.Context(), i.ID, func(i *store.Instance) { i.Failed, i.Reason = true, "the disk is full" }))
 	now := time.Now()
 	dedicated := api.AgentState{Mode: "dedicated"}
 	for _, tt := range []struct {
@@ -615,23 +615,19 @@ func TestAdminMachineProblems(t *testing.T) {
 		{api.Machine{Name: "gone", LastSeen: now, State: dedicated}, "The machine is offline."},
 		{api.Machine{Name: "someone's laptop", LastSeen: now, State: api.AgentState{Mode: "shared"}}, ""},
 		{api.Machine{Name: "drained", Drained: true, State: dedicated}, ""},
-		{api.Machine{Name: "broken", ID: i.AgentID, LastSeen: now, Online: true, RestingUntil: now, State: dedicated}, "VMs do not start there: the disk is full"},
-		{api.Machine{Name: "broken before", LastSeen: now, Online: true, RestingUntil: now, State: dedicated}, "VMs do not start there"},
+		{api.Machine{Name: "broken", Online: true, RestingSince: now, RestingUntil: now, RestReason: "the disk is full", State: dedicated},
+			"VMs fail there before they get a job: the disk is full"},
+		{api.Machine{Name: "cut off", Online: true, RestingSince: now, RestingUntil: now, RestReason: "no GitHub", NoGitHubSince: now, State: dedicated},
+			"VMs there do not get through to GitHub, so they get no jobs."},
 	} {
 		got := ""
-		look := func() bool {
-			got = ""
-			for _, p := range s.admin.watch.problems([]api.Machine{tt.m}) {
-				got += p.Message
-				if p.Subject != tt.m.Name || p.Since.IsZero() || p.Fix == "" {
-					t.Errorf("problem = %+v", p)
-				}
+		for _, p := range machineProblems([]api.Machine{tt.m}) {
+			got += p.Message
+			if p.Subject != tt.m.Name || p.Since.IsZero() || p.Fix == "" {
+				t.Errorf("problem = %+v", p)
 			}
-			return got == tt.want
 		}
-		if tt.m.ID != "" {
-			eventually(t, "the watch to notice", look)
-		} else if !look() {
+		if got != tt.want {
 			t.Errorf("%s: %q, want %q", tt.m.Name, got, tt.want)
 		}
 	}

@@ -135,6 +135,22 @@ func TestSwitchedOff(t *testing.T) {
 	}
 }
 
+// TestWrongClock is about certificates that the server made while its clock was
+// ahead, and about a machine whose clock is behind.
+func TestWrongClock(t *testing.T) {
+	ca := newCA(t)
+	client, _ := ClientTLS(ca.PEM(), agentCertUntil(t, ca, "agt-1", time.Now().Add(AgentLife+9*time.Hour)))
+	for _, behind := range []int{0, 20} {
+		client.Time = func() time.Time { return time.Now().AddDate(0, 0, -behind) }
+		state, err1, err2 := handshake(ca.ServerTLS(), client)
+		if err1 != nil || err2 != nil {
+			t.Errorf("%d days behind: %v, %v", behind, err1, err2)
+		} else if id, _ := ca.Agent(&state); id != "agt-1" {
+			t.Errorf("a certificate from the future makes its owner agent %q", id)
+		}
+	}
+}
+
 func TestPeers(t *testing.T) {
 	ca, other := newCA(t), newCA(t)
 	a, err := PeerTLS(ca.PEM(), agentCert(t, ca, "agt-1"))

@@ -138,7 +138,7 @@ var ErrRemoved = errors.New("the server has removed this machine; add it again w
 // its side.
 func (a *Agent) sync(ctx context.Context) error {
 	session := id.New("ses")
-	pause, refused := time.Second, 0
+	pause, removed := time.Second, 0
 	for seq := uint64(1); ctx.Err() == nil; seq++ {
 		req, err := a.request(ctx)
 		if err != nil {
@@ -151,30 +151,27 @@ func (a *Agent) sync(ctx context.Context) error {
 			return nil
 		case errors.Is(err, errPoked):
 			continue
-		case httpjson.IsCode(err, api.CodeUnauthorized):
-			// This ends all jobs, so be sure. It may have been the last request
-			// with a certificate that has just been replaced.
-			if refused++; refused < 3 {
-				a.Link.reconnect()
-				select {
-				case <-ctx.Done():
-				case <-time.After(time.Second):
-				}
-				continue
-			}
-			a.abandon(ctx)
-			return ErrRemoved
-		case err != nil:
-			a.Log.Warn("cannot reach the server, running jobs go on", "error", err, "retry_in", pause)
-			select {
-			case <-ctx.Done():
-			case <-time.After(pause):
-			}
-			pause = min(pause*2, 15*time.Second)
+		case err == nil:
+			pause, removed = time.Second, 0
+			a.apply(ctx, resp)
 			continue
+		case !httpjson.IsCode(err, api.CodeRemoved):
+			removed = 0 // other refusals may pass, for example when a clock is set right
+		default:
+			// This ends all jobs, so be sure.
+			if removed++; removed == 3 {
+				a.abandon(ctx)
+				return ErrRemoved
+			}
+			pause = time.Second
 		}
-		pause, refused = time.Second, 0
-		a.apply(ctx, resp)
+		a.Log.Warn("cannot work with the server, running jobs go on", "error", err, "retry_in", pause)
+		a.Link.reconnect() // a connection keeps the certificate that it began with
+		select {
+		case <-ctx.Done():
+		case <-time.After(pause):
+		}
+		pause = min(pause*2, 15*time.Second)
 	}
 	return nil
 }

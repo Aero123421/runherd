@@ -114,6 +114,9 @@ In Kubernetes or elsewhere, the server also runs as a container: `ghcr.io/runher
 
 - **Jobs** reach the internet and nothing private: not your network, not the machine they run on, not other VMs, no cloud
   metadata. Allow exceptions, such as a registry or a test database, with `network.allow_private`.
+- **GitHub's runner** in the VM has to reach these
+  [addresses](https://docs.github.com/en/actions/reference/runners/self-hosted-runners#accessible-domains-by-function).
+  `runherd status` says when the VMs of a machine do not get through to GitHub.
 - **Machines** need the server, and each other on port 7444 for copies of cached data; see the
   [table of ports](install.md#ports).
 - **Proxies and own CAs**: `proxy` and `ca_file` in `server.yaml`, `proxy` in `agent.yaml`. Jobs do not use the proxy by
