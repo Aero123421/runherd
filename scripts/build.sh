@@ -45,5 +45,6 @@ overlay=$out/helpers.json
 
 suffix=
 [ "$os" != windows ] || suffix=.exe
-compile "$os" "$arch" "$out/runherd$suffix" ./cmd/runherd -overlay "$overlay"
+# In a container there are no time zones but its own.
+compile "$os" "$arch" "$out/runherd$suffix" ./cmd/runherd -tags timetzdata -overlay "$overlay"
 compile "$os" "$arch" "$out/fleeting-plugin-runherd$suffix" ./cmd/fleeting-plugin-runherd

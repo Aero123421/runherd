@@ -130,9 +130,9 @@ Machines know every address in `urls` and find the one that leads. The database 
 way you do this for your other systems.
 
 The server also runs as a container, in Kubernetes for example: `ghcr.io/runherd/runherd`. Its data is in the volume
-`/var/lib/runherd/server`, and `/etc/runherd/server.yaml` has to give the address at which machines reach it as `urls`.
-Commands run inside of it, such as `docker exec runherd runherd status`. Machines that run VMs do not work in
-containers.
+`/var/lib/runherd`, for which a pod needs `fsGroup: 65532`, and `/etc/runherd/server.yaml` has to give the address at
+which machines reach it as `urls`. Commands run inside of it, such as `docker exec runherd runherd status`. Machines
+that run VMs do not work in containers.
 
 ## Networks
 
