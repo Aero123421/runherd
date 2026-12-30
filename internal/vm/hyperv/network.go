@@ -271,6 +271,9 @@ func (b *Backend) connect(ctx context.Context) error {
 
 // Listen opens the port on our address in the guests' network.
 func (b *Backend) Listen(ctx context.Context, port int) (net.Listener, string, error) {
+	if err := b.prepare(); err != nil {
+		return nil, "", err
+	}
 	b.mu.Lock()
 	b.port = port
 	b.mu.Unlock()

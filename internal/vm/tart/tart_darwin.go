@@ -19,10 +19,7 @@ import (
 // New prepares the directories. It succeeds without Tart; Probe says what is
 // missing.
 func New(o Options) (*Backend, error) {
-	b, err := newBackend(o)
-	if err != nil {
-		return nil, err
-	}
+	b := newBackend(o)
 	b.look, b.console, b.throttle = look, openConsole, throttle
 	return b, nil
 }

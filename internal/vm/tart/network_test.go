@@ -141,7 +141,7 @@ func TestSoftnetRefuses(t *testing.T) {
 }
 
 func TestListenerClosesStrangers(t *testing.T) {
-	b := &Backend{}
+	b := &Backend{o: Options{Dir: t.TempDir()}}
 	l, address, err := b.Listen(context.Background(), 0)
 	if err != nil {
 		t.Fatal(err)

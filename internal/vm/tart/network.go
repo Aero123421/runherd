@@ -229,6 +229,9 @@ func (b *Backend) Configure(_ context.Context, allowPrivate []string) error {
 // Listen opens the port for guests on all interfaces, because the ones of VMs come
 // and go with the VMs. Accept closes the connections of everybody else.
 func (b *Backend) Listen(ctx context.Context, port int) (net.Listener, string, error) {
+	if err := b.prepare(); err != nil {
+		return nil, "", err
+	}
 	l, err := new(net.ListenConfig).Listen(ctx, "tcp4", fmt.Sprintf(":%d", port))
 	if err != nil {
 		return nil, "", err

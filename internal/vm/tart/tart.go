@@ -100,21 +100,28 @@ var _ interface {
 	vm.Builder
 } = (*Backend)(nil)
 
-func newBackend(o Options) (*Backend, error) {
+// newBackend changes nothing on this Mac, see Listen.
+func newBackend(o Options) *Backend {
 	b := &Backend{o: o, diskSpace: hostinfo.Space, port: api.GuestPort, controls: map[string]*control{}}
 	b.images = newImages(b)
-	for _, dir := range []string{o.Dir, b.home(), filepath.Join(b.home(), "cache"), b.pullHome(), b.path("guests"), b.path("logs")} {
-		if err := private.Dir(dir); err != nil {
-			return nil, err
-		}
-	}
-	if err := os.Symlink(filepath.Join("..", "tart", "cache"), filepath.Join(b.pullHome(), "cache")); err != nil && !errors.Is(err, os.ErrExist) {
-		return nil, err
-	}
 	if n := o.Network; n.Subnet != "" || len(n.DNS) > 0 {
 		o.Log.Warn("network.subnet and network.dns have no effect on a Mac: macOS chooses the networks of VMs and answers their DNS requests")
 	}
-	return b, nil
+	return b
+}
+
+// prepare makes the directories.
+func (b *Backend) prepare() error {
+	for _, dir := range []string{b.o.Dir, b.home(), filepath.Join(b.home(), "cache"), b.pullHome(), b.path("guests"), b.path("logs")} {
+		if err := private.Dir(dir); err != nil {
+			return err
+		}
+	}
+	err := os.Symlink(filepath.Join("..", "tart", "cache"), filepath.Join(b.pullHome(), "cache"))
+	if errors.Is(err, os.ErrExist) {
+		return nil
+	}
+	return err
 }
 
 func (b *Backend) Name() string { return "tart" }

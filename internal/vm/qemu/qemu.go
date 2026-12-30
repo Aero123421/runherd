@@ -39,6 +39,7 @@ import (
 	"runherd/internal/disk"
 	"runherd/internal/iso"
 	"runherd/internal/netiso"
+	"runherd/internal/private"
 	"runherd/internal/vm"
 )
 
@@ -93,13 +94,10 @@ type record struct {
 	Address string `json:"address"`
 }
 
-// New finds the VMs that an earlier process of the agent has started. It leaves
-// them alone, because the agent may still be running. The machine need not be ready
-// for VMs, see Probe.
+// New finds the VMs that an earlier process of the agent has started. It changes
+// nothing, because the agent may still be running, or somebody only wants to know
+// about this machine. The machine need not be ready for VMs, see Probe.
 func New(o Options) (*Backend, error) {
-	if err := os.MkdirAll(o.Dir, 0o700); err != nil {
-		return nil, err
-	}
 	network, err := netiso.New(o.Network, filepath.Join(o.Dir, "allow_private"), o.Log)
 	if err != nil {
 		return nil, err
@@ -111,7 +109,7 @@ func New(o Options) (*Backend, error) {
 	}
 
 	entries, err := os.ReadDir(o.Dir)
-	if err != nil {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	running, err := survivors()
@@ -146,8 +144,11 @@ func New(o Options) (*Backend, error) {
 	return b, nil
 }
 
-// adopt takes over the VMs that New has found.
-func (b *Backend) adopt(ctx context.Context) {
+// adopt takes over vm_dir and the VMs that New has found there.
+func (b *Backend) adopt(ctx context.Context) error {
+	if err := private.Dir(b.dir); err != nil {
+		return err
+	}
 	b.mu.Lock()
 	for _, g := range b.guests {
 		if g.lost && b.running(g) {
@@ -161,6 +162,7 @@ func (b *Backend) adopt(ctx context.Context) {
 	if err := b.Yield(ctx, false); err != nil {
 		b.log.Warn("VMs that run already may stay slow", "error", err)
 	}
+	return nil
 }
 
 func (b *Backend) guest(id string) *guest {
@@ -177,7 +179,9 @@ func (b *Backend) Images() vm.Images { return b.images }
 // Listen implements vm.Backend. Until ctx ends, it also keeps the logs of VMs
 // small and guards their network.
 func (b *Backend) Listen(ctx context.Context, port int) (net.Listener, string, error) {
-	b.adopt(ctx)
+	if err := b.adopt(ctx); err != nil {
+		return nil, "", err
+	}
 	l, err := b.net.Listen(ctx, port)
 	if err != nil {
 		return nil, "", err

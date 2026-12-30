@@ -222,8 +222,8 @@ func fakeMac(t *testing.T, dir string) *Backend {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(filepath.ListSeparator)+os.Getenv("PATH"))
-	b, err := newBackend(Options{Dir: dir, Images: &files{}, Log: slog.New(slog.NewTextHandler(t.Output(), nil))})
-	if err != nil {
+	b := newBackend(Options{Dir: dir, Images: &files{}, Log: slog.New(slog.NewTextHandler(t.Output(), nil))})
+	if err := b.prepare(); err != nil {
 		t.Fatal(err)
 	}
 	b.look = func(context.Context) facts { return goodMac }

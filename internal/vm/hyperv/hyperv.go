@@ -115,6 +115,7 @@ var templates = map[api.Platform]string{
 	{OS: api.Linux, Arch: api.X64}:   "MicrosoftUEFICertificateAuthority",
 }
 
+// newBackend changes nothing on this machine, see Listen.
 func newBackend(o Options, sys system) (*Backend, error) {
 	subnet, err := netip.ParsePrefix(o.Network.Subnet)
 	if err != nil {
@@ -126,13 +127,8 @@ func newBackend(o Options, sys system) (*Backend, error) {
 		vms: map[string]record{}, next: rand.Uint32(),
 	}
 	b.images = &images{b: b, poke: make(chan struct{}, 1), bases: map[string]base{}, failures: map[string]failure{}}
-	for _, dir := range []string{b.path(), b.path("vms"), b.path("images")} {
-		if err := private.Dir(dir); err != nil {
-			return nil, err
-		}
-	}
 	entries, err := os.ReadDir(b.path("vms"))
-	if err != nil {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	for _, e := range entries {
@@ -146,6 +142,16 @@ func newBackend(o Options, sys system) (*Backend, error) {
 		}
 	}
 	return b, nil
+}
+
+// prepare makes the directories.
+func (b *Backend) prepare() error {
+	for _, dir := range []string{b.path(), b.path("vms"), b.path("images")} {
+		if err := private.Dir(dir); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (b *Backend) path(elem ...string) string {
@@ -333,7 +339,7 @@ func (b *Backend) List(ctx context.Context) ([]vm.State, error) {
 	}
 	// A directory is all that is left when Start or Destroy did not get to its end.
 	entries, err := os.ReadDir(b.path("vms"))
-	if err != nil {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	for _, e := range entries {

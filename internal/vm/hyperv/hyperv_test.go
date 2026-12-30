@@ -154,6 +154,9 @@ func openBackend(t *testing.T, o Options, m *machineForTest) *Backend {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := b.prepare(); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		for _, p := range b.shell.idle {
 			p.kill()

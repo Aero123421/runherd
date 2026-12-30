@@ -388,10 +388,13 @@ func TestYield(t *testing.T) {
 }
 
 func TestNewBackendTwice(t *testing.T) {
-	dir := t.TempDir()
-	for range 2 {
-		b, err := newBackend(Options{Dir: dir, Log: slog.New(slog.DiscardHandler)})
-		if err != nil {
+	dir := filepath.Join(t.TempDir(), "vms")
+	for i := range 2 {
+		b := newBackend(Options{Dir: dir, Log: slog.New(slog.DiscardHandler)})
+		if _, err := os.Stat(dir); (err != nil) != (i == 0) {
+			t.Errorf("just looking at a Mac has made directories: %v", err)
+		}
+		if err := b.prepare(); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(b.pullHome(), "cache", "x"), nil, 0o600); err != nil {

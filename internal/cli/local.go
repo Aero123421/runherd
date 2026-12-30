@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -243,9 +244,13 @@ func (s *share) config() (config.Agent, error) {
 	if err := a.Finish(); err != nil {
 		return a, err
 	}
-	if _, err := os.Stat(file); err == nil {
+	have, err := os.ReadFile(file)
+	switch {
+	case err == nil && bytes.Equal(have, text):
+		return a, nil // the same command as before, which has failed for another reason
+	case err == nil:
 		return a, fmt.Errorf("%s exists already, make your changes there and leave out the options", file)
-	} else if !errors.Is(err, fs.ErrNotExist) {
+	case !errors.Is(err, fs.ErrNotExist):
 		return a, err
 	}
 	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {

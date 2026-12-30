@@ -114,7 +114,7 @@ func (l *lab) restart() {
 	b, err := New(l.options)
 	must(l.t, err)
 	b.emulate = true
-	b.adopt(l.t.Context())
+	must(l.t, b.adopt(l.t.Context()))
 	l.Backend = b
 }
 
