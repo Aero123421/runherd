@@ -61,7 +61,7 @@ func (a adminAPI) problems(ctx context.Context, v *adminView, o *api.Overview) (
 		if t.Error != "" {
 			out = append(out, api.Problem{
 				Subject: t.Name, Message: t.Error, Since: t.ErrorAt,
-				Fix: "Check that the App is still installed on " + t.URL + " with all its permissions. Runherd keeps trying by itself.",
+				Fix: "Runherd keeps trying by itself.",
 			})
 		}
 	}

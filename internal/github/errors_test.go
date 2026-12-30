@@ -2,9 +2,13 @@ package github
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io"
+	"log"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -101,6 +105,14 @@ func TestExplain(t *testing.T) {
 	s = &source{app: App{URL: "https://127.0.0.1:1", ClientID: githubtest.ClientID, Signer: signer}}
 	if _, err := newREST(s.app, g.HTTP()).installations(t.Context()); !strings.Contains(explain(err, target), "cannot be reached") {
 		t.Errorf("no network: %q", explain(err, target))
+	}
+	foreign := httptest.NewUnstartedServer(http.NotFoundHandler())
+	foreign.Config.ErrorLog = log.New(io.Discard, "", 0)
+	foreign.StartTLS()
+	defer foreign.Close()
+	strict := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: x509.NewCertPool()}}}
+	if _, err := newREST(App{URL: foreign.URL, ClientID: githubtest.ClientID, Signer: signer}, strict).installations(t.Context()); !strings.Contains(explain(err, target), "ca_file") {
+		t.Errorf("a company's own certificate: %q", explain(err, target))
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
 	defer cancel()

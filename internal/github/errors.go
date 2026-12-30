@@ -3,6 +3,7 @@ package github
 import (
 	"cmp"
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -62,6 +63,9 @@ func explain(err error, t *store.Target) string {
 	case patience(err) > 0:
 		return "GitHub asks for a pause after too many requests. This ends by itself."
 	case status == 0:
+		if _, ok := errors.AsType[x509.UnknownAuthorityError](err); ok {
+			return "GitHub's certificate comes from an authority that this server does not know. If it is your company's own, for GitHub Enterprise Server or a proxy that looks into connections, name its certificate as ca_file in this server's configuration."
+		}
 		if e, ok := errors.AsType[*url.Error](err); ok {
 			return fmt.Sprintf("GitHub cannot be reached: %v. Check this server's network, proxy and firewall.", e.Err)
 		}
