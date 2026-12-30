@@ -395,6 +395,70 @@ func TestCacheClientWithoutAgent(t *testing.T) {
 	}
 }
 
+// BuildKit fails the build when it cannot save something, so it is told that all is
+// well. The job's log says otherwise.
+func TestBuildKitWithoutAgent(t *testing.T) {
+	v := newVM(t)
+	if err := v.saveState(); err != nil {
+		t.Fatal(err)
+	}
+	v.agent.Close()
+	do := func(method, address string, body io.Reader) (status int, header http.Header, a struct {
+		OK      bool
+		URL     string `json:"signed_upload_url"`
+		CacheID int
+	}) {
+		t.Helper()
+		r, _ := http.NewRequest(method, address, body)
+		r.Header.Set("User-Agent", "buildkit/v0.26")
+		resp, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			err = json.NewDecoder(resp.Body).Decode(&a)
+		}
+		if err != nil || resp.StatusCode >= 300 {
+			t.Errorf("%s %s: %s, %v", method, address, resp.Status, err)
+		}
+		return resp.StatusCode, resp.Header, a
+	}
+	entry, layer := strings.NewReader(`{"key":"k","version":"v"}`), make([]byte, 5<<20)
+
+	v2 := v.forwarder.URL + cacheV2
+	if _, _, a := do("POST", v2+"GetCacheEntryDownloadURL", entry); a.OK {
+		t.Error("found something without an agent")
+	}
+	_, _, a := do("POST", v2+"CreateCacheEntry", entry)
+	if !a.OK {
+		t.Error("an entry cannot be saved")
+	}
+	if _, h, _ := do("PUT", a.URL+"?comp=block&blockid=1", bytes.NewReader(layer)); h.Get("X-Ms-Request-Id") == "" {
+		t.Error("BuildKit would crash")
+	}
+	if _, _, a := do("POST", v2+"FinalizeCacheEntryUpload", entry); !a.OK {
+		t.Error("an entry was not saved")
+	}
+
+	v1 := v.forwarder.URL + cacheV1
+	if status, _, _ := do("GET", v1+"cache?keys=k&version=v", nil); status != http.StatusNoContent {
+		t.Error("found something without an agent")
+	}
+	_, _, a = do("POST", v1+"caches", entry)
+	if a.CacheID == 0 {
+		t.Error("an entry cannot be saved")
+	}
+	upload := fmt.Sprint(v1, "caches/", a.CacheID)
+	do("PATCH", upload, bytes.NewReader(layer))
+	do("POST", upload, strings.NewReader("{}"))
+
+	var out strings.Builder
+	if err := Hook(t.Context(), "completed", v.statePath(), &out); err != nil || !strings.Contains(out.String(), "could not save all of its cache") {
+		t.Errorf("the job's log says %q, %v", out.String(), err)
+	}
+}
+
 // Other clients, such as sccache, speak Protobuf.
 func TestMissInProtobuf(t *testing.T) {
 	v := newVM(t)
@@ -491,7 +555,7 @@ func TestForwarderStreams(t *testing.T) {
 	defer proxy.Close()
 
 	for _, via := range []string{"", strings.Replace(proxy.URL, "http://", "http://user:secret@", 1)} {
-		f := newForwarder(&url.URL{Scheme: "http", Host: "127.0.0.1:1"}, vmToken, forwarding{URL: "http://self", Key: "key"}, slog.New(slog.DiscardHandler))
+		f := newForwarder(&url.URL{Scheme: "http", Host: "127.0.0.1:1"}, vmToken, forwarding{URL: "http://self", Key: "key"}, "", slog.New(slog.DiscardHandler))
 		f.toGitHub.Transport.(*http.Transport).TLSClientConfig = github.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
 		front := httptest.NewServer(f)
 		defer front.Close()

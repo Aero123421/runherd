@@ -22,6 +22,7 @@ import (
 const (
 	peakFile     = "peak-memory-mib"
 	problemsFile = "problems"
+	lostFile     = "cache-lost"
 )
 
 type hookPaths struct{ started, completed string }
@@ -88,6 +89,9 @@ func Hook(ctx context.Context, event, statePath string, out io.Writer) error {
 			return errors.New(resp.Message)
 		}
 	case "completed":
+		if _, err := os.Stat(filepath.Join(filepath.Dir(statePath), lostFile)); err == nil {
+			fmt.Fprintln(out, "Runherd: a build could not save all of its cache, because this machine's cache was not available.")
+		}
 		peak, _ := os.ReadFile(filepath.Join(filepath.Dir(statePath), peakFile))
 		mib, _ := strconv.ParseInt(string(peak), 10, 64) // 0 means unknown
 		var resp api.JobCompletedResponse

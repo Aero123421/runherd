@@ -321,6 +321,34 @@ func TestNobodyCanRunIt(t *testing.T) {
 	}
 }
 
+// TestImageBuild has a machine that builds an image. What that takes is not there
+// for jobs, but the machine is as large as before for those who can wait.
+func TestImageBuild(t *testing.T) {
+	p := newPool(t, Config{})
+	p.add("m", 8, 64)
+	p.state["m"].Building, p.state["m"].MaxVMs = api.Resources{CPU: 4, MemoryMiB: 4 << 10, DiskGiB: 64}, 2
+	p.step(0)
+	large, small, next := p.launch("large", "x"), p.launch("small", "y"), p.launch("small", "z")
+	p.step(time.Second)
+	if p.on(large) != "" || p.on(small) == "" || p.on(next) != "" {
+		t.Errorf("beside the build run the large job (%q) and the small ones (%q, %q)", p.on(large), p.on(small), p.on(next))
+	}
+	p.end(next)
+	if _, never := p.Blocked("large", nil); never {
+		t.Error("the machine counts as too small for good")
+	}
+	if got := p.Machines()[0].Used; got.CPU != 6 || got.MemoryMiB != 8<<10 {
+		t.Errorf("used = %+v", got)
+	}
+	p.state["m"].Building = api.Resources{}
+	p.end(small)
+	p.step(time.Second)
+	p.step(time.Second)
+	if p.on(large) == "" {
+		t.Error("the large job does not start after the build")
+	}
+}
+
 // TestLostMachine checks that jobs move on when a machine falls silent.
 func TestLostMachine(t *testing.T) {
 	p := newPool(t, Config{})

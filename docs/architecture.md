@@ -153,14 +153,16 @@ job-started hook reported. Writing to a branch's scope also needs an event from 
 *job started* message. With `cache.scope: group` or `organization`, jobs can also read what the default branch of other
 repositories wrote. Nothing makes a job write into another repository's cache. Entries belong to the repository's ID on
 its GitHub server, not to its name, so a new repository with an old name starts empty. Shared entries never cross GitHub
-servers, and forks never read them. An entry that no online machine can deliver is a miss and may be saved again. Unused
-bytes, and entries whose bytes are lost, are removed one to two hours after that is noticed.
+servers, and forks never read them. An entry that no online machine can deliver does not count: a lookup goes on to the
+next best one, and the key may be saved again. Unused bytes, and entries whose bytes are lost, are removed one to two
+hours after that is noticed.
 
 **Protocols.**
 - GitHub's cache service v2 (Twirp plus Azure block blobs) and v1 for GitHub Enterprise Server. Nothing changes in the
   workflow: the guest helper replaces `externals/node*/bin/node` with a launcher that points `ACTIONS_RESULTS_URL` and
   `ACTIONS_CACHE_URL` at a forwarder in the VM. The forwarder sends cache calls to the agent and everything else, such as
-  artifacts, straight to GitHub.
+  artifacts, straight to GitHub. BuildKit fails the build when it cannot save something, so the agent, and the forwarder
+  when no agent answers, throw away what cannot be saved and tell BuildKit that all is well.
 - Volumes, through the action in `actions/cache`: the saved directory is an EROFS image that the agent plugs into the VM as
   a read-only disk and the guest mounts with an overlay. Nothing is unpacked, so the size of the directory hardly
   matters. Where this is not possible the action falls back to the normal cache.
@@ -181,8 +183,10 @@ Blobs are copied from machine to machine. The server signs a manifest with the d
 it uses an image. Backends that cannot boot QCOW2 convert the file once (`internal/disk`).
 
 GitHub gives no jobs to a runner when a newer version has been out for 63 days, or 30 with GitHub Enterprise Server, so
-images are rebuilt every week. The previous build stays for a rollback. An imported image is only used after an
-administrator has activated it: whoever controls one machine must not be able to hand an image to all others.
+images are rebuilt every week. The build before the one in use stays on the machine that made it, for a rollback, until
+a newer image needs the room; elsewhere the cache may drop it. An imported image is only used after an administrator has
+activated it: whoever controls one machine must not be able to hand an image to all others. From then on Runherd builds
+none in its place.
 
 ### What an image provides
 
@@ -219,6 +223,7 @@ only on 127.0.0.1. The node launcher takes the place of `node` in the runner's `
 | Path | Purpose |
 |---|---|
 | `POST /_runherd/upstream` | the node launcher says where GitHub's own services are |
+| `PUT /_runherd/cache/nowhere` | where BuildKit uploads to while the agent does not answer |
 | `POST /_runherd/volumes/restore`, `save` | used by the action in `actions/cache`. The error code `unsupported` tells it to use the normal cache. |
 | `/twirp/github.actions.results.api.v1.CacheService/…` | to the agent: `/guest/v1/cache/actions/twirp/…` |
 | `/_apis/artifactcache/…` | to the agent: `/guest/v1/cache/actions/_apis/artifactcache/…` |

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"maps"
+	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
@@ -26,11 +27,10 @@ var buffers = sync.Pool{New: func() any { b := make([]byte, 256<<10); return &b 
 
 // client is the job that a request of GitHub's protocol comes from.
 type client struct {
-	vm    *vm
-	kind  api.CacheKind
-	token api.Secret
-	// strict clients fail the job when they cannot save an entry.
-	strict bool
+	vm     *vm
+	kind   api.CacheKind
+	token  api.Secret
+	strict bool // see api.StrictCacheClient
 }
 
 // upload is an entry on its way from a guest into one new blob.
@@ -40,8 +40,9 @@ type upload struct {
 	kind         api.CacheKind
 	key, version string
 	strict       bool
-	max          int64       // 0 means no limit
-	over         atomic.Bool // the client will not come back
+	max          int64                     // 0 means no limit
+	over         atomic.Bool               // the client will not come back
+	heard        atomic.Pointer[time.Time] // when it last sent something
 
 	mu          sync.Mutex
 	reservation string            // for the server, until it is used or given back
@@ -83,45 +84,68 @@ func (j client) newUpload(key, version string, size int64) *upload {
 func (j client) find(key, version string) *upload {
 	j.vm.mu.Lock()
 	defer j.vm.mu.Unlock()
-	found := j.newUpload(key, version, 0)
-	found.closed = true
-	for _, u := range j.vm.uploads {
-		if u.kind == j.kind && u.key == key && u.version == version && u.number > found.number {
-			found = u
+	u := j.newUpload(key, version, 0)
+	u.closed = true
+	return cmp.Or(j.vm.latest(u), u)
+}
+
+// latest returns the last upload of the same entry, if there is one. The caller
+// holds the lock.
+func (v *vm) latest(u *upload) (last *upload) {
+	for _, other := range v.uploads {
+		if other.kind == u.kind && other.key == u.key && other.version == u.version && (last == nil || other.number > last.number) {
+			last = other
 		}
 	}
-	return found
+	return last
 }
 
-// upload returns the upload with the number that the guest was given, or a closed
-// one.
-func (v *vm) upload(number string) *upload {
+// upload returns the upload with the number that the guest was given. One that is not
+// known, because the agent was restarted since, is closed.
+func (j client) upload(number string) *upload {
+	v := j.vm
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if u := v.uploads[number]; u != nil {
-		return u
+	u := v.uploads[number]
+	if u == nil {
+		u = &upload{vm: v, key: "upload " + number, strict: j.strict, closed: true}
+		if v.uploads != nil && len(v.uploads) < maxUploads {
+			v.uploads[number] = u // so that the job's log tells of it only once
+		}
 	}
-	return &upload{vm: v, closed: true}
+	return u
 }
 
-// add remembers an upload. Those that are over stay as long as there is room,
-// because clients repeat calls.
+// add remembers a new upload, unless there is one of the same entry that goes on: the
+// end of an upload only names the entry. Those that are over stay as long as there is
+// room, because clients repeat calls.
 func (v *vm) add(u *upload) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.ctx.Err() != nil {
 		return v.ctx.Err()
 	}
+	now := time.Now()
+	if last := v.latest(u); last != nil && !last.over.Load() && now.Sub(*last.heard.Load()) < silence {
+		return httpjson.Errorf(api.CodeConflict, "another step of this job is saving this key")
+	}
+	v.made++
+	u.number = v.made
+	u.heard.Store(&now)
 	if len(v.uploads) >= maxUploads {
 		maps.DeleteFunc(v.uploads, func(_ string, u *upload) bool { return u.over.Load() })
 	}
 	if len(v.uploads) >= maxUploads {
 		return httpjson.Errorf(api.CodeForbidden, "this job has %d unfinished cache uploads", maxUploads)
 	}
-	v.made++
-	u.number = v.made
 	v.uploads[strconv.Itoa(u.number)] = u
 	return nil
+}
+
+func (v *vm) forget(u *upload) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	delete(v.uploads, strconv.Itoa(u.number))
 }
 
 // claim counts the blocks of all uploads, because each costs some memory. It
@@ -137,37 +161,40 @@ func (v *vm) claim(n int) bool {
 }
 
 // reserve asks the server whether an entry may be saved. A strict client is not told
-// about a refusal, unless the entry exists already.
+// about a refusal, unless the entry exists already or is being saved.
 func (c *Cache) reserve(ctx context.Context, j client, key, version string, size int64) (*upload, error) {
-	if u := j.find(key, version); u.untouched() {
-		return u, nil // the client did not get the first answer
-	}
 	u := j.newUpload(key, version, size)
-	var out api.CacheReserveResponse
-	err := c.ask(ctx, "reserve", api.CacheReserveRequest{Instance: j.vm.id, Kind: j.kind, RuntimeToken: j.token,
-		Key: key, Version: version, Size: size}, &out)
-	if httpjson.IsCode(err, api.CodeConflict) {
-		return nil, err
-	}
-	u.reservation, u.max = out.Upload, out.MaxBytes
+	err := j.vm.add(u)
 	if err == nil {
-		err = u.fits(size)
+		err = c.allow(ctx, u, j.token)
 	}
-	if err != nil {
+	if err == nil {
+		return u, nil
+	}
+	if !httpjson.IsCode(err, api.CodeConflict) {
 		c.lose(ctx, u, err)
-	}
-	if err == nil || j.strict {
-		if err = j.vm.add(u); err != nil {
-			c.lose(ctx, u, err)
+		if u.strict {
+			return u, nil
 		}
 	}
-	return u, err
+	j.vm.forget(u)
+	return nil, err
 }
 
-func (u *upload) untouched() bool {
+func (c *Cache) allow(ctx context.Context, u *upload, token api.Secret) error {
+	var out api.CacheReserveResponse
+	err := c.ask(ctx, "reserve", api.CacheReserveRequest{Instance: u.vm.id, Kind: u.kind, RuntimeToken: token,
+		Key: u.key, Version: u.version, Size: u.size}, &out)
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	return u.w == nil && !u.closed
+	u.reservation, u.max = out.Upload, out.MaxBytes
+	switch {
+	case err != nil:
+		return err
+	case u.closed:
+		return errors.New("the VM ended before the server answered")
+	}
+	return u.fits(u.size)
 }
 
 // lose gives up on an upload. A strict client does not hear of it: what else it
@@ -219,16 +246,20 @@ func (u *upload) close() {
 	}
 }
 
-// take runs receive, which stores a part of an upload. What a strict client sends
-// in vain is read all the same.
+// take runs receive, which stores a part of an upload. A refusal would fail the job of
+// a strict client, so what it sends in vain is read all the same. When that does not
+// work, as when the agent stops, the connection breaks off and the client tries again.
 func (c *Cache) take(u *upload, body *incoming, receive func() error) error {
+	body.heard = &u.heard
 	err := receive()
-	if err == nil || body.err != nil {
-		return err
+	if err != nil && body.err == nil {
+		c.lose(body.r.Context(), u, err)
+		if u.strict {
+			_, err = io.Copy(io.Discard, body)
+		}
 	}
-	c.lose(body.r.Context(), u, err)
-	if u.strict {
-		_, err = io.Copy(io.Discard, body)
+	if err != nil && u.strict {
+		panic(http.ErrAbortHandler)
 	}
 	return err
 }

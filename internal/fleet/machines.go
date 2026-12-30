@@ -82,7 +82,7 @@ func (f *Fleet) Machines() []api.Machine {
 		m := api.Machine{
 			ID: a.row.ID, Name: a.row.Name, Labels: a.row.Labels,
 			Online: a.online(now), LastSeen: a.seen, Drained: a.row.Drained, DrainReason: a.row.DrainReason,
-			Facts: a.row.Facts, State: a.row.State, NoGitHubSince: a.noGitHub,
+			Facts: a.row.Facts, State: a.row.State, NoGitHubSince: a.noGitHub, Used: a.row.State.Building,
 		}
 		if now.Before(a.restUntil) {
 			m.RestingSince, m.RestingUntil, m.RestReason = a.failedAt, a.restUntil, a.failure

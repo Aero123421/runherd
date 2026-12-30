@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -456,6 +457,17 @@ func (s *Store) oldest(t *tier, n int64) (out []*place, size int64) {
 		out = append(out, p)
 	}
 	return out, size
+}
+
+// most is how much one of the disks could take without the blobs that may leave it.
+func (s *Store) most() (n int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, t := range s.tiers {
+		_, idle := s.oldest(t, math.MaxInt64)
+		n = max(n, t.limit-t.used-t.held+idle)
+	}
+	return n
 }
 
 // unused returns the blobs that may leave a tier, the least recently used first.

@@ -498,6 +498,10 @@ func TestCache(t *testing.T) {
 		three.finds("still there", far, mainToken, "three", "lonely")
 		one.save(main, mainToken, "lonely", "again")
 		three.finds("replaced", far, mainToken, "again", "lonely")
+		one.save(main, mainToken, "near-1", "one")
+		three.save(far, mainToken, "near-2", "three")
+		one.finds("the newest within reach", main, mainToken, "one", "near-")
+		three.finds("the newest", far, mainToken, "three", "near-")
 
 		for what, r := range map[string]api.CacheReserveRequest{
 			"no key":            {Key: "", Version: "v"},
@@ -527,11 +531,29 @@ func TestCache(t *testing.T) {
 			t.Errorf("eleven keys: %v", err)
 		}
 
-		sum, err := s.db.CacheSummary(ctx, 1)
-		if err != nil || sum.Hits != 12 || sum.Misses != 5 {
-			t.Errorf("counted %+v, %v", sum, err)
+		if n := s.counted(); n != (store.CacheCount{}) {
+			t.Errorf("%+v lookups have written to the database", n)
+		}
+		over, end := context.WithCancel(ctx)
+		end()
+		s.cache.write(over, s.Server) // fails, but the numbers stay
+		if err := s.cache.run(over, s.Server); err != nil {
+			t.Fatal(err)
+		}
+		if n := s.counted(); n != (store.CacheCount{Hits: 14, Misses: 5}) {
+			t.Errorf("counted %+v", n)
 		}
 	})
+}
+
+// counted returns the lookups that are in the statistics.
+func (s *cacheServer) counted() store.CacheCount {
+	s.t.Helper()
+	sum, err := s.db.CacheSummary(s.t.Context(), 1)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return store.CacheCount{Hits: sum.Hits, Misses: sum.Misses}
 }
 
 func (m *cacheMachine) inventory(r api.InventoryRequest) []string {
@@ -825,6 +847,7 @@ func TestCacheObjects(t *testing.T) {
 		get(http.MethodGet, "second", "range", "bytes=0-0")
 		get(http.MethodGet, "second", "range", "bytes=0-99")
 		get(http.MethodGet, "second", "range", "bytes=100-199")
+		s.cache.write(ctx, s.Server)
 		if sum, err := s.db.CacheSummary(ctx, 1); err != nil || sum.Hits != 2 || sum.Misses != 1 || len(sum.Repos) != 1 || sum.Repos[0].Repo != "runner/t1_abcdef/project/42" || sum.Repos[0].Bytes != 6 {
 			t.Errorf("summary = %+v, %v", sum, err)
 		}
@@ -840,8 +863,10 @@ func TestCacheObjects(t *testing.T) {
 			}
 			return e[0].UsedAt
 		}
+		if _, err := s.raw.ExecContext(ctx, "UPDATE cache_entries SET used_at = used_at - 3600000"); err != nil {
+			t.Fatal(err)
+		}
 		before := used()
-		time.Sleep(5 * time.Millisecond)
 		get(http.MethodHead, "second")
 		if used() != before {
 			t.Error("HEAD counts as use")

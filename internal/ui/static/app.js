@@ -261,7 +261,7 @@ const pages = {
         ['Drained because', m.drained && m.drain_reason],
         ['System', `${f.os_version ?? f.platform.os}, ${f.cpus} CPUs, ${Math.round(f.memory_mib / 1024)} GiB of memory`],
         ['For jobs', `${room.cpu} CPUs, ${Math.round(room.memory_mib / 1024)} GiB of memory, ${room.disk_gib} GiB of disk`],
-        ['In use', `${count(m.instances, 'VM')} with ${m.used.cpu} CPUs and ${Math.round(m.used.memory_mib / 1024)} GiB`],
+        ['In use', `${count(m.instances, 'VM')}${m.state.building ? ' and an image build' : ''} with ${m.used.cpu} CPUs and ${Math.round(m.used.memory_mib / 1024)} GiB`],
         ['Runs', f.backends?.map(b => `${b.guests.map(g => `${g.os}/${g.arch}`).join(' and ')} with ${b.name}`).join('; ')],
         ['Labels', Object.entries(m.labels ?? {}).map(([k, v]) => `${k}=${v}`).join(', ')],
         ['Agent', f.agent_version],
@@ -283,13 +283,13 @@ const pages = {
   async images() {
     return [h('h1', null, 'Images'), table([
       ['Image', i => i.name],
-      ['State', i => i.active ? state('good', 'in use') : state('', 'not in use')],
+      ['State', i => i.active ? state('good', 'in use') : state('', i.usable ? 'can be used' : 'not in use')],
       ['Made', i => i.created_at ? since(i.created_at) : 'by each machine'],
       ['Runner', i => i.manifest?.runner_version],
       ['Machines', i => i.machines?.map(m => h('div', null, `${m.machine}: ${m.phase}`, m.message && h('span', { class: 'soft' }, ` – ${m.message}`))), 'wide'],
-      ['', i => mayAll('admin') && i.id && (i.active
+      ['', i => mayAll('admin') && (i.active
         ? action('Build', `Make a new build of ${i.name}?`, 'One machine makes it now instead of waiting for the weekly build.', () => api('POST', `images/${part(i.name)}/build`, {}))
-        : action('Use', `Use this build of ${i.name}?`, 'All new VMs boot from it. Only do this if you know who made it.', () => api('POST', `images/${part(i.id)}/activate`, {}))), 'actions'],
+        : i.usable && action('Use', `Use this build of ${i.name}?`, 'All new VMs boot from it. Only do this if you know who made it.', () => api('POST', `images/${part(i.id)}/activate`, {}))), 'actions'],
     ], await get('images'), 'None yet.')];
   },
 

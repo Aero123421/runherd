@@ -13,7 +13,8 @@ does, and the job reads while the copy still arrives.
 | `cache:` in GitLab | after the setup in [gitlab.md](gitlab.md) |
 
 At GitHub, the end of the job's log says what was restored, from where, and how long it took. A cache that cannot be
-reached never fails a job; it only costs the time to do the work again.
+reached never fails a job; it only costs the time to do the work again. `docker build` would fail when it cannot save
+its cache, so it goes on as if it had, and the end of the job's log says that it has not.
 
 ## Directories with many small files
 
@@ -95,10 +96,13 @@ sudo runherd cache clear acme/website --prefix modules-
 
 Jobs stop finding it at once. The space on the disks is free again after one to three hours.
 
+To keep lookups quick, hits and misses appear up to a minute late, and the time of the last use can be an hour too old.
+
 ## Misses that surprise
 
-- The machine that has the data is switched off, or port 7444 between the machines is closed. The log of the machine that
-  ran the job says so: `sudo journalctl -u runherd-agent`.
+- The machine that has the data is switched off. A restore key then finds the newest entry on the machines that are on.
+- Port 7444 between the machines is closed. The log of the machine that ran the job says so:
+  `sudo journalctl -u runherd-agent`.
 - The key contains something that changes with every run.
 - The job was started by an event that may not write, such as `workflow_run`. See `write_events` in
   [configuration.md](configuration.md#cache).

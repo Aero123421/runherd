@@ -21,12 +21,7 @@ import (
 func (c *Cache) ServeGuest(w http.ResponseWriter, r *http.Request, instance string) {
 	kind, path, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/guest/v1/cache/"), "/")
 	token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	agent := r.UserAgent()
-	j := client{
-		vm: c.vm(instance), kind: api.CacheKind(kind), token: api.Secret(token),
-		// BuildKit fails the whole build when it cannot save its cache.
-		strict: strings.HasPrefix(agent, "buildkit/") || strings.HasPrefix(agent, "go-actions-cache/"),
-	}
+	j := client{vm: c.vm(instance), kind: api.CacheKind(kind), token: api.Secret(token), strict: api.StrictCacheClient(r.UserAgent())}
 	method, is2 := strings.CutPrefix(path, "twirp/github.actions.results.api.v1.CacheService/")
 	path, is1 := strings.CutPrefix(path, "_apis/artifactcache/")
 	if j.kind != api.CacheActions && j.kind != api.CacheVolume || !is1 && !is2 {
@@ -92,7 +87,7 @@ func (c *Cache) version2(w http.ResponseWriter, r *http.Request, j client, metho
 		u, err := c.reserve(r.Context(), j, q.key, q.version, 0)
 		switch {
 		case err == nil:
-			a = answer{OK: true, UploadURL: c.address(r.Host, grant{VM: j.vm.id, Upload: strconv.Itoa(u.number)})}
+			a = answer{OK: true, UploadURL: c.address(r.Host, grant{VM: j.vm.id, Upload: strconv.Itoa(u.number), Strict: j.strict})}
 		case httpjson.IsCode(err, api.CodeConflict):
 			// To clients this code means that there is nothing left to do.
 			twirpError(w, http.StatusConflict, "already_exists", reason(err))
@@ -233,7 +228,7 @@ func (c *Cache) version1(w http.ResponseWriter, r *http.Request, j client, path 
 		}
 		writeJSON(w, http.StatusCreated, map[string]int{"cacheId": u.number})
 	case r.Method == http.MethodPatch && isUpload:
-		u, body := j.vm.upload(name), newIncoming(w, r)
+		u, body := j.upload(name), newIncoming(w, r)
 		err := c.take(u, body, func() error {
 			var from, to int64
 			if n, _ := fmt.Sscanf(r.Header.Get("Content-Range"), "bytes %d-%d/", &from, &to); n < 2 || from < 0 || to < from || to > maxBlock {
@@ -253,7 +248,7 @@ func (c *Cache) version1(w http.ResponseWriter, r *http.Request, j client, path 
 		r.Body = http.MaxBytesReader(w, r.Body, maxMessage)
 		err := httpjson.Read(r, &in)
 		if err == nil {
-			u := j.vm.upload(name)
+			u := j.upload(name)
 			u.inSequence()
 			_, err = c.finish(r.Context(), u, in.Size)
 		}

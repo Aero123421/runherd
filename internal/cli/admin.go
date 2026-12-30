@@ -37,9 +37,11 @@ func (c *cli) imageCommand() *cobra.Command {
 		return show(ctx, c, "images", func(list []api.Image) {
 			rows := make([][]string, 0, len(list))
 			for _, i := range list {
-				state, runner := "in use", ""
-				if !i.Active {
-					state = "not in use"
+				state, runner := "not in use", ""
+				if i.Active {
+					state = "in use"
+				} else if i.Usable {
+					state = "can be activated"
 				}
 				if i.Manifest != nil {
 					runner = i.Manifest.RunnerVersion

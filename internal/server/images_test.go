@@ -338,6 +338,22 @@ func TestImagesBuilders(t *testing.T) {
 	if asleep.spec("linux-x64").Build == nil {
 		t.Error("the builder should build once it accepts work")
 	}
+
+	// Another one, which only lacks what matters less than room for the VM.
+	if _, err := s.fleet.UpdateAgent(t.Context(), drained.id(), func(a *store.Agent) error { a.Drained = false; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	drained.facts.PeerURL = ""
+	drained.state.Room, asleep.state.Room = api.Resources{CPU: 2, MemoryMiB: 2 << 10}, api.Resources{CPU: 1, MemoryMiB: 64 << 10}
+	drained.settings()
+	asleep.settings()
+	s.images.mu.Lock()
+	*s.images.task("linux-x64") = imagesWork{}
+	s.images.mu.Unlock()
+	s.step()
+	if drained.spec("linux-x64").Build == nil {
+		t.Error("a machine was told to build that is too small for it")
+	}
 }
 
 // TestImagesRollback goes through several builds, back to an older one, and on.
@@ -347,6 +363,18 @@ func TestImagesRollback(t *testing.T) {
 	do := func(path string) error {
 		_, err := admin.Do(t.Context(), http.MethodPost, "/api/v1/images/"+path, nil, nil)
 		return err
+	}
+	// spare are the builds that the list calls usable, and the machines that have them.
+	spare := func() (out []string) {
+		for _, i := range s.imagesList() {
+			if i.Usable {
+				out = append(out, i.ID)
+				for _, m := range i.Machines {
+					out = append(out, m.Machine+" "+m.Phase)
+				}
+			}
+		}
+		return out
 	}
 	build := func(c string) (id, digest string) {
 		t.Helper()
@@ -390,9 +418,16 @@ func TestImagesRollback(t *testing.T) {
 		t.Errorf("the active and the previous build should be kept, not %v", d)
 	}
 
-	// The third one is bad. Going back must not start another build of the same.
+	// The third one is bad. Going back takes a machine that has the second one, and
+	// must not start another build of the same.
+	if err := do(secondID + "/activate"); !httpjson.IsCode(err, api.CodeConflict) || spare() != nil {
+		t.Errorf("a build that nobody has was activated: %v, and the list offers %q", err, spare())
+	}
 	if err := s.db.PutInventory(t.Context(), m.id(), api.InventoryRequest{Full: true, Blobs: []api.BlobState{{Digest: second, Size: 100, Tier: "ssd"}}}); err != nil {
 		t.Fatal(err)
+	}
+	if got := spare(); !slices.Equal(got, []string{secondID, "one ready"}) {
+		t.Errorf("the list offers %q", got)
 	}
 	if err := do(secondID + "/activate"); err != nil {
 		t.Fatal(err)
@@ -565,6 +600,47 @@ func TestImagesImport(t *testing.T) {
 	if want := []string{"machine:one image.import windows-x64", "token:admin image.activate windows-x64"}; !slices.Equal(done, want) {
 		t.Errorf("audit log = %q", done)
 	}
+}
+
+// TestImagesChosen activates the image of a person for a system that Runherd can
+// build images for. No build replaces it, neither one that is on its way nor a new
+// one while the machine that has the image is off, unless a person asks for one.
+func TestImagesChosen(t *testing.T) {
+	s := startServer(t)
+	one, two := s.imagesAgent("one", "qemu", imagesLinux), s.imagesAgent("two", "qemu", imagesLinux)
+	b, _ := imagesBuilder(t, one, two)
+	order := b.spec("linux-x64").Build
+	own := imagesManifest("linux-x64", imagesLinux, "c")
+	got, err := one.report(api.ImageBuiltRequest{Manifest: own})
+	if err != nil {
+		t.Fatal(err)
+	}
+	one.has("linux-x64", own.Digest)
+	admin := s.person(api.RoleAdmin)
+	if _, err := admin.Do(t.Context(), http.MethodPost, "/api/v1/images/"+got.ID+"/activate", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.report(api.ImageBuiltRequest{Build: order.ID, Manifest: imagesManifest("linux-x64", imagesLinux, "a")}); !httpjson.IsCode(err, api.CodeConflict) {
+		t.Errorf("a build that was on its way is still wanted: %v", err)
+	}
+
+	one.state.Images = nil // as good as off
+	one.settings()
+	s.images.mu.Lock()
+	s.images.lost["linux-x64"] = s.images.lost["linux-x64"].Add(-time.Hour)
+	s.images.mu.Unlock()
+	for _, m := range []*imagesAgent{one, two} {
+		if got := m.spec("linux-x64"); got.Digest != own.Digest || got.Build != nil {
+			t.Errorf("the chosen image is replaced: %+v", got)
+		}
+	}
+	if q := s.images.problems(s.Server); len(q) != 1 || !strings.HasPrefix(q[0].Fix, "Start one ") || !strings.Contains(q[0].Fix, "image build linux-x64") {
+		t.Errorf("problems = %+v", q)
+	}
+	if _, err := admin.Do(t.Context(), http.MethodPost, "/api/v1/images/linux-x64/build", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	imagesBuilder(t, one, two)
 }
 
 func TestImagesMac(t *testing.T) {

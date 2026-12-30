@@ -8,8 +8,9 @@ sudo runherd image list
 ```
 
 Every image contains GitHub's runner, and GitHub gives no more jobs to a runner when a newer version has been out for 63
-days, or for 30 with GitHub Enterprise Server. So images are made new every week (`rebuild`). The previous one stays for a
-rollback: `runherd image list` shows its ID, and `runherd image activate ID` goes back to it.
+days, or for 30 with GitHub Enterprise Server. So images are made new every week (`rebuild`). The machine that made the
+previous one keeps it for a rollback, unless a new image needs the room: `runherd image list` shows what can be
+activated, and `runherd image activate ID` goes back to it.
 
 ## Linux
 
@@ -34,6 +35,11 @@ sudo runherd image build linux-x64
 ```
 
 If the script fails, the old image stays in use, and `runherd status` shows the end of its output.
+
+The build runs in a VM with up to 4 CPUs and 4 GiB of memory, but never more than the machine's `limits`. It does not
+wait for jobs that run there already, and new ones only get what it leaves. A machine where VMs may use less than 2 CPUs
+or 2 GiB cannot build. A build also takes 20 GiB of free disk space, besides the twentieth of the disk, at most 20 GiB,
+that always stays free. What the cache can give back counts as free.
 
 Every VM starts without container images. A job with `postgres` as a service downloads it each time, and Docker Hub
 limits how often one address may do that. Put the ones that you use a lot into the image:
@@ -73,6 +79,11 @@ sizes:
 
 A list of `sizes` replaces the default one, so repeat those that you still want.
 
+You can also bring a complete image: a QCOW2 file with
+[what an image provides](architecture.md#what-an-image-provides). Import and activate it as described for
+[Windows](#windows). Runherd never puts a build of its own in its place, so it is up to you to renew it every month.
+`runherd image build linux-x64` goes back to the one that Runherd makes.
+
 ## macOS
 
 Every Mac prepares the image for itself, from the images that Cirrus Labs publishes for Tart. The first download has more
@@ -85,7 +96,8 @@ images:
     source: ghcr.io/cirruslabs/macos-tahoe-xcode:latest
 ```
 
-`provision` works as for Linux. What the image needs is described in [images/macos](../images/macos/README.md).
+`provision` works as for Linux. The VM that prepares the image has up to 4 CPUs and 8 GiB of memory, and at least 2 CPUs
+and 4 GiB. What the image needs is described in [images/macos](../images/macos/README.md).
 
 ## Windows
 
@@ -99,6 +111,8 @@ script, which runs for an hour or two without questions:
 ```powershell
 runherd image import windows-x64 C:\images\windows.vhdx
 ```
+
+This takes free disk space for two more copies of the file, one of them only for a moment.
 
 An imported image is only used after an administrator has agreed, because it decides what runs in every job. On the
 server:

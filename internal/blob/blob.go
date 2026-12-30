@@ -31,7 +31,7 @@ var (
 	// ErrNotFound means this machine does not have the blob.
 	ErrNotFound = errors.New("no such blob")
 	// ErrFull means there is no room for the blob, even after dropping others.
-	ErrFull = errors.New("no room for this blob")
+	ErrFull = errors.New("there is not enough room")
 	// ErrDigest means the content is not what its digest promised.
 	ErrDigest = errors.New("the content does not match its digest")
 )
@@ -566,6 +566,13 @@ func (s *Store) Idle(dir string) (n int64) {
 		}
 	}
 	return n
+}
+
+// Space says how full the disk of dir is. What Idle returns counts as free.
+func (s *Store) Space(dir string) (hostinfo.Disk, error) {
+	d, err := s.o.Space(dir)
+	d.Free += s.Idle(dir)
+	return d, err
 }
 
 // sameDisk reports whether two directories share their free space. Volumes can do

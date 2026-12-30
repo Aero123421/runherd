@@ -16,12 +16,13 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
 	"runherd/images/linux"
 	"runherd/internal/api"
+	"runherd/internal/blob"
+	"runherd/internal/config"
 	"runherd/internal/disk"
 	"runherd/internal/iso"
 	"runherd/internal/vm"
@@ -35,6 +36,9 @@ const (
 	// use, so this costs nothing.
 	diskGiB     = 64
 	maxDownload = 20 << 30 // far more than any cloud image has
+	// workSpace is what a build needs on this machine's disk, with some to spare:
+	// what the VM installs, and that once more when it is packed.
+	workSpace = 20 << 30
 )
 
 // build makes an image and keeps the result for the server. A build that is
@@ -50,7 +54,7 @@ func (m *Manager) build(ctx context.Context, spec api.ImageSpec) {
 		err = fmt.Errorf("%w: %w", context.Cause(limited), err)
 	}
 	m.mu.Lock()
-	m.building = ""
+	m.building, m.size = "", api.Resources{}
 	stopped := ctx.Err() != nil
 	if !stopped {
 		m.built = id
@@ -81,6 +85,18 @@ func (m *Manager) make(ctx context.Context, spec api.ImageSpec) (man *api.ImageM
 	if spec.Platform.OS != api.Linux {
 		return nil, nil, fmt.Errorf("this machine cannot build images for %s", spec.Platform)
 	}
+	room := m.room()
+	if !api.CanBuild(room) {
+		return nil, nil, fmt.Errorf("it takes a VM with at least 2 CPUs and 2GiB of memory, but on this machine VMs may only use %d and %s (see limits in agent.yaml)",
+			room.CPU, config.Bytes(room.MemoryMiB)*config.MiB)
+	}
+	if err := m.fit(func() error { return enough(m.o.Blobs.Space, m.o.Dir, workSpace) }); err != nil {
+		return nil, nil, err
+	}
+	size := api.Resources{CPU: min(4, room.CPU), MemoryMiB: min(4<<10, room.MemoryMiB), DiskGiB: diskGiB}
+	m.mu.Lock()
+	m.size = size
+	m.mu.Unlock()
 	dir, err := os.MkdirTemp(filepath.Join(m.o.Dir, workDir), "build-")
 	if err != nil {
 		return nil, nil, err
@@ -110,10 +126,7 @@ func (m *Manager) make(ctx context.Context, spec api.ImageSpec) (man *api.ImageM
 	if err := iso.Write(seed, linux.SeedLabel, linux.Seed(spec.Build.ID, spec.Build.Provision)...); err != nil {
 		return nil, nil, err
 	}
-	err = m.builder.Build(ctx, vm.Build{
-		ID: spec.Build.ID, Platform: spec.Platform, Disk: root, Seed: seed, Console: console,
-		Resources: api.Resources{CPU: min(4, runtime.NumCPU()), MemoryMiB: 4 << 10, DiskGiB: diskGiB},
-	})
+	err = m.builder.Build(ctx, vm.Build{ID: spec.Build.ID, Platform: spec.Platform, Resources: size, Disk: root, Seed: seed, Console: console})
 	out := tail(console)
 	if err != nil {
 		return nil, nil, fmt.Errorf("the VM that installs the image failed: %w\n%s", err, lastLines(out))
@@ -160,16 +173,16 @@ func (m *Manager) store(ctx context.Context, file string) (b api.BlobState, rele
 	if err != nil {
 		return b, nil, err
 	}
-	w, err := m.o.Blobs.Create(info.Size())
-	if err != nil {
-		return b, nil, explain(err, info.Size())
+	var w *blob.Writer
+	if err := m.fit(func() (err error) { w, err = m.o.Blobs.Create(info.Size()); return err }); err != nil {
+		return b, nil, explain(err)
 	}
 	defer w.Abort()
 	if _, err := io.Copy(w, reader{ctx, f}); err != nil {
-		return b, nil, explain(err, info.Size())
+		return b, nil, explain(err)
 	}
 	if b, err = w.Commit(info.Size()); err != nil {
-		return b, nil, explain(err, info.Size())
+		return b, nil, explain(err)
 	}
 	_, release, err = m.o.Blobs.Pin(ctx, b.Digest)
 	return b, release, err

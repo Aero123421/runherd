@@ -44,7 +44,7 @@ func TestEviction(t *testing.T) {
 		check(t, err)
 		time.Sleep(time.Second)
 
-		if _, err := s.Create(5 * mib); !errors.Is(err, ErrFull) {
+		if _, err := s.Create(5 * mib); !errors.Is(err, ErrFull) || !strings.HasSuffix(err.Error(), ": 5MiB are needed, but no disk of the cache can take more than 4MiB") {
 			t.Errorf("more than there can be: %v", err)
 		}
 		if got := where(s); len(got) != 5 {
@@ -927,6 +927,9 @@ func TestMakingRoom(t *testing.T) {
 		// What nobody uses counts as free, but only on the disk in question.
 		if got := s.Idle(fast); got != 19*mib {
 			t.Errorf("%d MiB can go from the SSD", got/mib)
+		}
+		if got, err := s.Space(fast); err != nil || got.Free != 999*mib {
+			t.Errorf("%d MiB count as free, %v", got.Free/mib, err)
 		}
 		if got := s.Idle(slow); got != 0 {
 			t.Errorf("%d MiB can go from the HDD", got/mib)

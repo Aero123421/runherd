@@ -39,6 +39,13 @@ type backend interface {
 	vm.Builder
 }
 
+// preparer is a backend that makes macOS images by itself.
+type preparer interface {
+	Run(ctx context.Context, room func() api.Resources) error
+	Changed() <-chan struct{}
+	Building() api.Resources
+}
+
 // ImageDir is where the image manager of an agent works.
 func ImageDir(cfg config.Agent) string { return filepath.Join(cfg.DataDir, "images") }
 
@@ -71,20 +78,17 @@ func Run(parent context.Context, cfg config.Agent, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	images.SetBuilder(b)
-
 	info, err := hostinfo.Read()
 	if err != nil {
 		return err
 	}
 	m := &machine{
 		cfg: cfg, info: info, backend: b, link: link, log: log, wake: make(chan struct{}, 1), owner: &presence.Watcher{},
-		space: func() (hostinfo.Disk, error) {
-			d, err := hostinfo.Space(cfg.VMDir)
-			d.Free += blobs.Idle(cfg.VMDir) // they make room when VMs need it
-			return d, err
-		},
+		space: func() (hostinfo.Disk, error) { return blobs.Space(cfg.VMDir) }, // the cache makes room when VMs need it
 	}
+	room := func() api.Resources { return m.currentState().Room }
+	images.SetBuilder(b, room)
+	own, _ := b.(preparer)
 	if cfg.Mode == "shared" {
 		m.owner = presence.Watch(ctx, log)
 	}
@@ -110,7 +114,15 @@ func Run(parent context.Context, cfg config.Agent, log *slog.Logger) error {
 	a, err := agent.New(ctx, agent.Options{
 		Link: link, VMDir: cfg.VMDir, Backend: b, Cache: store, Log: log,
 		GuestBinary: func(p api.Platform) (string, error) { return guestbin.Extract(filepath.Join(cfg.DataDir, "guest"), p) },
-		Facts:       m.currentFacts, State: m.currentState, Wake: m.wake,
+		Facts:       m.currentFacts, Wake: m.wake,
+		State: func() api.AgentState {
+			s := m.currentState()
+			s.Building = images.Building()
+			if own != nil {
+				s.Building = s.Building.Add(own.Building())
+			}
+			return s
+		},
 	})
 	if err != nil {
 		return err
@@ -119,11 +131,8 @@ func Run(parent context.Context, cfg config.Agent, log *slog.Logger) error {
 	g.Go(func() error { return store.Run(ctx) })
 	g.Go(func() error { return images.Run(ctx) })
 	g.Go(func() error { m.pass(ctx, images.Changed()); return nil })
-	if own, ok := b.(interface {
-		Run(context.Context) error
-		Changed() <-chan struct{}
-	}); ok { // Macs prepare macOS images by themselves
-		g.Go(func() error { return own.Run(ctx) })
+	if own != nil {
+		g.Go(func() error { return own.Run(ctx, room) })
 		g.Go(func() error { m.pass(ctx, own.Changed()); return nil })
 	}
 	g.Go(func() error { m.watch(ctx, a.VMs); return nil })

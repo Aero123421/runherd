@@ -44,6 +44,19 @@ func (c *clock) save(t *testing.T, s *store.Store, u *store.CacheUpload, digest 
 	return e
 }
 
+// delivers is for tests in which all bytes are at hand.
+func delivers(string) error { return nil }
+
+// without is for tests in which the machines that have some of them are off.
+func without(off string) func(digest string) error {
+	return func(digest string) error {
+		if strings.Contains(off, digest) {
+			return store.ErrNotFound
+		}
+		return nil
+	}
+}
+
 func digest(t *testing.T, e *api.CacheEntry, err error) string {
 	t.Helper()
 	if errors.Is(err, store.ErrNotFound) {
@@ -63,7 +76,8 @@ func TestFindCache(t *testing.T) {
 			c.upload("", "1", main.Ref, "deps-x%_"),
 			c.upload("", "1", pr.Ref, "deps-old"),
 			c.upload("", "2", main.Ref, "deps-abc"),
-			c.upload("", "1", main.Ref, "日本語-1"),
+			c.upload("", "1", main.Ref, "日本🗾-1"),
+			c.upload("", "1", main.Ref, "ｄｅｐｓ-1"),
 		} {
 			u.ID = fmt.Sprint("u", n+1)
 			c.save(t, s, u, fmt.Sprint("d", n+1), 10)
@@ -78,23 +92,39 @@ func TestFindCache(t *testing.T) {
 			{"d3", []string{"deps-"}, []store.CacheScope{main}},                 // newest prefix match
 			{"d4", []string{"deps-abc", "deps-"}, []store.CacheScope{pr, main}}, // own branch first, even for a later key
 			{"d6", []string{"日本"}, []store.CacheScope{main}},
+			{"", []string{"\uD7FF"}, []store.CacheScope{main}},  // the next characters cannot be written in UTF-8
 			{"", []string{"deps-x_"}, []store.CacheScope{main}}, // no wildcards
 			{"", []string{"DEPS-abc"}, []store.CacheScope{main}},
 			{"", []string{"deps-abc"}, []store.CacheScope{{RepoID: "3", Ref: main.Ref}}},
 			{"", []string{"deps-abc"}, []store.CacheScope{{RepoID: "1", Ref: "refs/heads/other"}}},
 			{"", nil, []store.CacheScope{main}},
 		} {
-			e, err := s.FindCache(t.Context(), api.CacheActions, tt.scopes, tt.keys, "v")
+			e, err := s.FindCache(t.Context(), api.CacheActions, tt.scopes, tt.keys, "v", delivers)
 			if got := digest(t, e, err); got != tt.want {
 				t.Errorf("find %v in %v = %q, want %q", tt.keys, tt.scopes, got, tt.want)
 			}
 		}
+		// Machines that are off have some of it.
+		for _, tt := range []struct {
+			off, want string
+			keys      []string
+		}{
+			{"d1", "d2", []string{"deps-abc"}},
+			{"d3", "d2", []string{"deps-"}},
+			{"d1 d2", "d6", []string{"deps-abc", "日本"}},
+			{"d1 d2 d3 d6", "", []string{"deps-abc", "deps-", "日本"}},
+		} {
+			e, err := s.FindCache(t.Context(), api.CacheActions, []store.CacheScope{main}, tt.keys, "v", without(tt.off))
+			if got := digest(t, e, err); got != tt.want {
+				t.Errorf("find %v without %s = %q, want %q", tt.keys, tt.off, got, tt.want)
+			}
+		}
 		for what, find := range map[string]func() (*api.CacheEntry, error){
 			"another version": func() (*api.CacheEntry, error) {
-				return s.FindCache(t.Context(), api.CacheActions, []store.CacheScope{main}, []string{"deps-abc"}, "w")
+				return s.FindCache(t.Context(), api.CacheActions, []store.CacheScope{main}, []string{"deps-abc"}, "w", delivers)
 			},
 			"another kind": func() (*api.CacheEntry, error) {
-				return s.FindCache(t.Context(), api.CacheVolume, []store.CacheScope{main}, []string{"deps-abc"}, "v")
+				return s.FindCache(t.Context(), api.CacheVolume, []store.CacheScope{main}, []string{"deps-abc"}, "v", delivers)
 			},
 			"part of a key": func() (*api.CacheEntry, error) {
 				return s.CacheEntry(t.Context(), api.CacheActions, main, "deps-ab", "v")
@@ -127,16 +157,18 @@ func TestFindSharedCache(t *testing.T) {
 			want string
 			keys []string
 			me   string
+			off  string
 		}{
-			{"d2", []string{"deps-1"}, "1"}, // the own repository has other rules
-			{"d2", []string{"deps-1"}, "9"}, // the newest
-			{"d3", []string{"deps-"}, "9"},  // the newest that is allowed
-			{"", []string{"deps-6"}, "9"},
-			{"d3", []string{"deps-6", "deps-3"}, "9"},
+			{"d2", []string{"deps-1"}, "1", ""}, // the own repository has other rules
+			{"d2", []string{"deps-1"}, "9", ""}, // the newest
+			{"d3", []string{"deps-"}, "9", ""},  // the newest that is allowed
+			{"", []string{"deps-6"}, "9", ""},
+			{"d3", []string{"deps-6", "deps-3"}, "9", ""},
+			{"d1", []string{"deps-1"}, "9", "d2"}, // the newest within reach
 		} {
-			e, err := s.FindSharedCache(t.Context(), api.CacheActions, "github.com", tt.me, tt.keys, "v", friends)
+			e, err := s.FindSharedCache(t.Context(), api.CacheActions, "github.com", tt.me, tt.keys, "v", friends, without(tt.off))
 			if got := digest(t, e, err); got != tt.want {
-				t.Errorf("%s finds %q for %v, want %q", tt.me, got, tt.keys, tt.want)
+				t.Errorf("%s finds %q for %v without %q, want %q", tt.me, got, tt.keys, tt.off, tt.want)
 			}
 		}
 
@@ -144,8 +176,32 @@ func TestFindSharedCache(t *testing.T) {
 		up := c.upload("again", "3", "refs/heads/main", "deps-3")
 		up.Lost = "d3"
 		c.save(t, s, up, "new", 10)
-		if e, err := s.FindSharedCache(t.Context(), api.CacheActions, "github.com", "9", []string{"deps-3"}, "v", friends); !errors.Is(err, store.ErrNotFound) {
+		if e, err := s.FindSharedCache(t.Context(), api.CacheActions, "github.com", "9", []string{"deps-3"}, "v", friends, delivers); !errors.Is(err, store.ErrNotFound) {
 			t.Errorf("the entry is still shared: %+v, %v", e, err)
+		}
+	})
+}
+
+// TestUseCache checks that lookups write no more than they have to.
+func TestUseCache(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, s *store.Store) {
+		c := newClock(s)
+		saved := c.now
+		c.save(t, s, c.upload("u", "1", "refs/heads/main", "k"), "d", 1)
+		for _, tt := range []struct{ now, used time.Duration }{
+			{59 * time.Minute, 0},
+			{time.Hour, time.Hour},
+			{119 * time.Minute, time.Hour},
+			{-time.Hour, -time.Hour}, // the clock was wrong before
+		} {
+			c.now = saved.Add(tt.now)
+			_, err := s.FindCache(t.Context(), api.CacheActions, []store.CacheScope{{RepoID: "1", Ref: "refs/heads/main"}}, []string{"k"}, "v", delivers)
+			check(t, err)
+			e, err := s.CacheEntries(t.Context(), "name/1", 1)
+			check(t, err)
+			if got := e[0].UsedAt.Sub(saved); got != tt.used {
+				t.Errorf("used after %v, noted as %v instead of %v", tt.now, got, tt.used)
+			}
 		}
 	})
 }
@@ -398,9 +454,8 @@ func TestExpireCache(t *testing.T) {
 			c.save(t, s, c.upload(fmt.Sprint("u", n+1), "1", main.Ref, fmt.Sprint("k", n+1)), fmt.Sprint("d", n+1), size)
 		}
 		c.save(t, s, c.upload("other", "2", main.Ref, "k"), "d5", 60)
-		check(t, s.CountCache(ctx, "name/1", true))
-		check(t, s.CountCache(ctx, "name/1", true))
-		check(t, s.CountCache(ctx, "name/1", false))
+		check(t, s.CountCache(ctx, map[string]store.CacheCount{"name/1": {Hits: 1, Misses: 1}, "name/2": {}}))
+		check(t, s.CountCache(ctx, map[string]store.CacheCount{"name/1": {Hits: 1}}))
 		sum, err := s.CacheSummary(ctx, 7)
 		check(t, err)
 		if sum.Entries != 5 || sum.Bytes != 160 || sum.Hits != 2 || sum.Misses != 1 || sum.Repos[0].Repo != "name/1" || sum.Repos[0].Bytes != 100 {
@@ -409,11 +464,11 @@ func TestExpireCache(t *testing.T) {
 
 		// With room for 70 bytes, the least recently used go.
 		for _, k := range []string{"k1", "k4"} {
-			c.pass(time.Millisecond)
-			_, err := s.FindCache(ctx, api.CacheActions, []store.CacheScope{main}, []string{k}, "v")
+			c.pass(time.Hour)
+			_, err := s.FindCache(ctx, api.CacheActions, []store.CacheScope{main}, []string{k}, "v", delivers)
 			check(t, err)
 		}
-		n, err := s.ExpireCache(ctx, c.now.Add(-time.Hour), 70, 3)
+		n, err := s.ExpireCache(ctx, c.now.Add(-24*time.Hour), 70, 3)
 		if n != 2 || err != nil {
 			t.Errorf("dropped %d, %v", n, err)
 		}
@@ -421,7 +476,7 @@ func TestExpireCache(t *testing.T) {
 		for n := range 3 {
 			c.save(t, s, c.upload(fmt.Sprint("t", n), "3", main.Ref, fmt.Sprint("k", n)), "tiny", 0)
 		}
-		if n, err := s.ExpireCache(ctx, c.now.Add(-time.Hour), 70, 2); n != 1 || err != nil {
+		if n, err := s.ExpireCache(ctx, c.now.Add(-24*time.Hour), 70, 2); n != 1 || err != nil {
 			t.Errorf("dropped %d of 3 where 2 may stay, %v", n, err)
 		}
 
@@ -482,7 +537,7 @@ func TestLongCacheNames(t *testing.T) {
 			return b.String()[:n]
 		}
 		u := c.upload("u", strings.Repeat("a.", 126)+"/"+noise(20), "refs/heads/"+noise(255), noise(1024))
-		u.Entry.Version = noise(1024)
+		u.Entry.Version, u.Shared = noise(1024), noise(255)
 		c.save(t, s, u, "d", 1)
 	})
 }

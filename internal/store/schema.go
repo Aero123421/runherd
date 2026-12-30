@@ -44,9 +44,9 @@ CREATE INDEX instances_created ON instances (created_at);
 }
 
 func (s *Store) migrate(ctx context.Context) error {
-	types := strings.NewReplacer("SERIALKEY", "INTEGER PRIMARY KEY AUTOINCREMENT", "BYTES", "BLOB")
+	types := strings.NewReplacer("SERIALKEY", "INTEGER PRIMARY KEY AUTOINCREMENT", "BYTES", "BLOB", "BYTEORDER", "TEXT")
 	if s.postgres {
-		types = strings.NewReplacer("SERIALKEY", "BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY", "BYTES", "BYTEA")
+		types = strings.NewReplacer("SERIALKEY", "BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY", "BYTES", "BYTEA", "BYTEORDER", `TEXT COLLATE "C"`)
 	}
 	return s.tx(ctx, func(q querier) error {
 		if s.postgres {

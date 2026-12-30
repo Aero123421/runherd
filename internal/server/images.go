@@ -492,10 +492,10 @@ func (p *imagesPart) reason(name string, img config.Image, recipe string, builds
 		return "an administrator asked for it"
 	case active == nil:
 		return "there is none"
-	case !lost.IsZero() && now.Sub(lost) > imagesLostTime:
-		return "no machine that has the last one is online"
 	case active.Recipe == "":
 		return "" // a person chose this one, so a person replaces it
+	case !lost.IsZero() && now.Sub(lost) > imagesLostTime:
+		return "no machine that has the last one is online"
 	case newest.Recipe != recipe:
 		return "its source or provisioning has changed"
 	case now.Sub(newest.CreatedAt) > img.Rebuild.D():
@@ -509,9 +509,11 @@ func (p *imagesPart) reason(name string, img config.Image, recipe string, builds
 // choose picks the machine for a build, or returns nil when none can do it now.
 func (p *imagesPart) choose(able []api.Machine, img config.Image, failed string, now time.Time) *api.Machine {
 	rank := func(m *api.Machine) (n int) {
-		// The worst first: it failed last, jobs run on it, others cannot copy
-		// from it, or its backend has to convert the disk there and back.
+		// The worst first: it is too small and can only say so, it failed last,
+		// jobs run on it, others cannot copy from it, or its backend has to convert
+		// the disk there and back.
 		for _, bad := range []bool{
+			!api.CanBuild(m.State.Room),
 			m.ID == failed || now.Before(m.RestingUntil),
 			m.Instances > 0,
 			m.Facts.PeerURL == "",
