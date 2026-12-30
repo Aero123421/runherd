@@ -55,7 +55,7 @@ func Space(dir string) (Disk, error) {
 
 // Room is the most that all guests together may use. The machine keeps some
 // memory for itself. VMs rarely fill their disks, so twice the space there is
-// may be promised; LowDisk stops new VMs before it gets tight, and Full ends one.
+// may be promised; LowDisk stops new VMs before it gets tight.
 func Room(i Info, l config.Limits, d Disk) api.Resources {
 	r := api.Resources{CPU: i.CPUs, MemoryMiB: i.MemoryMiB - min(16<<10, 2<<10+i.MemoryMiB/16)}
 	if l.CPU > 0 {
@@ -77,6 +77,3 @@ func Room(i Info, l config.Limits, d Disk) api.Resources {
 
 // LowDisk reports whether another VM could fill the disk.
 func LowDisk(d Disk) bool { return d.Free < DiskReserve(d.Total)+5*gib }
-
-// Full reports whether the reserve is being used up, so that a VM has to go.
-func Full(d Disk) bool { return d.Free < DiskReserve(d.Total) }

@@ -12,13 +12,14 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+var kernel = windows.NewLazySystemDLL("kernel32.dll")
+
 // stopRunner presses Ctrl-C on the runner's console.
 func stopRunner(context.Context) error {
 	pid, err := runnerPID()
 	if err != nil {
 		return err
 	}
-	kernel := windows.NewLazySystemDLL("kernel32.dll")
 	// A process has one console at most, and the runner gives every step its own.
 	_, _, _ = kernel.NewProc("FreeConsole").Call()
 	if ok, _, err := kernel.NewProc("AttachConsole").Call(uintptr(pid)); ok == 0 {
@@ -55,7 +56,9 @@ func runnerPID() (uint32, error) {
 }
 
 // ownConsole gives a program a console that this one does not share, so that Ctrl-C
-// can be pressed there.
+// can be pressed there. The program would ignore that if whoever started this one
+// had turned Ctrl-C off, because children inherit it.
 func ownConsole(cmd *exec.Cmd) {
+	_, _, _ = kernel.NewProc("SetConsoleCtrlHandler").Call(0, 0)
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
 }

@@ -102,7 +102,8 @@ func (a *Agent) serveGuests(ctx context.Context, l net.Listener) error {
 }
 
 // caller finds out which VM sent a request. Cache clients need the Authorization
-// header for themselves, so the token may come in one of its own.
+// header for themselves, so the token may come in one of its own. It ends with the
+// VM, because a job may have told it to another one.
 func (a *Agent) caller(r *http.Request) (*instance, error) {
 	token := r.Header.Get("X-Runherd-Token")
 	if token == "" {
@@ -112,7 +113,7 @@ func (a *Agent) caller(r *http.Request) (*instance, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for _, i := range a.instances {
-		if subtle.ConstantTimeCompare(hash, []byte(i.TokenHash)) == 1 {
+		if !i.gone && subtle.ConstantTimeCompare(hash, []byte(i.TokenHash)) == 1 {
 			return i, nil
 		}
 	}

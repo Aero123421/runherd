@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"runherd/internal/api"
+	"runherd/internal/hostinfo"
 	"runherd/internal/id"
 	"runherd/internal/private"
 	"runherd/internal/secrets"
@@ -215,6 +216,9 @@ func (a *Agent) destroy(ctx context.Context, i *instance) {
 			return
 		}
 		i.gone = true
+		if !gone && a.Cache != nil {
+			go a.Cache.Ended(id)
+		}
 		if !a.unwanted(id) {
 			return // the server still has to hear how it ended
 		}
@@ -223,9 +227,6 @@ func (a *Agent) destroy(ctx context.Context, i *instance) {
 			a.Log.Error("could not remove a VM record", "instance", id, "error", err)
 		}
 		delete(a.instances, id)
-		if a.Cache != nil {
-			go a.Cache.Ended(id)
-		}
 		a.poke()
 	}()
 }
@@ -239,6 +240,7 @@ const refusedFor = time.Minute
 func (a *Agent) watch(ctx context.Context) {
 	const every = 2 * time.Second
 	problem := ""
+	var made time.Time // when makeRoom last saw a VM go
 	for t := time.NewTicker(every); ; {
 		select {
 		case <-ctx.Done():
@@ -260,7 +262,10 @@ func (a *Agent) watch(ctx context.Context) {
 		for _, v := range vms {
 			running[v.ID] = v.Running
 		}
-		full := a.DiskFull != nil && a.DiskFull()
+		var disk hostinfo.Disk
+		if a.Space != nil {
+			disk, _ = a.Space() // without an answer nothing is reserved
+		}
 		a.mu.Lock()
 		changed := false
 		now := time.Now()
@@ -277,8 +282,12 @@ func (a *Agent) watch(ctx context.Context) {
 				changed = i.set(api.PhaseFailed, "a job that may not run did not end") || changed
 			}
 		}
-		if full {
-			changed = a.makeRoom(vms) || changed
+		reserve := hostinfo.DiskReserve(disk.Total)
+		if now.Sub(made) < 45*time.Second {
+			reserve /= 2 // because the room may still be on its way: Btrfs takes half a minute
+		}
+		if disk.Free < reserve && a.makeRoom(vms) {
+			made = now
 		}
 		a.sweep(ctx)
 		a.mu.Unlock()
@@ -289,7 +298,8 @@ func (a *Agent) watch(ctx context.Context) {
 }
 
 // makeRoom gives up the VM that has written the most, so that a job cannot take
-// the disk away from everything else on this machine. The caller holds the lock.
+// the disk away from everything else on this machine. It leaves it at that if one
+// is going already, and returns false if none can. The caller holds the lock.
 func (a *Agent) makeRoom(vms []vm.State) bool {
 	const worth = 1 << 30 // to end a job for less would not help
 	var most *instance
@@ -297,12 +307,17 @@ func (a *Agent) makeRoom(vms []vm.State) bool {
 	for _, v := range vms {
 		switch i := a.instances[v.ID]; {
 		case i == nil:
-		case i.Status.Phase.Ended() && !i.gone:
-			return false // its room is about to come back
+		case i.Status.Phase.Ended() || a.unwanted(v.ID):
+			return true // its room is about to come back, or has since the disk was measured
 		case !i.busy && v.Written > max(written, worth):
 			most, written = i, v.Written
 		}
 	}
-	return most != nil && most.set(api.PhaseFailed,
+	if most == nil {
+		return false
+	}
+	most.set(api.PhaseFailed,
 		fmt.Sprintf("the disk of the machine was almost full, and this VM had written the most, %d GiB", written>>30))
+	a.poke()
+	return true
 }
