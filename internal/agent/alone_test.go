@@ -15,7 +15,9 @@ import (
 	"time"
 
 	"runherd/internal/api"
+	"runherd/internal/hostinfo"
 	"runherd/internal/httpjson"
+	"runherd/internal/secrets"
 	"runherd/internal/vm"
 )
 
@@ -25,7 +27,11 @@ type herd struct {
 	mu         sync.Mutex
 	written    map[string]int64
 	destroyed  []string
-	full       atomic.Bool
+	free       atomic.Int64 // of 400 GiB, 20 of them reserved
+}
+
+func (h *herd) space() (hostinfo.Disk, error) {
+	return hostinfo.Disk{Total: 400 << 30, Free: h.free.Load()}, nil
 }
 
 func (h *herd) List(context.Context) (out []vm.State, err error) {
@@ -56,16 +62,26 @@ func (h *herd) take() []string {
 	return was
 }
 
+// shelf notes which VMs the cache has let go of.
+type shelf struct {
+	Cache // nothing else is called
+	ended chan string
+}
+
+func (s shelf) Ended(id string) { s.ended <- id }
+
 // alone returns an agent whose VMs have their work already, and which looks after
 // them without a server.
-func alone(t *testing.T, h *herd) *Agent {
+func alone(t *testing.T, h *herd) (*Agent, shelf) {
+	h.free.Store(100 << 30)
+	s := shelf{ended: make(chan string, 9)}
 	a := &Agent{
-		Options: Options{Backend: h, VMDir: t.TempDir(), DiskFull: h.full.Load, Log: slog.New(slog.DiscardHandler)},
+		Options: Options{Backend: h, VMDir: t.TempDir(), Space: h.space, Cache: s, Log: slog.New(slog.DiscardHandler)},
 		wake:    make(chan struct{}, 1), instances: map[string]*instance{},
 	}
 	for id := range h.written {
 		i := a.newInstance(record{
-			Spec: api.InstanceSpec{ID: id}, CreatedAt: time.Now(), HandedAt: time.Now(),
+			Spec: api.InstanceSpec{ID: id}, TokenHash: secrets.Hash(id), CreatedAt: time.Now(), HandedAt: time.Now(),
 			Status: api.InstanceStatus{ID: id, Phase: api.PhaseRunning},
 		})
 		i.store()
@@ -75,7 +91,7 @@ func alone(t *testing.T, h *herd) *Agent {
 	done := make(chan struct{})
 	go func() { a.watch(ctx); close(done) }()
 	t.Cleanup(func() { stop(); <-done })
-	return a
+	return a, s
 }
 
 func post(body string) *http.Request {
@@ -86,7 +102,7 @@ func post(body string) *http.Request {
 func TestWithoutServer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := &herd{written: map[string]int64{"exited": 0, "fork": 0, "late": 0, "fine": 0}}
-		a := alone(t, h)
+		a, cache := alone(t, h)
 		a.mu.Lock()
 		a.instances["late"].MaxSeconds = 3600
 		a.mu.Unlock()
@@ -106,6 +122,16 @@ func TestWithoutServer(t *testing.T) {
 				t.Errorf("%v later these VMs were destroyed: %q, not %q", step.after, got, step.ends)
 			}
 		}
+		if a.VMs() != 1 || len(cache.ended) != 3 {
+			t.Errorf("%d VMs count, and the cache has let go of %d", a.VMs(), len(cache.ended))
+		}
+		for id, there := range map[string]bool{"fine": true, "late": false} {
+			r := post("")
+			r.Header.Set("X-Runherd-Token", id)
+			if _, err := a.caller(r); (err == nil) != there {
+				t.Errorf("the token of %s: %v", id, err)
+			}
+		}
 
 		// Now the server hears how they ended, and is content.
 		a.mu.Lock()
@@ -117,34 +143,57 @@ func TestWithoutServer(t *testing.T) {
 		a.wanted = map[string]bool{"fine": true}
 		a.mu.Unlock()
 		time.Sleep(10 * time.Second)
-		if again := h.take(); a.VMs() != 1 || len(again) > 0 {
-			t.Errorf("%d VMs are left, and destroyed again were %q", a.VMs(), again)
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if again := h.take(); len(a.instances) != 1 || len(again) > 0 || len(cache.ended) != 3 {
+			t.Errorf("%d VMs are left, and destroyed again were %q", len(a.instances), again)
 		}
 	})
 }
 
-// TestFullDisk has a disk that stays full whatever goes.
+// TestFullDisk ends the VMs that have written the most, and none that could stay.
 func TestFullDisk(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		h := &herd{written: map[string]int64{"small": 100 << 20, "middle": 5 << 30, "large": 20 << 30}}
-		a := alone(t, h)
-		time.Sleep(time.Minute)
-		if got := h.take(); len(got) > 0 {
-			t.Fatalf("with enough space %q had to go", got)
-		}
-		h.full.Store(true)
-		time.Sleep(6 * time.Second)
-		if got := h.take(); !slices.Equal(got, []string{"large"}) {
-			t.Errorf("at first %q had to go", got)
+		h := &herd{written: map[string]int64{
+			"over": 60 << 30, "a": 45 << 30, "b": 30 << 30, "c": 20 << 30, "d": 5 << 30, "small": 100 << 20,
+		}}
+		a, _ := alone(t, h)
+		time.Sleep(time.Minute + 500*time.Millisecond) // everything else happens at full seconds
+		a.mu.Lock()
+		a.wanted = map[string]bool{"a": true, "b": true, "c": true, "d": true, "small": true}
+		a.sweep(t.Context())
+		a.mu.Unlock()
+		for _, step := range []struct {
+			free  int64 // in GiB
+			after time.Duration
+			ends  string
+		}{
+			{19, 2 * time.Second, ""},      // one is going already
+			{19, 33 * time.Second, "over"}, // half a minute until Btrfs gives its room back
+			{79, time.Minute, ""},
+			{19, 6 * time.Second, "a"},
+			{12, 32 * time.Second, ""}, // the same again
+			{9, 4 * time.Second, "b"},  // there is no time to wait
+			{19, time.Minute, "c"},     // and this did not help
+			{19, time.Minute, "d"},
+			{0, time.Hour, ""},
+		} {
+			h.free.Store(step.free << 30)
+			time.Sleep(step.after)
+			if got := strings.Join(h.take(), " "); got != step.ends {
+				t.Errorf("within %v with %d GiB left these had to go: %q, not %q", step.after, step.free, got, step.ends)
+			}
+			if told := len(a.wake) > 0; told != (step.ends != "") {
+				t.Errorf("within %v with %d GiB left the server was told something: %t", step.after, step.free, told)
+			}
+			for len(a.wake) > 0 {
+				<-a.wake
+			}
 		}
 		a.mu.Lock()
-		if s := a.instances["large"].Status; s.Phase != api.PhaseFailed || !strings.Contains(s.Message, "20 GiB") {
+		defer a.mu.Unlock()
+		if s := a.instances["a"].Status; s.Phase != api.PhaseFailed || !strings.Contains(s.Message, "45 GiB") {
 			t.Errorf("the server hears %+v", s)
-		}
-		a.mu.Unlock()
-		time.Sleep(time.Minute)
-		if got := h.take(); !slices.Equal(got, []string{"middle"}) {
-			t.Errorf("then %q had to go", got)
 		}
 	})
 }

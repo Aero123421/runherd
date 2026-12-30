@@ -110,8 +110,7 @@ func Run(parent context.Context, cfg config.Agent, log *slog.Logger) error {
 	a, err := agent.New(ctx, agent.Options{
 		Link: link, VMDir: cfg.VMDir, Backend: b, Cache: store, Log: log,
 		GuestBinary: func(p api.Platform) (string, error) { return guestbin.Extract(filepath.Join(cfg.DataDir, "guest"), p) },
-		Facts:       m.currentFacts, State: m.currentState, Wake: m.wake,
-		DiskFull: func() bool { d, err := m.space(); return err == nil && hostinfo.Full(d) },
+		Facts:       m.currentFacts, State: m.currentState, Wake: m.wake, Space: m.space,
 	})
 	if err != nil {
 		return err

@@ -236,6 +236,16 @@ func TestLifecycle(t *testing.T) {
 	if _, err := l.Dial(ctx, "b", 22); err == nil {
 		t.Error("a VM that is off can be reached")
 	}
+
+	// It counts what their disks take from this machine, not how large the files are.
+	must(t, os.Truncate(filepath.Join(l.dir, "b", "disk.qcow2"), 1<<40))
+	list, err := l.List(ctx)
+	must(t, err)
+	for _, s := range list {
+		if s.Written == 0 || s.Written > 1<<20 {
+			t.Errorf("%s has written %d bytes already", s.ID, s.Written)
+		}
+	}
 	for _, id := range []string{"a", "b", "b", "c"} {
 		must(t, l.Destroy(ctx, id))
 	}

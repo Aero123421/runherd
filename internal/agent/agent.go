@@ -11,6 +11,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"runherd/internal/api"
+	"runherd/internal/hostinfo"
 	"runherd/internal/httpjson"
 	"runherd/internal/id"
 	"runherd/internal/vm"
@@ -28,8 +29,8 @@ type Options struct {
 	State func() api.AgentState
 	// Wake is signalled when State has changed. It may be nil.
 	Wake <-chan struct{}
-	// DiskFull reports whether the VMs have to give disk space back. It may be nil.
-	DiskFull func() bool
+	// Space measures the disk that the VMs write to. It may be nil.
+	Space func() (hostinfo.Disk, error)
 	// Cache serves guests below /guest/v1/cache/ and volumes. It may be nil.
 	Cache Cache
 	Log   *slog.Logger
@@ -85,10 +86,15 @@ func (a *Agent) poke() {
 }
 
 // VMs returns how many VMs there are.
-func (a *Agent) VMs() int {
+func (a *Agent) VMs() (n int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return len(a.instances)
+	for _, i := range a.instances {
+		if !i.gone {
+			n++
+		}
+	}
+	return n
 }
 
 // Run works until ctx ends. VMs go on without it.
