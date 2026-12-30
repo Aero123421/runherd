@@ -102,6 +102,13 @@ func TestServerDefaults(t *testing.T) {
 	if got := c.Sizes["runherd-linux"].Image; got != "linux-x64" {
 		t.Errorf("image = %q", got)
 	}
+	c, err = LoadServer(write(t, "images: {mine: {provision: x}, linux-x64: {rebuild: 3d}}\nsizes: {big: {image: mine}}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mine, std := c.Images["mine"], c.Images["linux-x64"]; mine.Source != std.Source || mine.Source == "" || mine.Provision != "x" || std.Rebuild.D() != 3*Day {
+		t.Errorf("an image of one's own does not start from the built-in one: %+v, %+v", mine, std)
+	}
 	if err := c.Finish(); err != nil {
 		t.Errorf("Finish must be repeatable: %v", err)
 	}

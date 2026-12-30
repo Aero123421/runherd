@@ -1,0 +1,96 @@
+# Cache
+
+Runherd keeps caches on the disks of your own machines. A machine that does not have something copies it from one that
+does, and the job reads while the copy still arrives.
+
+## What gets faster without any change
+
+| In the workflow | |
+|---|---|
+| `actions/cache` | same action, same keys; the data stays in your network |
+| `setup-node`, `setup-go`, `setup-python`, `setup-java` … with their cache | the same |
+| `docker/build-push-action` with `cache-to: type=gha` | layers are kept here instead of at GitHub |
+| `cache:` in GitLab | after the setup in [gitlab.md](gitlab.md) |
+
+The end of the job's log says what was restored, from where, and how long it took. A cache that cannot be reached never
+fails a job; it only costs the time to do the work again.
+
+## Directories with many small files
+
+Unpacking `node_modules` often takes longer than fetching it. On Linux, this action does not unpack: it plugs the saved
+directory into the VM as a disk.
+
+```yaml
+- uses: actions/checkout@v5
+- uses: runherd/runherd/actions/cache@v1
+  id: modules
+  with:
+    path: node_modules
+    key: modules-${{ hashFiles('package-lock.json') }}
+- if: steps.modules.outputs.cache-hit != 'true'
+  run: npm ci
+```
+
+Jobs can change the directory as usual. It is saved again when the key is new. On Macs, on Windows and on GitHub's own
+runners the action does the same as `actions/cache`, so the workflow runs everywhere.
+
+## Who can read what
+
+The rules are GitHub's. A job reads what its own branch, the base of its pull request and the default branch have
+written. A pull request writes only for itself, so it cannot slip something into the cache of `main`.
+
+Every repository has its own cache. Repositories that trust each other can share:
+
+```yaml
+# server.yaml
+cache:
+  scope: group                      # or organization, for all repositories of the same owner
+  groups:
+    frontend: [acme/website, acme/shop]
+```
+
+Jobs can then also read what the *default branch* of the other repositories has written. Nothing makes a job write into
+another repository's cache. The [threat model](threat-model.md) explains how this is enforced.
+
+## Disks
+
+```yaml
+# agent.yaml
+cache:
+  tiers:
+    - path: /var/lib/runherd/agent/cache     # an SSD
+      max: 400GiB
+    - path: /mnt/hdd/runherd                 # a hard disk
+```
+
+New data goes to the SSD. What nobody used for three days (`demote_after`) moves to the hard disk, and back when somebody
+needs it. When a disk is full, what was not used for the longest time goes first. Runherd finds out by itself which kind
+of disk it is; set `kind` if it is wrong, for example behind a RAID controller.
+
+Memory needs no setting. The system keeps what was read lately in free memory, so a server with a lot of it answers from
+there.
+
+All limits are in [configuration.md](configuration.md#cache).
+
+## Look and clean up
+
+```bash
+sudo runherd cache show
+```
+
+```bash
+sudo runherd cache list acme/website
+```
+
+```bash
+sudo runherd cache clear acme/website --prefix modules-
+```
+
+## Misses that surprise
+
+- The machine that has the data is switched off, or port 7444 between the machines is closed. `runherd doctor` on the
+  machine and `runherd status` on the server say so.
+- The key contains something that changes with every run.
+- The job was started by an event that may not write, such as `workflow_run`. See `write_events` in
+  [configuration.md](configuration.md#cache).
+- Nobody used the entry for two weeks (`retention`).

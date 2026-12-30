@@ -1,6 +1,7 @@
 package config
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net"
@@ -308,12 +309,16 @@ func (c *Server) Finish() error {
 	for name, s := range c.Sizes {
 		c.Sizes[name] = s.withDefaults()
 	}
+	// An image with a name of its own starts from the built-in one for its
+	// platform.
 	images := DefaultImages()
 	for name, img := range c.Images {
-		if base, ok := images[name]; ok {
-			img = img.over(base)
+		base, ok := images[name]
+		if !ok {
+			img.OS, img.Arch = platform(img.OS, img.Arch)
+			base = DefaultImages()[string(img.OS)+"-"+string(img.Arch)]
 		}
-		images[name] = img
+		images[name] = img.over(base)
 	}
 	for name, img := range images {
 		if img.Rebuild == 0 {
@@ -362,15 +367,7 @@ func (c *Server) Finish() error {
 }
 
 func (s Size) withDefaults() Size {
-	if s.OS == "" {
-		s.OS = api.Linux
-	}
-	if s.Arch == "" {
-		s.Arch = api.X64
-		if s.OS == api.MacOS {
-			s.Arch = api.ARM64
-		}
-	}
+	s.OS, s.Arch = platform(s.OS, s.Arch)
 	if s.CPU == 0 {
 		s.CPU = 4
 	}
@@ -387,6 +384,15 @@ func (s Size) withDefaults() Size {
 		s.Image = string(s.OS) + "-" + string(s.Arch)
 	}
 	return s
+}
+
+// platform fills in what people leave out.
+func platform(os api.OS, arch api.Arch) (api.OS, api.Arch) {
+	os = cmp.Or(os, api.Linux)
+	if arch == "" && os == api.MacOS {
+		arch = api.ARM64
+	}
+	return os, cmp.Or(arch, api.X64)
 }
 
 func (i Image) over(base Image) Image {

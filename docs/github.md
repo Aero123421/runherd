@@ -70,6 +70,7 @@ Also let GitHub ask for approval first: *Settings → Actions → General → Ap
   at once, and `machines` the machines:
 
   ```yaml
+  # server.yaml
   github:
     - name: acme
       machines: { team: web }

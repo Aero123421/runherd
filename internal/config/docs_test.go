@@ -1,8 +1,10 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"strings"
@@ -72,6 +74,34 @@ func TestDocumentation(t *testing.T) {
 				t.Errorf("%s: %s is %s in the documentation, but the default is %s", name, option, got, def)
 			}
 		}
+	}
+}
+
+// TestExamples checks everything in the guides that says which file it belongs to.
+func TestExamples(t *testing.T) {
+	files, err := filepath.Glob("../../docs/*.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := 0
+	for _, file := range files {
+		text, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range regexp.MustCompile("(?ms)^ *```yaml\n *# (server|agent)\\.yaml.*?\n(.*?)^ *```").FindAllSubmatch(text, -1) {
+			found++
+			var c interface{ Finish() error } = &Server{}
+			if string(m[1]) == "agent" {
+				c = &Agent{}
+			}
+			if err := errors.Join(decode(m[2], c), c.Finish()); err != nil {
+				t.Errorf("%s: %v in\n%s", filepath.Base(file), err, m[2])
+			}
+		}
+	}
+	if found < 10 {
+		t.Errorf("found only %d examples", found)
 	}
 }
 

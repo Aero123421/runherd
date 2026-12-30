@@ -1,0 +1,100 @@
+# Images
+
+An image is what a VM boots from. Runherd takes care of the ones for Linux and macOS. An image for Windows has to be made
+by you, because nobody may hand out copies of Windows.
+
+```bash
+sudo runherd image list
+```
+
+GitHub refuses runners that are more than about a month behind, so images are made new every week (`rebuild`). The
+previous one stays for a rollback: `runherd image list` shows its ID, and `runherd image activate ID` goes back to it.
+
+## Linux
+
+One of your machines builds the image, starting from Ubuntu 24.04, and the others copy it. It contains what most jobs on
+`ubuntu-latest` need: Git, Docker with Buildx and Compose, Node.js, Python, a C toolchain, `gh`, `jq` and so on. It does
+not contain every tool that GitHub installs; the `setup-…` actions fetch theirs as usual, and you can add your own:
+
+```yaml
+# server.yaml
+images:
+  linux-x64:
+    provision: |                    # runs as root at the end of the build
+      apt-get update
+      apt-get install -y postgresql-client imagemagick
+```
+
+After `runherd service restart server` a new image is built. Jobs run with the old one until it is ready. To build one
+right now:
+
+```bash
+sudo runherd image build linux-x64
+```
+
+If the script fails, the old image stays in use, and `runherd status` shows the end of its output.
+
+The machine that builds the image decides what is in it. If you do not trust all machines alike, choose the builders:
+
+```yaml
+# server.yaml
+images:
+  linux-x64:
+    builders: { trusted: "yes" }    # set with: runherd machine label build-01 trusted=yes
+```
+
+For another image next to the standard one, add an entry with a name of your own and use it in a size:
+
+```yaml
+# server.yaml
+images:
+  linux-browsers:
+    provision: |
+      npx --yes playwright install --with-deps
+sizes:
+  runherd-linux: {}
+  runherd-linux-browsers: { image: linux-browsers }
+```
+
+A list of `sizes` replaces the default one, so repeat those that you still want.
+
+## macOS
+
+Every Mac prepares the image for itself, from the images that Cirrus Labs publishes for Tart. The first download has more
+than 25 GB. The default one contains macOS and Homebrew. For apps take one with Xcode:
+
+```yaml
+# server.yaml
+images:
+  macos-arm64:
+    source: ghcr.io/cirruslabs/macos-tahoe-xcode:latest
+```
+
+`provision` works as for Linux. What the image needs is described in [images/macos](../images/macos/README.md).
+
+## Windows
+
+You need installation media and a licence for Windows 11 or Windows Server, and a machine with Hyper-V. Then it is one
+script, which runs for an hour or two without questions:
+
+```powershell
+.\images\windows\build.ps1 -Iso D:\windows-server-2025.iso -Output C:\images\windows.vhdx
+```
+
+```powershell
+runherd image import windows-x64 C:\images\windows.vhdx
+```
+
+An imported image is only used after an administrator has agreed, because it decides what runs in every job. On the
+server:
+
+```bash
+sudo runherd image list
+```
+
+```bash
+sudo runherd image activate ID
+```
+
+**Do this again every month.** GitHub stops giving jobs to old runners, and Runherd cannot make the new image for you.
+`runherd status` reminds you in time. The [README of the script](../images/windows/README.md) explains the details.

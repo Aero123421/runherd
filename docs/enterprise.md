@@ -76,6 +76,7 @@ Secrets in the database are encrypted with the master key. By default it is a fi
 elsewhere, give a command that prints it at start:
 
 ```yaml
+# server.yaml
 master_key:
   command: [vault, kv, get, -field=key, secret/runherd]
 ```
