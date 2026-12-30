@@ -2,6 +2,7 @@ package cache
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -171,9 +172,15 @@ const guestVM = "vm-1"
 
 func newMachine(t testing.TB, s *fakeServer, peer *tls.Config) *machine {
 	t.Helper()
+	return newMachineWith(t, s, peer, 0)
+}
+
+// newMachineWith limits what the cache may use of the disk.
+func newMachineWith(t testing.TB, s *fakeServer, peer *tls.Config, most config.Bytes) *machine {
+	t.Helper()
 	log := slog.New(slog.NewTextHandler(t.Output(), nil))
 	blobs, err := blob.Open(t.Context(), blob.Options{
-		Tiers: []config.Tier{{Path: t.TempDir(), Kind: "ssd"}}, Log: log,
+		Tiers: []config.Tier{{Path: t.TempDir(), Kind: "ssd", Max: most}}, Log: log,
 		Space: func(string) (hostinfo.Disk, error) { return hostinfo.Disk{Total: 1 << 40, Free: 1 << 40}, nil },
 	})
 	if err != nil {
@@ -194,7 +201,7 @@ func newMachine(t testing.TB, s *fakeServer, peer *tls.Config) *machine {
 			r.URL.Path = "/guest/v1/cache/actions" + r.URL.Path
 		}
 		if strings.HasPrefix(r.URL.Path, "/guest/v1/cache/") {
-			m.ServeGuest(w, r, guestVM)
+			m.ServeGuest(w, r, cmp.Or(r.Header.Get("X-VM"), guestVM))
 			return
 		}
 		m.ServeHTTP(w, r)
@@ -398,6 +405,26 @@ func TestVolume(t *testing.T) {
 	if len(m.vm(guestVM).pins) != 1 {
 		t.Error("the volume is not pinned")
 	}
+
+	// Pinned volumes take room that others need, so there are not many of them.
+	for i := range maxVolumes {
+		m.save(fmt.Sprint("more-", i), content[i+1:])
+	}
+	m.server.set(func() {
+		for _, e := range m.server.entries {
+			e.Kind = api.CacheVolume
+		}
+	})
+	for i := range 2 * maxVolumes {
+		resp, _, err := m.Volume(t.Context(), guestVM, api.AttachRequest{Key: fmt.Sprint("more-", i%maxVolumes), Version: "v"})
+		if last := i%maxVolumes == maxVolumes-1; last && !httpjson.IsCode(err, api.CodeUnsupported) || !last && (err != nil || !resp.Hit) {
+			t.Errorf("volume %d: %+v, %v", i, resp, err)
+		}
+	}
+	if n := len(m.vm(guestVM).pins); n != maxVolumes {
+		t.Errorf("%d volumes are pinned", n)
+	}
+
 	m.server.set(func() { m.server.err = errors.New("connection refused") })
 	if resp, path, err := m.Volume(t.Context(), guestVM, req); resp.Hit || path != "" || err != nil {
 		t.Errorf("without a server: %+v, %q, %v", resp, path, err)
@@ -405,6 +432,39 @@ func TestVolume(t *testing.T) {
 	m.Ended(guestVM)
 	if resp, _, err := m.Volume(t.Context(), guestVM, req); resp.Hit || err != nil {
 		t.Errorf("after the VM ended: %+v, %v", resp, err)
+	}
+}
+
+// slowServer counts how many calls it gets at the same time.
+type slowServer struct {
+	mu        sync.Mutex
+	now, most int
+}
+
+func (s *slowServer) Do(context.Context, string, string, any, any) (bool, error) {
+	count := func(n int) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.now += n
+		s.most = max(s.most, s.now)
+	}
+	count(1)
+	defer count(-1)
+	time.Sleep(10 * time.Millisecond)
+	return false, nil
+}
+
+func TestLookupsTakeTurns(t *testing.T) {
+	t.Parallel()
+	s := &slowServer{}
+	c := New(Options{Server: s, Log: slog.New(slog.DiscardHandler)})
+	var wg sync.WaitGroup
+	for range 10 * maxLookups {
+		wg.Go(func() { c.find(t.Context(), c.vm(guestVM), api.CacheLookupRequest{}) })
+	}
+	wg.Wait()
+	if s.most != maxLookups {
+		t.Errorf("the server got %d lookups of one VM at the same time", s.most)
 	}
 }
 

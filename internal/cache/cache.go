@@ -23,6 +23,7 @@ import (
 	"runherd/internal/api"
 	"runherd/internal/blob"
 	"runherd/internal/config"
+	"runherd/internal/httpjson"
 )
 
 const (
@@ -38,7 +39,9 @@ const (
 
 	// What one VM can keep busy. Real clients stay far below.
 	maxRequests = 64       // requests at a time, others wait
+	maxLookups  = 2        // of them that search the server's index, which all jobs share
 	maxHeld     = 64       // blobs kept ready
+	maxVolumes  = 16       // blobs that cannot be dropped as long as the VM runs
 	maxUploads  = 256      // unfinished uploads
 	maxBlocks   = 50_000   // blocks of one upload, as in Azure; twice that of all
 	maxMessage  = 64 << 10 // bytes of a request that is not a blob
@@ -88,13 +91,15 @@ type vm struct {
 	ctx   context.Context // ends with the VM
 	end   context.CancelFunc
 	slots chan struct{} // one for each request in progress
+	looks chan struct{} // one for each lookup in progress
 
 	mu      sync.Mutex
-	held    map[string]*held   // by digest
-	uploads map[string]*upload // by number
-	made    int                // the last upload's number
-	blocks  int                // of all unfinished uploads
-	pins    []func()
+	held    map[string]*held     // by digest
+	uploads map[string]*upload   // by number
+	made    int                  // the last upload's number
+	blocks  int                  // of all unfinished uploads
+	room    int64                // that they take on the disk
+	pins    map[string]func()    // by digest, volumes that the VM may have attached
 	entries []entry              // for the job's log, at most maxLines
 	count   int                  // of all entries
 	bytes   int64                // of all entries
@@ -106,8 +111,8 @@ func (c *Cache) vm(id string) *vm {
 	defer c.mu.Unlock()
 	v := c.vms[id]
 	if v == nil {
-		v = &vm{id: id, slots: make(chan struct{}, maxRequests), held: map[string]*held{},
-			uploads: map[string]*upload{}, logged: map[string]time.Time{},
+		v = &vm{id: id, slots: make(chan struct{}, maxRequests), looks: make(chan struct{}, maxLookups), held: map[string]*held{},
+			uploads: map[string]*upload{}, pins: map[string]func(){}, logged: map[string]time.Time{},
 			// A number that was given out before the agent restarted must not mean a new upload.
 			made: mathrand.IntN(1 << 30)}
 		v.ctx, v.end = context.WithCancel(context.Background())
@@ -200,6 +205,12 @@ func (c *Cache) ask(ctx context.Context, call string, in, out any) error {
 // find asks the server for an entry. Every failure is a miss.
 func (c *Cache) find(ctx context.Context, v *vm, in api.CacheLookupRequest) (*api.CacheEntry, []api.BlobSource) {
 	in.Instance = v.id
+	select {
+	case v.looks <- struct{}{}:
+		defer func() { <-v.looks }()
+	case <-ctx.Done():
+		return nil, nil
+	}
 	var out api.CacheLookupResponse
 	if err := c.ask(ctx, "lookup", in, &out); err != nil {
 		c.trouble(v, "could not look up a cache entry", err)
@@ -237,7 +248,14 @@ func (c *Cache) Volume(ctx context.Context, instance string, req api.AttachReque
 		release()
 		return miss, "", nil
 	}
-	v.pins = append(v.pins, release)
+	if _, again := v.pins[e.Digest]; again {
+		release()
+	} else if len(v.pins) == maxVolumes {
+		release()
+		return miss, "", httpjson.Errorf(api.CodeUnsupported, "this VM has too many volumes")
+	} else {
+		v.pins[e.Digest] = release
+	}
 	v.tell(entry{key: e.Key, size: e.Size, took: time.Since(started), from: from})
 	// Virtual disks have room for 20 characters.
 	serial := "rh" + strings.TrimPrefix(e.Digest, "sha256:")[:18]

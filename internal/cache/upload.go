@@ -51,6 +51,7 @@ type upload struct {
 	begun       time.Time         // when that came
 	blocks      map[string]*block // by the client's ID
 	order       []*block          // what the client says the entry consists of
+	room        int64             // that it takes on the disk
 	busy        int               // blocks that are arriving
 	closed      bool              // no more blocks, please
 	end         int64             // of everything that has a place
@@ -240,10 +241,17 @@ func (u *upload) close() {
 	u.closed = true
 	u.vm.claim(-len(u.blocks))
 	u.blocks, u.order, u.taken = nil, nil, nil
-	if u.w != nil && u.busy == 0 {
+	if u.busy > 0 {
+		return
+	}
+	if u.w != nil {
 		u.w.Abort() // which does nothing to a finished blob
 		u.w = nil
 	}
+	u.vm.mu.Lock()
+	defer u.vm.mu.Unlock()
+	u.vm.room -= u.room
+	u.room = 0
 }
 
 // take runs receive, which stores a part of an upload. A refusal would fail the job of
@@ -340,6 +348,9 @@ func (u *upload) place(ctx context.Context, blobs *blob.Store, id string, off, s
 	if err := u.fits(off + size); err != nil {
 		return nil, err
 	}
+	if err := u.occupy(blobs, max(u.size, off+size)); err != nil {
+		return nil, err
+	}
 	if err := u.begin(blobs); err != nil {
 		return nil, err
 	}
@@ -357,6 +368,28 @@ func (u *upload) fits(size int64) error {
 	if u.max > 0 && size > u.max {
 		return httpjson.Errorf(api.CodeBadRequest, "it is larger than %s, the most that one entry may have", human(u.max))
 	}
+	return nil
+}
+
+// occupy counts what the unfinished uploads of a VM take on the disk. Other caches
+// have to make room for them, and one byte is enough for that when it belongs to the
+// end of a large entry. So together they get no more than the largest entry may have,
+// or a quarter of the largest disk. The caller holds the lock.
+func (u *upload) occupy(blobs *blob.Store, room int64) error {
+	if room <= u.room || u.vm.id == "" { // an address for GitLab's runner is only good for one entry
+		return nil
+	}
+	most := u.max
+	for _, t := range blobs.Tiers() {
+		most = max(most, t.Capacity/4)
+	}
+	u.vm.mu.Lock()
+	defer u.vm.mu.Unlock()
+	if u.vm.room+room-u.room > most {
+		return httpjson.Errorf(api.CodeForbidden, "this job saves too much at the same time")
+	}
+	u.vm.room += room - u.room
+	u.room = room
 	return nil
 }
 

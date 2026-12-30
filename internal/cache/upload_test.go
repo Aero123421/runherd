@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -377,4 +379,63 @@ func TestLimits(t *testing.T) {
 		t.Errorf("finished uploads take up room: %v", err)
 	}
 	v.uploads = nil // they are not real
+}
+
+// TestRoom has a job that sends one byte for each of several large entries. The caches
+// of others have to make room for such an entry.
+func TestRoom(t *testing.T) {
+	t.Parallel()
+	const mib = 1 << 20
+	s := newServer()
+	s.max = 20 * mib
+	m := newMachineWith(t, s, nil, 100*mib)
+	for i := range 8 {
+		m.save(fmt.Sprint("others-", i), randomBytes(10*mib+i))
+	}
+	send := func(key string, announced int, bytes string) (status int, message string) {
+		resp, b := m.do(http.MethodPost, m.url+"/_apis/artifactcache/caches",
+			strings.NewReader(fmt.Sprintf(`{"key":%q,"version":"v","cacheSize":%d}`, key, announced)), "X-VM", "greedy", "Content-Type", "application/json")
+		var created struct{ CacheID int }
+		if err := json.Unmarshal(b, &created); err != nil || resp.StatusCode != http.StatusCreated {
+			t.Fatalf("%s %s", resp.Status, b)
+		}
+		resp, b = m.do(http.MethodPatch, fmt.Sprint(m.url, "/_apis/artifactcache/caches/", created.CacheID), strings.NewReader("x"), "X-VM", "greedy", "Content-Range", bytes)
+		return resp.StatusCode, string(b)
+	}
+	if status, b := send("large", 20*mib, "bytes 0-0/*"); status != http.StatusNoContent {
+		t.Fatalf("the first entry: %d %s", status, b)
+	}
+	for range 4 {
+		if status, b := send("announced", 20*mib, "bytes 0-0/*"); status != http.StatusBadRequest || !strings.Contains(b, "at the same time") {
+			t.Errorf("an announced entry: %d %s", status, b)
+		}
+		if status, b := send("not announced", 0, "bytes 20971519-20971519/*"); status != http.StatusBadRequest || !strings.Contains(b, "at the same time") {
+			t.Errorf("the end of an entry: %d %s", status, b)
+		}
+	}
+	if status, b := send("small", 5*mib, "bytes 0-0/*"); status != http.StatusNoContent {
+		t.Errorf("a quarter of the disk is not used up yet: %d %s", status, b)
+	}
+	kept := 0
+	for i := range 8 {
+		if m.restore(fmt.Sprint("others-", i)) != nil {
+			kept++
+		}
+	}
+	if kept < 5 {
+		t.Errorf("%d of 8 caches of others are left", kept)
+	}
+	m.save("mine", randomBytes(mib))
+
+	v := m.vm("greedy")
+	for _, u := range slices.Collect(maps.Values(v.uploads)) {
+		m.abort(t.Context(), u)
+	}
+	if v.room != 0 || v.blocks != 0 {
+		t.Errorf("after the end of all uploads they still have %d bytes and %d blocks", v.room, v.blocks)
+	}
+	if status, b := send("again", 20*mib, "bytes 0-0/*"); status != http.StatusNoContent {
+		t.Errorf("another entry later: %d %s", status, b)
+	}
+	m.Ended("greedy")
 }
