@@ -250,6 +250,8 @@ func TestCacheUploads(t *testing.T) {
 		check(t, reserve("e", "ins", "d1"))
 		check(t, s.AbortUploads(ctx, "ins"))
 		refuse("of a VM that is gone", "e", "ins", "agt")
+		check(t, s.PutInstance(ctx, &store.Instance{ID: "ins0", State: api.InstanceGone}))
+		check(t, reserve("late", "ins0", "d1")) // had been under way
 
 		check(t, reserve("f", "ins", "d1"))
 		c.pass(7 * time.Hour)

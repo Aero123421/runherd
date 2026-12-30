@@ -218,7 +218,11 @@ func (s *Store) ReserveCache(ctx context.Context, u *CacheUpload) error {
 		return err
 	}
 	return s.tx(ctx, func(q querier) error {
-		if _, err := q.ExecContext(ctx, s.sql("DELETE FROM cache_uploads WHERE expires_at < ?"), ms(s.now())); err != nil {
+		// A VM can go while its request is under way, and then nobody has dropped the
+		// reservation that it left.
+		if _, err := q.ExecContext(ctx, s.sql(`DELETE FROM cache_uploads WHERE expires_at < ?
+			OR EXISTS (SELECT 1 FROM instances WHERE instances.id = cache_uploads.instance_id AND instances.state = ?)`),
+			ms(s.now()), string(api.InstanceGone)); err != nil {
 			return err
 		}
 		where, args := " WHERE kind = ? AND repo_id = ? AND scope = ? AND version = ? AND key = ?", []any{string(e.Kind), u.RepoID, e.Scope, e.Version, e.Key}
