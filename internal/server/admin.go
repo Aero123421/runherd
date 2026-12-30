@@ -299,16 +299,6 @@ func (a adminAPI) join(r *http.Request, who auth.Identity) (any, error) {
 	if err := adminLabels(in.Labels); err != nil {
 		return nil, err
 	}
-	detail := map[string]any{"uses": max(in.Uses, 1)}
-	if len(in.Labels) > 0 {
-		detail["labels"] = in.Labels
-	}
-	if in.TTLSeconds > 0 {
-		detail["ttl_seconds"] = in.TTLSeconds
-	}
-	if err := a.audit(r.Context(), who, "join.create", "", detail); err != nil {
-		return nil, err
-	}
 	return a.JoinToken(r.Context(), who.Name, in)
 }
 
@@ -398,15 +388,24 @@ func (a adminAPI) listCacheEntries(r *http.Request, who auth.Identity) (any, err
 
 func (a adminAPI) purgeCache(r *http.Request, who auth.Identity) (any, error) {
 	q := r.URL.Query()
-	repo, err := adminRepo(q, who)
-	if err != nil {
-		return nil, err
+	var repo string
+	object := "all repositories"
+	if q.Get("all") == "true" && !q.Has("repo") {
+		if len(who.Targets) > 0 {
+			return nil, errLimited(who)
+		}
+	} else {
+		var err error
+		if repo, err = adminRepo(q, who); err != nil {
+			return nil, err
+		}
+		object = repo
 	}
 	prefix := q.Get("prefix")
 	if len(prefix) > 512 {
 		return nil, httpjson.Errorf(api.CodeBadRequest, "prefix: a key has up to 512 characters")
 	}
-	if err := a.audit(r.Context(), who, "cache.purge", repo, map[string]any{"prefix": prefix}); err != nil {
+	if err := a.audit(r.Context(), who, "cache.purge", object, map[string]any{"prefix": prefix}); err != nil {
 		return nil, err
 	}
 	n, err := a.db.PurgeCache(r.Context(), repo, prefix)

@@ -25,8 +25,8 @@ import (
 type adminView struct {
 	who     auth.Identity
 	targets map[string]*store.Target     // by ID
-	sets    map[string][]*store.ScaleSet // by target ID
-	apps    map[string]string            // App by target ID, of all targets
+	all     map[string]*store.Target     // the same with those that are hidden
+	sets    map[string][]*store.ScaleSet // by target ID, of all targets
 }
 
 func (a adminAPI) view(ctx context.Context, who auth.Identity) (*adminView, error) {
@@ -38,30 +38,41 @@ func (a adminAPI) view(ctx context.Context, who auth.Identity) (*adminView, erro
 	if err != nil {
 		return nil, err
 	}
-	v := &adminView{who: who, targets: map[string]*store.Target{}, sets: map[string][]*store.ScaleSet{}, apps: map[string]string{}}
+	v := &adminView{who: who, targets: map[string]*store.Target{}, all: map[string]*store.Target{}, sets: map[string][]*store.ScaleSet{}}
 	for _, t := range targets {
-		v.apps[t.ID] = t.App
+		v.all[t.ID] = t
 		if who.Sees(t.Name) {
 			v.targets[t.ID] = t
 		}
 	}
 	for _, set := range sets {
-		if v.targets[set.TargetID] != nil {
-			v.sets[set.TargetID] = append(v.sets[set.TargetID], set)
-		}
+		v.sets[set.TargetID] = append(v.sets[set.TargetID], set)
 	}
 	return v, nil
+}
+
+// app returns the App that serves a target.
+func (v *adminView) app(target string) string {
+	if t := v.all[target]; t != nil {
+		return t.App
+	}
+	return ""
 }
 
 // everything reports whether nothing is hidden from the caller.
 func (v *adminView) everything() bool { return len(v.who.Targets) == 0 }
 
-func (v *adminView) seesJob(j *store.Job) bool { return v.everything() || v.targets[j.TargetID] != nil }
+// seesJob goes by the repository as well: the target may be the organization that
+// the caller's only repository belongs to.
+func (v *adminView) seesJob(j *store.Job) bool {
+	return v.everything() || v.targets[j.TargetID] != nil || v.who.Sees(j.Repo)
+}
 
 // seesVM covers the VMs of GitLab too, whose group stands for the target. VMs
 // that belong to nobody yet concern the whole installation.
 func (v *adminView) seesVM(i *store.Instance) bool {
-	return v.everything() || v.targets[i.TargetID] != nil || i.Group != "" && v.who.Sees(i.Group)
+	return v.everything() || v.targets[i.TargetID] != nil || i.Group != "" && v.who.Sees(i.Group) ||
+		i.Report != nil && v.who.Sees(i.Report.Repository)
 }
 
 // Targets.
@@ -182,9 +193,12 @@ func (a adminAPI) jobsFor(ctx context.Context, v *adminView, f store.JobFilter) 
 	if v.everything() {
 		return a.db.Jobs(ctx, f)
 	}
-	var out []*store.Job
-	for _, sets := range v.sets {
-		for _, set := range sets {
+	out, err := a.singleJobs(ctx, v, f)
+	if err != nil {
+		return nil, err
+	}
+	for id := range v.targets {
+		for _, set := range v.sets[id] {
 			f.ScaleSetID = set.ID
 			some, err := a.db.Jobs(ctx, f)
 			if err != nil {
@@ -201,6 +215,28 @@ func (a adminAPI) jobsFor(ctx context.Context, v *adminView, f store.JobFilter) 
 		return n
 	})
 	return out[:min(len(out), f.Limit)], nil
+}
+
+// singleJobs returns the jobs of repositories that the caller sees without seeing
+// the whole target.
+func (a adminAPI) singleJobs(ctx context.Context, v *adminView, f store.JobFilter) (out []*store.Job, err error) {
+	for _, name := range v.who.Targets {
+		if !strings.Contains(name, "/") || f.Repo != "" && !strings.EqualFold(f.Repo, name) {
+			continue
+		}
+		ask := f
+		ask.Repo = name
+		some, err := a.db.Jobs(ctx, ask)
+		if err != nil {
+			return nil, err
+		}
+		for _, j := range some {
+			if v.targets[j.TargetID] == nil {
+				out = append(out, j)
+			}
+		}
+	}
+	return out, nil
 }
 
 // instance returns a VM, living or gone, or nil when nobody remembers it.
@@ -229,7 +265,7 @@ func adminJob(j *store.Job, v *adminView, vm *store.Instance, machines map[strin
 		State: j.State, Result: j.Result, Instance: j.InstanceID,
 		QueuedAt: j.QueuedAt, AssignedAt: j.AssignedAt, StartedAt: j.StartedAt, FinishedAt: j.FinishedAt,
 	}
-	if t := v.targets[j.TargetID]; t != nil {
+	if t := v.all[j.TargetID]; t != nil {
 		out.Target = t.Name
 		if u, err := url.Parse(t.URL); err == nil && j.RunID != 0 {
 			out.URL = u.Scheme + "://" + u.Host + "/" + j.Repo + "/actions/runs/" + strconv.FormatInt(j.RunID, 10)
@@ -297,7 +333,7 @@ func (a adminAPI) waiting(j *store.Job, v *adminView) []string {
 	if p := a.fleet.Paused(); p != nil {
 		out = append(out, strings.TrimSuffix(fmt.Sprintf("%s has paused everything: %s", p.By, p.Reason), ": "))
 	}
-	t := v.targets[j.TargetID]
+	t := v.all[j.TargetID]
 	if t != nil && t.Paused {
 		out = append(out, t.Name+" is paused")
 	}
@@ -317,11 +353,11 @@ func (a adminAPI) waiting(j *store.Job, v *adminView) []string {
 	if n := len(starting); n > 0 {
 		out = append(out, adminCount(n, "VM is", "VMs are")+" starting for "+j.Label+" right now")
 	}
-	app := v.apps[j.TargetID]
+	app := v.app(j.TargetID)
 	policy := a.policy(app)
 	if policy.MaxJobs > 0 {
 		used := a.fleet.Instances(func(i *store.Instance) bool {
-			return i.TargetID != "" && v.apps[i.TargetID] == app && i.State != api.InstanceEnding
+			return i.TargetID != "" && v.app(i.TargetID) == app && i.State != api.InstanceEnding
 		})
 		if len(used) >= policy.MaxJobs {
 			out = append(out, fmt.Sprintf("the App %s may run %d jobs at a time (max_jobs), and does", app, policy.MaxJobs))

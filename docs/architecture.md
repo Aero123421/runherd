@@ -249,7 +249,7 @@ have the header `X-Runherd-Background`; they do not keep a session alive.
 | `POST images/{id}/activate` | admin | `Image` |
 | `GET cache` | viewer | `CacheSummary` |
 | `GET cache/entries?repo=` | viewer | `[]CacheEntry` |
-| `DELETE cache/entries?repo=&prefix=` | operator | `PurgeResponse` |
+| `DELETE cache/entries?repo=&prefix=` | operator | `PurgeResponse`; `all=true` instead of `repo` for everything |
 | `GET tokens`, `POST tokens`, `DELETE tokens/{id}` | admin | `CreateTokenRequest` → `CreateTokenResponse` |
 | `GET audit?after=&limit=`, `GET audit/verify` | admin | `[]AuditEvent`, `AuditVerifyResponse` |
 | `GET apps`, `POST apps`, `DELETE apps/{id}` | admin | `ConnectGitHubRequest` → `App` |

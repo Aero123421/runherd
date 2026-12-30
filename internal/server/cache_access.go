@@ -123,6 +123,13 @@ func (s *Server) cacheWritable(ctx context.Context, j *cacheJob) (ref, shared st
 	if !slices.Contains(s.cfg.Cache.WriteEvents, j.Report.Event) {
 		return "", "", httpjson.Errorf(api.CodeForbidden, "jobs started by %q may not save caches for %s (cache.write_events)", j.Report.Event, ref)
 	}
+	// Another job of the repository may have lent its token to one whose event is on
+	// the list.
+	if ref != j.Report.Ref {
+		s.cacheWarn(j.ID, "suspicious: a job uses the token of another branch", "machine", j.machine,
+			"repository", j.Report.Repository, "ref", j.Report.Ref, "token_ref", ref)
+		return "", "", httpjson.Errorf(api.CodeForbidden, "this job belongs to %s and may not save caches for %s", j.Report.Ref, ref)
+	}
 	if err := s.cacheConfirm(ctx, j, s.cache.patience); err != nil {
 		return "", "", err
 	}

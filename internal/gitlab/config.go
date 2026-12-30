@@ -3,6 +3,7 @@ package gitlab
 import (
 	"bytes"
 	"encoding/json"
+	"net/url"
 	"strings"
 	"text/template"
 
@@ -29,6 +30,16 @@ func RunnerConfig(o RunnerOptions) string {
 		panic(err) // the template and its data are ours
 	}
 	return b.String()
+}
+
+// Place is where the cache of one GitLab lies. Every GitLab counts its projects
+// from 1, so without it two of them would share their caches.
+func (o RunnerOptions) Place() string {
+	u, err := url.Parse(o.URL)
+	if err != nil {
+		return ""
+	}
+	return strings.Trim(u.Host+u.Path, "/")
 }
 
 // tomlString quotes s. What JSON makes of a string means the same in TOML.
@@ -81,6 +92,7 @@ var runnerConfig = template.Must(template.New("").Funcs(template.FuncMap{"q": to
 
   [runners.cache]
     Type = "s3"
+    Path = {{q $.Place}} # projects of another GitLab may have the same numbers
     Shared = true # with the other runners that use this cache
 
     [runners.cache.s3]

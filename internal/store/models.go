@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"runherd/internal/api"
@@ -273,8 +274,8 @@ func (s *Store) Jobs(ctx context.Context, f JobFilter) ([]*Job, error) {
 	if f.ScaleSetID != "" {
 		where, args = where+" AND scale_set_id = ?", append(args, f.ScaleSetID)
 	}
-	if f.Repo != "" {
-		where, args = where+" AND repo = ?", append(args, f.Repo)
+	if f.Repo != "" { // GitHub does not care about the case of names either
+		where, args = where+" AND LOWER(repo) = ?", append(args, strings.ToLower(f.Repo))
 	}
 	if f.Limit <= 0 {
 		f.Limit = 100

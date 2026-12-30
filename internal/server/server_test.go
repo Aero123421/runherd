@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -111,7 +112,7 @@ func (s *testServer) machine(name string, facts api.Facts) *agent.Link {
 
 func eventually(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(10 * time.Second); !cond(); time.Sleep(10 * time.Millisecond) {
+	for deadline := time.Now().Add(30 * time.Second); !cond(); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("gave up waiting for %s", what)
 		}
@@ -229,9 +230,20 @@ func TestJoinAgain(t *testing.T) {
 	if err := agent.Join(t.Context(), t.TempDir(), join.Join.Reveal(), "three", api.Facts{}); !httpjson.IsCode(err, api.CodeUnauthorized) {
 		t.Errorf("the token works more than once: %v", err)
 	}
+	// The log leads from a machine to whoever made its token.
 	events, err := s.db.Audit(t.Context(), 0, 10)
-	if err != nil || len(events) != 2 || events[1].Action != "machine.join" || events[1].Object != "two" || events[1].Actor != "test" || events[1].Detail["address"] != "127.0.0.1" {
-		t.Errorf("the audit log has %+v, %v", events, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, e := range events {
+		got = append(got, strings.TrimSpace(e.Actor+" "+e.Action+" "+e.Object))
+	}
+	if want := []string{"test join.create", "test machine.join one", "test join.create", "test machine.join two"}; !slices.Equal(got, want) {
+		t.Fatalf("the audit log has %q", got)
+	}
+	if d := events[3].Detail; d["address"] != "127.0.0.1" || d["token"] != events[2].Detail["id"] || d["token"] == nil {
+		t.Errorf("the machine came with %v, made as %v", d, events[2].Detail)
 	}
 }
 

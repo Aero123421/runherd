@@ -105,6 +105,7 @@ func TestCommands(t *testing.T) {
 	run(``, "cache", "show")
 	run(``, "cache", "list", "acme/site")
 	run(`deleted`, "cache", "clear", "acme/site", "--prefix", "none")
+	run(`deleted`, "cache", "clear", "--all")
 
 	run(`test`, "github", "list")
 	run(`(?s)\[\[runners\]\].*runherd-linux`, "gitlab", "config", "--group", "linux", "--size", "runherd-linux")

@@ -84,7 +84,10 @@ func adminWorld(t *testing.T, edit ...func(*config.Server)) *testServer {
 		i, err := s.fleet.Launch(ctx, l)
 		adminCheck(t, err)
 		if job != "" {
-			adminCheck(t, s.fleet.Update(ctx, i.ID, func(i *store.Instance) { i.State, i.JobID, i.StartedAt = api.InstanceRunning, job, now }))
+			adminCheck(t, s.fleet.Update(ctx, i.ID, func(i *store.Instance) {
+				i.State, i.JobID, i.StartedAt = api.InstanceRunning, job, now
+				i.Report = &api.JobReport{Repository: map[string]string{"job_run": "acme/app", "job_site": "me/site"}[job]}
+			}))
 		}
 		return i.ID
 	}
@@ -171,6 +174,7 @@ func TestAdminRoles(t *testing.T) {
 		{"GET", "cache/entries?repo=acme/app", nil, api.RoleViewer, false, ""},
 		{"GET", "cache/entries", nil, api.RoleViewer, false, api.CodeBadRequest},
 		{"DELETE", "cache/entries?repo=acme/none", nil, api.RoleOperator, false, ""},
+		{"DELETE", "cache/entries?all=true&prefix=none", nil, api.RoleOperator, true, ""},
 		{"GET", "tokens", nil, api.RoleAdmin, true, ""},
 		{"POST", "tokens", api.CreateTokenRequest{}, api.RoleAdmin, true, api.CodeBadRequest},
 		{"DELETE", "tokens/none", nil, api.RoleAdmin, true, api.CodeNotFound},
@@ -240,6 +244,8 @@ func TestAdminTargets(t *testing.T) {
 		{[]string{"ACME", "lab"}, "acme job_wait job_run job_done github:job_run gitlab: acme/app"},
 		{[]string{"me"}, "me/site job_mac job_site github:job_site me/site"},
 		{[]string{"me/site"}, "me/site job_mac job_site github:job_site me/site"},
+		{[]string{"Acme/App"}, "job_run job_done github:job_run acme/app"},
+		{[]string{"acme/lib", "me"}, "me/site job_mac job_wait job_site github:job_site me/site"},
 		{[]string{"m", "acme/", "site"}, ""},
 	} {
 		if got := names(s.person(api.RoleViewer, tt.targets...)); got != tt.want {
@@ -254,6 +260,20 @@ func TestAdminTargets(t *testing.T) {
 	}
 	if got := adminGet[[]api.Job](t, c, "jobs?limit=1&state=running,completed"); len(got) != 1 || got[0].ID != "job_run" || got[0].Machine != "big" {
 		t.Errorf("the newest = %+v", got)
+	}
+	single := s.person(api.RoleOperator, "acme/app")
+	o = adminGet[api.Overview](t, single, "overview")
+	if len(o.Targets) != 0 || o.Queued != 0 || o.Running != 1 || o.Cache.Entries != 2 {
+		t.Errorf("overview for one repository = %+v", o)
+	}
+	if got := adminGet[api.JobDetail](t, single, "jobs/job_done"); got.Target != "acme" || got.URL != "https://github.com/acme/app/actions/runs/7" {
+		t.Errorf("a job of one repository = %+v", got)
+	}
+	if err := adminDo(t, single, "PATCH", "targets/acme", api.UpdateTargetRequest{Paused: new(bool)}); !httpjson.IsCode(err, api.CodeNotFound) {
+		t.Errorf("one repository can speak for its organization: %v", err)
+	}
+	if err := adminDo(t, single, "POST", "jobs/job_run/stop", nil); err != nil {
+		t.Errorf("stopping a job of one repository: %v", err)
 	}
 	vm := adminGet[api.JobDetail](t, s.person(api.RoleViewer), "jobs/job_site").VM.ID
 	no := false
@@ -558,6 +578,26 @@ func TestAdminProblems(t *testing.T) {
 	}
 	if got := find("me/site"); got != "2 jobs wait for runherd-old, which is not in the configuration any more" {
 		t.Errorf("a size that is gone: %s", got)
+	}
+
+	const day = 24 * time.Hour
+	for name, tt := range map[string]struct {
+		role       api.Role
+		used, ends time.Duration // from now
+		want       string
+	}{
+		"soon":    {api.RoleGitLab, -time.Minute, 20 * day, "The access token of gitlab-runner ends on "},
+		"over":    {api.RoleGitLab, -10*day - time.Hour, -10 * day, "The access token of gitlab-runner has ended on "},
+		"later":   {api.RoleGitLab, -time.Minute, 40 * day, ""},
+		"unused":  {api.RoleGitLab, -5 * day, 20 * day, ""},
+		"swapped": {api.RoleGitLab, -20 * day, -10 * day, ""},
+		"script":  {api.RoleOperator, -time.Minute, 20 * day, ""},
+	} {
+		now := time.Now().UTC()
+		adminCheck(t, s.db.PutToken(t.Context(), &store.Token{Hash: name, Token: api.Token{ID: name, Name: name, Role: tt.role, UsedAt: now.Add(tt.used), ExpiresAt: now.Add(tt.ends)}}))
+		if got := find(name); !strings.HasPrefix(got, tt.want) || (got == "") != (tt.want == "") {
+			t.Errorf("token %s: %q, want %q", name, got, tt.want)
+		}
 	}
 }
 

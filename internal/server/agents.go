@@ -86,6 +86,13 @@ func (s *Server) JoinToken(ctx context.Context, by string, req api.CreateJoinReq
 		ID: id.New("jt"), Hash: secrets.Hash(secret), Labels: req.Labels, Uses: max(req.Uses, 1),
 		CreatedBy: by, CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(ttl).UTC(),
 	}
+	detail := map[string]any{"id": t.ID, "uses": t.Uses, "expires_at": t.ExpiresAt}
+	if len(t.Labels) > 0 {
+		detail["labels"] = t.Labels
+	}
+	if err := s.audit(ctx, auth.Identity{Name: by}, "join.create", "", detail); err != nil {
+		return api.CreateJoinResponse{}, err
+	}
 	if err := s.db.PutJoinToken(ctx, t); err != nil {
 		return api.CreateJoinResponse{}, err
 	}
@@ -129,7 +136,7 @@ func (s *Server) enroll(r *http.Request) (any, error) {
 	}
 	a.CertSerial = serial
 	from, _, _ := net.SplitHostPort(r.RemoteAddr)
-	if err := s.audit(r.Context(), auth.Identity{Name: t.CreatedBy}, "machine.join", a.Name, map[string]any{"id": a.ID, "address": from}); err != nil {
+	if err := s.audit(r.Context(), auth.Identity{Name: t.CreatedBy}, "machine.join", a.Name, map[string]any{"id": a.ID, "address": from, "token": t.ID}); err != nil {
 		return nil, err
 	}
 	if err := s.fleet.AddAgent(r.Context(), a); errors.Is(err, store.ErrExists) {

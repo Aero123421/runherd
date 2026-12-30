@@ -412,9 +412,10 @@ func (s *Store) ExpireCache(ctx context.Context, before time.Time, maxBytes, max
 	return dropped, err
 }
 
-// PurgeCache deletes entries of a repository, of one key prefix if given.
+// PurgeCache deletes entries of a repository, or of all if repo is empty, and of
+// one key prefix if given.
 func (s *Store) PurgeCache(ctx context.Context, repo, keyPrefix string) (int64, error) {
-	res, err := s.db.ExecContext(ctx, s.sql("DELETE FROM cache_entries WHERE repo = ? AND substr(key, 1, ?) = ?"), repo, len([]rune(keyPrefix)), keyPrefix)
+	res, err := s.db.ExecContext(ctx, s.sql("DELETE FROM cache_entries WHERE (repo = ? OR ? = '') AND substr(key, 1, ?) = ?"), repo, repo, len([]rune(keyPrefix)), keyPrefix)
 	if err != nil {
 		return 0, err
 	}

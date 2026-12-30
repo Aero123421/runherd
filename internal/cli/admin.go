@@ -145,6 +145,9 @@ func (c *cli) connectGitHub(ctx context.Context, o github.ConnectOptions) error 
 func (c *cli) gitlabCommand() *cobra.Command {
 	var o gitlab.RunnerOptions
 	conf := command("config", "Print the configuration for gitlab-runner", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+		if u, err := url.Parse(o.URL); err != nil || u.Host == "" || u.Scheme != "https" && u.Scheme != "http" {
+			return errors.New("--url: needs the whole address of your GitLab, such as https://gitlab.example.com")
+		}
 		var sizes []api.Size
 		if err := c.call(ctx, http.MethodGet, "sizes", nil, &sizes); err != nil {
 			return err

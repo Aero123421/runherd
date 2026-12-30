@@ -302,6 +302,8 @@ func TestCacheAttacks(t *testing.T) {
 			{"issue_comment writing to main", one, one.confirmed(event("issue_comment")), mainToken, "hit", no, false},
 			{"workflow_run writing to main", one, one.confirmed(event("workflow_run")), mainToken, "hit", no, false},
 			{"no event at all", one, one.confirmed(event("")), mainToken, "hit", no, false},
+			{"another branch with a borrowed token", one, one.confirmed(as(func(r *api.JobReport) { r.Ref = "refs/heads/dev" })), mainToken, "hit", no, false},
+			{"a job that does not say its branch", one, one.confirmed(as(func(r *api.JobReport) { r.Ref = "" })), mainToken, "hit", no, false},
 			{"a job that GitHub does not know", one, one.job(push), mainToken, "hit", no, false},
 			{"a job that GitHub knows as another repository's", one, misnamed, mainToken, "hit", no, false},
 			{"a job that GitHub knows with another event", one, changed, mainToken, "hit", no, false},
@@ -448,7 +450,9 @@ func TestCache(t *testing.T) {
 		one.save(pr, pullToken, "deps-1", "pr")
 		one.finds("a pull request after saving", pr, pullToken, "pr", "deps-1")
 		one.finds("main after a pull request", main, mainToken, "main 1", "deps-1")
-		dev := one.confirmed(push)
+		branch := push
+		branch.Ref = "refs/heads/dev"
+		dev := one.confirmed(branch)
 		one.save(dev, devToken, "deps-9", "dev")
 		one.finds("main after a branch", main, mainToken, "", "deps-9")
 		one.finds("a branch reads main", dev, devToken, "main 2", "deps-2")
@@ -618,6 +622,7 @@ func TestCacheSharing(t *testing.T) {
 				siteToken := g.Token(t, nil)
 				fill := func(r api.JobReport, ref, key, content string) {
 					t.Helper()
+					r.Ref = ref
 					one.save(one.confirmed(r), token(r.RepositoryID, ref), key, content)
 				}
 				fill(cachePush("my-org/api-v1", "2"), "refs/heads/main", "deps-api", "api")

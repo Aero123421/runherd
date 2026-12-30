@@ -277,6 +277,23 @@ func TestTooManyCacheUploads(t *testing.T) {
 	check(t, reserve("agt2", "", 0)) // objects have no VM; their machines count
 }
 
+func TestPurgeCache(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, s *store.Store) {
+		c := newClock(s)
+		for n, key := range []string{"deps-1", "deps-2", "build"} {
+			c.save(t, s, c.upload(fmt.Sprint("u", n), fmt.Sprint(n), "refs/heads/main", key), "d", 1)
+		}
+		for _, tt := range []struct {
+			repo, prefix string
+			want         int64
+		}{{"name/9", "", 0}, {"name/0", "build", 0}, {"name/0", "", 1}, {"", "none", 0}, {"", "deps-", 1}, {"", "", 1}} {
+			if n, err := s.PurgeCache(t.Context(), tt.repo, tt.prefix); n != tt.want || err != nil {
+				t.Errorf("of %q with %q: %d, %v, want %d", tt.repo, tt.prefix, n, err, tt.want)
+			}
+		}
+	})
+}
+
 func TestInventory(t *testing.T) {
 	storetest.Each(t, func(t *testing.T, s *store.Store) {
 		ctx, c := t.Context(), newClock(s)

@@ -17,8 +17,8 @@ ui:
   key: /etc/runherd/ui.key
 auth:
   oidc:
-    issuer: https://login.microsoftonline.com/TENANT/v2.0
-    client_id: 00000000-0000-0000-0000-000000000000
+    issuer: https://sso.example.com
+    client_id: runherd
     client_secret_file: /etc/runherd/oidc-secret
   roles:
     - { role: admin, groups: [platform] }
@@ -27,7 +27,12 @@ auth:
 ```
 
 Register `https://runherd.example.com/auth/callback` as redirect address. Any provider with OpenID Connect works, such as
-Entra ID, Okta, Google Workspace, Keycloak or Authentik. There are no passwords in Runherd.
+Entra ID, Okta, Google Workspace, Keycloak or Authentik. There are no passwords in Runherd. What providers tell differs:
+
+- `users` are e-mail addresses that the provider calls verified (`email_verified`). Entra ID never does, so use groups.
+- `groups` are taken from the claim `groups`, or another one with `groups_claim`. Entra ID sends it only after you have
+  added a groups claim to the app registration, under *Token configuration*, and then with the object IDs of the groups
+  instead of their names. Google Workspace sends no groups, so use addresses.
 
 | Role | May |
 |---|---|
@@ -35,8 +40,8 @@ Entra ID, Okta, Google Workspace, Keycloak or Authentik. There are no passwords 
 | operator | also stop jobs, pause and resume, drain machines, clear caches |
 | admin | everything: machines, credentials, tokens, images, the audit log |
 
-With `targets`, a role only counts for these accounts or repositories; what concerns everyone, such as machines, needs a
-role without them. Changed roles apply at the next request, and removing somebody from a group ends what they may do as
+With `targets`, a role only counts for these accounts (`acme`) or repositories (`acme/website`). What concerns everyone,
+such as machines and images, needs a role without them. Changed roles apply at the next request, and removing somebody from a group ends what they may do as
 soon as their session ends (`auth.session`, 12 hours).
 
 The interface is a listener of its own that has nothing in common with the port for machines. It loads nothing from

@@ -558,10 +558,11 @@ func TestImagesImport(t *testing.T) {
 	}
 	var done []string
 	for _, e := range events {
-		done = append(done, e.Actor+" "+e.Action+" "+e.Object)
+		if e.Actor != "test" {
+			done = append(done, e.Actor+" "+e.Action+" "+e.Object)
+		}
 	}
-	want := []string{"test machine.join one", "test machine.join two", "machine:one image.import windows-x64", "token:admin image.activate windows-x64"}
-	if !slices.Equal(done, want) {
+	if want := []string{"machine:one image.import windows-x64", "token:admin image.activate windows-x64"}; !slices.Equal(done, want) {
 		t.Errorf("audit log = %q", done)
 	}
 }

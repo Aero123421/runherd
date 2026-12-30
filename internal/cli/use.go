@@ -343,6 +343,8 @@ func (c *cli) cacheCommand() *cobra.Command {
 			q.Set("repo", args[0])
 		case len(args) == 1 || !all:
 			return errors.New("name a repository, or use --all for the cache of all of them")
+		default:
+			q.Set("all", "true")
 		}
 		if prefix != "" {
 			q.Set("prefix", prefix)

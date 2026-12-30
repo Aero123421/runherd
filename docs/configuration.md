@@ -180,7 +180,7 @@ auth:
       groups: [platform]
     - role: operator
       users: [aiko@example.com]
-      targets: [acme]               # only for these accounts or repositories
+      targets: [acme, zed/site]     # only for these accounts or repositories
 
 audit:
   retention: 400d

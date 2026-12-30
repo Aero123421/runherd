@@ -39,6 +39,7 @@ func TestRunnerConfig(t *testing.T) {
 
   [runners.cache]
     Type = "s3"
+    Path = "gitlab.com" # projects of another GitLab may have the same numbers
     Shared = true # with the other runners that use this cache
 
     [runners.cache.s3]
@@ -57,6 +58,14 @@ func TestRunnerConfig(t *testing.T) {
 	})
 	if got != linux {
 		t.Errorf("got:\n%s", got)
+	}
+
+	for url, want := range map[string]string{
+		"https://gitlab.example.com/": "gitlab.example.com", "http://10.1.2.3:8080": "10.1.2.3:8080", "https://example.com/gitlab/": "example.com/gitlab",
+	} {
+		if got := (RunnerOptions{URL: url}).Place(); got != want {
+			t.Errorf("the cache of %s is at %q, want %q", url, got, want)
+		}
 	}
 
 	got = RunnerConfig(RunnerOptions{

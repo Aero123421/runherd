@@ -33,6 +33,17 @@ func (a adminAPI) overview(r *http.Request, who auth.Identity) (any, error) {
 		out.Queued += t.Queued
 		out.Running += t.Running
 	}
+	jobs, err := a.singleJobs(ctx, v, store.JobFilter{States: []api.JobState{api.JobQueued, api.JobAssigned, api.JobRunning}, Limit: 1000})
+	if err != nil {
+		return nil, err
+	}
+	for _, j := range jobs {
+		if j.State == api.JobRunning {
+			out.Running++
+		} else {
+			out.Queued++
+		}
+	}
 	cache, err := a.cacheFor(ctx, who)
 	if err != nil {
 		return nil, err
@@ -68,6 +79,11 @@ func (a adminAPI) problems(ctx context.Context, v *adminView, o *api.Overview) (
 		return nil, err
 	}
 	out = append(out, setup...)
+	tokens, err := a.tokenProblems(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out = append(out, tokens...)
 	out = append(out, a.images.problems(a.Server)...)
 	out = append(out, a.admin.watch.problems(o.Machines)...)
 	out = append(out, a.admin.audit.problems()...)
@@ -137,6 +153,36 @@ func (a adminAPI) setupProblems(ctx context.Context, o *api.Overview) (out []api
 	return out, nil
 }
 
+// tokenProblems is about the access tokens of gitlab-runner. They lie in a file
+// that nobody looks at for a year, and without them no GitLab job starts.
+func (a adminAPI) tokenProblems(ctx context.Context) (out []api.Problem, err error) {
+	const soon = 30 * 24 * time.Hour
+	tokens, err := a.db.Tokens(ctx)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	for _, t := range tokens {
+		last := t.ExpiresAt // when it could be used
+		if now.Before(last) {
+			last = now
+		}
+		if t.Role != api.RoleGitLab || t.ExpiresAt.IsZero() || t.ExpiresAt.Sub(now) > soon || last.Sub(t.UsedAt) > 2*24*time.Hour {
+			continue
+		}
+		verb := "ends"
+		if last.Equal(t.ExpiresAt) {
+			verb = "has ended"
+		}
+		out = append(out, api.Problem{
+			Subject: t.Name, Since: t.ExpiresAt.Add(-soon),
+			Message: fmt.Sprintf("The access token of gitlab-runner %s on %s. Without it, no job of GitLab starts here.", verb, t.ExpiresAt.Format(time.DateOnly)),
+			Fix:     "Run `runherd gitlab config` again, put the new access token into gitlab-runner's config.toml, restart gitlab-runner, and run `runherd token delete " + t.ID + "`.",
+		})
+	}
+	return out, nil
+}
+
 // stuckJobs finds jobs that no machine could run even if all were idle.
 func (a adminAPI) stuckJobs(ctx context.Context, v *adminView) ([]api.Problem, error) {
 	if len(a.fleet.Machines()) == 0 {
@@ -147,13 +193,13 @@ func (a adminAPI) stuckJobs(ctx context.Context, v *adminView) ([]api.Problem, e
 		return nil, err
 	}
 	var out []api.Problem
-	for id, sets := range v.sets {
-		for _, set := range sets {
+	for id := range v.targets {
+		for _, set := range v.sets[id] {
 			n := counts[set.ID][api.JobQueued] + counts[set.ID][api.JobAssigned]
 			if n == 0 {
 				continue
 			}
-			verdicts, never := a.fleet.Blocked(set.Label, a.policy(v.apps[id]).Machines)
+			verdicts, never := a.fleet.Blocked(set.Label, a.policy(v.app(id)).Machines)
 			if !never {
 				continue
 			}
