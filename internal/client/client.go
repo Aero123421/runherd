@@ -77,13 +77,15 @@ func Open() (*Client, error) {
 		}
 		return New(a), nil
 	}
-	socket := filepath.Join(ServerDir(), SocketName)
-	switch c, err := net.Dial("unix", socket); {
-	case err == nil:
-		c.Close()
-		return Local(socket), nil
-	case errors.Is(err, fs.ErrPermission):
-		return nil, errors.New("there is a server on this machine, but only root may use it: try again with sudo")
+	for _, dir := range []string{ServerDir(), "/var/lib/runherd/server"} {
+		socket := filepath.Join(dir, SocketName)
+		switch c, err := net.Dial("unix", socket); {
+		case err == nil:
+			c.Close()
+			return Local(socket), nil
+		case errors.Is(err, fs.ErrPermission):
+			return nil, errors.New("there is a server on this machine, but only an administrator may use it: try again with sudo")
+		}
 	}
 	return nil, errors.New("no server found: run this on the server's machine, or sign in with `runherd login` and an access token that `runherd token create` printed there")
 }

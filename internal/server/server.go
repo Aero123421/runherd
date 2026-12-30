@@ -66,7 +66,7 @@ func New(ctx context.Context, cfg config.Server, log *slog.Logger) (*Server, err
 	if err != nil {
 		return nil, err
 	}
-	db, err := store.Open(ctx, dsn, filepath.Join(cfg.DataDir, "runherd.db"))
+	db, err := store.Open(ctx, dsn, filepath.Join(cfg.DataDir, store.File))
 	if err != nil {
 		return nil, err
 	}

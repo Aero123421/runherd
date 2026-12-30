@@ -38,21 +38,18 @@ const gib = 1 << 30
 // a full disk would take down the machine and not just a job.
 func DiskReserve(total int64) int64 { return min(total/20, 20*gib) }
 
-// Disk is the file system that VMs live on.
-type Disk struct {
-	Total, Free int64 // bytes
-	Used        int64 // by the VMs that exist
-}
+// Disk is the file system that VMs live on, in bytes.
+type Disk struct{ Total, Free int64 }
 
 // Space looks at the file system of dir, which need not exist yet.
-func Space(dir string) (total, free int64, err error) {
+func Space(dir string) (Disk, error) {
 	for {
-		total, free, err = diskSpace(dir)
+		total, free, err := diskSpace(dir)
 		if parent := filepath.Dir(dir); os.IsNotExist(err) && parent != dir {
 			dir = parent
 			continue
 		}
-		return total, free, err
+		return Disk{Total: total, Free: free}, err
 	}
 }
 
@@ -70,7 +67,7 @@ func Room(i Info, l config.Limits, d Disk) api.Resources {
 	r.MemoryMiB = max(r.MemoryMiB, 0)
 	// Steps, because every change of the room is news for the server.
 	const step = 32
-	usable := max(d.Free+d.Used-DiskReserve(d.Total), 0) / gib
+	usable := max(d.Free-DiskReserve(d.Total), 0) / gib
 	r.DiskGiB = usable * 2 / step * step
 	if l.Disk > 0 {
 		r.DiskGiB = min(r.DiskGiB, l.Disk.GiB())

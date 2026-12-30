@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -87,13 +88,30 @@ func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
 // Postgres reports which kind of database this is.
 func (s *Store) Postgres() bool { return s.postgres }
 
-// Backup writes a consistent copy of a SQLite database to path, which must not
-// exist. PostgreSQL has its own tools for this.
-func (s *Store) Backup(ctx context.Context, path string) error {
-	if s.postgres {
-		return errors.New("back up a PostgreSQL database with pg_dump")
+// File is the name of the SQLite database in the server's data directory.
+const File = "runherd.db"
+
+// Copy writes a consistent copy of the SQLite database in dir to the new file
+// path, also while a server uses it.
+func Copy(ctx context.Context, dir, path string) error {
+	from := filepath.Join(dir, File)
+	if _, err := os.Stat(from); err != nil {
+		return err
 	}
-	_, err := s.db.ExecContext(ctx, "VACUUM INTO ?", path)
+	// It holds sealed secrets and everything people did.
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	f.Close()
+	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: from, RawQuery: "mode=rw&_pragma=busy_timeout(10000)"}).String())
+	if err == nil {
+		_, err = db.ExecContext(ctx, "VACUUM INTO ?", path) // an empty file is fine
+		err = errors.Join(err, db.Close())
+	}
+	if err != nil {
+		os.Remove(path)
+	}
 	return err
 }
 

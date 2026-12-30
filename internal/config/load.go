@@ -100,8 +100,8 @@ func DefaultDir(component string) string {
 // DefaultFile is where a component looks for its configuration.
 func DefaultFile(component string) string {
 	switch runtime.GOOS {
-	case "windows":
-		return filepath.Join(os.Getenv("ProgramData"), "Runherd", component+".yaml")
+	case "windows", "darwin":
+		return DefaultDir(component) + ".yaml"
 	default:
 		return filepath.Join("/etc/runherd", component+".yaml")
 	}

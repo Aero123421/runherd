@@ -9,7 +9,7 @@ import (
 )
 
 func TestPlist(t *testing.T) {
-	p := Plist(Definition{Role: Agent, Program: "/Users/a & b/runherd", Args: []string{"--config", "<x>"}}, "/logs")
+	p := plist("/Users/a & b/runherd", Definition{Role: Agent, Args: []string{"--config", "<x>"}}, "/logs")
 	for d := xml.NewDecoder(strings.NewReader(p)); ; {
 		if _, err := d.Token(); errors.Is(err, io.EOF) {
 			break

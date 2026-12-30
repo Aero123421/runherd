@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -21,7 +23,7 @@ import (
 func open(r Role) (*mgr.Mgr, *mgr.Service, error) {
 	m, err := mgr.Connect()
 	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-		err = errors.New("this needs administrator rights: open the terminal with \"Run as administrator\"")
+		err = errElevate
 	}
 	if err != nil {
 		return nil, nil, err
@@ -49,8 +51,29 @@ func with(r Role, fn func(*mgr.Service) error) error {
 	return fn(s)
 }
 
+// Allowed reports whether this person can install services, and what to do if
+// not.
+func Allowed() error {
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		return errElevate
+	}
+	return nil
+}
+
+var errElevate = errors.New("this needs administrator rights: open the terminal with \"Run as administrator\"")
+
 // Install creates the service or replaces its definition, and (re)starts it.
 func Install(ctx context.Context, d Definition) error {
+	if err := Allowed(); err != nil {
+		return err
+	}
+	programs := os.Getenv("ProgramFiles")
+	program, err := place(filepath.Join(programs, "Runherd"), "runherd.exe", func(path string) bool {
+		return strings.HasPrefix(strings.ToLower(path), strings.ToLower(programs)+`\`)
+	})
+	if err != nil {
+		return err
+	}
 	m, s, err := open(d.Role)
 	if m != nil {
 		defer m.Disconnect()
@@ -59,7 +82,7 @@ func Install(ctx context.Context, d Definition) error {
 	conf := mgr.Config{
 		ServiceType: windows.SERVICE_WIN32_OWN_PROCESS, StartType: mgr.StartAutomatic, ErrorControl: mgr.ErrorNormal,
 		DisplayName: "Runherd " + string(d.Role), Description: "Runs CI jobs in virtual machines",
-		BinaryPathName: windows.ComposeCommandLine(append([]string{d.Program}, args...)),
+		BinaryPathName: windows.ComposeCommandLine(append([]string{program}, args...)),
 	}
 	if d.Role == Server {
 		// An account that exists only for this service and has no rights.
@@ -67,7 +90,7 @@ func Install(ctx context.Context, d Definition) error {
 	}
 	switch {
 	case errors.Is(err, ErrNotInstalled):
-		if s, err = m.CreateService(d.Role.name(), d.Program, conf, args...); err != nil {
+		if s, err = m.CreateService(d.Role.name(), program, conf, args...); err != nil {
 			return err
 		}
 	case err != nil:

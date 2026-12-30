@@ -26,8 +26,6 @@ type Agent struct {
 	CPURatio float64 `yaml:"cpu_ratio,omitempty"`
 	// VMDir holds the disks of running VMs. It must be on an SSD.
 	VMDir string `yaml:"vm_dir,omitempty"`
-	// Backend picks how VMs run: auto, qemu, tart or hyperv.
-	Backend string `yaml:"backend,omitempty"`
 	// Nested lets guests use hardware virtualization themselves, as Android
 	// emulators do. It gives a hostile guest more to attack.
 	Nested  bool         `yaml:"nested,omitempty"`
@@ -62,7 +60,9 @@ type AgentCache struct {
 type Tier struct {
 	Path string `yaml:"path"`
 	Kind string `yaml:"kind,omitempty"` // auto, ssd, hdd
-	Max  Bytes  `yaml:"max,omitempty"`  // default: 40% of an SSD, 90% of an HDD
+	// Max is how much of the disk to use. Default: 40% of an SSD and 90% of an
+	// HDD; in mode shared 10%, but no more than 50GiB.
+	Max Bytes `yaml:"max,omitempty"`
 }
 
 // Peer serves cached blobs to the other machines.
@@ -130,9 +130,6 @@ func (c *Agent) Finish() error {
 	if c.VMDir == "" {
 		c.VMDir = filepath.Join(c.DataDir, "vms")
 	}
-	if c.Backend == "" {
-		c.Backend = "auto"
-	}
 	if len(c.Cache.Tiers) == 0 {
 		c.Cache.Tiers = []Tier{{Path: filepath.Join(c.DataDir, "cache")}}
 	}
@@ -162,8 +159,7 @@ func (c *Agent) validate() error {
 	bad := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
 
 	errs = append(errs, c.Log.validate(),
-		oneOf("mode", c.Mode, "dedicated", "shared", "schedule"),
-		oneOf("backend", c.Backend, "auto", "qemu", "tart", "hyperv"))
+		oneOf("mode", c.Mode, "dedicated", "shared", "schedule"))
 	if c.Name == "" {
 		bad("name: this machine has no host name, set one")
 	}

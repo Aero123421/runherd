@@ -9,7 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -125,6 +128,13 @@ func OpenLink(dir string) (*Link, error) {
 	return l, nil
 }
 
+// AgentID is the name the server gave this machine.
+func (l *Link) AgentID() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.id.AgentID
+}
+
 func (l *Link) use(id *Identity) error {
 	pair, err := tls.X509KeyPair([]byte(id.Certificate), []byte(id.Key))
 	if err != nil {
@@ -148,6 +158,22 @@ func (l *Link) PeerTLS() (*tls.Config, error) {
 	ca := l.id.CA
 	l.mu.Unlock()
 	return pki.PeerTLS(ca, l.certificate)
+}
+
+// LocalAddr is the address of this machine that faces the server.
+func (l *Link) LocalAddr() (netip.Addr, error) {
+	u, err := url.Parse(l.servers()[0])
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	// This sends nothing, it only asks the system for the way there.
+	c, err := net.Dial("udp", u.Host)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	defer c.Close()
+	a, err := netip.ParseAddrPort(c.LocalAddr().String())
+	return a.Addr().Unmap(), err
 }
 
 func (l *Link) servers() []string {

@@ -13,15 +13,15 @@ func TestRead(t *testing.T) {
 	if err != nil || i.Hostname == "" || i.OSVersion == "" || i.CPUs < 1 || i.MemoryMiB < 256 {
 		t.Errorf("got %+v, %v", i, err)
 	}
-	total, free, err := Space(filepath.Join(t.TempDir(), "not", "there", "yet"))
-	if err != nil || total <= 0 || free <= 0 || free > total {
-		t.Errorf("disk: %d of %d, %v", free, total, err)
+	d, err := Space(filepath.Join(t.TempDir(), "not", "there", "yet"))
+	if err != nil || d.Total <= 0 || d.Free <= 0 || d.Free > d.Total {
+		t.Errorf("disk: %+v, %v", d, err)
 	}
 }
 
 func TestRoom(t *testing.T) {
 	pc := Info{CPUs: 8, MemoryMiB: 16 << 10}
-	disk := Disk{Total: 500 * gib, Free: 120 * gib, Used: 5 * gib}
+	disk := Disk{Total: 500 * gib, Free: 125 * gib}
 	for name, tt := range map[string]struct {
 		info   Info
 		limits config.Limits

@@ -266,6 +266,9 @@ func (h Hours) Contains(t time.Time) bool {
 
 func (h Hours) String() string { return h.text }
 
+// IsZero lets YAML leave out an empty schedule.
+func (h Hours) IsZero() bool { return h.Always() }
+
 func (h *Hours) UnmarshalYAML(n *yaml.Node) error {
 	v, err := ParseHours(n.Value)
 	if err != nil {

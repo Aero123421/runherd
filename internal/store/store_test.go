@@ -284,15 +284,19 @@ func TestCache(t *testing.T) {
 	})
 }
 
-func TestReopenAndBackup(t *testing.T) {
+func TestReopenAndCopy(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
-	s, err := store.Open(ctx, "", filepath.Join(dir, "a.db"))
+	s, err := store.Open(ctx, "", filepath.Join(dir, store.File))
 	check(t, err)
 	check(t, s.Set(ctx, "k", []byte("v")))
-	check(t, s.Backup(ctx, filepath.Join(dir, "copy.db")))
+	check(t, store.Copy(ctx, dir, filepath.Join(dir, "while-open.db")))
 	check(t, s.Close())
-	for _, name := range []string{"a.db", "copy.db"} {
+	check(t, store.Copy(ctx, dir, filepath.Join(dir, "while-closed.db")))
+	if err := store.Copy(ctx, dir, filepath.Join(dir, "while-open.db")); err == nil {
+		t.Error("a copy replaced another file")
+	}
+	for _, name := range []string{store.File, "while-open.db", "while-closed.db"} {
 		s, err := store.Open(ctx, "", filepath.Join(dir, name))
 		check(t, err)
 		if v, err := s.Get(ctx, "k"); string(v) != "v" {

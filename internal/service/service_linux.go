@@ -17,13 +17,17 @@ const (
 	Account = "runherd"
 )
 
-// Unit is the text of the systemd unit.
-func Unit(d Definition) string {
-	exec := quote(d.Program) + " " + string(d.Role)
+// unit is the text of the systemd unit.
+func unit(program string, d Definition) string {
+	exec := quote(program) + " " + string(d.Role)
 	for _, a := range d.Args {
 		exec += " " + quote(a)
 	}
 	if d.Role == Server {
+		var writable string
+		for _, dir := range d.Writable {
+			writable += "ReadWritePaths=" + quote(dir) + "\n"
+		}
 		return `[Unit]
 Description=Runherd server
 After=network-online.target postgresql.service
@@ -36,7 +40,7 @@ Restart=always
 RestartSec=2
 StateDirectory=runherd/server
 StateDirectoryMode=0700
-UMask=0077
+` + writable + `UMask=0077
 LimitNOFILE=65536
 NoNewPrivileges=yes
 CapabilityBoundingSet=
@@ -103,30 +107,53 @@ func systemctl(ctx context.Context, args ...string) error {
 	return err
 }
 
-// Install creates the service or replaces its definition, and (re)starts it.
-func Install(ctx context.Context, d Definition) error {
+// Allowed reports whether this person can install services, and what to do if
+// not.
+func Allowed() error {
 	if os.Geteuid() != 0 {
-		return errors.New("installing a service needs root, use sudo")
+		return errors.New("this needs root, use sudo")
 	}
 	if _, err := os.Stat("/run/systemd/system"); err != nil {
-		return fmt.Errorf("this system does not use systemd; run `runherd %s` with the service manager it has", d.Role)
+		return errors.New("this system does not use systemd; let the service manager it has run `runherd server` or `runherd agent`")
+	}
+	return nil
+}
+
+// private reports whether only root can replace the program at path.
+func private(path string) bool {
+	for _, dir := range []string{"/usr/", "/opt/", "/bin/", "/sbin/", "/nix/store/"} {
+		if strings.HasPrefix(path, dir) {
+			return true
+		}
+	}
+	return false
+}
+
+// Install creates the service or replaces its definition, and (re)starts it.
+func Install(ctx context.Context, d Definition) error {
+	if err := Allowed(); err != nil {
+		return err
+	}
+	program, err := place("/usr/local/bin", "runherd", private)
+	if err != nil {
+		return err
 	}
 	if d.Role == Server {
 		if err := account(ctx); err != nil {
 			return err
 		}
 	}
-	unit := d.Role.name() + ".service"
-	if err := os.WriteFile(unitDir+unit, []byte(Unit(d)), 0o644); err != nil {
+	name := d.Role.name() + ".service"
+	if err := os.WriteFile(unitDir+name, []byte(unit(program, d)), 0o644); err != nil {
 		return err
 	}
 	if err := systemctl(ctx, "daemon-reload"); err != nil {
 		return err
 	}
-	if err := systemctl(ctx, "enable", unit); err != nil {
+	if err := systemctl(ctx, "enable", name); err != nil {
 		return err
 	}
-	if err := systemctl(ctx, "restart", unit); err != nil {
+	if err := systemctl(ctx, "restart", name); err != nil {
 		return err
 	}
 	return settled(ctx, d.Role)
@@ -157,11 +184,11 @@ func settled(ctx context.Context, r Role) error {
 
 // Remove stops the service and forgets it. Data stays.
 func Remove(ctx context.Context, r Role) error {
-	unit := r.name() + ".service"
-	if _, err := os.Stat(unitDir + unit); errors.Is(err, fs.ErrNotExist) {
+	name := r.name() + ".service"
+	if _, err := os.Stat(unitDir + name); errors.Is(err, fs.ErrNotExist) {
 		return ErrNotInstalled
 	}
-	return errors.Join(systemctl(ctx, "disable", "--now", unit), os.Remove(unitDir+unit), systemctl(ctx, "daemon-reload"))
+	return errors.Join(systemctl(ctx, "disable", "--now", name), os.Remove(unitDir+name), systemctl(ctx, "daemon-reload"))
 }
 
 // Start starts the service.

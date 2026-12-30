@@ -28,9 +28,6 @@ type Options struct {
 	State func() api.AgentState
 	// Wake is signalled when State has changed. It may be nil.
 	Wake <-chan struct{}
-	// Settings is told what the server wants of the machine as a whole. It may
-	// be nil.
-	Settings func(api.AgentSettings)
 	// Cache serves guests below /guest/v1/cache/ and volumes. It may be nil.
 	Cache Cache
 	Log   *slog.Logger
@@ -81,6 +78,13 @@ func (a *Agent) poke() {
 	case a.wake <- struct{}{}:
 	default:
 	}
+}
+
+// VMs returns how many VMs there are.
+func (a *Agent) VMs() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.instances)
 }
 
 // Run works until ctx ends. VMs go on without it.
@@ -148,6 +152,7 @@ func (a *Agent) sync(ctx context.Context) error {
 		case errors.Is(err, errPoked):
 			continue
 		case httpjson.IsCode(err, api.CodeUnauthorized):
+			a.abandon(ctx)
 			return ErrRemoved
 		case err != nil:
 			a.Log.Warn("cannot reach the server, running jobs go on", "error", err, "retry_in", pause)
@@ -162,6 +167,24 @@ func (a *Agent) sync(ctx context.Context) error {
 		a.apply(ctx, resp)
 	}
 	return nil
+}
+
+// abandon destroys all VMs: nobody would ever take care of them.
+func (a *Agent) abandon(ctx context.Context) {
+	for deadline := time.Now().Add(time.Minute); ctx.Err() == nil && time.Now().Before(deadline); {
+		a.mu.Lock()
+		a.wanted = map[string]bool{}
+		a.sweep(ctx)
+		left := len(a.instances)
+		a.mu.Unlock()
+		if left == 0 {
+			return
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
 }
 
 var errPoked = errors.New("the local state has changed")
@@ -227,9 +250,6 @@ func (a *Agent) apply(ctx context.Context, resp *api.SyncResponse) {
 		a.Log.Error("could not apply the network settings", "error", err)
 	}
 	a.Backend.Images().Want(resp.Settings)
-	if a.Settings != nil {
-		a.Settings(resp.Settings)
-	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.wanted = make(map[string]bool, len(resp.Instances))

@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -244,10 +245,15 @@ func DefaultImages() map[string]Image {
 // name but often handle a stranger's code.
 var DefaultWriteEvents = []string{"push", "schedule", "workflow_dispatch", "repository_dispatch", "release", "merge_group", "delete", "create"}
 
-// LoadServer reads path.
+// LoadServer reads path. A missing file is fine when it is the default one:
+// everything has a default.
 func LoadServer(path string) (Server, error) {
 	var c Server
-	if err := load(path, &c); err != nil {
+	err := load(path, &c)
+	if errors.Is(err, os.ErrNotExist) && path == DefaultFile("server") {
+		err = nil
+	}
+	if err != nil {
 		return c, err
 	}
 	if err := c.Finish(); err != nil {

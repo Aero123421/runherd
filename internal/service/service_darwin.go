@@ -12,39 +12,40 @@ import (
 	"strings"
 )
 
-// The server is a daemon that starts at boot. The agent belongs to a person: VMs
-// need the login keychain of a user who is logged in, and Tart keeps its images
-// in that user's home. So the agent is a launch agent and starts at login; on a
-// Mac without a screen, automatic login has to be switched on.
+// Both parts are launch agents of the person who installs them and start at login.
+// VMs need the keychain of a user who is logged in, and Tart keeps images in that
+// user's home. On a Mac without a screen, automatic login has to be switched on.
 
-type place struct {
-	domain, plist, logs string
-}
+type location struct{ domain, plist, logs string }
 
 func (r Role) label() string { return "dev.runherd." + string(r) }
 
-func where(r Role) (place, error) {
-	if r == Server {
-		return place{"system", "/Library/LaunchDaemons/" + r.label() + ".plist", "/Library/Logs/Runherd"}, nil
-	}
+func where(r Role) (location, error) {
 	if os.Geteuid() == 0 {
-		return place{}, errors.New("the agent runs as the person who is logged in, call this without sudo")
+		return location{}, errors.New("on a Mac, Runherd runs as the person who is logged in: call this without sudo")
 	}
 	u, err := user.Current()
 	if err != nil {
-		return place{}, err
+		return location{}, err
 	}
-	return place{"gui/" + u.Uid, filepath.Join(u.HomeDir, "Library/LaunchAgents", r.label()+".plist"), filepath.Join(u.HomeDir, "Library/Logs/Runherd")}, nil
+	return location{"gui/" + u.Uid, filepath.Join(u.HomeDir, "Library/LaunchAgents", r.label()+".plist"), filepath.Join(u.HomeDir, "Library/Logs/Runherd")}, nil
 }
 
-// Plist is the text of the launchd job.
-func Plist(d Definition, logs string) string {
+// Allowed reports whether this person can install services, and what to do if
+// not.
+func Allowed() error {
+	_, err := where(Agent)
+	return err
+}
+
+// plist is the text of the launchd job.
+func plist(program string, d Definition, logs string) string {
 	text := func(s string) string {
 		var b strings.Builder
 		_ = xml.EscapeText(&b, []byte(s))
 		return "<string>" + b.String() + "</string>"
 	}
-	args := text(d.Program) + "\n\t\t" + text(string(d.Role))
+	args := text(program) + "\n\t\t" + text(string(d.Role))
 	for _, a := range d.Args {
 		args += "\n\t\t" + text(a)
 	}
@@ -96,15 +97,17 @@ func Install(ctx context.Context, d Definition) error {
 	if err != nil {
 		return err
 	}
-	if d.Role == Server && os.Geteuid() != 0 {
-		return errors.New("installing the server needs root, use sudo")
-	}
 	for _, dir := range []string{filepath.Dir(p.plist), p.logs} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
 	}
-	if err := os.WriteFile(p.plist, []byte(Plist(d, p.logs)), 0o644); err != nil {
+	// It runs with the rights of its owner, who may keep it anywhere.
+	program, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(p.plist, []byte(plist(program, d, p.logs)), 0o644); err != nil {
 		return err
 	}
 	_ = launchctl(ctx, "bootout", p.domain+"/"+d.Role.label()) // an older one
