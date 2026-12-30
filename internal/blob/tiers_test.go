@@ -218,6 +218,33 @@ func TestReservations(t *testing.T) {
 	}
 }
 
+// TestGrowingOnAFullDisk writes a large blob where many old ones have to leave.
+func TestGrowingOnAFullDisk(t *testing.T) {
+	measured := 0
+	s, _ := open(t, func(s *Store) {
+		s.o.Space = func(dir string) (hostinfo.Disk, error) { measured++; return plenty(dir) }
+	}, ssd(t.TempDir(), 100*mib))
+	for i := range 90 {
+		add(t, s, content(uint64(i), mib))
+	}
+	w, err := s.Create(0)
+	check(t, err)
+	defer w.Abort()
+	measured = 0
+	b := content(1, 64<<10)
+	for range 50 * mib / len(b) {
+		_, err := w.Write(b)
+		check(t, err)
+	}
+	// Whoever has written this much may take as much again, but not more.
+	if left := len(where(s)); left < 30 || left > 50 {
+		t.Errorf("%d of 90 old blobs are left", left)
+	}
+	if measured > 20 {
+		t.Errorf("made room %d times", measured)
+	}
+}
+
 func TestDemotion(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fast, slow := t.TempDir(), t.TempDir()

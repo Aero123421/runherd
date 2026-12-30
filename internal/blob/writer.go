@@ -226,6 +226,9 @@ func (w *Writer) grow(end int64) error {
 	step := max(end-room, min(max(room, minStep), maxStep))
 	err := w.s.hold(w, step, false)
 	if errors.Is(err, ErrFull) {
+		err = w.s.hold(w, step, true)
+	}
+	if errors.Is(err, ErrFull) {
 		step = end - room
 		err = w.s.hold(w, step, true)
 	}
