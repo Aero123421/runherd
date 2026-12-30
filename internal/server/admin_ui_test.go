@@ -11,8 +11,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"math/big"
+	mrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
@@ -176,13 +178,19 @@ func (p *uiProvider) say(claims, info map[string]any) {
 	p.claims, p.info, p.signer, p.refuse, p.down = claims, info, p.key, "", false
 }
 
-// adminAddress finds an address that nobody listens on.
+// adminAddress finds an address that nobody listens on. No system gives ports as low
+// as these to other programs that just want any.
 func adminAddress(t *testing.T) string {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	adminCheck(t, err)
-	defer l.Close()
-	return l.Addr().String()
+	for range 100 {
+		l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", 20000+mrand.IntN(12000)))
+		if err == nil {
+			defer l.Close()
+			return l.Addr().String()
+		}
+	}
+	t.Fatal("no address is free")
+	return ""
 }
 
 // uiOn turns the web interface on.

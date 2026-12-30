@@ -47,7 +47,7 @@ func TestWrite(t *testing.T) {
 		t.Errorf("no label: %s", out)
 	}
 	to := filepath.Join(dir, "out")
-	if out, err := exec.Command("xorriso", "-read_fs", "norock", "-osirrox", "on", "-indev", image, "-extract", "/", to).CombinedOutput(); err != nil {
+	if out, err := exec.Command("xorriso", "-read_fs", "norock", "-osirrox", "on", "-indev", "stdio:"+image, "-extract", "/", to).CombinedOutput(); err != nil {
 		t.Fatalf("%v: %s", err, out)
 	}
 	if err := os.Chmod(to, 0o700); err != nil { // or only root could delete what is in it

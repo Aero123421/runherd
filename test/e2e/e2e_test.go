@@ -7,8 +7,10 @@ package e2e
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -102,14 +104,19 @@ func newWorld(t *testing.T, edit ...func(*config.Server)) *world {
 	return w
 }
 
+// freeAddr finds an address that nobody listens on. No system gives ports as low as
+// these to other programs that just want any.
 func freeAddr(t *testing.T) string {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	for range 100 {
+		l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", 20000+rand.IntN(12000)))
+		if err == nil {
+			defer l.Close()
+			return l.Addr().String()
+		}
 	}
-	defer l.Close()
-	return l.Addr().String()
+	t.Fatal("no address is free")
+	return ""
 }
 
 // start runs a server until stop is called or the test ends.
@@ -204,9 +211,8 @@ func (w *world) machine(name string, room api.Resources, labels map[string]strin
 		m.blobs, err = blob.Open(ctx, m.disks)
 		check(err)
 		store := cache.New(cache.Options{Blobs: m.blobs, Server: link, Peer: peerTLS, Log: log})
-		var l net.Listener
-		// While nobody listens there, a connection of another program can have the address.
-		eventually(w.t, "the address of "+name, func() bool { l, err = net.Listen("tcp", peer); return err == nil })
+		l, err := net.Listen("tcp", peer)
+		check(err)
 		if m.line != nil {
 			l = m.line(l)
 		}
