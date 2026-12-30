@@ -48,6 +48,10 @@ func (c *cli) line(format string, args ...any) { fmt.Fprintf(c.out, format+"\n",
 
 // table prints rows in columns.
 func (c *cli) table(header string, rows [][]string) {
+	if len(rows) == 0 {
+		c.line("None.")
+		return
+	}
 	w := tabwriter.NewWriter(c.out, 0, 0, 3, ' ', 0)
 	fmt.Fprintln(w, strings.Join(strings.Fields(header), "\t"))
 	for _, r := range rows {

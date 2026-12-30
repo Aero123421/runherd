@@ -74,6 +74,10 @@ func machineStatus(m api.Machine) string {
 }
 
 func (c *cli) machines(list []api.Machine) {
+	if len(list) == 0 {
+		c.line("There are no machines yet. `runherd machine add` shows how to add one.")
+		return
+	}
 	rows := make([][]string, 0, len(list))
 	for _, m := range list {
 		room := m.State.Room
@@ -88,6 +92,10 @@ func (c *cli) machines(list []api.Machine) {
 }
 
 func (c *cli) targets(list []api.Target) {
+	if len(list) == 0 {
+		c.line("Nothing sends jobs yet. `runherd github connect` connects an account or an organization.")
+		return
+	}
 	rows := make([][]string, 0, len(list))
 	for _, t := range list {
 		status := "ready"

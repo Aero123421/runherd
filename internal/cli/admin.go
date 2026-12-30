@@ -140,7 +140,10 @@ func (c *cli) gitlabCommand() *cobra.Command {
 	o := gitlab.RunnerOptions{}
 	conf := command("config", "Print a config.toml for gitlab-runner", cobra.NoArgs, func(ctx context.Context, _ []string) error {
 		var t api.CreateTokenResponse
-		req := api.CreateTokenRequest{Name: "gitlab " + o.Group, Role: api.RoleGitLab, Targets: []string{o.Group}, TTLSeconds: int64((365 * config.Day).Seconds())}
+		req := api.CreateTokenRequest{
+			Name: "gitlab-" + o.Group + "-" + time.Now().Format("20060102-150405"),
+			Role: api.RoleGitLab, Targets: []string{o.Group}, TTLSeconds: int64((365 * config.Day).Seconds()),
+		}
 		if err := c.call(ctx, http.MethodPost, "tokens", req, &t); err != nil {
 			return err
 		}
