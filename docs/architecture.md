@@ -150,7 +150,7 @@ bytes, and entries whose bytes are lost, are removed one to two hours after that
   workflow: the guest helper replaces `externals/node*/bin/node` with a launcher that points `ACTIONS_RESULTS_URL` and
   `ACTIONS_CACHE_URL` at a forwarder in the VM. The forwarder sends cache calls to the agent and everything else, such as
   artifacts, straight to GitHub.
-- Volumes, through the `runherd/cache` action: the saved directory is an EROFS image that the agent plugs into the VM as
+- Volumes, through the action in `actions/cache`: the saved directory is an EROFS image that the agent plugs into the VM as
   a read-only disk and the guest mounts with an overlay. Nothing is unpacked, so the size of the directory hardly
   matters. Where this is not possible the action falls back to the normal cache.
 - S3 with presigned addresses for `gitlab-runner`. The signature is checked by the server, which is the only one to know
@@ -170,8 +170,8 @@ Blobs are copied from machine to machine. The server signs a manifest with the d
 it uses an image. Backends that cannot boot QCOW2 convert the file once (`internal/disk`).
 
 GitHub gives no jobs to a runner when a newer version has been out for 63 days, or 30 with GitHub Enterprise Server, so
-images are rebuilt every week. The previous build stays for a rollback. An imported image is only used after an administrator has activated it: whoever controls one
-machine must not be able to hand an image to all others.
+images are rebuilt every week. The previous build stays for a rollback. An imported image is only used after an
+administrator has activated it: whoever controls one machine must not be able to hand an image to all others.
 
 ### What an image provides
 

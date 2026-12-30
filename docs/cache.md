@@ -21,7 +21,7 @@ Unpacking `node_modules` often takes longer than fetching it. On Linux, this act
 directory into the VM as a disk.
 
 ```yaml
-- uses: actions/checkout@v5
+- uses: actions/checkout@v7
 - uses: runherd/runherd/actions/cache@v1
   id: modules
   with:
@@ -32,7 +32,8 @@ directory into the VM as a disk.
 ```
 
 Jobs can change the directory as usual. It is saved again when the key is new. On Macs, on Windows and on GitHub's own
-runners the action does the same as `actions/cache`, so the workflow runs everywhere.
+runners the action does the same as `actions/cache`, so the workflow runs everywhere. Its [README](../actions/cache/README.md)
+has the details.
 
 ## Who can read what
 
@@ -97,3 +98,5 @@ sudo runherd cache clear acme/website --prefix modules-
 - The job was started by an event that may not write, such as `workflow_run`. See `write_events` in
   [configuration.md](configuration.md#cache).
 - Nobody used the entry for two weeks (`retention`).
+- An action that brings a container of its own (`uses: docker://…`, or one with a Dockerfile) talks to GitHub's cache
+  instead.
