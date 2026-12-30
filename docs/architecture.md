@@ -7,9 +7,9 @@ crosses a package boundary. [threat-model.md](threat-model.md) covers what is pr
 ## The parts
 
 ```
- GitHub ──long poll──┐                      ┌── agent (Linux: QEMU)   ── VM ── VM
- GitLab ──plugin───► server ◄──mTLS, dial-in┼── agent (macOS: Tart)   ── VM ── VM
- people ──CLI/UI───► (one leads)            └── agent (Windows: Hyper-V)── VM
+ GitHub ──long poll──┐                      ┌── agent (Linux: QEMU)     ── VM ── VM
+ GitLab ──plugin───► server ◄──mTLS, dial-in┼── agent (macOS: Tart)     ── VM ── VM
+ people ──CLI/UI───► (one leads)            └── agent (Windows: Hyper-V)── VM ── VM
                                                   └──── blobs, agent to agent ────┘
 ```
 
@@ -72,7 +72,8 @@ replaced, and its machine rests for a while (1, 2, 4 … 15 minutes) so that the
 | `internal/netiso` | Linux: addresses, routes, firewall and DNS for guests. |
 | `internal/blob` | Content-addressed files on SSD and HDD tiers. |
 | `internal/cache` | Cache protocols for guests, on top of `blob`; copies from other agents. |
-| `internal/image` | Builds Linux images and distributes them. |
+| `internal/image` | Builds Linux images; distributes and imports images. |
+| `internal/disk`, `internal/iso` | Disk image formats (QCOW2, VHDX, raw); the small CDs that VMs are born with. |
 | `internal/guest` | The guest helper: assignment, hooks, cache forwarder, node launcher, volumes. |
 | `internal/presence`, `internal/hostinfo` | Is the owner using this machine; what is this machine. |
 | `internal/service` | Installs server and agent as services on each OS. |
@@ -149,27 +150,42 @@ repositories wrote. Nothing makes a job write into another repository's cache.
 
 ## Images
 
-Linux images are built by one agent from a cloud image: boot it once with a provisioning script, install GitHub's runner
-and the usual tools, shut down. The result is a blob. The server signs its manifest, and the other agents copy the blob
-from each other and check digest and signature. macOS machines derive their image from a Tart registry image. Windows
-images are made once with the script in `images/windows`, because Windows cannot be redistributed.
+Every machine runs Linux VMs. Macs also run macOS VMs and Windows machines Windows VMs.
+
+| Image | Kept as | Where it comes from |
+|---|---|---|
+| Linux | QCOW2 blob | One agent builds it from a cloud image: boot it once with a provisioning script, install GitHub's runner and the usual tools, power off. |
+| Windows | VHDX blob | A person makes it once with the script in `images/windows`, because Windows cannot be redistributed, and imports it on one machine. |
+| macOS | Tart VM | Each Mac derives it from a Tart registry image with a provisioning script. |
+
+Blobs are copied from machine to machine. The server signs a manifest with the digest, and every agent checks both before
+it uses an image. Backends that cannot boot QCOW2 convert the file once (`internal/disk`).
 
 GitHub refuses runners that are more than about a month behind a release, so images are rebuilt every week. The previous
-build stays for a rollback.
+build stays for a rollback. An imported image is only used after an administrator has activated it: whoever controls one
+machine must not be able to hand an image to all others.
 
 ### What an image provides
 
-Runherd builds the Linux images itself. An image made by hand has to offer the same:
+Runherd builds Linux and macOS images itself. An image made by hand has to offer the same:
 
-- At boot, a service running as root (SYSTEM on Windows) finds the medium labelled `RUNHERD` and runs
-  `runherd-guest run --bootstrap <medium>/bootstrap.json` from it. Nothing else about Runherd is in the image.
-- No network configuration of its own. The guest helper sets addresses and DNS when the bootstrap file has them.
-- GitHub's runner, unpacked, with its version in a file `runherd-version` next to it. Linux and macOS:
-  `/opt/runherd/runner`; Windows: `C:\runherd\runner`.
-- The user `runner` with the right to use `sudo` without a password (Linux, macOS) or as a local administrator (Windows).
-  Jobs run as this user, as on GitHub's own machines.
-- An SSH server that is installed but not started, without password logins. Only GitLab jobs use it.
+- Something that finds the medium labelled `RUNHERD` and runs `runherd-guest run --bootstrap <medium>/bootstrap.json` from
+  it. Nothing else about Runherd is in the image.
+  - Linux: a service that runs as root at boot, with `--user runner`. The medium is a CD.
+  - Windows: a task that runs with the highest privileges when the user `runner` is logged on automatically, so that jobs
+    can open windows. The medium is a CD.
+  - macOS: a launch agent of the user that is logged in automatically, so that simulators and interface tests work. The
+    medium is the shared folder `/Volumes/My Shared Files/runherd`.
+- No network configuration of its own. The guest helper sets addresses and DNS when the bootstrap file has them, and
+  otherwise the system uses DHCP.
+- GitHub's runner, unpacked and writable for the user, with its version in a file `runherd-version` next to it. Linux and
+  macOS: `/opt/runherd/runner`; Windows: `C:\runherd\runner`.
+- The right to become root without a password (`sudo` on Linux and macOS) or a local administrator (Windows) for the user
+  that runs jobs, as on GitHub's own machines.
+- An SSH server that is installed but not started, without password logins, and `gitlab-runner` in the path for caches and
+  artifacts. Only GitLab jobs use them.
 - For volumes on Linux: `mkfs.erofs`, and EROFS and overlayfs in the kernel.
+- A Linux disk with an ext4 root file system on its last partition. The helper grows it when a size asks for more.
 
 ## Inside a guest
 

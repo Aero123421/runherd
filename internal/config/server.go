@@ -140,6 +140,9 @@ type Image struct {
 	// Rebuild is how old an image may get. GitHub refuses runners that lag too
 	// far behind, so keep this well under a month.
 	Rebuild Duration `yaml:"rebuild,omitempty"`
+	// Builders are labels that a machine needs to build or import this image.
+	// All other machines run what it makes. Default: any machine can.
+	Builders map[string]string `yaml:"builders,omitempty"`
 }
 
 // Jobs bounds every job.
@@ -384,6 +387,7 @@ func (i Image) over(base Image) Image {
 	if i.Rebuild != 0 {
 		base.Rebuild = i.Rebuild
 	}
+	base.Builders = i.Builders
 	return base
 }
 

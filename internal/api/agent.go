@@ -127,9 +127,9 @@ type AgentSettings struct {
 	SigningKey string `json:"signing_key,omitempty"`
 }
 
-// ImageSpec is an image the machine should have ready. Linux images are built by
-// one machine, signed by the server and copied by the others; macOS and Windows
-// images are prepared by each machine for itself.
+// ImageSpec is an image the machine should have ready. Linux and Windows images
+// come from one machine, are signed by the server and copied by the others; macOS
+// images are prepared by each Mac for itself.
 type ImageSpec struct {
 	Name     string   `json:"name"`
 	Platform Platform `json:"platform"`
@@ -147,7 +147,8 @@ type ImageSpec struct {
 	Build *ImageBuild `json:"build,omitempty"`
 }
 
-// ImageBuild is how to make an image.
+// ImageBuild is how to make an image. Each Mac always has one for macOS images,
+// and makes a new image when the ID is not that of the one it has.
 type ImageBuild struct {
 	ID string `json:"id"` // new for each attempt
 	// Source is a cloud image (Linux) or a registry reference (macOS).
@@ -169,10 +170,10 @@ type ImageManifest struct {
 	BuiltAt       time.Time `json:"built_at"`
 }
 
-// ImageBuiltRequest reports a finished or failed build. The disk is in the
-// machine's blob store.
+// ImageBuiltRequest reports a finished or failed build, or an image that a
+// person imported. The disk is in the machine's blob store.
 type ImageBuiltRequest struct {
-	Build    string         `json:"build"`
+	Build    string         `json:"build,omitempty"` // empty: imported
 	Manifest *ImageManifest `json:"manifest,omitempty"`
 	Error    string         `json:"error,omitempty"`
 }

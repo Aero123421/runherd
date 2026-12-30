@@ -88,8 +88,9 @@ type Images interface {
 // that boot from a file.
 type ImageFiles interface {
 	Images
-	// File returns the qcow2 file behind an image and keeps it in place until
-	// release is called. VMs use it as a read-only backing file.
+	// File returns the file behind an image, QCOW2 for Linux and VHDX for Windows,
+	// and keeps it in place until release is called. VMs use it, or what a backend
+	// converts it to, as the read-only base of their own disk.
 	File(name string) (path string, release func(), err error)
 }
 
@@ -98,15 +99,16 @@ type Build struct {
 	ID        string
 	Platform  api.Platform
 	Resources api.Resources
-	Disk      string // qcow2 file that the VM boots from and changes
+	Disk      string // QCOW2 file that the VM boots from and changes
 	Seed      string // ISO file to attach read-only
 	Console   string // file for what the VM prints on its serial console
 }
 
 // Builder is a backend that can prepare images.
 type Builder interface {
-	// Build boots a VM and returns once its guest has powered it off. The VM has
-	// the same access to the network as any other. When ctx ends, the VM is
-	// destroyed.
+	// Build boots a VM and returns once its guest has powered it off. Disk then
+	// holds what the guest wrote. The VM gets its address by DHCP or from the
+	// seed, whatever Seed says, and has the same access to the network as any
+	// other. When ctx ends, the VM is destroyed.
 	Build(ctx context.Context, b Build) error
 }

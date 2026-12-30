@@ -48,6 +48,10 @@ agents check every copied blob against its digest, and only data that the server
 act as another machine, add machines, or read credentials. Remove it with `runherd machine remove`; its certificate stops
 working immediately. Consider everything built on it since suspect.
 
+One machine can do more: the one that builds the Linux images decides what is in them. When the pool contains machines you
+trust less, such as desktops, name the builders with `images.<name>.builders`. Imported images need an administrator's
+approval.
+
 ## A stolen database
 
 Secrets in it are sealed with the master key, which is kept in a separate file or a KMS. Tokens are stored as hashes. The

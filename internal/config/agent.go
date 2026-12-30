@@ -27,7 +27,10 @@ type Agent struct {
 	// VMDir holds the disks of running VMs. It must be on an SSD.
 	VMDir string `yaml:"vm_dir,omitempty"`
 	// Backend picks how VMs run: auto, qemu, tart or hyperv.
-	Backend string       `yaml:"backend,omitempty"`
+	Backend string `yaml:"backend,omitempty"`
+	// Nested lets guests use hardware virtualization themselves, as Android
+	// emulators do. It gives a hostile guest more to attack.
+	Nested  bool         `yaml:"nested,omitempty"`
 	Cache   AgentCache   `yaml:"cache,omitempty"`
 	Peer    Peer         `yaml:"peer,omitempty"`
 	Network AgentNetwork `yaml:"network,omitempty"`
