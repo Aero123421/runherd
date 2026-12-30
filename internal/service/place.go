@@ -4,9 +4,11 @@ package service
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 // place returns the path of this program for a service to use. A service has more
@@ -25,7 +27,6 @@ func place(dir, name string, safe func(path string) bool) (string, error) {
 		return "", err
 	}
 	defer src.Close()
-	// A new file under a new name first: the old one may be running.
 	path := filepath.Join(dir, name)
 	next, err := os.OpenFile(path+".new", os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
 	if err != nil {
@@ -35,7 +36,12 @@ func place(dir, name string, safe func(path string) bool) (string, error) {
 	if err = errors.Join(err, next.Close()); err != nil {
 		return "", err
 	}
-	_ = os.Remove(path + ".old")
-	_ = os.Rename(path, path+".old")
+	// Windows cannot replace or remove a program that runs, only rename it, and the one
+	// from the time before may still run as well.
+	old, _ := filepath.Glob(path + ".*.old")
+	for _, f := range old {
+		_ = os.Remove(f)
+	}
+	_ = os.Rename(path, fmt.Sprintf("%s.%d.old", path, time.Now().UnixNano()))
 	return path, os.Rename(path+".new", path)
 }

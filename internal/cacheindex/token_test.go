@@ -170,7 +170,7 @@ func TestKeys(t *testing.T) {
 	// A key that GitHub gave up stops working within the hour.
 	g.SetKeys(t, jose.JSONWebKey{Key: &second.PublicKey, KeyID: "two"})
 	expect("given up, not noticed yet", 2, verify(first), true)
-	older(keysFresh)
+	older(keysFresh + time.Second) // the clock of Windows only moves every few milliseconds
 	later(keysFresh)
 	expect("given up", 3, verify(first), false)
 	expect("the remaining key", 3, verify(next), true)

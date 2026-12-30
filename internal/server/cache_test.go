@@ -58,7 +58,7 @@ func cacheTest(t *testing.T, fn func(t *testing.T, s *cacheServer), edit ...func
 			s := startServer(t, append(edit, func(c *config.Server) {
 				c.CAFile, dsn = ca, filepath.Join(c.DataDir, "runherd.db")
 				// An App that is still signing leaves its targets as they are.
-				c.GitHub = append(c.GitHub, config.GitHub{Name: "main", ClientID: "Iv1", SignCommand: []string{"sleep", "60"}})
+				c.GitHub = append(c.GitHub, config.GitHub{Name: "main", ClientID: "Iv1", SignCommand: []string{os.Args[0], "sleep"}})
 				if db == "postgres" {
 					c.Database = storetest.PostgresURL(t)
 					driver, dsn = "pgx", c.Database

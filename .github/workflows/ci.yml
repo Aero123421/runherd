@@ -26,6 +26,17 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go test ./...
+      - name: Set up a server as a service of Windows, restart it and remove it
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          go build ./cmd/runherd
+          ./runherd setup --server-only --no-github
+          ./runherd machine add
+          ./runherd service restart server
+          ./runherd status
+          ./runherd service remove server
+          ./runherd service status | grep 'server: not installed'
 
   # What needs Linux: the race detector everywhere, PostgreSQL, and what needs root.
   thorough:

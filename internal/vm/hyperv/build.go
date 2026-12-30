@@ -63,7 +63,7 @@ func (b *Backend) Build(ctx context.Context, v vm.Build) (err error) {
 	if err := disk.Convert(ctx, part, disk.QCOW2, vhdx); err != nil {
 		return err
 	}
-	return os.Rename(part, v.Disk)
+	return retry(ctx, func() error { return os.Rename(part, v.Disk) })
 }
 
 // boot starts the VM of a build and what serves it until ctx ends.

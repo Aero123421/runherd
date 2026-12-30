@@ -40,7 +40,7 @@ func (c *cli) serverCommand() *cobra.Command {
 	cmd := command("server", "Run the server in the foreground", cobra.NoArgs, func(context.Context, []string) error {
 		cfg, err := config.LoadServer(file)
 		if err != nil {
-			return err
+			return refuse(service.Server, managed, err)
 		}
 		return run(service.Server, cfg.Log, managed, func(ctx context.Context, log *slog.Logger) error {
 			s, err := server.New(ctx, cfg, log)
@@ -60,7 +60,7 @@ func (c *cli) agentCommand() *cobra.Command {
 	cmd := command("agent", "Run this machine's agent in the foreground", cobra.NoArgs, func(context.Context, []string) error {
 		cfg, err := config.LoadAgent(file)
 		if err != nil {
-			return err
+			return refuse(service.Agent, managed, err)
 		}
 		return run(service.Agent, cfg.Log, managed, func(ctx context.Context, log *slog.Logger) error {
 			if _, err := agent.OpenLink(cfg.DataDir); token != "" && errors.Is(err, agent.ErrNotJoined) {
@@ -82,6 +82,15 @@ func (c *cli) agentCommand() *cobra.Command {
 	runFlags(cmd, service.Agent, &file, &managed)
 	cmd.Flags().StringVar(&token, "join", "", "join a server with this token first, unless that has happened already; - reads it from the standard input")
 	return cmd
+}
+
+// refuse ends a part whose configuration does not work. Nobody sees what a service
+// prints on Windows, so it says why in its usual log.
+func refuse(role service.Role, managed bool, err error) error {
+	if !managed || service.LogFile(role) == "" {
+		return err
+	}
+	return run(role, config.Log{Level: "info"}, managed, func(context.Context, *slog.Logger) error { return err })
 }
 
 func runFlags(cmd *cobra.Command, role service.Role, file *string, managed *bool) {

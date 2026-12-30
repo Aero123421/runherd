@@ -254,6 +254,7 @@ func TestSameContentTwice(t *testing.T) {
 		d := add(t, s, b)
 		first, err := os.Stat(filepath.Join(dir, name(d, false)))
 		check(t, err)
+		os.SameFile(first, first) // on Windows this looks up by its name which file it is, and the name changes
 		add(t, s, b)
 		synctest.Wait()
 		add(t, s, b)
@@ -625,7 +626,8 @@ func TestPinnedAtTheEnd(t *testing.T) {
 		path, _, err := s.Pin(t.Context(), d)
 		check(t, err)
 		s.settleAll(s.tiers[0])
-		vm, err := os.Open(path)
+		// With os.Open nobody could rename the file on Windows.
+		vm, err := os.OpenInRoot(filepath.Dir(path), filepath.Base(path))
 		check(t, err)
 		defer vm.Close()
 		stop()

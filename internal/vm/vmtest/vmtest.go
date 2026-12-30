@@ -79,6 +79,8 @@ func (b *Backend) Start(ctx context.Context, s vm.Spec) error {
 			return err
 		}
 	}
+	b.mu.Lock() // so that List, at the end of a test, waits for it
+	defer b.mu.Unlock()
 	dir := filepath.Join(b.Dir, s.ID)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -104,8 +106,6 @@ func (b *Backend) Start(ctx context.Context, s vm.Spec) error {
 	}
 	p := &proc{cmd: cmd, done: make(chan struct{})}
 	go func() { _ = cmd.Wait(); close(p.done) }()
-	b.mu.Lock()
-	defer b.mu.Unlock()
 	if b.procs == nil {
 		b.procs = map[string]*proc{}
 	}

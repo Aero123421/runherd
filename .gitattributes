@@ -1,0 +1,2 @@
+# Scripts for Linux go into the programs, also when somebody builds them on Windows.
+* text=auto eol=lf

@@ -66,7 +66,7 @@ func adminWorld(t *testing.T, edit ...func(*config.Server)) *testServer {
 	t.Helper()
 	// An App that is still signing leaves its targets as they are.
 	app := func(c *config.Server) {
-		c.GitHub = []config.GitHub{{Name: "main", ClientID: "Iv1", SignCommand: []string{"sleep", "60"}}}
+		c.GitHub = []config.GitHub{{Name: "main", ClientID: "Iv1", SignCommand: []string{os.Args[0], "sleep"}}}
 	}
 	s := startServer(t, append([]func(*config.Server){app}, edit...)...)
 	adminMachine(t, s, "big")

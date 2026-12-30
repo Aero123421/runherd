@@ -47,12 +47,15 @@ type gitlabVMs struct {
 // gitlabStart starts a server and a machine whose VMs GitLab may use.
 func gitlabStart(t *testing.T, edit ...func(*config.Server)) (*testServer, *gitlabVMs) {
 	t.Helper()
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip(err) // on Windows it comes with Git
+	}
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	guest := filepath.Join(t.TempDir(), "guest")
-	if err := os.WriteFile(guest, []byte("#!/bin/sh\nexec sleep 600\n"), 0o755); err != nil {
+	guest, err := os.Executable() // see TestMain
+	if err != nil {
 		t.Fatal(err)
 	}
 	v := &gitlabVMs{Backend: &vmtest.Backend{Dir: t.TempDir(), Guest: guest}, keys: map[string]bool{}}
@@ -184,6 +187,7 @@ func gitlabSession(ctx context.Context, ch ssh.Channel, reqs <-chan *ssh.Request
 		}
 		cmd := exec.CommandContext(ctx, "sh", "-c", exe.Command)
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = ch, ch, ch.Stderr()
+		cmd.WaitDelay = time.Second // on Windows what the shell has started outlives it
 		_ = cmd.Run()
 		_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{uint32(cmd.ProcessState.ExitCode())}))
 		return

@@ -16,6 +16,7 @@ import (
 	"golang.org/x/sys/windows/svc/mgr"
 
 	"runherd/internal/config"
+	"runherd/internal/private"
 )
 
 // open connects to the service manager and finds the service. The error is
@@ -52,17 +53,23 @@ func with(r Role, fn func(*mgr.Service) error) error {
 }
 
 // Allowed reports whether this person can install services, and what to do if
-// not.
+// not. It also closes the directory for settings and data to everybody else.
 func Allowed() error {
 	if !windows.GetCurrentProcessToken().IsElevated() {
 		return errElevate
 	}
-	return nil
+	return private.Admins(config.DefaultDir(""))
 }
 
 var errElevate = errors.New("this needs administrator rights: open the terminal with \"Run as administrator\"")
 
 func install(ctx context.Context, d Definition) error {
+	for _, dir := range d.Writable {
+		if within(dir, config.DefaultDir("")) {
+			return fmt.Errorf("%s has the settings in it, which the server must not change; "+
+				"choose another directory for data_dir, audit.file and log.file, such as %s", dir, config.DefaultDir("logs"))
+		}
+	}
 	programs := os.Getenv("ProgramFiles")
 	program, err := place(filepath.Join(programs, "Runherd"), "runherd.exe", func(path string) bool {
 		return strings.HasPrefix(strings.ToLower(path), strings.ToLower(programs)+`\`)
@@ -95,7 +102,9 @@ func install(ctx context.Context, d Definition) error {
 		if err := stop(ctx, s); err != nil {
 			return err
 		}
-		if err := s.UpdateConfig(conf); err != nil {
+		if err := s.UpdateConfig(conf); errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE) {
+			return errors.New("Windows still holds the service that was removed: close Services, Task Manager and whatever else shows it, and try again")
+		} else if err != nil {
 			return err
 		}
 	}
@@ -109,13 +118,73 @@ func install(ctx context.Context, d Definition) error {
 		return err
 	}
 	if d.Role == Server {
-		for _, dir := range append([]string{config.DefaultDir(string(Server))}, d.Writable...) {
-			if _, err := output(ctx, "icacls", dir, "/grant", conf.ServiceStartName+":(OI)(CI)M"); err != nil {
-				return err
-			}
+		if err := letUse(ctx, conf.ServiceStartName, d); err != nil {
+			return err
 		}
 	}
-	if err := s.Start(); err != nil {
+	if err := letIn(ctx, d.Role, program); err != nil {
+		return err
+	}
+	return begin(ctx, s)
+}
+
+// letUse makes the server's directories and lets its account use them and read the
+// files in the directory for settings. Files elsewhere stay as they are.
+func letUse(ctx context.Context, account string, d Definition) error {
+	settings := config.DefaultDir("")
+	icacls := func(path string, args ...string) error {
+		_, err := output(ctx, "icacls", append([]string{path}, args...)...)
+		return err
+	}
+	for _, dir := range append([]string{filepath.Dir(LogFile(Server))}, d.Writable...) {
+		if err := private.Dir(dir); err != nil {
+			return err
+		}
+		var args []string
+		if within(settings, dir) {
+			args = []string{"/inheritance:d"} // private.Admins would take the server's files in it for planted ones
+		}
+		if err := icacls(dir, append(args, "/grant", account+":(OI)(CI)F")...); err != nil { // it closes its data directory to others
+			return err
+		}
+	}
+	for _, file := range d.Files {
+		if _, err := os.Stat(file); err != nil || !strings.EqualFold(filepath.Dir(file), settings) {
+			continue
+		}
+		if err := icacls(file, "/grant", account+":R"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// within reports whether path is dir or something below it.
+func within(dir, path string) bool {
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && filepath.IsLocal(rel)
+}
+
+// letIn opens the firewall for what a service listens on: Windows lets nothing in
+// without a rule. What administrators have changed about the rule stays.
+func letIn(ctx context.Context, r Role, program string) error {
+	if rule(ctx, r, "show") == nil {
+		return rule(ctx, r, "set", "new", "program="+program)
+	}
+	return rule(ctx, r, "add", "dir=in", "action=allow", "protocol=TCP", "program="+program)
+}
+
+func rule(ctx context.Context, r Role, verb string, args ...string) error {
+	_, err := output(ctx, "netsh", append([]string{"advfirewall", "firewall", verb, "rule", "name=" + r.name()}, args...)...)
+	return err
+}
+
+func begin(ctx context.Context, s *mgr.Service) error {
+	err := s.Start()
+	if errors.Is(err, windows.ERROR_SERVICE_LOGON_FAILED) {
+		return fmt.Errorf("%w A policy has to allow \"NT SERVICE\\ALL SERVICES\" to log on as a service", err)
+	}
+	if err != nil && !errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
 		return err
 	}
 	return wait(ctx, s, svc.Running)
@@ -141,7 +210,8 @@ func wait(ctx context.Context, s *mgr.Service, want svc.State) error {
 }
 
 func stop(ctx context.Context, s *mgr.Service) error {
-	if _, err := s.Control(svc.Stop); err != nil && !errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE) {
+	_, err := s.Control(svc.Stop)
+	if err != nil && !errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE) && !errors.Is(err, windows.ERROR_SERVICE_CANNOT_ACCEPT_CTRL) { // it is stopping already
 		return err
 	}
 	return wait(ctx, s, svc.Stopped)
@@ -149,16 +219,17 @@ func stop(ctx context.Context, s *mgr.Service) error {
 
 // Remove stops the service and forgets it. Data stays.
 func Remove(ctx context.Context, r Role) error {
-	return with(r, func(s *mgr.Service) error { return errors.Join(stop(ctx, s), s.Delete()) })
+	return with(r, func(s *mgr.Service) error {
+		err := errors.Join(stop(ctx, s), s.Delete())
+		if rule(ctx, r, "show") == nil {
+			err = errors.Join(err, rule(ctx, r, "delete"))
+		}
+		return err
+	})
 }
 
 func start(ctx context.Context, r Role) error {
-	return with(r, func(s *mgr.Service) error {
-		if err := s.Start(); err != nil && !errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
-			return err
-		}
-		return wait(ctx, s, svc.Running)
-	})
+	return with(r, func(s *mgr.Service) error { return begin(ctx, s) })
 }
 
 // Stop stops the service until the next boot.
@@ -180,13 +251,16 @@ func Status(_ context.Context, r Role) (st State, err error) {
 	return st, err
 }
 
-// LogFile is where the service writes its log.
-func LogFile(r Role) string { return filepath.Join(config.DefaultDir("logs"), string(r)+".log") }
+// LogFile is where the service writes its log. Each has its own directory, because
+// the server's account may not write to those of the agent.
+func LogFile(r Role) string {
+	return filepath.Join(config.DefaultDir(string(r)), string(r)+".log")
+}
 
 func lastWords(_ context.Context, r Role) string { return lastLine(LogFile(r)) }
 
 // Logs is the command that shows what the service prints.
-func Logs(r Role) string { return "Get-Content -Wait -Tail 50 '" + LogFile(r) + "'" }
+func Logs(r Role) string { return "Get-Content -Encoding UTF8 -Wait -Tail 50 '" + LogFile(r) + "'" }
 
 // Run runs fn, as a Windows service if the service manager started this process.
 func Run(r Role, fn func(context.Context) error) error {

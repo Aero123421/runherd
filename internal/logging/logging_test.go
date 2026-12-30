@@ -10,7 +10,14 @@ import (
 )
 
 func TestOpen(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "logs", "a.log")
+	// Nobody closes a log, and Windows does not remove open files, about which
+	// t.TempDir would complain.
+	dir, err := os.MkdirTemp("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "logs", "a.log")
 	for range 2 { // a restart goes on in the same file
 		log, err := Open(config.Log{Level: "warn", Format: "json", File: path})
 		if err != nil {
@@ -31,6 +38,7 @@ func TestFileStaysSmall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { f.f.Close() }()
 	for range 50 {
 		if _, err := f.Write([]byte("nine chars\n")); err != nil {
 			t.Fatal(err)

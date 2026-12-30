@@ -39,10 +39,27 @@ mini, a small PC or a VM that is always on makes a good server; it needs little.
   administrator rights and restart:
 
   ```powershell
-  Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V -All
+  Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V -All    # Windows 11
+  ```
+
+  ```powershell
+  Install-WindowsFeature -Name Hyper-V -IncludeManagementTools                 # Windows Server
   ```
 
 - Linux jobs work right away. Windows jobs need an image that you make once, see [images.md](images.md#windows).
+- If Smart App Control of Windows 11 is on (Windows Security → App & browser control), turn it off. It blocks programs
+  that are not signed, such as Runherd's, and makes no exceptions.
+- A virus scanner can keep VMs from starting, so [Microsoft recommends](https://support.microsoft.com/help/3105657) to
+  exclude their files. Microsoft Defender does that by itself on Windows Server. On Windows 11, tell it to do so, and
+  exclude the same directory in any other scanner:
+
+  ```powershell
+  Add-MpPreference -ExclusionPath C:\ProgramData\Runherd\agent
+  ```
+
+- If a policy of your domain lists who may *Log on as a service*, the list needs `NT SERVICE\ALL SERVICES` for Runherd's
+  server and `NT VIRTUAL MACHINE\Virtual Machines` for the VMs.
+- For commands that these guides show with `sudo`, use a terminal with administrator rights and leave out `sudo`.
 
 ## Install the program
 
@@ -114,8 +131,13 @@ everybody on the machine while it runs.
 | machines | machines | 7444/tcp | copies of cached data and images; without it every machine fetches for itself |
 | server and machines | internet | 443/tcp | GitHub or GitLab, images |
 
-`runherd setup` and `join` do not touch the firewall of the machine itself. The web interface only listens on the server's
-own `localhost:7480` until you [change that](enterprise.md#web-interface).
+On Linux and macOS, `runherd setup` and `join` do not touch the firewall of the machine itself. On Windows they let
+these connections in with a rule named `runherd-server` or `runherd-agent`. Change or disable it as you like; if you
+delete it, it comes back. Where a policy makes Windows ignore it, the policy has to allow the same: TCP for the program
+`C:\Program Files\Runherd\runherd.exe`.
+
+The web interface only listens on the server's own `localhost:7480` until you
+[change that](enterprise.md#web-interface).
 
 ## Update
 

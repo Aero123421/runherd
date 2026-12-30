@@ -31,11 +31,19 @@ func TestDir(t *testing.T) {
 			t.Errorf("%s has mode %v, want %v: %v", path, st.Mode().Perm(), want, err)
 		}
 	}
+	for _, dir := range []string{agent, server} {
+		if err := Own(dir); err != nil {
+			t.Fatal(err)
+		}
+		if st, err := os.Stat(dir); err != nil || st.Mode().Perm() != 0o700 {
+			t.Errorf("%s has mode %v although it is ours: %v", dir, st.Mode().Perm(), err)
+		}
+	}
 	file := filepath.Join(lib, "file")
 	if err := os.WriteFile(file, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if Dir(file) == nil || Dir(filepath.Join(file, "x")) == nil {
+	if Dir(file) == nil || Own(file) == nil || Dir(filepath.Join(file, "x")) == nil {
 		t.Error("a file cannot be a directory")
 	}
 }
