@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Runherd</title>
+<link rel="stylesheet" href="/auth/style.css">
+</head>
+<body>
+<main>
+<h1>Runherd</h1>
+{{- if .Text}}
+<p>{{.Text}}</p>
+{{- end}}
+{{- if .Token}}
+<form method="post" action="/auth/link">
+<input type="hidden" name="token" value="{{.Token}}">
+<button>Sign in</button>
+</form>
+{{- else}}
+{{- if .Issuer}}
+<p><a class="button" href="/auth/start">Sign in with {{.Issuer}}</a></p>
+{{- end}}
+<p class="hint">Run <code>runherd login</code> on the server to get a link that signs you in{{if .Issuer}} without it{{end}}.</p>
+{{- end}}
+</main>
+</body>
+</html>

@@ -23,6 +23,9 @@ CREATE TABLE audit (
 
 const auditAnchor = "audit.anchor" // hash of the newest event that retention removed
 
+// ErrTampered means that somebody changed the audit log behind the server's back.
+var ErrTampered = errors.New("the audit log was changed")
+
 // auditHash covers every field and the previous hash. Lengths keep fields from
 // running into each other.
 func auditHash(e *api.AuditEvent, detail string) string {
@@ -82,8 +85,9 @@ func (s *Store) audit(ctx context.Context, after int64, limit int) (events []*ap
 			return nil, nil, err
 		}
 		e.At = fromMS(at)
-		if err := json.Unmarshal([]byte(detail), &e.Detail); err != nil {
-			return nil, nil, err
+		if json.Unmarshal([]byte(detail), &e.Detail) != nil {
+			// Somebody else wrote this. The other events must stay readable.
+			e.Detail = map[string]any{"unreadable": detail}
 		}
 		events, details = append(events, e), append(details, detail)
 	}
@@ -91,7 +95,8 @@ func (s *Store) audit(ctx context.Context, after int64, limit int) (events []*ap
 }
 
 // VerifyAudit walks the whole log and reports the first event that does not
-// follow from the one before it.
+// follow from the one before it with ErrTampered. It cannot see that events are
+// missing at the end. PruneAudit must not run at the same time.
 func (s *Store) VerifyAudit(ctx context.Context) (checked int64, err error) {
 	prev := ""
 	if b, err := s.Get(ctx, auditAnchor); err == nil {
@@ -110,7 +115,7 @@ func (s *Store) VerifyAudit(ctx context.Context) (checked int64, err error) {
 		}
 		for i, e := range events {
 			if (last != 0 && e.Seq != last+1) || e.Prev != prev || auditHash(e, details[i]) != e.Hash {
-				return checked, fmt.Errorf("the audit log was changed at or before event %d", e.Seq)
+				return checked, fmt.Errorf("%w at or before event %d", ErrTampered, e.Seq)
 			}
 			last, prev = e.Seq, e.Hash
 			checked++

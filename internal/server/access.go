@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -49,11 +50,22 @@ func (s *Server) identify(r *http.Request) (auth.Identity, error) {
 	if !t.ExpiresAt.IsZero() && !time.Now().Before(t.ExpiresAt) {
 		return auth.Identity{}, refused
 	}
+	if time.Since(t.UsedAt) > time.Minute {
+		// Good to know, but no reason to refuse anybody.
+		if err := s.db.TouchToken(r.Context(), t.ID); err != nil && r.Context().Err() == nil {
+			s.log.Warn("could not note the use of a token", "token", t.Name, "error", err)
+		}
+	}
 	return auth.Identity{Name: "token:" + t.Name, Role: t.Role, Targets: t.Targets}, nil
 }
 
 // audit records what somebody did. It fails the operation when it cannot: an
 // action that leaves no trace must not happen, so call it first.
 func (s *Server) audit(ctx context.Context, who auth.Identity, action, object string, detail map[string]any) error {
-	return s.db.AppendAudit(ctx, &api.AuditEvent{Actor: who.Name, Action: action, Object: object, Detail: detail})
+	err := s.db.AppendAudit(ctx, &api.AuditEvent{Actor: who.Name, Action: action, Object: object, Detail: detail})
+	if err != nil {
+		return fmt.Errorf("write the audit log: %w", err)
+	}
+	s.admin.audit.poke()
+	return nil
 }

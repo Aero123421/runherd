@@ -1,0 +1,70 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"runherd/internal/api"
+	"runherd/internal/auth"
+)
+
+// socket serves the admin API on admin.sock in the data directory. Whoever may
+// open it is an administrator, so the command line works on this machine without
+// any setup.
+func (p *adminPart) socket(ctx context.Context, s *Server) {
+	p.keep(ctx, s, "admin.sock", func() (net.Listener, error) { return adminListen(ctx, s.cfg.DataDir) }, &http.Server{
+		Handler: p.api(),
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			return auth.With(ctx, auth.Identity{Name: "local:" + adminPeer(c), Role: api.RoleAdmin})
+		},
+	})
+}
+
+// api is the admin API without anything else that the main listener serves.
+func (p *adminPart) api() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.Handle("/api/v1/", p.mux)
+	return mux
+}
+
+// adminListen opens the socket for the server's own user only.
+func adminListen(ctx context.Context, dir string) (net.Listener, error) {
+	// macOS has room for 103 characters, the others for a few more.
+	const name, longest = "admin.sock", 103
+	path := filepath.Join(dir, name)
+	if len(path) > longest {
+		return nil, fmt.Errorf("%s is too long for the name of a socket; choose a data_dir with up to %d characters", path, longest-len(name)-1)
+	}
+	if err := adminPrivate(dir); err != nil {
+		return nil, fmt.Errorf("close %s to other users: %w", dir, err)
+	}
+	dialer := net.Dialer{Timeout: time.Second}
+	c, err := dialer.DialContext(ctx, "unix", path)
+	if err == nil {
+		c.Close()
+	}
+	if err == nil || os.IsTimeout(err) || errors.Is(err, syscall.EAGAIN) {
+		return nil, fmt.Errorf("another server answers on %s", path)
+	}
+	// A server that was killed leaves its socket behind.
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	l, err := (&net.ListenConfig{}).Listen(ctx, "unix", path)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		l.Close()
+		return nil, err
+	}
+	return l, nil
+}

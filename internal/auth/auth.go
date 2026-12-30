@@ -4,6 +4,7 @@ package auth
 import (
 	"context"
 	"slices"
+	"strings"
 
 	"runherd/internal/api"
 )
@@ -12,8 +13,8 @@ import (
 type Identity struct {
 	Name string // as in the audit log: an e-mail address, "token:deploy", "local:root"
 	Role api.Role
-	// Targets limits what is visible and what may be changed, by target name.
-	// Empty means everything.
+	// Targets limits what is visible and what may be changed, by target name. An
+	// account stands for all of its repositories. Empty means everything.
 	Targets []string
 }
 
@@ -25,9 +26,12 @@ func (i Identity) CanFor(role api.Role, target string) bool {
 	return i.Role.Allows(role) && i.Sees(target)
 }
 
-// Sees reports whether something of this target may be shown.
+// Sees reports whether something of this target or repository may be shown.
 func (i Identity) Sees(target string) bool {
-	return len(i.Targets) == 0 || slices.Contains(i.Targets, target)
+	account, _, _ := strings.Cut(target, "/")
+	return len(i.Targets) == 0 || slices.ContainsFunc(i.Targets, func(t string) bool {
+		return strings.EqualFold(t, target) || strings.EqualFold(t, account)
+	})
 }
 
 type key struct{}
