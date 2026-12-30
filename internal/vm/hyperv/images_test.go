@@ -1,0 +1,148 @@
+package hyperv
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"runherd/internal/api"
+	"runherd/internal/disk"
+)
+
+func TestImages(t *testing.T) {
+	b, _ := testBackend(t)
+	src := b.Options.Images.(*files)
+	blank(t, filepath.Join(src.dir, "one"), disk.QCOW2, 1<<20)
+	blank(t, filepath.Join(src.dir, "two"), disk.QCOW2, 2<<20)
+	blank(t, filepath.Join(src.dir, "win"), disk.VHDX, 1<<20)
+	windows := api.Platform{OS: api.Windows, Arch: api.X64}
+	specs := []api.ImageSpec{{Name: "linux-x64", Platform: linux}, {Name: "windows-x64", Platform: windows}}
+	src.set(api.ImageState{Name: "linux-x64", Digest: "one", Phase: "ready"}, api.ImageState{Name: "windows-x64", Phase: "fetching"})
+
+	// Left from a crash, from an image that is gone, and from before a restart.
+	for _, name := range []string{"linux-x64@one.vhdx.part", "old@x.vhdx", "windows-x64@before.vhdx"} {
+		if err := os.WriteFile(b.path("images", name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	there := func(name string) bool {
+		_, err := os.Stat(b.path("images", name))
+		return err == nil
+	}
+	state := func(name string) api.ImageState {
+		states := b.Images().States()
+		return states[slices.IndexFunc(states, func(s api.ImageState) bool { return s.Name == name })]
+	}
+	if s := state("linux-x64"); s.Phase != "building" {
+		t.Errorf("ready before anything can start from it: %+v", s)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { b.images.run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+	want := func() { b.Images().Want(api.AgentSettings{Images: specs}) }
+	want()
+	waitFor(t, "the Linux image is ready", func() bool { return state("linux-x64").Phase == "ready" && !there("old@x.vhdx") })
+	if i, err := disk.Stat(b.path("images", "linux-x64@one.vhdx")); err != nil || i.Format != disk.VHDX || i.Size != 1<<20 {
+		t.Errorf("%+v, %v", i, err)
+	}
+	if there("linux-x64@one.vhdx.part") || !there("windows-x64@before.vhdx") {
+		t.Error("deleted the wrong files")
+	}
+
+	// A VM keeps what its disk is based on when a new version arrives.
+	r, err := b.create("vm-1", "linux-x64")
+	if err != nil || r.Base != "linux-x64@one.vhdx" {
+		t.Fatalf("%+v, %v", r, err)
+	}
+	src.set(api.ImageState{Name: "linux-x64", Digest: "two", Phase: "ready"}, api.ImageState{Name: "windows-x64", Digest: "win", Phase: "ready"})
+	want()
+	waitFor(t, "both images are ready", func() bool {
+		return state("linux-x64").Digest == "two" && state("windows-x64").Phase == "ready" && !there("windows-x64@before.vhdx")
+	})
+	if !there("linux-x64@one.vhdx") {
+		t.Error("deleted the base of a VM")
+	}
+	a, err := os.Stat(filepath.Join(src.dir, "win"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.Stat(b.path("images", "windows-x64@win.vhdx")); err != nil || !os.SameFile(a, b) {
+		t.Errorf("the Windows image takes up space twice: %v", err)
+	}
+	if r, err = b.create("vm-2", "linux-x64"); err != nil || r.Base != "linux-x64@two.vhdx" {
+		t.Errorf("%+v, %v", r, err)
+	}
+	if err := b.Destroy(t.Context(), "vm-1"); err != nil {
+		t.Fatal(err)
+	}
+	want()
+	waitFor(t, "the old base is gone", func() bool { return !there("linux-x64@one.vhdx") })
+
+	// A bad new version costs nothing but its message.
+	if err := os.WriteFile(filepath.Join(src.dir, "bad"), []byte("no disk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	src.set(api.ImageState{Name: "linux-x64", Digest: "bad", Phase: "ready"}, api.ImageState{Name: "windows-x64", Digest: "one", Phase: "ready"})
+	want()
+	waitFor(t, "both say what is wrong", func() bool { return state("linux-x64").Message != "" && state("windows-x64").Message != "" })
+	if s := state("linux-x64"); s.Phase != "ready" || s.Digest != "two" {
+		t.Errorf("%+v", s)
+	}
+}
+
+func TestImageFails(t *testing.T) {
+	b, _ := testBackend(t)
+	src := b.Options.Images.(*files)
+	blank(t, filepath.Join(src.dir, "base"), disk.QCOW2, 1<<20)
+	// Its base could be any file of the machine.
+	if err := disk.CreateOverlay(filepath.Join(src.dir, "overlay"), filepath.Join(src.dir, "base"), 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	src.set(api.ImageState{Name: "linux-x64", Digest: "overlay", Phase: "ready"})
+	spec := api.ImageSpec{Name: "linux-x64", Platform: linux}
+	b.images.prepare(t.Context(), spec, "overlay")
+	if s := b.Images().States()[0]; s.Phase != "failed" || s.Message == "" {
+		t.Errorf("%+v", s)
+	}
+	failed := b.images.failures["linux-x64"]
+	b.images.prepare(t.Context(), spec, "overlay")
+	if b.images.failures["linux-x64"] != failed {
+		t.Error("it is tried again without a pause")
+	}
+	failed.at = failed.at.Add(-time.Hour)
+	b.images.failures["linux-x64"] = failed
+	if err := os.Rename(filepath.Join(src.dir, "base"), filepath.Join(src.dir, "overlay")); err != nil {
+		t.Fatal(err)
+	}
+	b.images.prepare(t.Context(), spec, "overlay")
+	if s := b.Images().States()[0]; s.Phase != "ready" {
+		t.Errorf("%+v", s)
+	}
+}
+
+func TestCopyFile(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "a"), filepath.Join(dir, "b")
+	if err := os.WriteFile(src, []byte("content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	if err := copyFile(ctx, dst, src); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(dst); err != nil || string(got) != "content" {
+		t.Errorf("%q, %v", got, err)
+	}
+	if err := copyFile(ctx, dst, src); err == nil {
+		t.Error("replaced a file")
+	}
+	cancel()
+	if err := copyFile(ctx, dst+"2", src); err == nil {
+		t.Error("copied after the end of the context")
+	}
+}

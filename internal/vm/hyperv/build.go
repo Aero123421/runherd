@@ -1,0 +1,143 @@
+package hyperv
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"sync"
+	"time"
+
+	"runherd/internal/api"
+	"runherd/internal/disk"
+	"runherd/internal/vm"
+)
+
+// maxConsole bounds what a build can print into its file.
+const maxConsole = 64 << 20
+
+// Build implements vm.Builder. Hyper-V does not know QCOW2, so the VM works on a
+// VHDX copy of the disk, which replaces it in the end.
+func (b *Backend) Build(ctx context.Context, v vm.Build) (err error) {
+	if v.Platform.OS != api.Linux || templates[v.Platform] == "" {
+		return fmt.Errorf("Hyper-V cannot build %s/%s images on this machine", v.Platform.OS, v.Platform.Arch)
+	}
+	if err := b.connect(ctx); err != nil {
+		return err
+	}
+	r, err := b.create(v.ID, "")
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	var background sync.WaitGroup
+	defer func() {
+		cancel()
+		background.Wait()
+		err = errors.Join(err, b.Destroy(context.WithoutCancel(ctx), v.ID))
+	}()
+	vhdx := b.path("vms", v.ID, "disk.vhdx")
+	if err := disk.Convert(ctx, vhdx, disk.VHDX, v.Disk); err != nil {
+		return err
+	}
+	if err := b.boot(ctx, &background, v, r); err != nil {
+		return err
+	}
+	if err := b.poweredOff(ctx, v.ID); err != nil {
+		return err
+	}
+	if err := b.remove(ctx, v.ID); err != nil {
+		return err
+	}
+	if err := retry(ctx, func() error { return flush(vhdx) }); err != nil {
+		return err
+	}
+	part := v.Disk + ".part"
+	if err := os.Remove(part); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	defer os.Remove(part)
+	if err := disk.Convert(ctx, part, disk.QCOW2, vhdx); err != nil {
+		return err
+	}
+	if err := flush(part); err != nil {
+		return err
+	}
+	return os.Rename(part, v.Disk)
+}
+
+// boot starts the VM of a build and what serves it until ctx ends.
+func (b *Backend) boot(ctx context.Context, background *sync.WaitGroup, v vm.Build, r record) error {
+	b.starting.RLock()
+	defer b.starting.RUnlock()
+	m, p, mtu, err := b.describe(v.ID, r, v.Platform, v.Resources)
+	if err != nil {
+		return err
+	}
+	m.Console = `\\.\pipe\` + m.Name
+	if err := copyFile(ctx, m.Medium, v.Seed); err != nil {
+		return err
+	}
+	conn, err := (&net.ListenConfig{}).ListenPacket(ctx, "udp4", netip.AddrPortFrom(b.host, 67).String())
+	if err != nil {
+		return fmt.Errorf("cannot answer DHCP requests: %w", err)
+	}
+	background.Go(func() {
+		serveDHCP(ctx, conn, lease{hardware(r.Address), netip.PrefixFrom(r.Address, b.subnet.Bits()), b.host, p.dns, mtu})
+	})
+	console, err := os.Create(v.Console)
+	if err != nil {
+		return err
+	}
+	background.Go(func() { b.follow(ctx, m.Console, console) })
+	return b.shell.call(ctx, 2*time.Minute, "start", m, nil)
+}
+
+// follow writes what a VM prints on its serial console to out. The pipe exists as
+// long as the VM runs. Once out is full the rest is still read, because the guest
+// would wait for that.
+func (b *Backend) follow(ctx context.Context, pipe string, out *os.File) {
+	defer out.Close()
+	for left := int64(maxConsole); ctx.Err() == nil; {
+		in, err := b.sys.pipe(pipe)
+		if err == nil {
+			stop := context.AfterFunc(ctx, func() { in.Close() })
+			n, _ := io.Copy(out, io.LimitReader(in, left))
+			left -= n
+			_, _ = io.Copy(io.Discard, in)
+			stop()
+			in.Close()
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
+// poweredOff waits until a VM does not run any more.
+func (b *Backend) poweredOff(ctx context.Context, id string) error {
+	for failures := 0; ; {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+		states, err := b.states(ctx)
+		if err != nil {
+			if failures++; failures > 10 {
+				return err
+			}
+			continue
+		}
+		failures = 0
+		if running, ok := states[id]; !ok {
+			return fmt.Errorf("the VM %s was removed while it ran", id)
+		} else if !running {
+			return nil
+		}
+	}
+}
