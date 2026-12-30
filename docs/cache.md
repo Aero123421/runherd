@@ -91,8 +91,8 @@ sudo runherd cache clear acme/website --prefix modules-
 
 ## Misses that surprise
 
-- The machine that has the data is switched off, or port 7444 between the machines is closed. `runherd doctor` on the
-  machine and `runherd status` on the server say so.
+- The machine that has the data is switched off, or port 7444 between the machines is closed. The log of the machine that
+  ran the job says so: `sudo journalctl -u runherd-agent`.
 - The key contains something that changes with every run.
 - The job was started by an event that may not write, such as `workflow_run`. See `write_events` in
   [configuration.md](configuration.md#cache).

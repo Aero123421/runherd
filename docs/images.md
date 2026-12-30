@@ -63,8 +63,8 @@ For another image next to the standard one, add an entry with a name of your own
 # server.yaml
 images:
   linux-browsers:
-    provision: |
-      npx --yes playwright install --with-deps
+    provision: |                    # jobs run as the user runner, so it is the one who needs the browsers
+      sudo -iu runner npx --yes playwright install --with-deps
 sizes:
   runherd-linux: {}
   runherd-linux-browsers: { image: linux-browsers }
