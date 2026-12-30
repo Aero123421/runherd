@@ -119,9 +119,10 @@ In Kubernetes or elsewhere, the server also runs as a container: `ghcr.io/runher
 - **Machines** need the server, and each other on port 7444 for copies of cached data; see the
   [table of ports](install.md#ports).
 - **Proxies**: if only a proxy leads to the internet, name it for the server (`proxy` in `server.yaml`), for jobs and image
-  builds (`network.proxy`, also there), and for what each machine downloads (`proxy` in its `agent.yaml`). A private address
-  must be in `network.allow_private` too, or no VM reaches it. Jobs can read a password in it. Docker in a VM pulls images
-  through the proxy. Containers that a job starts by itself need
+  builds (`network.proxy`, also there), and for what each machine downloads (`proxy` in its `agent.yaml`). If its address is
+  private or in the network of your machines, it must be in `network.allow_private` too, or no VM reaches it. Jobs then get
+  wherever the proxy lets them, so it should not lead back into your network, and they can read a password in its address.
+  Docker in a VM pulls images through the proxy. Containers that a job starts by itself need
   [Docker's own setting](https://docs.docker.com/engine/cli/proxy/), and those of GitLab jobs `environment` in
   `config.toml`, with `cache.runherd.internal` in `no_proxy`.
 - **Own certificates**: the server and the Linux images trust those in `ca_file` in `server.yaml`. Machines need them in
