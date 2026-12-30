@@ -111,8 +111,9 @@ own `localhost:7480` until you [change that](enterprise.md#web-interface).
 
 ## Update
 
-Run the installer again on every machine, the server first. The parts that run go on with the new version, and jobs do
-not notice. Machines may lag behind the server by a minor version.
+Run the installer again on every machine, the server first. The parts that run go on with the new version, and jobs of
+GitHub do not notice. Jobs of [GitLab](gitlab.md#updates) would break off, so let them finish first. Machines may lag
+behind the server by a minor version.
 
 ## Back up and restore
 

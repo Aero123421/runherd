@@ -33,6 +33,11 @@ func (s *Store) Lead(ctx context.Context) (lost <-chan struct{}, release func(),
 	if err != nil {
 		return nil, nil, err
 	}
+	// Nobody tells the database when a server loses its power. With these settings
+	// it notices, and frees the lock, within half a minute instead of hours.
+	for _, set := range []string{"tcp_keepalives_idle = 10", "tcp_keepalives_interval = 5", "tcp_keepalives_count = 3"} {
+		_, _ = conn.Exec(ctx, "SET "+set) // not every system can
+	}
 	for {
 		var ok bool
 		if err := conn.QueryRow(ctx, "SELECT pg_try_advisory_lock($1)", int64(lockLead)).Scan(&ok); err != nil {

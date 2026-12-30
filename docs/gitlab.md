@@ -77,6 +77,17 @@ to the same file. Every section needs a `--group` name of its own.
 If the machines are full, gitlab-runner waits. After `instance_acquire_timeout` (15 minutes unless you change it) it
 fails the job, which GitLab can [repeat](https://docs.gitlab.com/ci/yaml/#retry).
 
+## Updates
+
+gitlab-runner steers every job over a connection that leads through Runherd's server to the machine. When either restarts,
+the job breaks off. So let running jobs finish before an update:
+
+```bash
+sudo runherd pause --reason update
+```
+
+`runherd vm list` shows when they are done. After the update, `sudo runherd resume` goes on.
+
 ## When something does not work
 
 `runherd vm list` shows the VMs of GitLab, and `sudo journalctl -u gitlab-runner` what gitlab-runner has to say. The

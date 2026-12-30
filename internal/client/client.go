@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"runherd/internal/api"
@@ -56,6 +57,9 @@ func Local(socket string) *Client {
 	}
 }
 
+// wsaEACCES is what Windows says instead of fs.ErrPermission.
+const wsaEACCES = syscall.Errno(10013)
+
 // Env names the variable that may hold an access token.
 const Env = "RUNHERD_ACCESS"
 
@@ -83,7 +87,7 @@ func Open() (*Client, error) {
 		case err == nil:
 			c.Close()
 			return Local(socket), nil
-		case errors.Is(err, fs.ErrPermission):
+		case errors.Is(err, fs.ErrPermission), errors.Is(err, wsaEACCES):
 			return nil, errors.New("there is a server on this machine, but only an administrator may use it: try again with sudo")
 		}
 	}

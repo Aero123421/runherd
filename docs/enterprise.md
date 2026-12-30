@@ -86,8 +86,8 @@ signature. See [configuration.md](configuration.md#github).
 
 ## Standby servers
 
-Several servers with the same PostgreSQL database stand by for each other. One leads, and another takes over within
-seconds when it disappears. Running jobs go on meanwhile.
+Several servers with the same PostgreSQL database stand by for each other. One leads. When it ends, another takes over
+within seconds; when its computer loses power, within half a minute. Running jobs of GitHub go on meanwhile.
 
 ```yaml
 # server.yaml, the same on all of them
