@@ -182,7 +182,8 @@ Runherd builds Linux and macOS images itself. An image made by hand has to offer
   - Windows: a task that runs with the highest privileges when the user `runner` is logged on automatically, so that jobs
     can open windows. The medium is a CD.
   - macOS: a launch agent of the user that is logged in automatically, so that simulators and interface tests work. The
-    medium is the shared folder `/Volumes/My Shared Files/runherd`.
+    medium is the shared folder `/Volumes/My Shared Files/runherd`. macOS keeps such programs away from private addresses,
+    the agent's included, until the image allows them (`com.apple.network.local-network`, see `images/macos/provision.sh`).
 - No network configuration of its own. The guest helper sets addresses and DNS when the bootstrap file has them, and
   otherwise the system uses DHCP.
 - GitHub's runner, unpacked and writable for the user, with its version in a file `runherd-version` next to it. Linux and

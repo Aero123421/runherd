@@ -77,7 +77,7 @@ type Backend struct {
 	console  func(out io.Writer) (path string, finish func(), err error)
 	throttle func(pid int, on bool) error
 
-	diskSpace func(dir string) (total, free int64, err error)
+	diskSpace func(dir string) (hostinfo.Disk, error)
 
 	tidyOnce sync.Once
 	convert  sync.Mutex   // held while a Linux image is converted

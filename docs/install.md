@@ -22,11 +22,15 @@ mini, a small PC or a VM that is always on makes a good server; it needs little.
 
 ### macOS (Apple silicon)
 
+- macOS 26 or newer. VMs also run on macOS 14 and 15, but nothing keeps their jobs away from your network there, so you
+  have to agree to that with `network: { unprotected: true }` in the agent's [configuration](configuration.md).
 - [Tart](https://tart.run) and Softnet: `brew install openai/tools/tart openai/tools/softnet`
 - Softnet keeps VMs away from your network and needs administrator rights for that. `runherd doctor` prints the command.
-- Runherd runs as a program of the signed-in user, because macOS VMs need a user's session. On a Mac without a person in
-  front of it, turn on automatic login in System Settings → Users & Groups.
+  Repeat it after every update of Softnet.
+- Runherd runs as a program of the signed-in user, because macOS VMs need a user's session and an unlocked keychain. On a
+  Mac without a person in front of it, turn on automatic login in System Settings → Users & Groups.
 - macOS asks once whether Runherd may find devices on the local network. Allow it, otherwise the VMs cannot be reached.
+  If the firewall of macOS is on, let it accept connections for `runherd`.
 - Apple allows two macOS VMs at a time per Mac. Linux VMs do not count.
 
 ### Windows (x64)

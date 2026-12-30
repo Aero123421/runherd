@@ -65,3 +65,5 @@ audit log is a hash chain, so removing or changing entries shows.
 - Machines on which `network.unprotected` is set, where guests share the host's network.
 - On macOS and Windows, isolation depends on Tart's Softnet and on Hyper-V's port ACLs. The agent refuses to start VMs
   without them unless `network.unprotected` is set.
+- On a Mac, VMs that run while the agent restarts keep the `network.allow_private` of that time until their job ends. If
+  it covers the addresses that macOS gives to VMs, jobs also reach programs on the Mac that listen on all addresses.

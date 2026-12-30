@@ -23,6 +23,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"runherd/internal/api"
+	"runherd/internal/hostinfo"
 	"runherd/internal/vm"
 )
 
@@ -227,7 +228,7 @@ func fakeMac(t *testing.T, dir string) *Backend {
 	}
 	b.look = func(context.Context) facts { return goodMac }
 	b.throttle = func(int, bool) error { return nil }
-	b.diskSpace = func(string) (int64, int64, error) { return 1e12, 5e11, nil }
+	b.diskSpace = func(string) (hostinfo.Disk, error) { return hostinfo.Disk{Total: 1e12, Free: 5e11}, nil }
 	b.images.settle, b.images.pause = 20*time.Millisecond, 20*time.Millisecond
 	t.Cleanup(func() {
 		for _, prefix := range []string{guestPrefix, workPrefix} {

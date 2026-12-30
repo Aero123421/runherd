@@ -228,7 +228,7 @@ peer:                               # other machines copy cached data and images
 
 network:
   subnet: 10.213.0.0/16             # for the VMs; change it when your network uses these addresses
-  dns: [10.0.0.53]                  # example. Default: the servers this machine uses.
+  dns: [10.0.0.53]                  # example. Default: the servers this machine uses. On Macs, macOS decides about both.
   unprotected: false                # run VMs even if they cannot be kept away from the local network
 
 nested: false                       # lets jobs run VMs themselves, such as the Android emulator. A hostile job gets

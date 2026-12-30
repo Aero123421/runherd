@@ -491,11 +491,11 @@ func (i *images) clean(ctx context.Context) {
 
 // space says what is missing for need more bytes. Some space always stays free.
 func (b *Backend) space(need int64) error {
-	total, free, err := b.diskSpace(b.o.Dir)
+	disk, err := b.diskSpace(b.o.Dir)
 	if err != nil {
 		return err
 	}
-	if missing := need + hostinfo.DiskReserve(total) - free; missing > 0 {
+	if missing := need + hostinfo.DiskReserve(disk.Total) - disk.Free; missing > 0 {
 		return fmt.Errorf("%d GB more of free disk space are needed for %s", (missing+1e9-1)/1e9, b.o.Dir)
 	}
 	return nil
