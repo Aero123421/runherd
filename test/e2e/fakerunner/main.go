@@ -112,7 +112,7 @@ func run() error {
 	defer stop()
 	var log bytes.Buffer
 	step := func(name string, args ...string) bool {
-		if name == "" || running.Err() != nil {
+		if running.Err() != nil {
 			return true
 		}
 		cmd := exec.CommandContext(running, name, args...)
@@ -125,10 +125,16 @@ func run() error {
 		}
 		return true
 	}
+	// The real one has Bash read them, too. They may lie where nothing can be
+	// executed.
+	hook := func(event string) bool {
+		path := os.Getenv("ACTIONS_RUNNER_HOOK_JOB_" + event)
+		return path == "" || step("/bin/bash", "-e", path)
+	}
 	// A failed job-started hook is no more than a failed step for it.
-	ok := step(os.Getenv("ACTIONS_RUNNER_HOOK_JOB_STARTED")) && step("/bin/sh", "-ec", job.Script)
+	ok := hook("STARTED") && step("/bin/sh", "-ec", job.Script)
 	ok = step("/bin/sh", "-ec", job.Always) && ok
-	ok = step(os.Getenv("ACTIONS_RUNNER_HOOK_JOB_COMPLETED")) && ok
+	ok = hook("COMPLETED") && ok
 	result := "succeeded"
 	if !ok {
 		result = "failed"

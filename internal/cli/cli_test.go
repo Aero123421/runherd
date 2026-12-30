@@ -46,6 +46,27 @@ func TestStatusOfStandby(t *testing.T) {
 	}
 }
 
+// Memory need not be a whole number of GiB.
+func TestSizeList(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), client.SocketName)
+	l, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: httpjson.Handle(slog.New(slog.DiscardHandler), func(*http.Request) (any, error) {
+		return []api.Size{{Name: "small", Resources: api.Resources{CPU: 2, MemoryMiB: 1536, DiskGiB: 32}}, {Name: "large", Resources: api.Resources{CPU: 32, MemoryMiB: 128 << 10, DiskGiB: 32}}}, nil
+	})}
+	go srv.Serve(l)
+	defer srv.Close()
+	var out strings.Builder
+	c := &cli{out: &out, open: func() (*client.Client, error) { return client.Local(socket), nil }}
+	cmd := c.sizeCommand()
+	cmd.SetArgs([]string{"list"})
+	if err := cmd.ExecuteContext(t.Context()); err != nil || !strings.Contains(out.String(), " 1.5 GiB ") || !strings.Contains(out.String(), " 128 GiB ") {
+		t.Errorf("%v, %q", err, &out)
+	}
+}
+
 // A place for the log that is gone or closed is no reason not to run.
 func TestRunWithoutLogFile(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "file")

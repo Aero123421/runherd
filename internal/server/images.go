@@ -167,6 +167,14 @@ func (p *imagesPart) builds(name string) []*store.Image {
 	return slices.DeleteFunc(slices.Clone(p.all), func(b *store.Image) bool { return b.Name != name })
 }
 
+// active returns the build that new VMs start from, or nil.
+func (p *imagesPart) active(name string) *store.Image {
+	if i := slices.IndexFunc(p.all, func(b *store.Image) bool { return b.Name == name && b.Active }); i >= 0 {
+		return p.all[i]
+	}
+	return nil
+}
+
 // task returns the work on one image.
 func (p *imagesPart) task(name string) *imagesWork {
 	if p.work[name] == nil {
@@ -288,6 +296,15 @@ func (p *imagesPart) update(ctx context.Context, s *Server) error {
 			if w.Machine != "" { // it was removed while it built the image
 				w.ID, w.Machine = "", ""
 			}
+			// A machine deletes what it has when it hears of no build, so one that
+			// comes back must not have to wait for the next step.
+			plan := imagesPlan{active: p.active(name)}
+			if w.ID != "" {
+				build := p.instructions(s, img)
+				build.ID = w.ID
+				plan.build = &build
+			}
+			view.plans[name] = plan
 			continue
 		}
 		build := p.instructions(s, img)
@@ -308,8 +325,7 @@ func (p *imagesPart) update(ctx context.Context, s *Server) error {
 			}
 		}
 		builds := p.builds(name)
-		if i := slices.IndexFunc(builds, func(b *store.Image) bool { return b.Active }); i >= 0 {
-			plan.active = builds[i]
+		if plan.active = p.active(name); plan.active != nil {
 			var err error
 			if plan.sources, err = p.sources(ctx, s, plan.active, able, now); err != nil {
 				return err

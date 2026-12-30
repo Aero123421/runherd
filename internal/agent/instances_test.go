@@ -7,6 +7,8 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -130,4 +132,35 @@ func TestStartWhileListing(t *testing.T) {
 			t.Errorf("a VM that stopped is %s", p)
 		}
 	})
+}
+
+// TestAdoptBesideOthers starts an agent in a directory where a backend and the
+// last agent have left files.
+func TestAdoptBesideOthers(t *testing.T) {
+	dir := t.TempDir()
+	left := map[string]bool{"reach.json": true, "ins-1.json": true, "ins-2.json": false} // and whether it stays
+	for name := range left {
+		text := `{"spec": {"id": "ins-1"}}`
+		if name == "reach.json" {
+			text = `{"block": ["203.0.113.0/24"]}`
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a := &Agent{
+		Options:   Options{Backend: &herd{written: map[string]int64{"ins-1": 0}}, VMDir: dir, Log: slog.New(slog.DiscardHandler)},
+		instances: map[string]*instance{},
+	}
+	if err := a.adopt(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.instances) != 1 || a.instances["ins-1"] == nil {
+		t.Errorf("the agent has these VMs: %v", a.instances)
+	}
+	for name, stays := range left {
+		if _, err := os.Stat(filepath.Join(dir, name)); (err == nil) != stays {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
 }

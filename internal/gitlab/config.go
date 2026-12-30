@@ -61,6 +61,9 @@ var runnerConfig = template.Must(template.New("").Funcs(template.FuncMap{"q": to
   request_concurrency = 4 # ask for several jobs at a time
 {{- if eq .Platform.OS "linux"}}
   executor = "docker-autoscaler" # jobs run in containers; "instance" runs them in the VM itself
+  # With "instance", jobs can only save a cache when these are set:
+  # builds_dir = "/home/runner/builds"
+  # cache_dir = "/home/runner/cache"
 
   [runners.docker]
     image = "ubuntu:24.04" # for jobs that name none
@@ -68,7 +71,10 @@ var runnerConfig = template.Must(template.New("").Funcs(template.FuncMap{"q": to
 {{- else}}
   executor = "instance" # jobs run in the VM itself
 {{- end}}
-{{- if eq .Platform.OS "windows"}}
+{{- if eq .Platform.OS "macos"}}
+  builds_dir = "/Users/Shared/builds" # without a whole path, jobs cannot save a cache
+  cache_dir = "/Users/Shared/cache"
+{{- else if eq .Platform.OS "windows"}}
   shell = "powershell" # or "pwsh"
   environment = ["FF_USE_POWERSHELL_PATH_RESOLVER=1"] # for a gitlab-runner that is not on Windows
 {{- end}}

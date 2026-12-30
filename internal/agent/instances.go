@@ -112,7 +112,8 @@ func (a *Agent) adopt(ctx context.Context) error {
 	for _, v := range vms {
 		running[v.ID] = v.Running
 	}
-	files, err := filepath.Glob(filepath.Join(a.VMDir, "*.json"))
+	// Backends keep files of their own in this directory.
+	files, err := filepath.Glob(filepath.Join(a.VMDir, "ins-*.json"))
 	if err != nil {
 		return err
 	}

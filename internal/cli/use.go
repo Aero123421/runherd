@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -19,6 +20,9 @@ import (
 )
 
 func ratio(a, b int64) string { return fmt.Sprintf("%d/%d", a, b) }
+
+// gib writes the memory of a size, such as 8 GiB or 1.5 GiB.
+func gib(mib int64) string { return fmt.Sprintf("%v GiB", math.Round(float64(mib)/1024*10)/10) }
 
 func seg(s string) string { return url.PathEscape(s) }
 
@@ -287,7 +291,7 @@ func (c *cli) sizeCommand() *cobra.Command {
 					status = s.Problem
 				}
 				rows = append(rows, []string{s.Name, s.Platform.String(), strconv.Itoa(s.Resources.CPU),
-					fmt.Sprintf("%d GiB", s.Resources.MemoryMiB>>10), fmt.Sprintf("%d GiB", s.Resources.DiskGiB), status})
+					gib(s.Resources.MemoryMiB), fmt.Sprintf("%d GiB", s.Resources.DiskGiB), status})
 			}
 			c.table("RUNS-ON SYSTEM CPUS MEMORY DISK AVAILABLE", rows)
 		})

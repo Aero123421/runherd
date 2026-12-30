@@ -53,17 +53,22 @@ func (m *imagesAgent) id() string {
 	return ""
 }
 
-// settings reports the machine's state, lets the server think about it, and
-// returns what the machine should do.
-func (m *imagesAgent) settings() api.SyncResponse {
+// sync reports the machine's state and returns what the machine should do.
+func (m *imagesAgent) sync() (resp api.SyncResponse) {
 	m.s.t.Helper()
-	var resp api.SyncResponse
+	m.seq++
+	req := api.SyncRequest{Session: "s", Seq: m.seq, Facts: m.facts, State: m.state, Instances: []api.InstanceStatus{}}
+	if _, err := m.link.Do(m.s.t.Context(), http.MethodPost, "/agent/v1/sync", req, &resp); err != nil {
+		m.s.t.Fatal(err)
+	}
+	return resp
+}
+
+// settings is sync after the server has thought about the machine's state.
+func (m *imagesAgent) settings() (resp api.SyncResponse) {
+	m.s.t.Helper()
 	for range 2 {
-		m.seq++
-		req := api.SyncRequest{Session: "s", Seq: m.seq, Facts: m.facts, State: m.state, Instances: []api.InstanceStatus{}}
-		if _, err := m.link.Do(m.s.t.Context(), http.MethodPost, "/agent/v1/sync", req, &resp); err != nil {
-			m.s.t.Fatal(err)
-		}
+		resp = m.sync()
 		m.s.step()
 	}
 	return resp
@@ -669,6 +674,31 @@ func TestImagesMac(t *testing.T) {
 	s.later("macos-arm64", 8*24*time.Hour)
 	if d := one.spec("macos-arm64").Build; d == nil || d.ID == c.ID {
 		t.Errorf("a week later the Macs should make a new image, not keep %+v", d)
+	}
+}
+
+// TestImagesRejoin removes the only machine of a kind and adds it again. When the
+// first answer names no build, the machine deletes the one that it has.
+func TestImagesRejoin(t *testing.T) {
+	s := startServer(t)
+	pc, mac := s.imagesAgent("pc", "qemu", imagesLinux), s.imagesAgent("mac", "tart", imagesMac)
+	man := imagesManifest("linux-x64", imagesLinux, "a")
+	if _, err := pc.report(api.ImageBuiltRequest{Build: pc.spec("linux-x64").Build.ID, Manifest: man}); err != nil {
+		t.Fatal(err)
+	}
+	pc.has("linux-x64", man.Digest)
+	order := mac.spec("macos-arm64").Build
+	for _, m := range []*imagesAgent{pc, mac} {
+		if err := s.fleet.RemoveAgent(t.Context(), m.id()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.step()
+	for _, m := range []*imagesAgent{pc, mac} {
+		m.link = s.machine(m.name, m.facts)
+		if got := m.sync().Settings.Images; len(got) != 1 || m == pc && got[0].Digest != man.Digest || m == mac && (got[0].Build == nil || got[0].Build.ID != order.ID) {
+			t.Errorf("%s hears first of %+v", m.name, got)
+		}
 	}
 }
 

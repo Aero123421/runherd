@@ -481,7 +481,7 @@ func (c *cli) offer(ctx context.Context, cfg config.Agent, facts api.Facts, most
 	if len(fit) > 0 {
 		c.line("\nThis machine can run jobs of these sizes. A workflow asks for one of them like this:\n")
 		for _, s := range fit {
-			c.line("    runs-on: %-26s # %s, %d CPUs, %d GiB", s.Name, s.Platform, s.Resources.CPU, s.Resources.MemoryMiB>>10)
+			c.line("    runs-on: %-26s # %s, %d CPUs, %s", s.Name, s.Platform, s.Resources.CPU, gib(s.Resources.MemoryMiB))
 		}
 	}
 	if len(others) > 0 {

@@ -16,6 +16,9 @@ func TestRunnerConfig(t *testing.T) {
   token = "glrt-..." # GitLab shows it when you create the runner there
   request_concurrency = 4 # ask for several jobs at a time
   executor = "docker-autoscaler" # jobs run in containers; "instance" runs them in the VM itself
+  # With "instance", jobs can only save a cache when these are set:
+  # builds_dir = "/home/runner/builds"
+  # cache_dir = "/home/runner/cache"
 
   [runners.docker]
     image = "ubuntu:24.04" # for jobs that name none
@@ -81,5 +84,12 @@ func TestRunnerConfig(t *testing.T) {
 	}
 	if strings.Contains(got, "cache") || strings.Contains(got, "docker") {
 		t.Errorf("too much:\n%s", got)
+	}
+
+	got = RunnerConfig(RunnerOptions{URL: "https://gitlab.com", Group: "mac", Size: "s", Platform: api.Platform{OS: api.MacOS, Arch: api.ARM64}})
+	for _, want := range []string{`executor = "instance"`, `builds_dir = "/`, `cache_dir = "/`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("%s is missing in:\n%s", want, got)
+		}
 	}
 }

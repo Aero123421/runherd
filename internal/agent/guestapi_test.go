@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -101,5 +102,23 @@ func TestAttach(t *testing.T) {
 	}
 	if len(v.attached) != 1 || v.attached[0] != (vm.Disk{Serial: "one", Path: "/cache/one"}) {
 		t.Errorf("attached %+v", v.attached)
+	}
+}
+
+// TestHalfGiB runs a job in a VM whose memory is not a whole number of GiB.
+func TestHalfGiB(t *testing.T) {
+	a := &Agent{}
+	i := &instance{record: record{Spec: api.InstanceSpec{Size: "small", Resources: api.Resources{CPU: 2, MemoryMiB: 1536}}}}
+	resp, err := a.jobCompleted(post(`{"peak_memory_mib": 1434}`), i)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := append(a.banner(i), resp.(api.JobCompletedResponse).Lines...)
+	want := []string{
+		"Runherd: small with 2 CPUs and 1.5 GiB of memory, started for this job only.",
+		"Runherd: the job used up to 1.4 of 1.5 GiB of memory.",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("the job's log says %q", got)
 	}
 }
