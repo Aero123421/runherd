@@ -25,8 +25,13 @@ func Open(c config.Log) (*slog.Logger, error) {
 			return nil, err
 		}
 		out = f
-		// A service without a terminal would take the reason of a crash with it.
-		if crash, err := os.Create(c.File + ".crash"); err == nil {
+		// A service without a terminal would take the reason of a crash with it. It is
+		// started again at once, and that must not wipe the reason out.
+		name := c.File + ".crash"
+		if st, err := os.Stat(name); err == nil && st.Size() > maxSize {
+			_ = os.Rename(name, name+".old")
+		}
+		if crash, err := os.OpenFile(name, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
 			_ = debug.SetCrashOutput(crash, debug.CrashOptions{})
 			crash.Close()
 		}

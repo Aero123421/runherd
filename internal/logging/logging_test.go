@@ -18,7 +18,12 @@ func TestOpen(t *testing.T) {
 	}
 	defer os.RemoveAll(dir)
 	path := filepath.Join(dir, "logs", "a.log")
-	for range 2 { // a restart goes on in the same file
+	for i := range 2 { // a restart goes on in the same file
+		if i == 1 {
+			if err := os.WriteFile(path+".crash", []byte("panic: why"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
 		log, err := Open(config.Log{Level: "warn", Format: "json", File: path})
 		if err != nil {
 			t.Fatal(err)
@@ -29,6 +34,9 @@ func TestOpen(t *testing.T) {
 	b, err := os.ReadFile(path)
 	if err != nil || strings.Count(string(b), `"msg":"shown","n":1}`) != 2 || strings.Contains(string(b), "hidden") {
 		t.Errorf("got %s, %v", b, err)
+	}
+	if b, err := os.ReadFile(path + ".crash"); string(b) != "panic: why" {
+		t.Errorf("the reason of the last crash is %q, %v", b, err)
 	}
 }
 
