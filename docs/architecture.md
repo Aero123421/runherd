@@ -195,6 +195,7 @@ Runherd builds Linux and macOS images itself. An image made by hand has to offer
   that runs jobs, as on GitHub's own machines.
 - An SSH server that is installed but not started, without password logins, and `gitlab-runner` in the path for caches and
   artifacts. Only GitLab jobs use them.
+- On Linux, `/etc/environment` holds what jobs find in their environment. The helper adds the proxy there, if there is one.
 - For volumes on Linux: `mkfs.erofs`, and EROFS and overlayfs in the kernel.
 - A Linux disk with an ext4 root file system on its last partition, whatever the partition's number. The helper grows it
   when a size asks for more.

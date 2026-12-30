@@ -122,6 +122,11 @@ func (h *Helper) Run(ctx context.Context) error {
 		}
 	}
 	<-prepared
+	if a.Proxy != nil {
+		if err := h.useProxy(ctx, *a.Proxy); err != nil {
+			h.problem("set the proxy", err)
+		}
+	}
 	switch {
 	case a.Assignment.GitHub != nil:
 		go h.watchMemory(ctx)
@@ -166,6 +171,21 @@ func (h *Helper) prepare(ctx context.Context, f *forwarder) {
 		})
 	}
 	steps.Wait()
+}
+
+// useProxy tells jobs how to reach the internet. The helper itself does not need it.
+func (h *Helper) useProxy(ctx context.Context, p api.Proxy) error {
+	env := p.Environment()
+	if h.account != nil {
+		return h.account.setEnvironment(ctx, env)
+	}
+	for _, v := range env {
+		name, value, _ := strings.Cut(v, "=")
+		if err := os.Setenv(name, value); err != nil { // the runner inherits it
+			return err
+		}
+	}
+	return nil
 }
 
 // problem remembers something that went wrong, for the job's log.

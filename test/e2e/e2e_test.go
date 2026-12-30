@@ -252,6 +252,20 @@ func TestJob(t *testing.T) {
 	eventually(t, "the runner to be gone", func() bool { return len(w.github.Runners()) == 0 })
 }
 
+func TestProxy(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t, func(c *config.Server) {
+		c.Network = config.ServerNetwork{Proxy: "http://proxy.lan:3128", NoProxy: []string{".lan"}}
+	})
+	w.github.Install("acme", "Organization")
+	w.machine("one", big, nil)
+	j := w.github.Queue(&githubtest.Job{Repo: "acme/site", Label: "runherd-linux", Name: "test", Script: "echo $https_proxy, but not for $no_proxy"})
+	if result, log := w.github.Wait(j, 15*time.Second); result != "succeeded" ||
+		!strings.Contains(log, "http://proxy.lan:3128, but not for localhost,127.0.0.1,::1,cache.runherd.internal,.lan\n") {
+		t.Errorf("result = %s, log:\n%s", result, log)
+	}
+}
+
 // ok waits for jobs and checks that they succeeded.
 func (w *world) ok(jobs ...*githubtest.Job) {
 	w.t.Helper()

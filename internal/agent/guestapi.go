@@ -155,7 +155,7 @@ func (a *Agent) handOut(r *http.Request, i *instance) (any, error) {
 		i.set(api.PhaseRunning, "")
 		a.poke()
 	}
-	return api.GuestAssignment{Assignment: *i.assignment}, nil
+	return api.GuestAssignment{Assignment: *i.assignment, Proxy: a.proxy}, nil
 }
 
 // authorized is called once the guest accepts GitLab's SSH key.

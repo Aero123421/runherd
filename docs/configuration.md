@@ -39,8 +39,8 @@ master_key:                         # encrypts the secrets in the database
   file: /var/lib/runherd/server/master.key              # made on the first start
   # command: [vault, kv, get, -field=key, secret/runherd]   prints the key instead
 
-proxy: http://proxy.example.com:3128                    # example. For everything outside. Default: as in the environment.
-ca_file: /etc/ssl/company-ca.pem                        # example. More certificates to trust, such as your GitHub server's.
+proxy: http://proxy.example.com:3128                    # example. For the server itself. Default: as in the environment.
+ca_file: /etc/ssl/company-ca.pem                        # example. More certificates to trust, here and in Linux images.
 
 log:
   level: info                       # debug, info, warn, error
@@ -127,6 +127,8 @@ network:
   allow_private:                    # example. Jobs reach the internet but nothing in your network, except for this.
     - 10.0.5.20                     # Default: nothing.
     - 10.0.8.0/24
+  proxy: http://10.0.5.20:3128      # example. How jobs and image builds reach the internet, if they need a proxy.
+  no_proxy: [.example.com]          # example. What they reach without it, besides everything in allow_private.
 ```
 
 ### Cache

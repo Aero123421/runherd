@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"strings"
 
+	"runherd/internal/api"
 	"runherd/internal/iso"
 )
 
@@ -23,17 +24,22 @@ var userData []byte
 // SeedLabel is how cloud-init and provision.sh find the disk with the seed.
 const SeedLabel = "cidata"
 
-// Seed returns the files for the disk that prepares an image. id marks the result
-// on the console. custom is a script that runs as root after everything else is
-// installed; it may be empty.
-func Seed(id, custom string) []iso.File {
+// Seed returns the files for the disk that prepares an image. The ID of the build
+// marks the result on the console.
+func Seed(b api.ImageBuild) []iso.File {
 	files := []iso.File{
 		iso.Bytes("user-data", userData),
-		iso.Bytes("meta-data", fmt.Appendf(nil, "instance-id: %s\nlocal-hostname: runherd\n", id)),
+		iso.Bytes("meta-data", fmt.Appendf(nil, "instance-id: %s\nlocal-hostname: runherd\n", b.ID)),
 		iso.Bytes("provision.sh", provision),
 	}
-	if strings.TrimSpace(custom) != "" {
-		files = append(files, iso.Bytes("custom", []byte(custom)))
+	if strings.TrimSpace(b.Provision) != "" {
+		files = append(files, iso.Bytes("custom", []byte(b.Provision)))
+	}
+	if b.CA != "" {
+		files = append(files, iso.Bytes("ca", []byte(b.CA)))
+	}
+	if b.Proxy != nil {
+		files = append(files, iso.Bytes("proxy", []byte(strings.Join(b.Proxy.Environment(), "\n")+"\n")))
 	}
 	return files
 }

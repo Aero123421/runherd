@@ -83,7 +83,9 @@ func TestPrepareAnImage(t *testing.T) {
 	b := fakeMac(t, t.TempDir())
 	prepare(t, b)
 	linux := api.ImageSpec{Name: "linux-arm64", Platform: api.Platform{OS: api.Linux, Arch: api.ARM64}}
-	want(b, linux, wanted("macos-arm64", "bld_1", base, "echo mine"))
+	mac := wanted("macos-arm64", "bld_1", base, "echo mine")
+	mac.Build.Proxy = &api.Proxy{URL: "http://10.0.0.9:3128"}
+	want(b, linux, mac)
 	reaches(t, b, "macos-arm64", "ready", "")
 	if s := state(t, b, "linux-arm64"); s.Phase != "ready" {
 		t.Errorf("the other image: %+v", s)
@@ -100,6 +102,7 @@ func TestPrepareAnImage(t *testing.T) {
 		short = append(short, c)
 	}
 	size := builderSize()
+	script := "tart|exec|-i|runherd-work-macos|sudo|-n|/usr/bin/env|" + strings.Join(mac.Build.Proxy.Environment(), "|")
 	if d := cmp.Diff([]string{
 		"pull|pull|" + base,
 		"tart|clone|" + base + "|runherd-work-macos",
@@ -107,8 +110,7 @@ func TestPrepareAnImage(t *testing.T) {
 		fmt.Sprintf("tart|set|runherd-work-macos|--random-mac|--cpu=%d|--memory=%d|--disk-size=108", size.CPU, size.MemoryMiB),
 		"tart|run|runherd-work-macos",
 		"tart|exec|runherd-work-macos|true",
-		"tart|exec|-i|runherd-work-macos|sudo|-n",
-		"tart|exec|-i|runherd-work-macos|sudo|-n",
+		script, script,
 		"tart|exec|runherd-work-macos|sudo|-n|shutdown|-h|now",
 		"tart|rename|runherd-work-macos|runherd-macos-macos-arm64,bld_1",
 	}, short); d != "" {
