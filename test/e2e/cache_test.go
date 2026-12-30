@@ -329,9 +329,8 @@ func TestCacheRestarts(t *testing.T) {
 	says(t, restoring, "restored old", saved)
 	says(t, w.job(githubtest.Job{Script: restore("one")}), "restored one", checksum.FindString(saving))
 
-	// What is under way when an agent stops is lost, but nothing else. Its requests end
-	// with its process, or here a second after it.
-	saving, restoring = during("two", func(goOn func()) { m.stop(); time.Sleep(1200 * time.Millisecond); m.run(); goOn() })
+	// What is under way when an agent stops is lost, but nothing else.
+	saving, restoring = during("two", func(goOn func()) { m.stop(); m.run(); goOn() })
 	says(t, saving, "could not save two: .*")
 	says(t, restoring, "could not restore old: .*")
 	w.freed()

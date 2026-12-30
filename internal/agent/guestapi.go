@@ -88,7 +88,9 @@ func (a *Agent) serveGuests(ctx context.Context, l net.Listener) error {
 		ErrorLog:    slog.NewLogLogger(a.Log.Handler(), slog.LevelDebug),
 		BaseContext: func(net.Listener) context.Context { return ctx },
 	}
+	stopped := make(chan struct{})
 	go func() {
+		defer close(stopped)
 		<-ctx.Done()
 		stop, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
@@ -98,6 +100,7 @@ func (a *Agent) serveGuests(ctx context.Context, l net.Listener) error {
 	if err := s.Serve(l); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
+	<-stopped
 	return nil
 }
 
