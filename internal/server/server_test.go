@@ -33,8 +33,7 @@ type testServer struct {
 	base string
 }
 
-// startServer runs a server until the end of the test. Tests that use it must not run
-// in parallel: another one could take the port in the moment when it is free.
+// startServer runs a server until the end of the test.
 func startServer(t *testing.T, edit ...func(*config.Server)) *testServer {
 	t.Helper()
 	// Machines learn the address from the server, so it has to be known early.
@@ -43,7 +42,6 @@ func startServer(t *testing.T, edit ...func(*config.Server)) *testServer {
 		t.Fatal(err)
 	}
 	cfg := config.Server{DataDir: t.TempDir(), Listen: l.Addr().String(), UI: config.UI{Listen: "off"}}
-	l.Close()
 	for _, e := range edit {
 		e(&cfg)
 	}
@@ -59,6 +57,7 @@ func startServer(t *testing.T, edit ...func(*config.Server)) *testServer {
 	if err != nil {
 		t.Fatal(err)
 	}
+	s.listener = l
 	done := make(chan error, 1)
 	go func() { done <- s.Run(ctx) }()
 	t.Cleanup(func() {

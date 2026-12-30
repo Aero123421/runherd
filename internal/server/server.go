@@ -49,8 +49,9 @@ type Server struct {
 	gitlab gitlabPart
 
 	// Addr is the address of the listener once Run has opened it.
-	Addr  chan string
-	ready chan struct{} // closed once this server leads
+	Addr     chan string
+	listener net.Listener  // for tests, instead of a new one
+	ready    chan struct{} // closed once this server leads
 }
 
 // New prepares a server. It does not lead yet.
@@ -183,7 +184,10 @@ type part interface {
 func (s *Server) parts() []part { return []part{&s.admin, &s.apps, &s.cache, &s.images, &s.gitlab} }
 
 func (s *Server) serve(ctx context.Context) error {
-	l, err := (&net.ListenConfig{}).Listen(ctx, "tcp", s.cfg.Listen)
+	l, err := s.listener, error(nil)
+	if l == nil {
+		l, err = (&net.ListenConfig{}).Listen(ctx, "tcp", s.cfg.Listen)
+	}
 	if err != nil {
 		return err
 	}
