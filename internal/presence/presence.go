@@ -35,7 +35,8 @@ func Judge(c *config.Agent, now time.Time, idle time.Duration, battery bool) (ok
 }
 
 // Watcher knows when somebody last used the keyboard, the mouse or a terminal.
-// What was typed is of no interest and never looked at.
+// What was typed is of no interest and never looked at. The zero Watcher never
+// sees anybody.
 type Watcher struct {
 	last atomic.Int64 // Unix nanoseconds; 0: never since the start
 	log  *slog.Logger

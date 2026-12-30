@@ -70,8 +70,10 @@ func Run(parent context.Context, cfg config.Agent, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	m := &machine{cfg: cfg, info: info, backend: b, link: link, log: log, wake: make(chan struct{}, 1)}
-	m.owner = presence.Watch(ctx, log)
+	m := &machine{cfg: cfg, info: info, backend: b, link: link, log: log, wake: make(chan struct{}, 1), owner: &presence.Watcher{}}
+	if cfg.Mode == "shared" {
+		m.owner = presence.Watch(ctx, log)
+	}
 	if cfg.Peer.Listen != "off" {
 		l, err := net.Listen("tcp", cfg.Peer.Listen)
 		if err != nil {
@@ -198,6 +200,9 @@ type machine struct {
 	log     *slog.Logger
 	wake    chan struct{}
 
+	battery bool      // as of powerAt
+	powerAt time.Time // only look uses both
+
 	mu      sync.Mutex
 	facts   api.Facts
 	problem string // why it cannot run VMs
@@ -295,7 +300,10 @@ func (m *machine) peerURL() string {
 // look brings the state up to date.
 func (m *machine) look() {
 	s := api.AgentState{Mode: m.cfg.Mode, CPURatio: m.cfg.CPURatio, MaxVMs: m.cfg.Limits.VMs}
-	s.Accepting, s.Reason = presence.Judge(&m.cfg, time.Now(), m.owner.Idle(), presence.OnBattery())
+	if m.cfg.Mode == "shared" && time.Since(m.powerAt) > 30*time.Second { // it starts a program on Macs
+		m.battery, m.powerAt = presence.OnBattery(), time.Now()
+	}
+	s.Accepting, s.Reason = presence.Judge(&m.cfg, time.Now(), m.owner.Idle(), m.battery)
 	disk, err := hostinfo.Space(m.cfg.VMDir)
 	if err != nil {
 		s.Accepting, s.Reason = false, "its disk cannot be read: "+err.Error()

@@ -53,7 +53,8 @@ type Backend interface {
 	// guests should use, such as http://10.213.0.1:7470.
 	Listen(ctx context.Context, port int) (net.Listener, string, error)
 	// Configure sets which private networks guests may reach. It applies to
-	// running VMs as well.
+	// running VMs as well. The agent calls it at least twice a minute, so that
+	// rules come back when another program has removed them.
 	Configure(ctx context.Context, allowPrivate []string) error
 	// Start creates and boots a VM from a ready image. It returns once the VM
 	// runs, not when its guest is up. On failure nothing is left behind.

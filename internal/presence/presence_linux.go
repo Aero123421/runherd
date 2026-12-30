@@ -2,6 +2,7 @@ package presence
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -128,5 +129,8 @@ func KeepAwake(ctx context.Context) error {
 		return err
 	}
 	defer in.Close()
-	return cmd.Run()
+	if err := cmd.Run(); !errors.Is(err, exec.ErrNotFound) {
+		return err
+	}
+	return nil // systems without systemd do not go to sleep by themselves
 }

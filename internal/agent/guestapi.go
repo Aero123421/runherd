@@ -216,6 +216,9 @@ func (a *Agent) attach(r *http.Request, i *instance) (any, error) {
 	a.mu.Lock()
 	known, ok := i.attached[resp.Serial]
 	tooMany := len(i.attached) >= 16
+	if !ok && !tooMany {
+		i.attached[resp.Serial] = resp
+	}
 	a.mu.Unlock()
 	if ok {
 		return known, nil
@@ -224,14 +227,14 @@ func (a *Agent) attach(r *http.Request, i *instance) (any, error) {
 		return nil, httpjson.Errorf(api.CodeConflict, "this VM has too many volumes")
 	}
 	if err := a.Backend.Attach(r.Context(), i.Spec.ID, vm.Disk{Serial: resp.Serial, Path: path}); err != nil {
+		a.mu.Lock()
+		delete(i.attached, resp.Serial)
+		a.mu.Unlock()
 		if errors.Is(err, vm.ErrUnsupported) {
 			return api.AttachResponse{}, nil
 		}
 		return nil, err
 	}
-	a.mu.Lock()
-	i.attached[resp.Serial] = resp
-	a.mu.Unlock()
 	return resp, nil
 }
 
