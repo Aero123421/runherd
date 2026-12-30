@@ -8,7 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"syscall"
+	"runtime"
 	"testing"
 	"time"
 
@@ -31,6 +31,15 @@ func testBuild(t *testing.T) vm.Build {
 	return v
 }
 
+// skipWithoutPort leaves a test out where the port for DHCP is not to be had. It
+// takes a privileged user, Windows may use it itself, and Macs only have 127.0.0.1.
+func skipWithoutPort(t *testing.T, err error) {
+	t.Helper()
+	if _, ok := errors.AsType[*net.OpError](err); ok && (runtime.GOOS != "linux" || errors.Is(err, os.ErrPermission)) {
+		t.Skip(err)
+	}
+}
+
 func TestBuild(t *testing.T) {
 	b, m := testBackend(t)
 	m.answer(t, "list", `{"vms":[{"name":"runherd-build-1","state":2}]}`)
@@ -40,9 +49,7 @@ func TestBuild(t *testing.T) {
 	go func() { done <- b.Build(t.Context(), v) }()
 	select {
 	case err := <-done:
-		if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EADDRNOTAVAIL) {
-			t.Skip(err) // the port for DHCP, and only Linux has all of 127.0.0.0/8
-		}
+		skipWithoutPort(t, err)
 		t.Fatal(err)
 	case <-time.After(100 * time.Millisecond):
 	}
@@ -104,9 +111,9 @@ func TestBuildIsCancelled(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer cancel()
-	if err := b.Build(ctx, v); errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EADDRNOTAVAIL) {
-		t.Skip(err) // the port for DHCP, and only Linux has all of 127.0.0.0/8
-	} else if !errors.Is(err, context.DeadlineExceeded) {
+	err = b.Build(ctx, v)
+	skipWithoutPort(t, err)
+	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("error is %v", err)
 	}
 	if len(m.requests(t, "destroy")) == 0 {
