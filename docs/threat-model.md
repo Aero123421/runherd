@@ -33,8 +33,9 @@ is enforced, and what is *not* protected.
 ## What someone in the LAN could try
 
 - **Pose as the server or an agent.** Everything uses TLS 1.3 with a private CA. The join token carries the CA's
-  fingerprint, lives for an hour and serves one machine by default. Agent certificates live for 48 hours, and removing a
-  machine invalidates its certificate at once.
+  fingerprint, lives for an hour and serves one machine by default. Agent certificates live for 48 hours; the server
+  renews them for up to 90 days longer, so that a computer that was switched off finds its way back. Only the latest one
+  is valid, and removing a machine invalidates it at once.
 - **Fetch cached data from an agent.** The peer port only talks to other agents of the same server, and blobs have
   unguessable names.
 - **Attack the web interface.** It listens on localhost unless told otherwise, is separate from the machines' port, uses

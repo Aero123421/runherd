@@ -106,17 +106,10 @@ func Run(parent context.Context, cfg config.Agent, log *slog.Logger) error {
 	g.Go(func() error { m.watch(ctx, a.VMs); return nil })
 	g.Go(func() error { return a.Run(ctx) })
 	log.Info("ready", "machine", cfg.Name)
-	switch err := g.Wait(); {
-	case parent.Err() != nil:
-		return nil
-	case errors.Is(err, agent.ErrRemoved):
-		// Starting again would not help. Joining again restarts the service.
-		log.Error(err.Error())
-		<-parent.Done()
-		return nil
-	default:
+	if err := g.Wait(); parent.Err() == nil {
 		return err
 	}
+	return nil
 }
 
 // Check finds out whether this machine can run VMs, and describes it.

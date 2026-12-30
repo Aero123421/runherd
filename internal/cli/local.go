@@ -97,6 +97,10 @@ func run(role service.Role, l config.Log, managed bool, fn func(context.Context,
 		if err != nil {
 			log.Error("ended", "error", err)
 		}
+		if managed && (errors.Is(err, agent.ErrRemoved) || errors.Is(err, agent.ErrNotJoined)) {
+			<-ctx.Done() // starting again would not help; joining restarts the service
+			return nil
+		}
 		return err
 	})
 }

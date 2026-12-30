@@ -93,6 +93,7 @@ with a client certificate that lives for 48 hours and renews itself. Bodies are 
 |---|---|
 | `POST /agent/v1/enroll` | join token → certificate |
 | `POST /agent/v1/renew` | next certificate |
+| `GET /agent/v1/whoami` | the machine's name, to check the connection |
 | `POST /agent/v1/sync` | complete state in both directions, held for up to 25 s |
 | `GET /agent/v1/tunnels/{id}` | upgrade to raw bytes; joins a guest's port to a server-side caller (`fleet.Dial`) |
 | `POST /agent/v1/cache/lookup`, `reserve`, `commit`, `abort` | cache index |

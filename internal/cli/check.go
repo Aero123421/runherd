@@ -113,8 +113,8 @@ func (c *cli) doctorCommand() *cobra.Command {
 			case err != nil:
 				check("it has joined a server", err)
 			default:
-				_, err = l.Do(ctx, http.MethodGet, "/healthz", nil, nil)
-				check("it reaches the server", err)
+				_, err = l.Do(ctx, http.MethodGet, "/agent/v1/whoami", nil, nil)
+				check("the server knows it", err)
 			}
 		}
 		if bad > 0 {

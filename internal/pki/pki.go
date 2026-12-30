@@ -39,8 +39,12 @@ const (
 
 	caLife     = 10 * 365 * 24 * time.Hour
 	serverLife = 30 * 24 * time.Hour
-	// AgentLife is short, so that a stolen disk image is soon worthless.
+	// AgentLife is short: agents check each other's certificates without asking
+	// the server, so this is how long a removed machine can go on doing so.
 	AgentLife = 48 * time.Hour
+	// agentGrace is how long after that the server still knows a machine, so that
+	// one that was switched off for a while can renew its certificate.
+	agentGrace = 90 * 24 * time.Hour
 	// backdate forgives clocks that run behind.
 	backdate = 5 * time.Minute
 
@@ -153,6 +157,10 @@ func fingerprint(c *x509.Certificate) string {
 // IssueAgent signs a certificate for an agent. Only the public key is taken from
 // the request; the agent does not get to choose its name.
 func (ca *CA) IssueAgent(csrPEM, agentID string) (certPEM, serialNumber string, err error) {
+	return ca.issueAgent(csrPEM, agentID, time.Now().Add(AgentLife))
+}
+
+func (ca *CA) issueAgent(csrPEM, agentID string, end time.Time) (certPEM, serialNumber string, err error) {
 	block, _ := pem.Decode([]byte(csrPEM))
 	if block == nil || block.Type != "CERTIFICATE REQUEST" {
 		return "", "", errors.New("not a certificate request")
@@ -170,8 +178,8 @@ func (ca *CA) IssueAgent(csrPEM, agentID string) (certPEM, serialNumber string, 
 	tmpl := &x509.Certificate{
 		SerialNumber: serial(),
 		Subject:      pkix.Name{CommonName: agentID},
-		NotBefore:    time.Now().Add(-backdate),
-		NotAfter:     time.Now().Add(AgentLife),
+		NotBefore:    end.Add(-AgentLife - backdate),
+		NotAfter:     end,
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
 		DNSNames:     []string{agentID + agentHost},
@@ -185,14 +193,11 @@ func (ca *CA) IssueAgent(csrPEM, agentID string) (certPEM, serialNumber string, 
 }
 
 // ServerTLS is the configuration of the server's listener. Clients may present
-// an agent certificate; handlers decide whether they need one.
+// an agent certificate, which Agent checks.
 func (ca *CA) ServerTLS() *tls.Config {
-	pool := x509.NewCertPool()
-	pool.AddCert(ca.cert)
 	return &tls.Config{
 		MinVersion: tls.VersionTLS13,
-		ClientAuth: tls.VerifyClientCertIfGiven,
-		ClientCAs:  pool,
+		ClientAuth: tls.RequestClientCert,
 		NextProtos: []string{"h2", "http/1.1"},
 		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 			return ca.serverCert()
@@ -253,12 +258,16 @@ func Verify(publicKey string, message []byte, signature string) error {
 	return nil
 }
 
-// AgentID returns which agent a verified connection belongs to, or "".
-func AgentID(state *tls.ConnectionState) (agentID, serialNumber string) {
-	if state == nil || len(state.VerifiedChains) == 0 {
+// Agent returns which agent a connection to the server belongs to, or "". Callers
+// must compare the serial number with their records.
+func (ca *CA) Agent(state *tls.ConnectionState) (agentID, serialNumber string) {
+	if state == nil || len(state.PeerCertificates) == 0 {
 		return "", ""
 	}
-	leaf := state.VerifiedChains[0][0]
+	leaf := state.PeerCertificates[0]
+	if now := time.Now(); now.Before(leaf.NotBefore) || now.After(leaf.NotAfter.Add(agentGrace)) || leaf.CheckSignatureFrom(ca.cert) != nil {
+		return "", ""
+	}
 	for _, u := range leaf.URIs {
 		if u.Scheme == agentScheme && u.Opaque != "" {
 			return u.Opaque, leaf.SerialNumber.Text(16)

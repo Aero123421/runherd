@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"runherd/internal/config"
 	"runherd/internal/secrets"
@@ -32,11 +33,16 @@ func newCA(t *testing.T) *CA {
 
 func agentCert(t *testing.T, ca *CA, id string) func() (*tls.Certificate, error) {
 	t.Helper()
+	return agentCertUntil(t, ca, id, time.Now().Add(AgentLife))
+}
+
+func agentCertUntil(t *testing.T, ca *CA, id string, end time.Time) func() (*tls.Certificate, error) {
+	t.Helper()
 	key, csr, err := NewKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	cert, _, err := ca.IssueAgent(csr, id)
+	cert, _, err := ca.issueAgent(csr, id, end)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +88,7 @@ func TestServerAndAgent(t *testing.T) {
 	if err1 != nil || err2 != nil {
 		t.Fatal(err1, err2)
 	}
-	if id, serial := AgentID(&state); id != "agt-1" || serial == "" {
+	if id, serial := ca.Agent(&state); id != "agt-1" || serial == "" {
 		t.Errorf("agent = %q, serial = %q", id, serial)
 	}
 
@@ -90,7 +96,7 @@ func TestServerAndAgent(t *testing.T) {
 	if err1 != nil || err2 != nil {
 		t.Fatal(err1, err2)
 	}
-	if id, _ := AgentID(&state); id != "" {
+	if id, _ := ca.Agent(&state); id != "" {
 		t.Errorf("a client without a certificate is agent %q", id)
 	}
 	if _, _, err := handshake(other.ServerTLS(), PinnedTLS(ca.Fingerprint())); err == nil {
@@ -100,8 +106,31 @@ func TestServerAndAgent(t *testing.T) {
 		t.Error("the agent accepted another server")
 	}
 	stranger, _ := ClientTLS(ca.PEM(), agentCert(t, other, "agt-1"))
-	if _, err, _ := handshake(ca.ServerTLS(), stranger); err == nil {
-		t.Error("the server accepted a certificate from another CA")
+	state, _, _ = handshake(ca.ServerTLS(), stranger)
+	if id, _ := ca.Agent(&state); id != "" || len(state.PeerCertificates) == 0 {
+		t.Errorf("a certificate from another CA makes its owner agent %q", id)
+	}
+}
+
+// TestSwitchedOff is about a machine that comes back after its certificate has
+// ended.
+func TestSwitchedOff(t *testing.T) {
+	ca := newCA(t)
+	fresh, _ := PeerTLS(ca.PEM(), agentCert(t, ca, "agt-2"))
+	for days, known := range map[int]bool{1: true, 80: true, 100: false} {
+		cert := agentCertUntil(t, ca, "agt-1", time.Now().AddDate(0, 0, -days))
+		client, _ := ClientTLS(ca.PEM(), cert)
+		state, err1, err2 := handshake(ca.ServerTLS(), client)
+		if err1 != nil || err2 != nil {
+			t.Fatal(err1, err2)
+		}
+		if id, _ := ca.Agent(&state); (id == "agt-1") != known {
+			t.Errorf("after %d days it is agent %q", days, id)
+		}
+		peer, _ := PeerTLS(ca.PEM(), cert)
+		if _, err1, err2 := handshake(fresh, peer); err1 == nil && err2 == nil {
+			t.Errorf("another agent accepts a certificate that ended %d days ago", days)
+		}
 	}
 }
 
