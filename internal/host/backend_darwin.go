@@ -10,6 +10,6 @@ import (
 
 var _ preparer = (*tart.Backend)(nil)
 
-func openBackend(cfg config.Agent, images vm.ImageFiles, log *slog.Logger) (backend, error) {
-	return tart.New(tart.Options{Dir: cfg.VMDir, Images: images, Network: cfg.Network, Nested: cfg.Nested, Log: log})
+func openBackend(cfg config.Agent, images vm.ImageFiles, space spaceFunc, log *slog.Logger) (backend, error) {
+	return tart.New(tart.Options{Dir: cfg.VMDir, Images: images, Space: space, Network: cfg.Network, Nested: cfg.Nested, Log: log})
 }

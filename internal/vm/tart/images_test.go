@@ -210,7 +210,7 @@ func TestPausesGrow(t *testing.T) {
 
 func TestNotEnoughSpace(t *testing.T) {
 	b := fakeMac(t, t.TempDir())
-	b.diskSpace = func(string) (hostinfo.Disk, error) { return hostinfo.Disk{Total: 4e11, Free: 8e10}, nil }
+	b.o.Space = func(string) (hostinfo.Disk, error) { return hostinfo.Disk{Total: 4e11, Free: 8e10}, nil }
 	prepare(t, b)
 	want(b, wanted("macos-arm64", "bld_1", base, ""))
 	// 2 × 24.9 GB for the download, 20 GB for the VM, and 5% of the disk stay free.

@@ -47,8 +47,9 @@ import (
 
 // Options say where things live and what guests may do.
 type Options struct {
-	Dir     string        // vm_dir: everything of ours lives below it, also Tart's home (TART_HOME)
-	Images  vm.ImageFiles // QCOW2 files of Linux images; also gets Want for them
+	Dir     string                                  // vm_dir: everything of ours lives below it, also Tart's home (TART_HOME)
+	Images  vm.ImageFiles                           // QCOW2 files of Linux images; also gets Want for them
+	Space   func(dir string) (hostinfo.Disk, error) // what the cache would give back counts as free
 	Network config.AgentNetwork
 	Nested  bool
 	Log     *slog.Logger
@@ -78,8 +79,6 @@ type Backend struct {
 	console  func(out io.Writer) (path string, finish func(), err error)
 	throttle func(pid int, on bool) error
 
-	diskSpace func(dir string) (hostinfo.Disk, error)
-
 	tidyOnce sync.Once
 	convert  sync.Mutex   // held while a Linux image is converted
 	bases    sync.RWMutex // read-locked while an image is cloned, so that nobody removes it
@@ -103,7 +102,7 @@ var _ interface {
 
 // newBackend changes nothing on this Mac, see Listen.
 func newBackend(o Options) *Backend {
-	b := &Backend{o: o, diskSpace: hostinfo.Space, port: api.GuestPort, controls: map[string]*control{}}
+	b := &Backend{o: o, port: api.GuestPort, controls: map[string]*control{}}
 	b.images = newImages(b)
 	if n := o.Network; n.Subnet != "" || len(n.DNS) > 0 {
 		o.Log.Warn("network.subnet and network.dns have no effect on a Mac: macOS chooses the networks of VMs and answers their DNS requests")

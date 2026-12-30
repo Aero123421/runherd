@@ -8,6 +8,6 @@ import (
 	"runherd/internal/vm/qemu"
 )
 
-func openBackend(cfg config.Agent, images vm.ImageFiles, log *slog.Logger) (backend, error) {
+func openBackend(cfg config.Agent, images vm.ImageFiles, _ spaceFunc, log *slog.Logger) (backend, error) {
 	return qemu.New(qemu.Options{Dir: cfg.VMDir, Images: images, Network: cfg.Network, Nested: cfg.Nested, Log: log})
 }

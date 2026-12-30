@@ -41,6 +41,9 @@ type backend interface {
 	vm.Builder
 }
 
+// spaceFunc says how full the disk of a directory is.
+type spaceFunc = func(dir string) (hostinfo.Disk, error)
+
 // preparer is a backend that makes macOS images by itself.
 type preparer interface {
 	Run(ctx context.Context, room func() api.Resources) error
@@ -82,7 +85,7 @@ func Run(parent context.Context, cfg config.Agent, log *slog.Logger) error {
 	}
 	store := cache.New(cache.Options{Blobs: blobs, Server: link, Peer: peerTLS, Log: log})
 	images := image.New(image.Options{Dir: ImageDir(cfg), Blobs: blobs, Bring: store.Bring, Server: link, HTTP: internet, Log: log})
-	b, err := openBackend(cfg, images, log)
+	b, err := openBackend(cfg, images, blobs.Space, log) // the cache makes room when an image needs it
 	if err != nil {
 		return err
 	}
@@ -158,7 +161,7 @@ func Check(ctx context.Context, cfg config.Agent) (f api.Facts, most api.Resourc
 	if err != nil {
 		return f, most, err
 	}
-	b, err := openBackend(cfg, image.New(image.Options{Dir: ImageDir(cfg), Log: log}), log)
+	b, err := openBackend(cfg, image.New(image.Options{Dir: ImageDir(cfg), Log: log}), hostinfo.Space, log)
 	if err != nil {
 		return f, most, err
 	}
@@ -179,7 +182,7 @@ func Check(ctx context.Context, cfg config.Agent) (f api.Facts, most api.Resourc
 // back what they needed.
 func Clean(ctx context.Context, cfg config.Agent, forGood bool) (ran int, err error) {
 	log := slog.New(slog.DiscardHandler)
-	b, err := openBackend(cfg, image.New(image.Options{Dir: ImageDir(cfg), Log: log}), log)
+	b, err := openBackend(cfg, image.New(image.Options{Dir: ImageDir(cfg), Log: log}), hostinfo.Space, log)
 	if err != nil {
 		return 0, err
 	}
