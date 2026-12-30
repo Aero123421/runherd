@@ -385,7 +385,7 @@ func (i *images) provision(ctx context.Context, name string, m *machine, spec ap
 			continue
 		}
 		i.report(id, "building", "running "+s.name)
-		if err := b.script(ctx, name, s.text, out); err != nil {
+		if err := b.script(ctx, name, s.text, spec.Build.Proxy, out); err != nil {
 			return fmt.Errorf("%s failed, and %s has all of its output: %w", s.name, path, err)
 		}
 	}
@@ -433,8 +433,12 @@ func (b *Backend) ask(ctx context.Context, name string) error {
 
 // script runs a script as root in a guest. It becomes a file there, so that its
 // first line can name any interpreter.
-func (b *Backend) script(ctx context.Context, name, text string, out io.Writer) error {
-	cmd := b.command(ctx, b.home(), "exec", "-i", name, "sudo", "-n", "/bin/sh", "-c", runInput(len(text)))
+func (b *Backend) script(ctx context.Context, name, text string, proxy *api.Proxy, out io.Writer) error {
+	args := []string{"exec", "-i", name, "sudo", "-n", "/usr/bin/env"}
+	if proxy != nil {
+		args = append(args, proxy.Environment()...)
+	}
+	cmd := b.command(ctx, b.home(), append(args, "/bin/sh", "-c", runInput(len(text)))...)
 	cmd.Stdin = strings.NewReader(text)
 	var end tail
 	cmd.Stdout = io.MultiWriter(out, &end)

@@ -2,6 +2,8 @@ package guest
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -66,6 +68,24 @@ func (a *account) use(cmd *exec.Cmd) {
 // own gives a file to this user.
 func (a *account) own(path string) error {
 	return os.Lchown(path, int(a.credential.Uid), int(a.credential.Gid))
+}
+
+// setEnvironment sets variables for everything that starts from now on: the job's
+// user, sudo and SSH read them from the file, Docker and other services get them
+// from systemd.
+func (a *account) setEnvironment(ctx context.Context, env []string) error {
+	f, err := os.OpenFile("/etc/environment", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString("\n" + strings.Join(env, "\n") + "\n")
+	if err := errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	if _, err := os.Stat("/run/systemd/system"); err != nil {
+		return nil // there is no systemd
+	}
+	return command(ctx, "systemctl", append([]string{"set-environment"}, env...)...)
 }
 
 // parseEnvironment reads /etc/environment as pam_env(8) does.

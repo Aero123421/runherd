@@ -3,10 +3,13 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"runherd/internal/api"
 )
 
 func TestParseBytes(t *testing.T) {
@@ -143,6 +146,10 @@ func TestServerErrors(t *testing.T) {
 		"sso over http":         {"auth: {oidc: {issuer: 'http://i', client_id: x}}\n", "auth.oidc.issuer"},
 		"role for nothing":      {"auth: {roles: [{role: viewer, users: [a@b.c], targets: ['']}]}\n", "auth.roles[0].targets"},
 		"metrics without port":  {"metrics: {listen: localhost}\n", "metrics.listen"},
+		"proxy without scheme":  {"network: {proxy: 'proxy.lan:3128'}\n", "network.proxy"},
+		"proxy out of reach":    {"network: {proxy: 'http://10.0.0.9:3128', allow_private: [10.0.1.0/24]}\n", "allow_private"},
+		"proxy on the machine":  {"network: {proxy: 'http://127.0.0.1:3128', allow_private: [127.0.0.1]}\n", "itself"},
+		"no_proxy in one line":  {"network: {no_proxy: ['a.lan,b.lan']}\n", "network.no_proxy[0]"},
 		"gitlab role for users": {"auth: {roles: [{role: gitlab, users: [a]}]}\n", "auth.roles[0].role"},
 		"two documents":         {"data_dir: /a\n---\ndata_dir: /b\n", "one YAML document"},
 	} {
@@ -152,6 +159,24 @@ func TestServerErrors(t *testing.T) {
 				t.Errorf("error = %v, want it to mention %q", err, tt.want)
 			}
 		})
+	}
+}
+
+func TestGuestProxy(t *testing.T) {
+	for file, want := range map[string]*api.Proxy{
+		"network: {allow_private: [10.0.0.0/8]}\n": nil,
+		"network: {proxy: 'http://me:secret@10.0.0.9:3128', no_proxy: [.lan], allow_private: [10.0.0.0/24]}\n": {
+			URL: "http://me:secret@10.0.0.9:3128", Direct: []string{".lan", "10.0.0.0/24"},
+		},
+		"network: {proxy: 'http://proxy.lan:3128'}\n": {URL: "http://proxy.lan:3128"}, // nobody knows its address here
+		"network: {proxy: 'http://8.8.8.8:3128'}\n":   {URL: "http://8.8.8.8:3128"},   // jobs reach it anyway
+	} {
+		c, err := LoadServer(write(t, file))
+		if err != nil {
+			t.Errorf("%s: %v", file, err)
+		} else if got := c.Network.GuestProxy(); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: got %+v, want %+v", file, got, want)
+		}
 	}
 }
 

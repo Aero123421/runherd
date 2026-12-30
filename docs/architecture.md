@@ -143,8 +143,8 @@ to the guest while they arrive. The peer port is optional: an unreachable peer i
 
 **Who may read and write.** For GitHub, two things must agree: GitHub's signed runtime token of the job
 (`ACTIONS_RUNTIME_TOKEN`, checked against GitHub's keys), which lists the scopes the job may use, and the repository the
-job-started hook reported. Writing to a branch's scope also needs an event from `cache.write_events` and GitHub's own
-*job started* message. With `cache.scope: group` or `organization`, jobs can also read what the default branch of other
+job-started hook reported. A job writes only for the branch or tag that it runs on, and only after an event from
+`cache.write_events` and GitHub's own *job started* message. With `cache.scope: group` or `organization`, jobs can also read what the default branch of other
 repositories wrote. Nothing makes a job write into another repository's cache. Entries belong to the repository's ID on
 its GitHub server, not to its name, so a new repository with an old name starts empty. Shared entries never cross GitHub
 servers, and forks never read them. An entry that no online machine can deliver is a miss and may be saved again. Unused
@@ -200,6 +200,7 @@ Runherd builds Linux and macOS images itself. An image made by hand has to offer
   that runs jobs, as on GitHub's own machines.
 - An SSH server that is installed but not started, without password logins, and `gitlab-runner` in the path for caches and
   artifacts. Only GitLab jobs use them.
+- On Linux, `/etc/environment` holds what jobs find in their environment. The helper adds the proxy there, if there is one.
 - For volumes on Linux: `mkfs.erofs`, and EROFS and overlayfs in the kernel.
 - A Linux disk with an ext4 root file system on its last partition, whatever the partition's number. The helper grows it
   when a size asks for more.

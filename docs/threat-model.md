@@ -65,6 +65,7 @@ the entries elsewhere with `audit.file`.
 
 - Secrets that a workflow hands to its own job. Whoever controls the code of the job has them.
 - Data that jobs send to the internet.
+- What a proxy in `network.proxy` can reach. Jobs may ask it for anything, so its own rules decide.
 - Machines on which `network.unprotected` is set, where guests share the host's network.
 - On macOS and Windows, isolation depends on Tart's Softnet and on Hyper-V's port ACLs. The agent refuses to start VMs
   without them unless `network.unprotected` is set.

@@ -1,6 +1,9 @@
 package api
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // Agents dial the server; the server never dials an agent. After enrolling, an
 // agent keeps one request open: Sync. It sends everything it observes and gets
@@ -124,10 +127,28 @@ type SyncResponse struct {
 type AgentSettings struct {
 	// AllowPrivate lists private networks guests may reach. Everything else that
 	// is not public stays blocked.
-	AllowPrivate []string    `json:"allow_private,omitempty"`
-	Images       []ImageSpec `json:"images,omitempty"`
+	AllowPrivate []string `json:"allow_private,omitempty"`
+	// Proxy is for guests. Nil: they reach the internet directly.
+	Proxy  *Proxy      `json:"proxy,omitempty"`
+	Images []ImageSpec `json:"images,omitempty"`
 	// SigningKey checks the signatures of images.
 	SigningKey string `json:"signing_key,omitempty"`
+}
+
+// Proxy is how guests reach the internet where no other way leads there.
+type Proxy struct {
+	URL string `json:"url"`
+	// Direct lists names and networks that are reached without it.
+	Direct []string `json:"direct,omitempty"`
+}
+
+// Environment returns the variables that programs look for.
+func (p Proxy) Environment() []string {
+	direct := strings.Join(append([]string{"localhost", "127.0.0.1", "::1", CacheHost}, p.Direct...), ",")
+	return []string{
+		"http_proxy=" + p.URL, "https_proxy=" + p.URL, "no_proxy=" + direct,
+		"HTTP_PROXY=" + p.URL, "HTTPS_PROXY=" + p.URL, "NO_PROXY=" + direct,
+	}
 }
 
 // ImageSpec is an image the machine should have ready. Linux and Windows images
@@ -158,6 +179,10 @@ type ImageBuild struct {
 	Source string `json:"source"`
 	// Provision is a script that runs as root at the end.
 	Provision string `json:"provision,omitempty"`
+	// CA holds more certificates to trust, in PEM form. Only for Linux images.
+	CA string `json:"ca,omitempty"`
+	// Proxy is for downloads during the build. It does not stay in the image.
+	Proxy *Proxy `json:"proxy,omitempty"`
 }
 
 // ImageManifest says what is in an image. Its digest is that of the disk.

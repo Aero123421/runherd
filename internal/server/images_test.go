@@ -153,10 +153,11 @@ func imagesBuilder(t *testing.T, machines ...*imagesAgent) (*imagesAgent, []*ima
 func TestImagesBuild(t *testing.T) {
 	s := startServer(t, func(c *config.Server) {
 		c.Images = map[string]config.Image{"linux-x64": {Provision: "echo mine"}}
+		c.Network.Proxy = "http://proxy.lan:3128"
 	})
 	b, others := imagesBuilder(t, s.imagesAgent("one", "qemu", imagesLinux), s.imagesAgent("two", "qemu", imagesLinux), s.imagesAgent("three", "qemu", imagesLinux))
 	order := b.spec("linux-x64").Build
-	if order.Source != s.cfg.Images["linux-x64"].Source || order.Provision != "echo mine" {
+	if order.Source != s.cfg.Images["linux-x64"].Source || order.Provision != "echo mine" || order.Proxy == nil || order.Proxy.URL != "http://proxy.lan:3128" {
 		t.Errorf("order = %+v", order)
 	}
 	if again := b.spec("linux-x64").Build; again.ID != order.ID {

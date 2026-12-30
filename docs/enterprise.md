@@ -32,7 +32,8 @@ Entra ID, Okta, Google Workspace, Keycloak or Authentik. There are no passwords 
 - `users` are e-mail addresses that the provider calls verified (`email_verified`). Entra ID never does, so use groups.
 - `groups` are taken from the claim `groups`, or another one with `groups_claim`. Entra ID sends it only after you have
   added a groups claim to the app registration, under *Token configuration*, and then with the object IDs of the groups
-  instead of their names. Google Workspace sends no groups, so use addresses.
+  instead of their names. In a large company choose *Groups assigned to the application* there, because the claim is
+  missing for people in more than 200 groups. Google Workspace sends no groups, so use addresses.
 
 | Role | May |
 |---|---|
@@ -41,13 +42,14 @@ Entra ID, Okta, Google Workspace, Keycloak or Authentik. There are no passwords 
 | admin | everything: machines, credentials, tokens, images, the audit log |
 
 With `targets`, a role only counts for these accounts (`acme`) or repositories (`acme/website`). What concerns everyone,
-such as machines and images, needs a role without them. Changed roles apply at the next request, and removing somebody from a group ends what they may do as
-soon as their session ends (`auth.session`, 12 hours).
+such as machines and images, needs a role without them. Changed roles apply at the next request, and removing somebody
+from a group ends what they may do as soon as their session ends (`auth.session`, 12 hours).
 
 The interface is a listener of its own that has nothing in common with the port for machines. It loads nothing from
 elsewhere, has no function that shows a secret or opens a shell, and answers only to its own name.
 
-A proxy with TLS in front works as well: set `ui.url` to the public address and let `ui.listen` be `127.0.0.1:7480`.
+A proxy with TLS in front works as well: set `ui.url` to the public address and let `ui.listen` be `127.0.0.1:7480`. The
+same settings are right for a tunnel that opens no port in your network, such as Cloudflare Tunnel with Access in front.
 
 ## Command line and automation
 
@@ -116,9 +118,15 @@ In Kubernetes or elsewhere, the server also runs as a container: `ghcr.io/runher
   metadata. Allow exceptions, such as a registry or a test database, with `network.allow_private`.
 - **Machines** need the server, and each other on port 7444 for copies of cached data; see the
   [table of ports](install.md#ports).
-- **Proxies and own CAs**: `proxy` and `ca_file` in `server.yaml`, `proxy` in `agent.yaml`. Jobs do not use the proxy by
-  themselves; give them its address with `network.allow_private` and the usual variables in the image's `provision`
-  script.
+- **Proxies**: if only a proxy leads to the internet, name it for the server (`proxy` in `server.yaml`), for jobs and image
+  builds (`network.proxy`, also there), and for what each machine downloads (`proxy` in its `agent.yaml`). If its address is
+  private or in the network of your machines, it must be in `network.allow_private` too, or no VM reaches it. Jobs then get
+  wherever the proxy lets them, so it should not lead back into your network, and they can read a password in its address.
+  Docker in a VM pulls images through the proxy. Containers that a job starts by itself need
+  [Docker's own setting](https://docs.docker.com/engine/cli/proxy/), and those of GitLab jobs `environment` in
+  `config.toml`, with `cache.runherd.internal` in `no_proxy`.
+- **Own certificates**: the server and the Linux images trust those in `ca_file` in `server.yaml`. Machines need them in
+  the system's own list, and images for macOS and Windows in your own script.
 
 ## Separate pools
 

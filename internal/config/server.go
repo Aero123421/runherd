@@ -169,6 +169,29 @@ type Jobs struct {
 // ServerNetwork is what guests may reach apart from the internet.
 type ServerNetwork struct {
 	AllowPrivate []string `yaml:"allow_private,omitempty"`
+	// Proxy is how guests reach the internet, where they need one. Jobs can read
+	// it. NoProxy lists names that they reach without it.
+	Proxy   string   `yaml:"proxy,omitempty"`
+	NoProxy []string `yaml:"no_proxy,omitempty"`
+}
+
+// GuestProxy returns what guests have to know about the proxy, or nil.
+func (n ServerNetwork) GuestProxy() *api.Proxy {
+	if n.Proxy == "" {
+		return nil
+	}
+	return &api.Proxy{URL: n.Proxy, Direct: slices.Concat(n.NoProxy, n.AllowPrivate)}
+}
+
+// allows reports whether guests may reach a private address.
+func (n ServerNetwork) allows(addr netip.Addr) bool {
+	return slices.ContainsFunc(n.AllowPrivate, func(s string) bool {
+		if p, err := netip.ParsePrefix(s); err == nil {
+			return p.Contains(addr)
+		}
+		a, err := netip.ParseAddr(s)
+		return err == nil && a == addr
+	})
 }
 
 // Cache is the policy for cached data. Repositories cannot change it.
@@ -509,6 +532,22 @@ func (c *Server) validate() error {
 			if _, err := netip.ParseAddr(p); err != nil {
 				bad("network.allow_private[%d]: %q is not an address or network", i, p)
 			}
+		}
+	}
+	if c.Network.Proxy != "" {
+		// The address may hold a password, so it is not repeated.
+		u, err := url.Parse(c.Network.Proxy)
+		if err != nil || u.Scheme != "http" && u.Scheme != "https" || u.Hostname() == "" || strings.Trim(u.Path, "/")+u.RawQuery+u.Fragment != "" {
+			bad("network.proxy: must look like http://proxy.example.com:3128")
+		} else if addr, _ := netip.ParseAddr(u.Hostname()); addr.IsLoopback() || u.Hostname() == "localhost" {
+			bad("network.proxy: jobs cannot reach a proxy on the machine itself")
+		} else if addr.IsPrivate() && !c.Network.allows(addr) {
+			bad("network.proxy: jobs cannot reach %s, so name it in network.allow_private as well", addr)
+		}
+	}
+	for i, name := range c.Network.NoProxy {
+		if name == "" || strings.ContainsAny(name, ", \t\n\"'") {
+			bad("network.no_proxy[%d]: must be one name, such as .example.com", i)
 		}
 	}
 	if c.Cache.Scope == "group" && len(c.Cache.Groups) == 0 {

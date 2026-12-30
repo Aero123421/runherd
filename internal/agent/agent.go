@@ -64,6 +64,7 @@ type Agent struct {
 	instances map[string]*instance
 	revision  string          // of the last response that was applied
 	wanted    map[string]bool // instances in it; nil before the first
+	proxy     *api.Proxy      // for guests
 	tunnels   map[string]bool // being opened
 	guestURL  string
 }
@@ -264,6 +265,7 @@ func (a *Agent) apply(ctx context.Context, resp *api.SyncResponse) {
 	a.Backend.Images().Want(resp.Settings)
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.proxy = resp.Settings.Proxy
 	a.wanted = make(map[string]bool, len(resp.Instances))
 	for _, spec := range resp.Instances {
 		a.wanted[spec.ID] = true

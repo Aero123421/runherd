@@ -5,12 +5,14 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+
+	"runherd/internal/api"
 )
 
 func TestSeed(t *testing.T) {
-	read := func(custom string) map[string]string {
+	read := func(b api.ImageBuild) map[string]string {
 		got := map[string]string{}
-		for _, f := range Seed("img-1", custom) {
+		for _, f := range Seed(b) {
 			r, err := f.Open()
 			if err != nil {
 				t.Fatal(err)
@@ -24,7 +26,10 @@ func TestSeed(t *testing.T) {
 		}
 		return got
 	}
-	files := read("apt-get install -y cowsay\n")
+	files := read(api.ImageBuild{
+		ID: "img-1", Provision: "apt-get install -y cowsay\n", CA: "a certificate",
+		Proxy: &api.Proxy{URL: "http://10.0.0.9:3128", Direct: []string{".lan"}},
+	})
 	if files["custom"] != "apt-get install -y cowsay\n" {
 		t.Errorf("the owner's script is %q", files["custom"])
 	}
@@ -39,8 +44,17 @@ func TestSeed(t *testing.T) {
 	if !strings.HasPrefix(files["provision.sh"], "#!/bin/bash\n") {
 		t.Error("there is no script")
 	}
-	if _, ok := read(" \n")["custom"]; ok {
-		t.Error("an empty script is run")
+	if files["ca"] != "a certificate" {
+		t.Errorf("the certificates are %q", files["ca"])
+	}
+	// provision.sh reads the last line only if it ends like the others.
+	if p := files["proxy"]; !strings.Contains(p, "https_proxy=http://10.0.0.9:3128\n") || !strings.HasSuffix(p, ",.lan\n") {
+		t.Errorf("the variables for the proxy are %q", p)
+	}
+	for name := range read(api.ImageBuild{Provision: " \n"}) {
+		if name == "custom" || name == "ca" || name == "proxy" {
+			t.Errorf("there is a file %s without a reason", name)
+		}
 	}
 }
 

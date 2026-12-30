@@ -38,6 +38,7 @@ type HelloRequest struct {
 // answers 204 when there is none yet, and hands out an assignment only once.
 type GuestAssignment struct {
 	Assignment Assignment `json:"assignment"`
+	Proxy      *Proxy     `json:"proxy,omitempty"`
 	// Banner lines are printed at the top of the job's log.
 	Banner []string `json:"banner,omitempty"`
 }

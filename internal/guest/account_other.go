@@ -3,6 +3,7 @@
 package guest
 
 import (
+	"context"
 	"errors"
 	"os/exec"
 )
@@ -17,3 +18,5 @@ func findAccount(string) (*account, error) {
 func (a *account) use(*exec.Cmd) {}
 
 func (a *account) own(string) error { return nil }
+
+func (a *account) setEnvironment(context.Context, []string) error { return nil }
