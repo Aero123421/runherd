@@ -1,11 +1,15 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
+	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"runherd/internal/api"
 )
@@ -13,24 +17,29 @@ import (
 const schemaCache = `
 CREATE TABLE cache_entries (
 	id SERIALKEY,
-	kind TEXT NOT NULL, repo TEXT NOT NULL, scope TEXT NOT NULL, key TEXT NOT NULL, version TEXT NOT NULL,
+	kind TEXT NOT NULL, repo_id TEXT NOT NULL, scope TEXT NOT NULL, key TEXT NOT NULL, version TEXT NOT NULL,
+	repo TEXT NOT NULL, shared TEXT NOT NULL,
 	digest TEXT NOT NULL, size BIGINT NOT NULL, meta TEXT NOT NULL,
-	created_at BIGINT NOT NULL, used_at BIGINT NOT NULL,
-	UNIQUE (kind, repo, scope, version, key)
+	created_at BIGINT NOT NULL, used_at BIGINT NOT NULL, lost_since BIGINT NOT NULL,
+	UNIQUE (kind, repo_id, scope, version, key)
 );
+CREATE INDEX cache_entries_shared ON cache_entries (shared, kind, version);
 CREATE INDEX cache_entries_digest ON cache_entries (digest);
 CREATE INDEX cache_entries_used ON cache_entries (used_at);
 
 CREATE TABLE cache_uploads (
-	id TEXT PRIMARY KEY, instance_id TEXT NOT NULL,
-	kind TEXT NOT NULL, repo TEXT NOT NULL, scope TEXT NOT NULL, key TEXT NOT NULL, version TEXT NOT NULL,
+	id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, instance_id TEXT NOT NULL,
+	kind TEXT NOT NULL, repo_id TEXT NOT NULL, scope TEXT NOT NULL, key TEXT NOT NULL, version TEXT NOT NULL,
+	repo TEXT NOT NULL, shared TEXT NOT NULL,
 	meta TEXT NOT NULL, expires_at BIGINT NOT NULL,
-	UNIQUE (kind, repo, scope, version, key)
+	UNIQUE (kind, repo_id, scope, version, key)
 );
+CREATE INDEX cache_uploads_instance ON cache_uploads (instance_id);
 
 CREATE TABLE cache_blobs (
 	digest TEXT NOT NULL, agent_id TEXT NOT NULL,
-	tier TEXT NOT NULL, size BIGINT NOT NULL, added_at BIGINT NOT NULL,
+	tier TEXT NOT NULL, size BIGINT NOT NULL,
+	unused_since BIGINT NOT NULL,
 	PRIMARY KEY (digest, agent_id)
 );
 CREATE INDEX cache_blobs_agent ON cache_blobs (agent_id);
@@ -41,12 +50,46 @@ CREATE TABLE cache_days (
 );
 `
 
+const (
+	// maxUploads bounds the reservations a VM can hold at the same time. Jobs
+	// need a few.
+	maxUploads = 200
+	// unusedAnswer bounds one answer of UnusedBlobs. The rest is in the next one.
+	unusedAnswer = 10_000
+)
+
 // CacheScope is a place entries can be read from: what one ref of one
 // repository wrote.
 type CacheScope struct {
-	Repo string
-	Ref  string
+	RepoID string // see CacheUpload
+	Ref    string
 }
+
+// CacheUpload is a reservation: the permission to save one entry.
+type CacheUpload struct {
+	ID string
+	// Only Agent can commit it, and only for Instance. Objects may have none.
+	Agent    string
+	Instance string
+	// RepoID is what entries are looked up by. The name in Entry.Repo is for
+	// people: it can pass to another repository, and exists on several servers.
+	RepoID string
+	// Shared is the GitHub server whose other repositories may read the entry as
+	// well where the configuration allows it. Only what the default branch writes
+	// has one.
+	Shared string
+	Entry  api.CacheEntry // without ID, digest, size and times
+	Until  time.Time
+
+	// Replace lets the last one win, as with any object store.
+	Replace bool
+	// Lost is the digest of an entry that exists, but whose bytes no machine can
+	// deliver. It is no obstacle either.
+	Lost string
+}
+
+// ErrUploads means that a VM is saving too much at the same time.
+var ErrUploads = errors.New("too many unfinished uploads")
 
 const entryColumns = "id, kind, repo, scope, key, version, digest, size, meta, created_at, used_at"
 
@@ -61,33 +104,83 @@ func scanEntry(row interface{ Scan(...any) error }) (*api.CacheEntry, error) {
 	return e, json.Unmarshal([]byte(meta), &e.Meta)
 }
 
+// find returns the best entry for a key: an exact match before the newest entry
+// whose key starts with it. allowed, if given, decides by the name of the
+// repository that wrote an entry.
+func (s *Store) find(ctx context.Context, where string, args []any, key string, allowed func(repo string) bool) (*api.CacheEntry, error) {
+	query := "SELECT " + entryColumns + " FROM cache_entries WHERE " + where + ` AND substr(key, 1, ?) = ?
+		ORDER BY CASE WHEN key = ? THEN 0 ELSE 1 END, created_at DESC, id DESC`
+	if allowed == nil {
+		query += " LIMIT 1"
+	}
+	rows, err := s.db.QueryContext(ctx, s.sql(query), append(args, utf8.RuneCountInString(key), key, key)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		e, err := scanEntry(rows)
+		if err != nil {
+			return nil, err
+		}
+		if allowed == nil || allowed(e.Repo) {
+			return e, nil
+		}
+	}
+	return nil, cmp.Or(rows.Err(), ErrNotFound)
+}
+
 // FindCache returns the best entry the way GitHub documents it: scopes in order,
 // within a scope the keys in order, and for each key an exact match before the
 // newest entry whose key starts with it. It marks the entry as used.
 func (s *Store) FindCache(ctx context.Context, kind api.CacheKind, scopes []CacheScope, keys []string, version string) (*api.CacheEntry, error) {
 	for _, sc := range scopes {
 		for _, key := range keys {
-			row := s.db.QueryRowContext(ctx, s.sql("SELECT "+entryColumns+` FROM cache_entries
-				WHERE kind = ? AND repo = ? AND scope = ? AND version = ? AND substr(key, 1, ?) = ?
-				ORDER BY CASE WHEN key = ? THEN 0 ELSE 1 END, created_at DESC, id DESC LIMIT 1`),
-				string(kind), sc.Repo, sc.Ref, version, len([]rune(key)), key, key)
-			e, err := scanEntry(row)
-			if err = s.wrap(err); errors.Is(err, ErrNotFound) {
+			e, err := s.find(ctx, "kind = ? AND repo_id = ? AND scope = ? AND version = ?", []any{string(kind), sc.RepoID, sc.Ref, version}, key, nil)
+			if errors.Is(err, ErrNotFound) {
 				continue
 			} else if err != nil {
 				return nil, err
 			}
-			_, err = s.db.ExecContext(ctx, s.sql("UPDATE cache_entries SET used_at = ? WHERE id = ?"), ms(s.now()), e.ID)
-			return e, err
+			return e, s.UseCache(ctx, e.ID)
 		}
 	}
 	return nil, ErrNotFound
 }
 
-// ReserveCache allows one job to save an entry. It fails with ErrExists when the
-// entry is there already or another job is saving it. With replace, an existing
-// entry is no obstacle.
-func (s *Store) ReserveCache(ctx context.Context, upload, instance string, e *api.CacheEntry, replace bool, until time.Time) error {
+// FindSharedCache is FindCache for what the default branches of other
+// repositories on the same GitHub server wrote. allowed decides by the name of
+// the repository.
+func (s *Store) FindSharedCache(ctx context.Context, kind api.CacheKind, server, notRepoID string, keys []string, version string, allowed func(repo string) bool) (*api.CacheEntry, error) {
+	for _, key := range keys {
+		e, err := s.find(ctx, "shared = ? AND kind = ? AND version = ? AND repo_id <> ?", []any{server, string(kind), version, notRepoID}, key, allowed)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		} else if err != nil {
+			return nil, err
+		}
+		return e, s.UseCache(ctx, e.ID)
+	}
+	return nil, ErrNotFound
+}
+
+// CacheEntry returns the entry with exactly this key. It does not count as use.
+func (s *Store) CacheEntry(ctx context.Context, kind api.CacheKind, sc CacheScope, key, version string) (*api.CacheEntry, error) {
+	e, err := scanEntry(s.db.QueryRowContext(ctx, s.sql("SELECT "+entryColumns+" FROM cache_entries WHERE kind = ? AND repo_id = ? AND scope = ? AND version = ? AND key = ?"),
+		string(kind), sc.RepoID, sc.Ref, version, key))
+	return e, s.wrap(err)
+}
+
+// UseCache marks an entry as used, which keeps it longer.
+func (s *Store) UseCache(ctx context.Context, id int64) error {
+	_, err := s.db.ExecContext(ctx, s.sql("UPDATE cache_entries SET used_at = ? WHERE id = ?"), ms(s.now()), id)
+	return err
+}
+
+// ReserveCache allows one VM to save an entry. It fails with ErrExists when the
+// entry is there already or another VM is saving it.
+func (s *Store) ReserveCache(ctx context.Context, u *CacheUpload) error {
+	e := &u.Entry
 	meta, err := json.Marshal(e.Meta)
 	if err != nil {
 		return err
@@ -96,56 +189,80 @@ func (s *Store) ReserveCache(ctx context.Context, upload, instance string, e *ap
 		if _, err := q.ExecContext(ctx, s.sql("DELETE FROM cache_uploads WHERE expires_at < ?"), ms(s.now())); err != nil {
 			return err
 		}
-		if replace {
-			// The last writer wins, as with any object store.
-			if _, err := q.ExecContext(ctx, s.sql("DELETE FROM cache_uploads WHERE kind = ? AND repo = ? AND scope = ? AND version = ? AND key = ?"),
-				string(e.Kind), e.Repo, e.Scope, e.Version, e.Key); err != nil {
-				return err
-			}
-		} else {
-			var n int
-			if err := q.QueryRowContext(ctx, s.sql("SELECT COUNT(*) FROM cache_entries WHERE kind = ? AND repo = ? AND scope = ? AND version = ? AND key = ?"),
-				string(e.Kind), e.Repo, e.Scope, e.Version, e.Key).Scan(&n); err != nil {
-				return err
-			}
-			if n > 0 {
-				return ErrExists
-			}
+		where, args := " WHERE kind = ? AND repo_id = ? AND scope = ? AND version = ? AND key = ?", []any{string(e.Kind), u.RepoID, e.Scope, e.Version, e.Key}
+		old, whose := "DELETE FROM cache_uploads"+where, args
+		if !u.Replace {
+			// The same VM asks again when it did not get the first answer.
+			old, whose = old+" AND instance_id = ?", append(args, u.Instance)
 		}
-		_, err := q.ExecContext(ctx, s.sql("INSERT INTO cache_uploads (id, instance_id, kind, repo, scope, key, version, meta, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"),
-			upload, instance, string(e.Kind), e.Repo, e.Scope, e.Key, e.Version, string(meta), ms(until))
-		return s.wrap(err)
+		if _, err := q.ExecContext(ctx, s.sql(old), whose...); err != nil {
+			return err
+		}
+		var open int
+		if err := q.QueryRowContext(ctx, s.sql("SELECT COUNT(*) FROM cache_uploads WHERE instance_id = ? AND agent_id = ?"), u.Instance, u.Agent).Scan(&open); err != nil {
+			return err
+		}
+		if open >= maxUploads {
+			return ErrUploads
+		}
+		_, err := q.ExecContext(ctx, s.sql("INSERT INTO cache_uploads (id, agent_id, instance_id, kind, repo_id, scope, key, version, repo, shared, meta, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
+			u.ID, u.Agent, u.Instance, string(e.Kind), u.RepoID, e.Scope, e.Key, e.Version, e.Repo, u.Shared, string(meta), ms(u.Until))
+		if err != nil || u.Replace {
+			return s.wrap(err)
+		}
+		// This has to come last. Now that nobody else can have a reservation, no
+		// entry can appear any more either.
+		var n int
+		if err := q.QueryRowContext(ctx, s.sql("SELECT COUNT(*) FROM cache_entries"+where+" AND digest <> ?"), append(args, u.Lost)...).Scan(&n); err != nil {
+			return err
+		}
+		if n > 0 {
+			return ErrExists
+		}
+		return nil
 	})
 }
 
-// CommitCache turns a reservation into an entry and records which agent has the
-// bytes.
+// CommitCache turns a reservation into an entry and records that the agent has
+// the bytes. A reservation serves once, and only those who hold it.
 func (s *Store) CommitCache(ctx context.Context, upload, instance, agent, digest string, size int64) (*api.CacheEntry, error) {
 	e := &api.CacheEntry{Digest: digest, Size: size}
 	err := s.tx(ctx, func(q querier) error {
-		var meta string
-		err := q.QueryRowContext(ctx, s.sql("SELECT kind, repo, scope, key, version, meta FROM cache_uploads WHERE id = ? AND instance_id = ? AND expires_at >= ?"),
-			upload, instance, ms(s.now())).Scan(&e.Kind, &e.Repo, &e.Scope, &e.Key, &e.Version, &meta)
-		if err != nil {
+		var repoID, shared, meta string
+		// Deleting comes first, so that of two commits at the same moment one
+		// finds nothing.
+		if err := q.QueryRowContext(ctx, s.sql(`DELETE FROM cache_uploads WHERE id = ? AND instance_id = ? AND agent_id = ? AND expires_at >= ?
+			RETURNING kind, repo_id, scope, key, version, repo, shared, meta`), upload, instance, agent, ms(s.now())).
+			Scan(&e.Kind, &repoID, &e.Scope, &e.Key, &e.Version, &e.Repo, &shared, &meta); err != nil {
 			return s.wrap(err)
 		}
 		if err := json.Unmarshal([]byte(meta), &e.Meta); err != nil {
 			return err
 		}
-		if _, err := q.ExecContext(ctx, s.sql("DELETE FROM cache_uploads WHERE id = ?"), upload); err != nil {
-			return err
-		}
 		e.CreatedAt = s.now().Truncate(time.Millisecond)
 		e.UsedAt = e.CreatedAt
-		if err := q.QueryRowContext(ctx, s.sql(`INSERT INTO cache_entries (kind, repo, scope, key, version, digest, size, meta, created_at, used_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT (kind, repo, scope, version, key) DO UPDATE SET digest = excluded.digest, size = excluded.size, meta = excluded.meta, created_at = excluded.created_at, used_at = excluded.used_at
+		if err := q.QueryRowContext(ctx, s.sql(`INSERT INTO cache_entries (kind, repo_id, scope, key, version, repo, shared, digest, size, meta, created_at, used_at, lost_since) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+			ON CONFLICT (kind, repo_id, scope, version, key) DO UPDATE SET repo = excluded.repo, shared = excluded.shared, digest = excluded.digest,
+				size = excluded.size, meta = excluded.meta, created_at = excluded.created_at, used_at = excluded.used_at, lost_since = 0
 			RETURNING id`),
-			string(e.Kind), e.Repo, e.Scope, e.Key, e.Version, digest, size, meta, ms(e.CreatedAt), ms(e.UsedAt)).Scan(&e.ID); err != nil {
-			return s.wrap(err)
+			string(e.Kind), repoID, e.Scope, e.Key, e.Version, e.Repo, shared, digest, size, meta, ms(e.CreatedAt), ms(e.UsedAt)).Scan(&e.ID); err != nil {
+			return err
 		}
-		return s.putBlob(ctx, q, agent, api.BlobState{Digest: digest, Size: size, Tier: "ssd"})
+		// New data goes to an SSD. Where that is wrong the inventory corrects it.
+		if _, err := q.ExecContext(ctx, s.sql("INSERT INTO cache_blobs (digest, agent_id, tier, size, unused_since) VALUES (?, ?, 'ssd', ?, 0) ON CONFLICT (digest, agent_id) DO NOTHING"),
+			digest, agent, size); err != nil {
+			return err
+		}
+		_, err := q.ExecContext(ctx, s.sql("UPDATE cache_blobs SET unused_since = 0 WHERE digest = ? AND unused_since > 0"), digest)
+		return err
 	})
 	return e, err
+}
+
+// AbortCache gives a reservation back.
+func (s *Store) AbortCache(ctx context.Context, upload, instance, agent string) error {
+	_, err := s.db.ExecContext(ctx, s.sql("DELETE FROM cache_uploads WHERE id = ? AND instance_id = ? AND agent_id = ?"), upload, instance, agent)
+	return err
 }
 
 // AbortUploads drops the reservations of an instance that is gone.
@@ -154,34 +271,57 @@ func (s *Store) AbortUploads(ctx context.Context, instance string) error {
 	return err
 }
 
-func (s *Store) putBlob(ctx context.Context, q querier, agent string, b api.BlobState) error {
-	_, err := q.ExecContext(ctx, s.sql(`INSERT INTO cache_blobs (digest, agent_id, tier, size, added_at) VALUES (?, ?, ?, ?, ?)
-		ON CONFLICT (digest, agent_id) DO UPDATE SET tier = excluded.tier, size = excluded.size`),
-		b.Digest, agent, b.Tier, b.Size, ms(s.now()))
-	return err
-}
-
 // PutInventory records which blobs an agent has. With full, everything else it
 // was believed to have is forgotten.
 func (s *Store) PutInventory(ctx context.Context, agent string, full bool, blobs []api.BlobState, removed []string) error {
 	return s.tx(ctx, func(q querier) error {
 		if full {
-			if _, err := q.ExecContext(ctx, s.sql("DELETE FROM cache_blobs WHERE agent_id = ?"), agent); err != nil {
+			known, err := s.blobs(ctx, q, agent)
+			if err != nil {
 				return err
 			}
+			// Agents repeat themselves. Writing only what is new keeps the
+			// database free for others.
+			var changed []api.BlobState
+			for _, b := range blobs {
+				if known[b.Digest] != b {
+					changed = append(changed, b)
+				}
+				delete(known, b.Digest)
+			}
+			blobs, removed = changed, slices.Collect(maps.Keys(known))
 		}
 		for _, b := range blobs {
-			if err := s.putBlob(ctx, q, agent, b); err != nil {
+			if _, err := q.ExecContext(ctx, s.sql(`INSERT INTO cache_blobs (digest, agent_id, tier, size, unused_since) VALUES (?, ?, ?, ?, 0)
+				ON CONFLICT (digest, agent_id) DO UPDATE SET tier = excluded.tier, size = excluded.size`), b.Digest, agent, b.Tier, b.Size); err != nil {
 				return err
 			}
 		}
 		for _, d := range removed {
-			if _, err := q.ExecContext(ctx, s.sql("DELETE FROM cache_blobs WHERE agent_id = ? AND digest = ?"), agent, d); err != nil {
+			if _, err := q.ExecContext(ctx, s.sql("DELETE FROM cache_blobs WHERE digest = ? AND agent_id = ?"), d, agent); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
+}
+
+// blobs returns what an agent is believed to have, by digest.
+func (s *Store) blobs(ctx context.Context, q querier, agent string) (map[string]api.BlobState, error) {
+	rows, err := q.QueryContext(ctx, s.sql("SELECT digest, tier, size FROM cache_blobs WHERE agent_id = ?"), agent)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]api.BlobState{}
+	for rows.Next() {
+		var b api.BlobState
+		if err := rows.Scan(&b.Digest, &b.Tier, &b.Size); err != nil {
+			return nil, err
+		}
+		out[b.Digest] = b
+	}
+	return out, rows.Err()
 }
 
 // BlobHolder is an agent that has a blob.
@@ -208,11 +348,13 @@ func (s *Store) BlobHolders(ctx context.Context, digest string) ([]BlobHolder, e
 	return out, rows.Err()
 }
 
-// UnusedBlobs returns blobs of an agent that no entry refers to. Blobs that
-// arrived after before are left alone: their entry may be about to appear.
+// UnusedBlobs returns blobs of an agent that no entry has referred to since
+// before. ExpireCache is what notices that, so without it there are none. Younger
+// ones are left alone: their entry may be about to appear. One that appeared
+// while ExpireCache was at work is why entries are looked at again.
 func (s *Store) UnusedBlobs(ctx context.Context, agent string, before time.Time) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, s.sql(`SELECT digest FROM cache_blobs b WHERE agent_id = ? AND added_at < ?
-		AND NOT EXISTS (SELECT 1 FROM cache_entries e WHERE e.digest = b.digest)`), agent, ms(before))
+	rows, err := s.db.QueryContext(ctx, s.sql(`SELECT digest FROM cache_blobs b WHERE agent_id = ? AND unused_since > 0 AND unused_since <= ?
+		AND NOT EXISTS (SELECT 1 FROM cache_entries e WHERE e.digest = b.digest) ORDER BY unused_since, digest LIMIT ?`), agent, ms(before), unusedAnswer)
 	if err != nil {
 		return nil, err
 	}
@@ -229,28 +371,33 @@ func (s *Store) UnusedBlobs(ctx context.Context, agent string, before time.Time)
 }
 
 // ExpireCache drops entries that nobody used since before, entries whose bytes
-// no agent has any more, and the least recently used entries of every repository
-// above maxBytes.
-func (s *Store) ExpireCache(ctx context.Context, before time.Time, maxBytes int64) (dropped int64, err error) {
+// no agent has had for an hour, and the least recently used entries of every
+// repository above maxBytes or maxEntries. Then it notes which blobs have become
+// unused.
+func (s *Store) ExpireCache(ctx context.Context, before time.Time, maxBytes, maxEntries int64) (dropped int64, err error) {
+	now := s.now()
 	err = s.tx(ctx, func(q querier) error {
 		for _, step := range []struct {
 			query string
 			args  []any
 		}{
 			{"DELETE FROM cache_entries WHERE used_at < ?", []any{ms(before)}},
-			// An agent that is away keeps its rows, so this only hits bytes that
-			// were really deleted. A grace period covers an upload in flight.
-			{"DELETE FROM cache_entries WHERE created_at < ? AND NOT EXISTS (SELECT 1 FROM cache_blobs b WHERE b.digest = cache_entries.digest)", []any{ms(s.now().Add(-time.Hour))}},
-			{`DELETE FROM cache_entries WHERE id IN (
-				SELECT id FROM (SELECT id, SUM(size) OVER (PARTITION BY repo ORDER BY used_at DESC, id DESC) AS total FROM cache_entries) AS sums
-				WHERE total > ?)`, []any{maxBytes}},
-			{"DELETE FROM cache_days WHERE day < ?", []any{s.now().Add(-90 * 24 * time.Hour).Format(time.DateOnly)}},
+			// An agent that is away keeps its blobs here, so lost ones were deleted.
+			// Or their disk was not mounted when the agent looked: then they return.
+			{"UPDATE cache_entries SET lost_since = 0 WHERE lost_since > 0 AND EXISTS (SELECT 1 FROM cache_blobs b WHERE b.digest = cache_entries.digest)", nil},
+			{"DELETE FROM cache_entries WHERE lost_since > 0 AND lost_since <= ?", []any{ms(now.Add(-time.Hour))}},
+			{"UPDATE cache_entries SET lost_since = ? WHERE lost_since = 0 AND NOT EXISTS (SELECT 1 FROM cache_blobs b WHERE b.digest = cache_entries.digest)", []any{ms(now)}},
+			{`DELETE FROM cache_entries WHERE id IN (SELECT id FROM (
+				SELECT id, SUM(size) OVER latest AS total, ROW_NUMBER() OVER latest AS n FROM cache_entries WINDOW latest AS (PARTITION BY repo_id ORDER BY used_at DESC, id DESC)
+			) AS sums WHERE total > ? OR n > ?)`, []any{maxBytes, maxEntries}},
+			{"UPDATE cache_blobs SET unused_since = ? WHERE unused_since = 0 AND NOT EXISTS (SELECT 1 FROM cache_entries e WHERE e.digest = cache_blobs.digest)", []any{ms(now)}},
+			{"DELETE FROM cache_days WHERE day < ?", []any{now.Add(-90 * 24 * time.Hour).Format(time.DateOnly)}},
 		} {
 			res, err := q.ExecContext(ctx, s.sql(step.query), step.args...)
 			if err != nil {
 				return err
 			}
-			if strings.Contains(step.query, "cache_entries") {
+			if strings.HasPrefix(step.query, "DELETE FROM cache_entries") {
 				n, _ := res.RowsAffected()
 				dropped += n
 			}
