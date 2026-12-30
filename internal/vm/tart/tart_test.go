@@ -105,6 +105,9 @@ func TestMacOSGuest(t *testing.T) {
 	if _, err := disk.WriteAt(make([]byte, 1<<20), 1<<30); err != nil {
 		t.Fatal(err)
 	}
+	if err := disk.Sync(); err != nil { // macOS may count it only then
+		t.Fatal(err)
+	}
 	disk.Close()
 	if n := written(); n < 1<<20 || n > 2<<20 {
 		t.Errorf("it has written 1 MiB, not %d bytes", n)
