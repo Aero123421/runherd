@@ -37,10 +37,10 @@ func (a adminAPI) overview(r *http.Request, who auth.Identity) (any, error) {
 		return nil, err
 	}
 	for _, j := range jobs {
-		if j.State == api.JobRunning {
-			out.Running++
-		} else {
+		if j.State != api.JobRunning {
 			out.Queued++
+		} else if i, ok := a.fleet.Instance(j.InstanceID); ok && i.State == api.InstanceRunning {
+			out.Running++
 		}
 	}
 	cache, err := a.cacheFor(ctx, who)

@@ -97,6 +97,7 @@ const (
 	JobQueued    JobState = "queued"    // offered by GitHub, no room yet
 	JobAssigned  JobState = "assigned"  // ours, waiting for its VM
 	JobRunning   JobState = "running"   //
+	JobEnding    JobState = "ending"    // its VM is gone, but GitHub has yet to notice; only in Job
 	JobCompleted JobState = "completed" // see Result
 )
 

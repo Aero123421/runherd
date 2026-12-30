@@ -171,7 +171,7 @@ func (c *cli) jobCommand() *cobra.Command {
 		return show(ctx, c, "jobs/"+seg(args[0]), c.job)
 	})
 	stop := command("stop ID", "Stop a job by turning off its VM", cobra.ExactArgs(1), func(ctx context.Context, args []string) error {
-		return c.act(ctx, "jobs/"+seg(args[0])+"/stop", why, "The job is stopped.")
+		return c.act(ctx, "jobs/"+seg(args[0])+"/stop", why, "The job's VM is turned off. GitHub shows the job as failed after some minutes.")
 	})
 	stop.Flags().StringVar(&why, "reason", "", "kept in the audit log")
 	return group("job", "Jobs that wait, run or ran here", list, details, stop)

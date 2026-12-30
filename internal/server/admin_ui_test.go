@@ -546,7 +546,9 @@ func TestAdminSession(t *testing.T) {
 	}
 	signedIn := func() *uiBrowser {
 		b := uiOpen(s, p.Certificate())
-		b.send("GET", "/auth/start", "")
+		if resp, text := b.send("GET", "/auth/start", ""); resp.StatusCode != http.StatusOK {
+			t.Fatalf("nobody can sign in: %d %s", resp.StatusCode, text)
+		}
 		return b
 	}
 	b := signedIn()

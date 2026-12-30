@@ -83,16 +83,21 @@ func (a adminAPI) targetList(ctx context.Context, v *adminView) ([]api.Target, e
 	if err != nil {
 		return nil, err
 	}
+	running := map[string]int{}
+	for _, i := range a.fleet.Instances(nil) {
+		if i.JobID != "" && i.State == api.InstanceRunning {
+			running[i.TargetID]++
+		}
+	}
 	out := []api.Target{}
 	for _, t := range v.targets {
 		if t.Gone {
 			continue
 		}
-		target := api.Target{ID: t.ID, Kind: t.Kind, Name: t.Name, URL: t.URL, Paused: t.Paused, Labels: []string{}, Error: t.Error, ErrorAt: t.ErrorAt}
+		target := api.Target{ID: t.ID, Kind: t.Kind, Name: t.Name, URL: t.URL, Paused: t.Paused, Labels: []string{}, Running: running[t.ID], Error: t.Error, ErrorAt: t.ErrorAt}
 		for _, set := range v.sets[t.ID] {
 			n := counts[set.ID]
 			target.Queued += n[api.JobQueued] + n[api.JobAssigned]
-			target.Running += n[api.JobRunning]
 			target.Labels = append(target.Labels, set.Label)
 			if target.Error == "" && set.Error != "" {
 				target.Error, target.ErrorAt = set.Label+": "+set.Error, set.ErrorAt
@@ -273,6 +278,9 @@ func adminJob(j *store.Job, v *adminView, vm *store.Instance, machines map[strin
 	}
 	if vm != nil {
 		out.Machine = cmp.Or(machines[vm.AgentID], vm.AgentID)
+		if j.State == api.JobRunning && vm.State != api.InstanceRunning {
+			out.State = api.JobEnding
+		}
 	}
 	return out
 }

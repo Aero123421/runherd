@@ -308,6 +308,17 @@ func TestAdminStop(t *testing.T) {
 	if i, _ := s.fleet.Instance(vm); i.State != api.InstanceEnding {
 		t.Errorf("a stopped VM = %+v", i)
 	}
+	// GitHub notices minutes later, and only then do these jobs count as finished.
+	for _, who := range []*httpjson.Client{c, s.person(api.RoleViewer, "me/site")} {
+		if o := adminGet[api.Overview](t, who, "overview"); o.Running != 0 {
+			t.Errorf("%d jobs run without a VM", o.Running)
+		}
+	}
+	for _, j := range adminGet[[]api.Job](t, c, "jobs?state=running") {
+		if j.State != api.JobEnding {
+			t.Errorf("a job without a VM is %s", j.State)
+		}
+	}
 	for i, want := range []string{
 		`token:operator job.stop job_site {"name":"build","reason":"wrong branch","repo":"me/site","vm":"ins-`,
 		`token:operator vm.stop ` + vm + ` {"job":"job_run","purpose":"github","size":"runherd-linux"}`,
