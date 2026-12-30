@@ -189,3 +189,41 @@ func TestSharedComputer(t *testing.T) {
 		after(6*time.Hour, "outside of hours", false, true, true)
 	})
 }
+
+func TestStaysAwake(t *testing.T) {
+	for _, c := range []struct {
+		mode  string
+		hours string
+		vms   int
+		want  bool
+	}{
+		{"dedicated", "", 0, true},
+		{"schedule", "00:00-12:00", 0, true}, // time starts at midnight here
+		{"schedule", "12:00-24:00", 0, false},
+		{"schedule", "12:00-24:00", 1, true},
+		{"shared", "", 0, false},
+		{"shared", "", 1, true},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			m := newMachine(&hypervisor{}, func() (hostinfo.Disk, error) { return hostinfo.Disk{Total: 500 << 30, Free: 400 << 30}, nil })
+			hours, err := config.ParseHours(c.hours)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.cfg = config.Agent{Mode: c.mode, Hours: hours, Shared: config.Shared{IdleAfter: config.Duration(5 * time.Minute), OnBattery: true}}
+			m.idle = func() time.Duration { return time.Hour }
+			awake := false
+			m.stayAwake = func(ctx context.Context) error {
+				awake = true
+				<-ctx.Done()
+				return nil
+			}
+			go m.watch(t.Context(), func() int { return c.vms })
+			time.Sleep(10 * time.Second)
+			synctest.Wait()
+			if awake != c.want {
+				t.Errorf("%s %s with %d VMs: stays awake: %v", c.mode, c.hours, c.vms, awake)
+			}
+		})
+	}
+}

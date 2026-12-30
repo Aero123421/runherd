@@ -468,20 +468,22 @@ func (m *machine) watch(ctx context.Context, vms func() int) {
 		// Jobs that still run when the owner comes back or outside of hours go on, but
 		// step aside.
 		inUse := m.cfg.Mode == "shared" && m.idle() < m.cfg.Shared.IdleAfter.D()
-		if aside := inUse || m.cfg.Mode != "dedicated" && !m.cfg.Hours.Contains(time.Now()); aside != yields {
+		aside := inUse || m.cfg.Mode != "dedicated" && !m.cfg.Hours.Contains(time.Now())
+		if aside != yields {
 			if err := m.backend.Yield(ctx, aside); err != nil {
 				m.log.Warn("could not change the priority of the VMs", "error", err)
 			}
 			yields = aside
 		}
-		// The owner may send it to sleep.
-		switch working := vms() > 0 && !inUse; {
+		// Nobody would wake it for the next job. The owner of a shared one decides that,
+		// and may send it to sleep.
+		switch working := vms() > 0 && !inUse || m.cfg.Mode != "shared" && !aside; {
 		case working && awake == nil:
 			var hold context.Context
 			hold, awake = context.WithCancel(ctx)
 			go func() {
 				if err := m.stayAwake(hold); err != nil && hold.Err() == nil {
-					m.log.Warn("this machine may go to sleep while jobs run", "error", err)
+					m.log.Warn("this machine may fall asleep", "error", err)
 				}
 			}()
 		case !working && awake != nil:

@@ -229,9 +229,9 @@ name: build-01                      # example. Default: the host name.
 data_dir: /var/lib/runherd/agent
 vm_dir: /var/lib/runherd/agent/vms  # the disks of running VMs; must be on an SSD
 
-mode: dedicated                     # dedicated: always work
+mode: dedicated                     # dedicated: always work, and never fall asleep
                                     # shared: only while nobody uses this computer
-                                    # schedule: only during hours
+                                    # schedule: only during hours, and stay awake then
 hours: mon-fri 19:00-08:00, sat-sun 00:00-24:00         # example. Default: always.
 shared:
   idle_after: 5m                    # how long its owner must be away, also after it was switched on or has woken up

@@ -139,7 +139,7 @@ func onBattery(dir string) bool {
 
 // KeepAwake stops the machine from going to sleep by itself until ctx ends.
 func KeepAwake(ctx context.Context) error {
-	cmd := exec.CommandContext(ctx, "systemd-inhibit", "--what=sleep:idle", "--who=Runherd", "--why=A CI job is running", "--mode=block", "cat")
+	cmd := exec.CommandContext(ctx, "systemd-inhibit", "--what=sleep:idle", "--who=Runherd", "--why=It runs CI jobs", "--mode=block", "cat")
 	// cat ends together with this process, however that ends.
 	in, err := cmd.StdinPipe()
 	if err != nil {
