@@ -1,6 +1,7 @@
 // Command fakerunner stands in for GitHub's runner in tests. It takes one job
 // from the fake GitHub, calls the hooks the way the real one does, and runs the
-// job's script.
+// job's script. With arguments it stands in for the node of that runner instead,
+// see cache.go.
 package main
 
 import (
@@ -24,6 +25,10 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 {
+		node(os.Args[1], os.Args[2], os.Args[3:]...)
+		return
+	}
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "fakerunner:", err)
 		os.Exit(1)
@@ -89,7 +94,7 @@ func run() error {
 		return err
 	}
 	defer os.RemoveAll(work)
-	event := map[string]any{}
+	event := map[string]any{"repository": map[string]any{"default_branch": "main"}}
 	if job.Head != "" {
 		event["pull_request"] = map[string]any{"head": map[string]any{"repo": map[string]any{"full_name": job.Head}}}
 	}
@@ -98,10 +103,17 @@ func run() error {
 	if err := os.WriteFile(eventPath, b, 0o600); err != nil {
 		return err
 	}
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
 	env := append(os.Environ(),
-		"GITHUB_ACTIONS=true", "GITHUB_REPOSITORY="+job.Repo, "GITHUB_REPOSITORY_ID=1", "GITHUB_EVENT_NAME="+job.Event,
+		"GITHUB_ACTIONS=true", "GITHUB_REPOSITORY="+job.Repo, "GITHUB_REPOSITORY_ID="+strconv.Itoa(job.RepoID), "GITHUB_EVENT_NAME="+job.Event,
 		"GITHUB_EVENT_PATH="+eventPath, "GITHUB_REF="+job.Ref, "GITHUB_RUN_ID="+job.RunID, "GITHUB_RUN_ATTEMPT=1",
 		"GITHUB_JOB="+job.Name, "GITHUB_WORKFLOW="+job.Workflow, "GITHUB_WORKSPACE="+work,
+		// The real one only tells actions.
+		"ACTIONS_RUNTIME_TOKEN="+job.Token, "ACTIONS_RESULTS_URL="+conf.URL+"/", "ACTIONS_CACHE_URL="+conf.URL+"/",
+		"NODE="+filepath.Join(filepath.Dir(self), "externals", "node24", "bin", "node"),
 	)
 	for k, v := range job.Env {
 		env = append(env, k+"="+v)

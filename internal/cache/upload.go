@@ -473,9 +473,21 @@ func (c *Cache) commit(ctx context.Context, u *upload, size int64) (entryID int6
 	if err != nil {
 		return 0, err
 	}
+	in := api.CacheCommitRequest{Instance: u.vm.id, Upload: u.reservation, Digest: b.Digest, Size: b.Size}
 	var out api.CacheCommitResponse
-	if err := c.ask(ctx, "commit", api.CacheCommitRequest{Instance: u.vm.id, Upload: u.reservation, Digest: b.Digest, Size: b.Size}, &out); err != nil {
-		return 0, err
+	for end := time.Now().Add(c.commitFor); ; {
+		err := c.ask(ctx, "commit", in, &out)
+		if err == nil {
+			break
+		}
+		if httpjson.Decided(err) || time.Now().After(end) {
+			return 0, err
+		}
+		select {
+		case <-time.After(500 * time.Millisecond):
+		case <-ctx.Done():
+			return 0, err
+		}
 	}
 	u.digest, u.entry, u.reservation = b.Digest, out.EntryID, ""
 	u.vm.mu.Lock()

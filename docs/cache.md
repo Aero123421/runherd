@@ -69,8 +69,8 @@ Create the directory on a further disk yourself. Runherd does not: when it is mi
 data would land on the wrong one. The machine then works without that disk.
 
 New data goes to the SSD. What nobody used for three days (`demote_after`) moves to the hard disk, and back when somebody
-needs it. When a disk is full, what was not used for the longest time goes first. Runherd finds out by itself which kind
-of disk it is; set `kind` if it is wrong, for example behind a RAID controller.
+needs it. Only what is smaller than 1 MiB stays. When a disk is full, what was not used for the longest time goes first.
+Runherd finds out by itself which kind of disk it is; set `kind` if it is wrong, for example behind a RAID controller.
 
 The cache may share its disk with the VMs and everything else. It leaves a tenth of the disk free, at most 40 GiB, and
 gives way as soon as something else needs the space, so a full cache keeps no job from running.
@@ -100,7 +100,8 @@ To keep lookups quick, hits and misses appear up to a minute late, and the time 
 
 ## Misses that surprise
 
-- The machine that has the data is switched off. A restore key then finds the newest entry on the machines that are on.
+- The machine that has the data is switched off. The server notices after about a minute. From then on, a restore key
+  finds the newest entry on the machines that are on.
 - Port 7444 between the machines is closed. The log of the machine that ran the job says so:
   `sudo journalctl -u runherd-agent`.
 - The key contains something that changes with every run.

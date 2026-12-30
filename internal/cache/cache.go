@@ -67,6 +67,10 @@ type Cache struct {
 	start time.Time    // what the expiry of addresses counts from
 	peers *http.Client // nil without other agents
 
+	// How long an upload that is complete waits for the server. A restart is over by
+	// then.
+	commitFor time.Duration
+
 	mu   sync.Mutex
 	vms  map[string]*vm
 	busy map[string]int // GitLab's requests in progress, by the VM's address
@@ -74,7 +78,7 @@ type Cache struct {
 
 // New returns a cache without any VMs.
 func New(o Options) *Cache {
-	c := &Cache{o: o, key: make([]byte, 32), start: time.Now(), vms: map[string]*vm{}, busy: map[string]int{}}
+	c := &Cache{o: o, key: make([]byte, 32), start: time.Now(), commitFor: 15 * time.Second, vms: map[string]*vm{}, busy: map[string]int{}}
 	_, _ = rand.Read(c.key) // never fails since Go 1.24
 	if o.Peer != nil {
 		c.peers = peerClient(o.Peer)

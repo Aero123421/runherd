@@ -8,11 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,7 +26,7 @@ import (
 type Backend struct {
 	Dir    string // one directory per VM
 	Guest  string // the runherd-guest binary
-	Runner string // directory with a run.sh
+	Runner string // directory with a run.sh, of which every VM gets a copy
 	// StartDelay and StartError make starts slow or fail.
 	StartDelay time.Duration
 	StartError func(vm.Spec) error
@@ -98,7 +100,14 @@ func (b *Backend) Start(ctx context.Context, s vm.Spec) error {
 		return err
 	}
 	defer log.Close()
-	cmd := exec.Command(b.Guest, "run", "--bootstrap", file, "--runner", b.Runner, "--state", filepath.Join(dir, "state"))
+	runner := b.Runner
+	if runner != "" {
+		runner = filepath.Join(dir, "runner")
+		if err := copyTree(b.Runner, runner); err != nil {
+			return err
+		}
+	}
+	cmd := exec.Command(b.Guest, "run", "--bootstrap", file, "--runner", runner, "--state", filepath.Join(dir, "state"))
 	cmd.Dir, cmd.Stdout, cmd.Stderr = dir, log, log
 	ownGroup(cmd)
 	if err := cmd.Start(); err != nil {
@@ -112,6 +121,21 @@ func (b *Backend) Start(ctx context.Context, s vm.Spec) error {
 	b.procs[s.ID] = p
 	b.specs = append(b.specs, s)
 	return nil
+}
+
+// copyTree makes links instead of copies, which is enough because guests replace the
+// files of their runner and never write to them.
+func copyTree(from, to string) error {
+	return filepath.WalkDir(from, func(path string, d fs.DirEntry, err error) error {
+		copied := filepath.Join(to, strings.TrimPrefix(path, from))
+		switch {
+		case err != nil:
+			return err
+		case d.IsDir():
+			return os.MkdirAll(copied, 0o700)
+		}
+		return os.Link(path, copied)
+	})
 }
 
 func (b *Backend) List(context.Context) ([]vm.State, error) {

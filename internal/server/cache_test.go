@@ -421,6 +421,27 @@ func TestCacheUploadAttacks(t *testing.T) {
 		if _, err := one.reserve(neighbour, token, "late"); err != nil {
 			t.Errorf("the key is still blocked: %v", err)
 		}
+
+		// The server hears that the VM is gone while it cannot drop the upload. Agents
+		// cause that too: they break off a request when they have news.
+		if err := s.fleet.End(ctx, neighbour, "test"); err != nil {
+			t.Fatal(err)
+		}
+		rename := func(from, to string) {
+			t.Helper()
+			if _, err := s.raw.ExecContext(ctx, "ALTER TABLE "+from+" RENAME TO "+to); err != nil {
+				t.Fatal(err)
+			}
+		}
+		rename("cache_uploads", "elsewhere")
+		one.state.Instances = nil
+		one.state.Seq++
+		_, _ = one.Do(ctx, http.MethodPost, "/agent/v1/sync", &one.state, nil)
+		rename("elsewhere", "cache_uploads")
+		one.sync()
+		if _, err := two.reserve(elsewhere, token, "late"); err != nil {
+			t.Errorf("the key stays blocked: %v", err)
+		}
 	})
 }
 

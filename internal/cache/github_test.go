@@ -337,6 +337,7 @@ func TestServerTrouble(t *testing.T) {
 func TestServerLostLater(t *testing.T) {
 	t.Parallel()
 	m := newMachine(t, newServer(), nil)
+	m.commitFor = 0
 	content := randomBytes(1 << 20)
 	for _, agent := range []string{"actions/cache-6.3.0", "buildkit/v0.26"} {
 		strict := agent != "actions/cache-6.3.0"
@@ -358,6 +359,22 @@ func TestServerLostLater(t *testing.T) {
 	}
 	if lines := m.Lines(guestVM); len(lines) != 2 || !strings.Contains(lines[0], `"buildkit/v0.26" was not saved`) {
 		t.Errorf("the job's log says %q", lines)
+	}
+}
+
+// TestServerRestarts has no server at the moment when an upload is complete.
+func TestServerRestarts(t *testing.T) {
+	t.Parallel()
+	m := newMachine(t, newServer(), nil)
+	content := randomBytes(1 << 20)
+	m.do(http.MethodPut, m.create("k"), bytes.NewReader(content))
+	m.server.set(func() { m.server.err = errors.New("connection refused") })
+	time.AfterFunc(700*time.Millisecond, func() { m.server.set(func() { m.server.err = nil }) })
+	if a := m.finalize("k", len(content)); !a.OK {
+		t.Errorf("the job is told %q", a.Message)
+	}
+	if !bytes.Equal(m.restore("k"), content) {
+		t.Error("the upload is lost")
 	}
 }
 

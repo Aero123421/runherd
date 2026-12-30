@@ -1,10 +1,13 @@
 package blob
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestPreallocate(t *testing.T) {
@@ -21,6 +24,33 @@ func TestPreallocate(t *testing.T) {
 	check(t, err)
 	if got := info.Sys().(*syscall.Stat_t).Blocks * 512; got < mib {
 		t.Errorf("the file has %d bytes on the disk", got)
+	}
+}
+
+func TestWriteOut(t *testing.T) {
+	f, err := os.Create(filepath.Join(t.TempDir(), "file"))
+	check(t, err)
+	defer f.Close()
+	const size = 20*mib + 1
+	onlyInMemory := func() uint64 {
+		var c unix.Cachestat_t
+		err := unix.Cachestat(uint(f.Fd()), &unix.CachestatRange{Len: size}, &c, 0)
+		if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) {
+			t.Skip("the kernel here does not tell")
+		}
+		check(t, err)
+		return c.Dirty + c.Writeback
+	}
+	_, err = f.Write(content(1, size))
+	check(t, err)
+	check(t, writeOut(f, size))
+	left := onlyInMemory()
+	check(t, f.Sync())
+	if onlyInMemory() > 0 {
+		t.Skip("the file system here is in memory")
+	}
+	if left > 0 {
+		t.Errorf("%d pages were left for the sync", left)
 	}
 }
 

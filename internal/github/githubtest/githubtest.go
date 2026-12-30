@@ -29,7 +29,10 @@ import (
 	"time"
 
 	"github.com/actions/scaleset"
+	"github.com/go-jose/go-jose/v4"
 	"github.com/google/uuid"
+
+	"runherd/internal/cacheindex/cachetest"
 )
 
 // ClientID is the App's client ID.
@@ -814,6 +817,14 @@ func (s *Server) routes() http.Handler {
 	handle("POST /runner/job", s.runnerJob)
 	handle("POST /runner/result", s.runnerResult)
 
+	// Whoever wants to check the token of a job.
+	handle("GET "+issuerPath+"/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
+		reply(w, http.StatusOK, map[string]string{"issuer": s.URL + issuerPath, "jwks_uri": s.URL + issuerPath + "/.well-known/jwks"})
+	})
+	handle("GET "+issuerPath+"/.well-known/jwks", func(w http.ResponseWriter, r *http.Request) {
+		reply(w, http.StatusOK, jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &s.key.PublicKey, KeyID: "one", Algorithm: "RS256", Use: "sig"}}})
+	})
+
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		s.t.Errorf("unexpected request to GitHub: %s %s", r.Method, r.URL)
 		http.NotFound(w, r)
@@ -858,12 +869,8 @@ func (s *Server) listRepositories(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") == fmt.Sprintf("Bearer ghs_%d", in.id) && !in.suspended {
 			repos := []any{}
 			for _, name := range in.repos {
-				if s.ids[name] == 0 {
-					s.nextID++
-					s.ids[name] = s.nextID
-				}
 				repos = append(repos, map[string]any{
-					"id": s.ids[name], "full_name": name, "pushed_at": "1999-01-01T00:00:00Z", "archived": slices.Contains(in.archived, name),
+					"id": s.repoID(name), "full_name": name, "pushed_at": "1999-01-01T00:00:00Z", "archived": slices.Contains(in.archived, name),
 				})
 			}
 			reply(w, http.StatusOK, map[string]any{"total_count": len(repos), "repositories": repos})
@@ -871,6 +878,15 @@ func (s *Server) listRepositories(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	reply(w, http.StatusUnauthorized, map[string]string{"message": "Bad credentials"})
+}
+
+// repoID returns the number of a repository. s.mu is held.
+func (s *Server) repoID(name string) int {
+	if s.ids[name] == 0 {
+		s.nextID++
+		s.ids[name] = s.nextID
+	}
+	return s.ids[name]
 }
 
 func (s *Server) registrationToken(w http.ResponseWriter, r *http.Request) {
@@ -1121,10 +1137,28 @@ func (s *Server) removeRunner(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// issuerPath is where GitHub Enterprise Server says who signs the tokens of jobs.
+const issuerPath = "/_services/token"
+
+// token is what a job shows to the cache. It opens the cache of the job's own ref,
+// and for reading that of the default branch, which is main everywhere.
+func (s *Server) token(j *Job) string {
+	access := cachetest.Access(j.Ref, 3)
+	if j.Ref != "refs/heads/main" {
+		access = cachetest.Access(j.Ref, 3, "refs/heads/main", 1)
+	}
+	return cachetest.Sign(s.t, jose.RS256, jose.JSONWebKey{Key: s.key, KeyID: "one"}, map[string]any{
+		"iss": s.URL + issuerPath, "nbf": time.Now().Add(-time.Minute).Unix(), "exp": time.Now().Add(time.Hour).Unix(),
+		"repository_id": strconv.Itoa(s.repoID(j.Repo)), "ac": access,
+	}, nil)
+}
+
 // JobMessage is what a fake runner gets to do.
 type JobMessage struct {
 	ID       int               `json:"id"`
 	Repo     string            `json:"repo"`
+	RepoID   int               `json:"repo_id"`
+	Token    string            `json:"token"`
 	Head     string            `json:"head"`
 	Name     string            `json:"name"`
 	Event    string            `json:"event"`
@@ -1164,7 +1198,7 @@ func (s *Server) runnerJob(w http.ResponseWriter, r *http.Request) {
 		}
 		if j := n.job; j != nil {
 			reply(w, http.StatusOK, JobMessage{
-				ID: j.id, Repo: j.Repo, Head: j.Head, Name: j.Name, Event: j.Event, Ref: j.Ref, RunID: strconv.Itoa(j.id * 10),
+				ID: j.id, Repo: j.Repo, RepoID: s.repoID(j.Repo), Token: s.token(j), Head: j.Head, Name: j.Name, Event: j.Event, Ref: j.Ref, RunID: strconv.Itoa(j.id * 10),
 				Workflow: "CI", Script: j.Script, Always: j.Always, Env: j.Env,
 			})
 			return

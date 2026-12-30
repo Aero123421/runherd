@@ -223,6 +223,13 @@ func (a *agent) poke() {
 func (f *Fleet) save(ctx context.Context, i *store.Instance, change func(*store.Instance)) error {
 	c := *i
 	change(&c)
+	if c.State == api.InstanceGone {
+		// This comes first, because nobody looks after a VM that is gone. ctx can end in
+		// between: agents break off their request when they have news.
+		if err := f.db.AbortUploads(ctx, i.ID); err != nil {
+			return err
+		}
+	}
 	if err := f.db.PutInstance(ctx, &c); err != nil {
 		return err
 	}
@@ -238,9 +245,6 @@ func (f *Fleet) save(ctx context.Context, i *store.Instance, change func(*store.
 		delete(f.live, i.ID)
 		if a != nil {
 			delete(a.messages, i.ID)
-		}
-		if err := f.db.AbortUploads(ctx, i.ID); err != nil {
-			f.log.Warn("could not drop unfinished cache uploads", "instance", i.ID, "error", err)
 		}
 	}
 	f.touched(i)

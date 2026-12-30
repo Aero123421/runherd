@@ -39,6 +39,10 @@ func preallocate(f *os.File, from, to int64) (done bool, err error) {
 	return false, &os.PathError{Op: "preallocate", Path: f.Name(), Err: failed}
 }
 
+// writeOut would write a part of a file after the other, but a sync of the whole file
+// is all that there is here.
+func writeOut(*os.File, int64) error { return nil }
+
 // rotates says whether a directory is on an HDD.
 func rotates(ctx context.Context, dir string) (bool, error) {
 	var st unix.Statfs_t

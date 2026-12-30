@@ -19,18 +19,23 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	"runherd/internal/agent"
 	"runherd/internal/api"
+	"runherd/internal/blob"
+	"runherd/internal/cache"
 	"runherd/internal/client"
 	"runherd/internal/config"
 	"runherd/internal/github/githubtest"
+	"runherd/internal/hostinfo"
 	"runherd/internal/server"
 	"runherd/internal/store/storetest"
 	"runherd/internal/vm"
 	"runherd/internal/vm/vmtest"
 )
 
-var bin string // directory with runherd-guest and run.sh
+var bin string // directory with runherd-guest and the runner
 
 func TestMain(m *testing.M) {
 	os.Exit(func() int {
@@ -40,12 +45,17 @@ func TestMain(m *testing.M) {
 		}
 		defer os.RemoveAll(dir)
 		bin = dir
-		for name, p := range map[string]string{"runherd-guest": "runherd/cmd/runherd-guest", "Runner.Listener": "runherd/test/e2e/fakerunner"} {
+		for name, p := range map[string]string{"runherd-guest": "runherd/cmd/runherd-guest", "runner/Runner.Listener": "runherd/test/e2e/fakerunner"} {
 			if out, err := exec.Command("go", "build", "-o", filepath.Join(dir, name), p).CombinedOutput(); err != nil {
 				panic(string(out))
 			}
 		}
-		if err := os.WriteFile(filepath.Join(dir, "run.sh"), []byte("#!/bin/sh\nexec "+dir+"/Runner.Listener\n"), 0o755); err != nil {
+		runner := filepath.Join(dir, "runner")
+		node := filepath.Join(runner, "externals", "node24", "bin", "node")
+		if err := errors.Join(
+			os.WriteFile(filepath.Join(runner, "run.sh"), []byte("#!/bin/sh\nexec \"${0%/*}/Runner.Listener\"\n"), 0o755),
+			os.MkdirAll(filepath.Dir(node), 0o755), os.Link(filepath.Join(runner, "Runner.Listener"), node),
+		); err != nil {
 			panic(err)
 		}
 		return m.Run()
@@ -141,56 +151,81 @@ func (w *world) leads(s *server.Server) {
 // machine is one agent.
 type machine struct {
 	*vmtest.Backend
-	name string
-	stop func()
-	run  func()
+	t     *testing.T
+	name  string
+	dir   string
+	disks blob.Options                    // of its cache, from the next run on
+	line  func(net.Listener) net.Listener // to other machines, from the next run on
+	blobs *blob.Store
+	stop  func()
+	run   func()
 }
 
 func (w *world) machine(name string, room api.Resources, labels map[string]string, edit ...func(*vmtest.Backend)) *machine {
 	w.t.Helper()
-	dir := w.t.TempDir()
-	b := &vmtest.Backend{Dir: filepath.Join(dir, "vm"), Guest: filepath.Join(bin, "runherd-guest"), Runner: bin}
+	dir, peer := w.t.TempDir(), freeAddr(w.t)
+	b := &vmtest.Backend{Dir: filepath.Join(dir, "vm"), Guest: filepath.Join(bin, "runherd-guest"), Runner: filepath.Join(bin, "runner")}
 	for _, e := range edit {
 		e(b)
 	}
 	facts := func(ctx context.Context) (api.Facts, error) {
 		f, err := b.Probe(ctx)
-		return api.Facts{Hostname: name, Platform: api.HostPlatform(), CPUs: room.CPU, MemoryMiB: room.MemoryMiB, Backends: []api.BackendFacts{f}}, err
+		return api.Facts{Hostname: name, Platform: api.HostPlatform(), CPUs: room.CPU, MemoryMiB: room.MemoryMiB, Backends: []api.BackendFacts{f},
+			PeerURL: "https://" + peer}, err
 	}
-	join, err := w.server.JoinToken(w.t.Context(), "test", api.CreateJoinRequest{Labels: labels})
-	if err != nil {
-		w.t.Fatal(err)
-	}
-	f, err := facts(w.t.Context())
-	if err != nil {
-		w.t.Fatal(err)
-	}
-	if err := agent.Join(w.t.Context(), dir, join.Join.Reveal(), name, f); err != nil {
-		w.t.Fatal(err)
-	}
-	m := &machine{Backend: b, name: name}
-	m.run = func() {
-		ctx, cancel := context.WithCancel(context.Background())
-		link, err := agent.OpenLink(dir)
+	check := func(err error) {
+		w.t.Helper()
 		if err != nil {
 			w.t.Fatal(err)
 		}
+	}
+	join, err := w.server.JoinToken(w.t.Context(), "test", api.CreateJoinRequest{Labels: labels})
+	check(err)
+	f, err := facts(w.t.Context())
+	check(err)
+	check(agent.Join(w.t.Context(), dir, join.Join.Reveal(), name, f))
+	log := w.log.With("who", name)
+	m := &machine{Backend: b, t: w.t, name: name, dir: dir, disks: blob.Options{
+		Tiers: []config.Tier{{Path: filepath.Join(dir, "ssd"), Kind: "ssd"}}, Log: log,
+		Space: func(string) (hostinfo.Disk, error) { return hostinfo.Disk{Total: 1 << 40, Free: 1 << 40}, nil },
+	}}
+	// The parts are put together like in package host.
+	m.run = func() {
+		w.t.Helper()
+		parent, cancel := context.WithCancel(context.Background())
+		g, ctx := errgroup.WithContext(parent)
+		link, err := agent.OpenLink(dir)
+		check(err)
+		peerTLS, err := link.PeerTLS()
+		check(err)
+		for _, t := range m.disks.Tiers {
+			check(os.MkdirAll(t.Path, 0o700))
+		}
+		m.blobs, err = blob.Open(ctx, m.disks)
+		check(err)
+		store := cache.New(cache.Options{Blobs: m.blobs, Server: link, Peer: peerTLS, Log: log})
+		var l net.Listener
+		// While nobody listens there, a connection of another program can have the address.
+		eventually(w.t, "the address of "+name, func() bool { l, err = net.Listen("tcp", peer); return err == nil })
+		if m.line != nil {
+			l = m.line(l)
+		}
 		a, err := agent.New(ctx, agent.Options{
-			Link: link, VMDir: filepath.Join(dir, "records"), Backend: b, Facts: facts,
+			Link: link, VMDir: filepath.Join(dir, "records"), Backend: b, Cache: store, Facts: facts,
 			GuestBinary: func(api.Platform) (string, error) { return b.Guest, nil },
 			State: func() api.AgentState {
 				return api.AgentState{Mode: "dedicated", Accepting: true, Room: room, CPURatio: 2}
 			},
-			Log: w.log.With("who", name),
+			Log: log,
 		})
-		if err != nil {
-			w.t.Fatal(err)
-		}
-		done := make(chan error, 1)
-		go func() { done <- a.Run(ctx) }()
+		check(err)
+		g.Go(func() error { return store.ServePeers(ctx, l) })
+		g.Go(func() error { return m.blobs.Run(ctx) })
+		g.Go(func() error { return store.Run(ctx) })
+		g.Go(func() error { return a.Run(ctx) })
 		m.stop = sync.OnceFunc(func() {
 			cancel()
-			if err := <-done; err != nil {
+			if err := g.Wait(); err != nil {
 				w.t.Errorf("agent %s: %v", name, err)
 			}
 		})

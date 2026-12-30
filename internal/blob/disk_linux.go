@@ -38,6 +38,29 @@ func preallocate(f *os.File, from, to int64) (done bool, err error) {
 	return false, &os.PathError{Op: "fallocate", Path: f.Name(), Err: failed}
 }
 
+// writeOut brings the content of a file to the disk in small steps. A sync does that
+// all at once, and whoever else needs the disk waits until it is over, which for a
+// large blob is a good part of a second. A server on the same machine is one of them:
+// it is just about to write down that the blob is there.
+func writeOut(f *os.File, size int64) error {
+	c, err := f.SyscallConn()
+	if err != nil {
+		return err
+	}
+	const step, wait = 8 << 20, unix.SYNC_FILE_RANGE_WAIT_BEFORE | unix.SYNC_FILE_RANGE_WRITE | unix.SYNC_FILE_RANGE_WAIT_AFTER
+	var failed error
+	for off := int64(0); off < size && failed == nil; off += step {
+		if err := c.Control(func(fd uintptr) { failed = unix.SyncFileRange(int(fd), off, step, wait) }); err != nil {
+			return err
+		}
+	}
+	switch failed {
+	case nil, unix.EOPNOTSUPP, unix.ENOSYS, unix.EINTR: // the sync that follows does it
+		return nil
+	}
+	return &os.PathError{Op: "sync_file_range", Path: f.Name(), Err: failed}
+}
+
 // rotates says whether a directory is on an HDD.
 func rotates(_ context.Context, dir string) (bool, error) {
 	var st unix.Stat_t

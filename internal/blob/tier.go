@@ -280,7 +280,9 @@ func (s *Store) settle(p *place) {
 			_ = s.check(t, openErr)
 			return // gone, or it is checked at the next start
 		}
-		err = f.Sync()
+		if err = writeOut(f, p.b.size); err == nil {
+			err = f.Sync()
+		}
 		f.Close()
 	}
 
