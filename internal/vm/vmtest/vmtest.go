@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -32,7 +33,7 @@ type Backend struct {
 	mu    sync.Mutex
 	addr  string
 	procs map[string]*proc
-	Specs []vm.Spec // everything that was started, for assertions
+	specs []vm.Spec // everything that was started
 	Disks map[string][]vm.Disk
 	want  []api.ImageSpec
 	Slow  bool // what Yield was last told
@@ -109,7 +110,7 @@ func (b *Backend) Start(ctx context.Context, s vm.Spec) error {
 		b.procs = map[string]*proc{}
 	}
 	b.procs[s.ID] = p
-	b.Specs = append(b.Specs, s)
+	b.specs = append(b.specs, s)
 	return nil
 }
 
@@ -146,6 +147,13 @@ func (b *Backend) Destroy(_ context.Context, id string) error {
 	delete(b.procs, id)
 	b.mu.Unlock()
 	return os.RemoveAll(filepath.Join(b.Dir, id))
+}
+
+// Started lists all VMs that there ever were, in the order of their starts.
+func (b *Backend) Started() []vm.Spec {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return slices.Clone(b.specs)
 }
 
 // Count returns how many VMs exist.

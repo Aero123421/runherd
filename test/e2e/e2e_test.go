@@ -302,10 +302,10 @@ func TestManyJobs(t *testing.T) {
 	w.ok(jobs...)
 	one.empty(t)
 	two.empty(t)
-	if len(one.Specs) == 0 || len(two.Specs) == 0 {
-		t.Errorf("the work was not shared: %d and %d VMs", len(one.Specs), len(two.Specs))
+	if len(one.Started()) == 0 || len(two.Started()) == 0 {
+		t.Errorf("the work was not shared: %d and %d VMs", len(one.Started()), len(two.Started()))
 	}
-	if n := len(one.Specs) + len(two.Specs); n > 40 {
+	if n := len(one.Started()) + len(two.Started()); n > 40 {
 		t.Errorf("%d VMs were started for 30 jobs", n)
 	}
 	for _, s := range w.github.ScaleSets() {
@@ -383,7 +383,7 @@ func TestVMDies(t *testing.T) {
 	m.empty(t)
 	// GitHub notices after a while. The job must not start again by itself.
 	time.Sleep(500 * time.Millisecond)
-	if n := len(m.Specs); n != 1 {
+	if n := len(m.Started()); n != 1 {
 		t.Errorf("%d VMs were started for a job that had begun", n)
 	}
 	w.github.Cancel(lost)
@@ -414,7 +414,7 @@ func TestRestarts(t *testing.T) {
 	g.open(t)
 	w.ok(running)
 	m.empty(t)
-	if n := len(m.Specs); n != 4 {
+	if n := len(m.Started()); n != 4 {
 		t.Errorf("%d VMs for 4 jobs", n)
 	}
 	eventually(t, "all runners to be gone", func() bool { return len(w.github.Runners()) == 0 })
@@ -456,7 +456,7 @@ func TestTakeover(t *testing.T) {
 	g.open(t)
 	w.ok(running)
 	m.empty(t)
-	if n := len(m.Specs); n != 2 {
+	if n := len(m.Started()); n != 2 {
 		t.Errorf("%d VMs for 2 jobs", n)
 	}
 }
@@ -468,12 +468,13 @@ func TestWarmVMs(t *testing.T) {
 	m := w.machine("one", big, nil, func(b *vmtest.Backend) { b.StartDelay = 4 * time.Second })
 	eventually(t, "two VMs to wait", func() bool { return m.Count() == 2 })
 	time.Sleep(200 * time.Millisecond)
-	began := time.Now()
-	w.ok(w.github.Queue(&githubtest.Job{Repo: "acme/site", Label: "runherd-linux", Name: "quick", Script: "true"}))
-	if took := time.Since(began); took > 3*time.Second {
-		t.Errorf("a job took %v although a VM was ready", took)
+	warm := m.Started()
+	job := w.github.Queue(&githubtest.Job{Repo: "acme/site", Label: "runherd-linux", Name: "quick", Script: "echo $ACTIONS_RUNNER_HOOK_JOB_STARTED"})
+	w.ok(job)
+	if _, log := w.github.Wait(job, 0); !strings.Contains(log, warm[0].ID) && !strings.Contains(log, warm[1].ID) {
+		t.Errorf("the job waited for a VM of its own although two were ready:\n%s", log)
 	}
-	eventually(t, "the used VM to be replaced", func() bool { return m.Count() == 2 && len(m.Specs) == 3 })
+	eventually(t, "the used VM to be replaced", func() bool { return m.Count() == 2 && len(m.Started()) == 3 })
 }
 
 func TestMaxJobs(t *testing.T) {
