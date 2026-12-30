@@ -42,6 +42,7 @@ type Server struct {
 
 	// Parts with a file of their own.
 	admin  adminPart
+	apps   appsPart
 	cache  cachePart
 	images imagesPart
 	gitlab gitlabPart
@@ -178,7 +179,7 @@ type part interface {
 	run(ctx context.Context, s *Server) error
 }
 
-func (s *Server) parts() []part { return []part{&s.admin, &s.cache, &s.images, &s.gitlab} }
+func (s *Server) parts() []part { return []part{&s.admin, &s.apps, &s.cache, &s.images, &s.gitlab} }
 
 func (s *Server) serve(ctx context.Context) error {
 	l, err := (&net.ListenConfig{}).Listen(ctx, "tcp", s.cfg.Listen)

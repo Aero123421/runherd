@@ -250,6 +250,7 @@ type JobReport struct {
 	HeadRepository string    `json:"head_repository,omitempty"` // of a pull request
 	Event          string    `json:"event"`
 	Ref            string    `json:"ref,omitempty"`
+	DefaultBranch  string    `json:"default_branch,omitempty"`
 	RunID          string    `json:"run_id,omitempty"`
 	RunAttempt     string    `json:"run_attempt,omitempty"`
 	Job            string    `json:"job,omitempty"`

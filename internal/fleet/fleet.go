@@ -171,6 +171,16 @@ func (f *Fleet) poke(agentID string) {
 	}
 }
 
+// Refresh makes every agent fetch its settings again, after something changed
+// that Config.Settings reads.
+func (f *Fleet) Refresh() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, a := range f.agents {
+		a.poke()
+	}
+}
+
 func (a *agent) poke() {
 	close(a.wake)
 	a.wake = make(chan struct{})

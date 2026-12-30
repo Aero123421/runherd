@@ -83,6 +83,9 @@ func jobReport() api.JobReport {
 		StartedAt: time.Now().UTC(),
 	}
 	var event struct {
+		Repository struct {
+			DefaultBranch string `json:"default_branch"`
+		} `json:"repository"`
 		PullRequest struct {
 			Head struct {
 				Repo struct {
@@ -93,6 +96,7 @@ func jobReport() api.JobReport {
 	}
 	if data, err := os.ReadFile(os.Getenv("GITHUB_EVENT_PATH")); err == nil && json.Unmarshal(data, &event) == nil {
 		r.HeadRepository = event.PullRequest.Head.Repo.FullName
+		r.DefaultBranch = event.Repository.DefaultBranch
 	}
 	return r
 }
