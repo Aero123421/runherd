@@ -30,8 +30,9 @@ type RenewRequest struct {
 
 // RenewResponse carries the new certificate.
 type RenewResponse struct {
-	Certificate string `json:"certificate"`
-	CA          string `json:"ca"`
+	Certificate string   `json:"certificate"`
+	CA          string   `json:"ca"`
+	Servers     []string `json:"servers"` // they may have moved
 }
 
 // Facts describe a machine. They change rarely.

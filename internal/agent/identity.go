@@ -72,9 +72,7 @@ func Join(ctx context.Context, dir, joinToken, name string, facts api.Facts) err
 		return err
 	}
 	req := api.EnrollRequest{Token: api.Secret(j.ID + "." + j.Secret), CSR: csr, Name: name, Facts: facts}
-	client := &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{
-		TLSClientConfig: pki.PinnedTLS(j.Fingerprint), ForceAttemptHTTP2: true,
-	}}
+	client := &http.Client{Timeout: 30 * time.Second, Transport: transport(pki.PinnedTLS(j.Fingerprint))}
 	var errs []error
 	for _, server := range j.Servers {
 		var resp api.EnrollResponse
@@ -120,12 +118,20 @@ func OpenLink(dir string) (*Link, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The server is in the same network, so a proxy for the internet is not asked.
-	l.http = &http.Client{Transport: &http.Transport{
-		TLSClientConfig: conf, ForceAttemptHTTP2: true,
-		TLSHandshakeTimeout: 10 * time.Second, IdleConnTimeout: 90 * time.Second, MaxIdleConnsPerHost: 8,
-	}}
+	l.http = &http.Client{Transport: transport(conf)}
 	return l, nil
+}
+
+// transport leads to the server, which is in the same network. It gives up on an
+// address soon, because there may be others, and notices when a connection has
+// died while this machine slept.
+func transport(conf *tls.Config) *http.Transport {
+	return &http.Transport{
+		TLSClientConfig: conf, ForceAttemptHTTP2: true,
+		DialContext:         (&net.Dialer{Timeout: 4 * time.Second}).DialContext,
+		TLSHandshakeTimeout: 10 * time.Second, IdleConnTimeout: 90 * time.Second, MaxIdleConnsPerHost: 8,
+		HTTP2: &http.HTTP2Config{SendPingTimeout: 15 * time.Second, PingTimeout: 10 * time.Second},
+	}
 }
 
 // AgentID is the name the server gave this machine.
@@ -142,7 +148,7 @@ func (l *Link) use(id *Identity) error {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.id, l.cert = id, &pair
+	l.id, l.cert, l.next = id, &pair, 0
 	return nil
 }
 
@@ -239,6 +245,9 @@ func (l *Link) renew(ctx context.Context) error {
 	id := *l.id
 	l.mu.Unlock()
 	id.Key, id.Certificate, id.CA = key, resp.Certificate, resp.CA
+	if len(resp.Servers) > 0 {
+		id.Servers = resp.Servers
+	}
 	// Store first: the server only accepts the old certificate until the new one
 	// is used.
 	if err := id.save(l.dir); err != nil {

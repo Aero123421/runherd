@@ -162,6 +162,17 @@ func outbound(cfg config.Agent) (*http.Client, error) {
 	}}, nil
 }
 
+// room is what VMs may use. On a computer that is there for somebody's own work
+// they leave half of the memory alone, because a job that still runs when its
+// owner comes back keeps what it has.
+func room(cfg config.Agent, info hostinfo.Info, disk hostinfo.Disk) api.Resources {
+	r := hostinfo.Room(info, cfg.Limits, disk)
+	if cfg.Mode == "shared" && cfg.Limits.Memory == 0 {
+		r.MemoryMiB = min(r.MemoryMiB, max(info.MemoryMiB/2, 8<<10))
+	}
+	return r
+}
+
 // tiers limits the cache on a computer that is there for somebody's own work.
 func tiers(cfg config.Agent) []config.Tier {
 	out := append([]config.Tier(nil), cfg.Cache.Tiers...)
@@ -291,7 +302,7 @@ func (m *machine) look() {
 	} else if hostinfo.LowDisk(disk) {
 		s.Accepting, s.Reason = false, fmt.Sprintf("its disk is almost full, %s are left", config.Bytes(disk.Free))
 	}
-	s.Room = hostinfo.Room(m.info, m.cfg.Limits, disk)
+	s.Room = room(m.cfg, m.info, disk)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.problem != "" {

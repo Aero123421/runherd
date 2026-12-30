@@ -19,6 +19,8 @@ Below, a value is the default unless its comment says *example*. Sizes are writt
 
 ### Basics
 
+On Linux the server runs as the user `runherd`, who has to be able to read this file and those that it names.
+
 ```yaml server.yaml
 data_dir: /var/lib/runherd/server   # the database, the private CA and the master key
 
@@ -52,7 +54,7 @@ default one:
 | Size | System | CPUs | Memory | Disk |
 |---|---|---|---|---|
 | `runherd-linux` | Linux x64 | 4 | 8 GiB | 64 GiB |
-| `runherd-linux-small` | Linux x64 | 2 | 8 GiB | 64 GiB |
+| `runherd-linux-small` | Linux x64 | 2 | 4 GiB | 64 GiB |
 | `runherd-linux-medium` | Linux x64 | 4 | 16 GiB | 64 GiB |
 | `runherd-linux-large` | Linux x64 | 8 | 32 GiB | 64 GiB |
 | `runherd-linux-arm64` | Linux arm64 | 4 | 8 GiB | 64 GiB |
@@ -203,7 +205,8 @@ shared:
 
 limits:                             # what all VMs together may use
   cpu: 8                            # example. Default: all.
-  memory: 16GiB                     # example. Default: all but a reserve for the system.
+  memory: 16GiB                     # example. Default: all but a reserve for the system; in mode shared half of it,
+                                    # or 8GiB if that is more.
   disk: 200GiB                      # example. Default: all but a reserve.
   vms: 4                            # example. Default: as many as fit.
 cpu_ratio: 2                        # how many CPUs of VMs share a real one; jobs often wait for disk and network

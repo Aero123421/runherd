@@ -219,7 +219,7 @@ func DefaultSizes() map[string]Size {
 	arm.Arch = api.ARM64
 	return map[string]Size{
 		"runherd-linux":        linux(4, 8*GiB),
-		"runherd-linux-small":  linux(2, 8*GiB),
+		"runherd-linux-small":  linux(2, 4*GiB), // fits on a computer with 8GiB
 		"runherd-linux-medium": linux(4, 16*GiB),
 		"runherd-linux-large":  linux(8, 32*GiB),
 		"runherd-linux-arm64":  arm,

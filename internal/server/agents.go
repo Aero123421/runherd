@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -122,8 +124,8 @@ func (s *Server) enroll(r *http.Request) (any, error) {
 }
 
 // urls lists the addresses at which others can reach this server. Without a
-// setting it is a guess: everything this machine is known by. Trying a wrong one
-// does no harm, because the CA's fingerprint is checked.
+// setting it is a guess, most likely ones first. Trying a wrong one does no harm,
+// because the CA's fingerprint is checked.
 func (s *Server) urls() []string {
 	if len(s.cfg.URLs) > 0 {
 		return s.cfg.URLs
@@ -135,19 +137,45 @@ func (s *Server) urls() []string {
 	if ip := net.ParseIP(host); host != "" && (ip == nil || !ip.IsUnspecified()) {
 		return []string{"https://" + s.cfg.Listen}
 	}
+	hosts := addresses()
+	if name, err := os.Hostname(); err == nil {
+		name = strings.ToLower(name)
+		hosts = append(hosts, name)
+		if !strings.Contains(name, ".") {
+			hosts = append(hosts, name+".local") // still right when the address changes
+		}
+	}
+	for i, h := range hosts {
+		hosts[i] = "https://" + net.JoinHostPort(h, port)
+	}
+	return hosts
+}
+
+// addresses returns the IPv4 addresses of this machine that others can reach.
+func addresses() []string {
 	var out []string
-	if addrs, err := net.InterfaceAddrs(); err == nil {
+	// The one that leads to the internet comes first. This sends nothing.
+	if c, err := net.Dial("udp4", "192.0.2.1:9"); err == nil {
+		out = append(out, c.LocalAddr().(*net.UDPAddr).IP.String())
+		c.Close()
+	}
+	all, _ := net.Interfaces()
+	for _, i := range all {
+		if i.Flags&net.FlagUp == 0 || i.Flags&net.FlagLoopback != 0 || virtual.MatchString(i.Name) {
+			continue
+		}
+		addrs, _ := i.Addrs()
 		for _, a := range addrs {
-			if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil && n.IP.IsGlobalUnicast() {
-				out = append(out, "https://"+net.JoinHostPort(n.IP.String(), port))
+			if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil && n.IP.IsGlobalUnicast() && !slices.Contains(out, n.IP.String()) {
+				out = append(out, n.IP.String())
 			}
 		}
 	}
-	if name, err := os.Hostname(); err == nil {
-		out = append(out, "https://"+net.JoinHostPort(strings.ToLower(name), port))
-	}
 	return out
 }
+
+// virtual interfaces lead to containers and VMs on this machine.
+var virtual = regexp.MustCompile(`^(docker|br-|veth|virbr|cni|flannel|cali|bridge[0-9]{3}|vEthernet \((Default Switch|WSL.*|runherd.*)\))`)
 
 func (s *Server) renew(r *http.Request, a *store.Agent) (any, error) {
 	var in api.RenewRequest
@@ -165,7 +193,7 @@ func (s *Server) renew(r *http.Request, a *store.Agent) (any, error) {
 	}); err != nil {
 		return nil, err
 	}
-	return api.RenewResponse{Certificate: cert, CA: s.ca.PEM()}, nil
+	return api.RenewResponse{Certificate: cert, CA: s.ca.PEM(), Servers: s.urls()}, nil
 }
 
 func (s *Server) sync(r *http.Request, a *store.Agent) (any, error) {
