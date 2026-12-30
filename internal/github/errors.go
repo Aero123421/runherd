@@ -79,7 +79,7 @@ func explain(err error, t *store.Target) string {
 		advice = "GitHub does not let an App run the runners of a whole enterprise. Install it on the organizations instead."
 	case has("disabled"):
 		advice = "GitHub does not allow it there. Check that Actions and self-hosted runners are enabled: " + settings(t, "/actions")
-	case status == 401:
+	case status == 401, has("integration not found"):
 		advice = "GitHub does not accept the App's key. The App was deleted, the key was revoked, or the clock of this server is wrong."
 	case status == 403, status == 404:
 		advice = "The GitHub App may not manage runners for " + t.Name + ". Give it " + permission + " with write access, then accept the change here: " + installed

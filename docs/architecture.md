@@ -64,7 +64,8 @@ replaced, and its machine rests for a while (1, 2, 4 … 15 minutes) so that the
 | `internal/scheduler` | Pure functions: which machine takes a VM, how many fit, why not. |
 | `internal/fleet` | Life of every VM, agent sync, tunnels into guests. |
 | `internal/github` | App credentials, discovery, scale sets, one worker per target and label. `githubtest` is a fake GitHub. |
-| `internal/server` | HTTP listener and the parts built on the fleet: `admin.go`, `cache.go`, `images.go`, `gitlab.go`. Access checks are in `access.go`. |
+| `internal/gitlab` | The fleeting plugin for gitlab-runner (`cmd/fleeting-plugin-runherd`), and the section it needs in `config.toml`. |
+| `internal/server` | HTTP listener and the parts built on the fleet: `admin.go`, `apps.go`, `cache.go`, `images.go`, `gitlab.go`. Access checks are in `access.go`. |
 | `internal/cacheindex` | Who may read and write which cache entry; retention; S3 signatures; runtime tokens. |
 | `internal/auth` | Users, roles, OIDC, sessions, API tokens. |
 | `internal/agent` | Sync loop, VM life cycle on a machine, the interface for guests. |
@@ -249,7 +250,7 @@ have the header `X-Runherd-Background`; they do not keep a session alive.
 | `GET apps`, `POST apps`, `DELETE apps/{id}` | admin | `ConnectGitHubRequest` → `App` |
 | `POST login-link` | admin | `LoginLinkResponse` |
 | `GET gitlab/cache` | admin | `GitLabCacheResponse` |
-| `POST gitlab/instances` | gitlab | `GitLabInstancesRequest` → `[]GitLabInstance` |
+| `POST gitlab/instances` | gitlab | `GitLabInstancesRequest` → `[]GitLabInstance`. With `count` 0, a plugin that has just started ends what its predecessor left. |
 | `GET gitlab/instances?group=` | gitlab | `[]GitLabInstance` |
 | `DELETE gitlab/instances/{id}` | gitlab | |
 | `GET gitlab/instances/{id}/ssh` | gitlab | upgrade to raw bytes, as for tunnels |

@@ -26,10 +26,11 @@ fresh VM, from the same pool as the jobs of GitHub.
 4. On Runherd's server, print a configuration:
 
    ```bash
-   sudo runherd gitlab config --group linux --size runherd-linux
+   sudo runherd gitlab config --url https://gitlab.example.com --group linux --size runherd-linux
    ```
 
-   Put it into `/etc/gitlab-runner/config.toml`, fill in the address of your GitLab and the token of step 1, and restart:
+   Leave out `--url` for gitlab.com. Put the output into `/etc/gitlab-runner/config.toml`, fill in the token of step 1,
+   and restart:
 
    ```bash
    sudo systemctl restart gitlab-runner
@@ -62,10 +63,11 @@ One gitlab-runner serves any number of sizes. For each, create another runner in
 section of
 
 ```bash
-sudo runherd gitlab config --group mac --size runherd-macos
+sudo runherd gitlab config --url https://gitlab.example.com --group mac --size runherd-macos
 ```
 
-to the same file. Every section needs a `--group` name of its own.
+to the same file. Every section needs a `--group` name of its own. After changes to the file, restart gitlab-runner: it
+reads the part about VMs only when it starts.
 
 ## How many VMs
 
@@ -74,13 +76,32 @@ to the same file. Every section needs a `--group` name of its own.
 - `gitlab.max_vms` in `server.yaml` is the most that all of GitLab gets, so that something is left for GitHub.
 - `[[runners.autoscaler.policy]]` says how many VMs wait for jobs, and when. `warm` in `server.yaml` is only for GitHub.
 
-If the machines are full, gitlab-runner waits. After `instance_acquire_timeout` (15 minutes unless you change it) it
-fails the job, which GitLab can [repeat](https://docs.gitlab.com/ci/yaml/#retry).
+If the machines are full, gitlab-runner waits for up to three times `instance_acquire_timeout`, which is 45 minutes unless
+you change it. Then the job fails. GitLab can [repeat](https://docs.gitlab.com/ci/yaml/#retry) it.
+
+## Faster jobs
+
+A fresh VM has no container images, so every job would load its `image:` from the internet, and GitLab's own helper image
+as well. Put the ones you use often into [an image of your own](images.md):
+
+```yaml
+# server.yaml
+images:
+  linux-gitlab:
+    provision: |
+      docker pull node:24
+      docker pull registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-v19.7.0
+sizes:
+  runherd-linux: { image: linux-gitlab }
+```
+
+The version is that of your gitlab-runner. Docker still asks the registry whether an image has changed, and loads only
+what has.
 
 ## Updates
 
-gitlab-runner steers every job over a connection that leads through Runherd's server to the machine. When either restarts,
-the job breaks off. So let running jobs finish before an update:
+gitlab-runner steers every job over a connection that leads through Runherd's server to the machine. When one of the
+three restarts, the job breaks off. So let running jobs finish before an update:
 
 ```bash
 sudo runherd pause --reason update

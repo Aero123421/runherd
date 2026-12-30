@@ -375,7 +375,13 @@ func TestDisconnectedDeadApp(t *testing.T) {
 			}
 			return 0
 		})
+		if known, problem := w.c.Status("connected"); !known || problem != "" {
+			w.Errorf("an App that works: %t %q", known, problem)
+		}
 		w.within(10*time.Minute, "an explanation", w.says("acme", "does not accept the App's key"))
+		if _, problem := w.c.Status("connected"); !strings.Contains(problem, "does not accept the App's key") {
+			w.Errorf("an App with a revoked key: %q", problem)
+		}
 		app.Removed = time.Now()
 		if err := w.db.PutApp(w.Context(), app); err != nil {
 			w.Fatal(err)

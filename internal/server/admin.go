@@ -50,12 +50,8 @@ func (p *adminPart) open(ctx context.Context, s *Server) error {
 		return err
 	}
 	p.metrics.open()
-	// The controller gets a client of its own, because s.http also reaches other
-	// places than GitHub.
-	client := *s.github.HTTP
-	p.outside.next, p.outside.count = client.Transport, func(code string) { p.metrics.github.WithLabelValues(code).Inc() }
-	client.Transport = &p.outside
-	s.github.HTTP = &client
+	p.outside.count = func(code string) { p.metrics.github.WithLabelValues(code).Inc() }
+	s.github.Watch = p.outside.watch
 	return p.audit.open(ctx, s)
 }
 

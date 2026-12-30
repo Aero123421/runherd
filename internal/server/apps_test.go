@@ -146,8 +146,9 @@ func TestApps(t *testing.T) {
 		if err := ask("DELETE", "/api/v1/apps/"+app.ID, nil, nil); err != nil {
 			t.Fatal(err)
 		}
-		if got := list(); !slices.Equal(got, []string{"in-file"}) {
-			t.Error(got)
+		var apps []api.App
+		if err := ask("GET", "/api/v1/apps", nil, &apps); err != nil || len(apps) != 2 || apps[0].Disconnecting || !apps[1].Disconnecting {
+			t.Errorf("%+v, %v", apps, err)
 		}
 	}
 	if err := ask("POST", "/api/v1/apps", good, nil); !httpjson.IsCode(err, api.CodeConflict) || !strings.Contains(err.Error(), "still being disconnected") {

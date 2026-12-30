@@ -75,16 +75,13 @@ func (a adminAPI) problems(ctx context.Context, v *adminView, o *api.Overview) (
 	return out, nil
 }
 
-// setupProblems is about what a new installation lacks.
+// setupProblems is about what a new installation lacks, and Apps that serve nobody.
 func (a adminAPI) setupProblems(ctx context.Context, o *api.Overview) (out []api.Problem, err error) {
 	if len(o.Machines) == 0 {
 		out = append(out, api.Problem{
 			Subject: "machines", Message: "There is no machine yet, so nothing can run.", Since: a.admin.started,
 			Fix: "Add one: `runherd machine add` prints the command to run there.",
 		})
-	}
-	if len(o.Targets) > 0 {
-		return out, nil
 	}
 	var apps []string
 	for _, g := range a.cfg.GitHub {
@@ -97,13 +94,34 @@ func (a adminAPI) setupProblems(ctx context.Context, o *api.Overview) (out []api
 		return nil, err
 	}
 	for _, app := range stored {
-		apps = append(apps, app.Name)
+		if app.Removed.IsZero() {
+			apps = append(apps, app.Name)
+		}
+	}
+	targets, err := a.db.Targets(ctx)
+	if err != nil {
+		return nil, err
 	}
 	for _, name := range apps {
-		out = append(out, api.Problem{
-			Subject: name, Message: "The GitHub App is not installed anywhere, or GitHub cannot be asked.", Since: a.admin.started,
-			Fix: "Install the App on an organization or a repository. If it is installed, the server's log says what goes wrong.",
-		})
+		if slices.ContainsFunc(targets, func(t *store.Target) bool { return t.App == name && !t.Gone }) {
+			continue // whatever is wrong is a problem of these targets
+		}
+		known, trouble := a.github.Status(name)
+		switch {
+		case trouble != "":
+			out = append(out, api.Problem{
+				Subject: name, Message: trouble, Since: a.admin.started,
+				Fix: "Runherd keeps trying by itself. If the App or its key is gone, connect a new one with `runherd github connect`.",
+			})
+		case known:
+			out = append(out, api.Problem{
+				Subject: name, Message: "The GitHub App serves nobody.", Since: a.admin.started,
+				Fix: "Install it at GitHub on an organization, or on repositories that have workflows.",
+			})
+		}
+	}
+	if len(o.Targets) > 0 {
+		return out, nil
 	}
 	tokens, err := a.db.Tokens(ctx)
 	if err != nil {

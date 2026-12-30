@@ -52,10 +52,11 @@ func TestMetrics(t *testing.T) {
 		w.WriteHeader(map[string]int{"/ok": 200, "/no": 404, "/down": 503}[r.URL.Path])
 	}))
 	defer remote.Close()
+	github := &http.Client{Transport: s.admin.outside.watch(http.DefaultTransport)}
 	ask := func(ctx context.Context, path string) {
 		r, err := http.NewRequestWithContext(ctx, "GET", remote.URL+path, nil)
 		adminCheck(t, err)
-		if resp, err := s.github.HTTP.Do(r); err == nil {
+		if resp, err := github.Do(r); err == nil {
 			resp.Body.Close()
 		}
 	}

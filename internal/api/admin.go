@@ -282,7 +282,11 @@ type App struct {
 	ClientID  string    `json:"client_id"`
 	Slug      string    `json:"slug,omitempty"`
 	Targets   int       `json:"targets"`
+	Error     string    `json:"error,omitempty"` // why GitHub does not say where it is installed
 	CreatedAt time.Time `json:"created_at,omitzero"`
+	// Disconnecting is true from the request to forget an App until its last job
+	// has ended and nothing is left at GitHub.
+	Disconnecting bool `json:"disconnecting,omitempty"`
 }
 
 // GitLabCacheResponse is what goes into gitlab-runner's [runners.cache.s3].

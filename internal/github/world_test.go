@@ -100,13 +100,20 @@ func (w *world) serve() {
 	}
 	w.fleet = f
 	w.online.Store(f)
-	w.c = &Controller{DB: w.db, Box: w.box, Fleet: f, Apps: []config.GitHub{w.config}, Sizes: sizes, Jobs: jobs, HTTP: w.http, Log: w.log}
+	w.c = &Controller{
+		DB: w.db, Box: w.box, Fleet: f, Apps: []config.GitHub{w.config}, Sizes: sizes, Jobs: jobs, HTTP: w.http, Log: w.log,
+		Watch: func(next http.RoundTripper) http.RoundTripper { return watched(next.RoundTrip) },
+	}
 	var wg sync.WaitGroup
 	wg.Go(func() { f.Run(ctx) })
 	wg.Go(func() { _ = w.c.Run(ctx) })
 	w.stop = sync.OnceFunc(func() { cancel(); wg.Wait() })
 	w.Cleanup(w.stop)
 }
+
+type watched func(*http.Request) (*http.Response, error)
+
+func (w watched) RoundTrip(r *http.Request) (*http.Response, error) { return w(r) }
 
 // machine adds a machine that plays an agent. It survives restarts of the
 // server. Calling the result takes it off the network.

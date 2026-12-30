@@ -75,8 +75,8 @@ func CommandSigner(clientID string, command []string) scaleset.JWTProvider {
 		cmd.Stdin = strings.NewReader(input)
 		cmd.WaitDelay = time.Second // or whatever it leaves running could hold us up
 		out, err := cmd.Output()
-		if e, ok := errors.AsType[*exec.ExitError](err); ok {
-			return "", fmt.Errorf("sign_command: %w: %s", err, bytes.TrimSpace(e.Stderr))
+		if e, ok := errors.AsType[*exec.ExitError](err); ok && len(e.Stderr) > 0 {
+			err = fmt.Errorf("%w: %s", err, bytes.TrimSpace(e.Stderr))
 		}
 		if err != nil {
 			return "", fmt.Errorf("sign_command: %w", err)

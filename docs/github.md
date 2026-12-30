@@ -14,12 +14,14 @@ keeps encrypted.
 |---|---|---|
 | Organization | self-hosted runners (write) | to register runners for its repositories |
 | Personal account | administration of the chosen repositories (write) | GitHub has no smaller permission for runners of a repository |
-| Both | actions, metadata (read) | to know which jobs wait |
+| | actions (read) | to leave out repositories without workflows |
+| Both | metadata (read) | GitHub gives it to every App |
 
 One Runherd can serve many accounts. Connect each of them, or install the same App in several places if you made it
 public. `runherd target list` shows what is connected.
 
-To disconnect, run `runherd github remove ID` and delete the App in its settings at GitHub.
+To disconnect, run `runherd github remove ID`. Jobs that already run go on to their end. Once `runherd github list` no
+longer shows the App, which takes a day at most, delete it in its settings at GitHub.
 
 ## Use
 

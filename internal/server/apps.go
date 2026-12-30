@@ -53,15 +53,19 @@ func (s *Server) appsList(r *http.Request, _ auth.Identity) (any, error) {
 		}
 	}
 	for _, a := range stored {
-		if a.Removed.IsZero() {
-			out = append(out, appsView(a, serves[a.Name]))
-		}
+		out = append(out, appsView(a, serves[a.Name]))
+	}
+	for i := range out {
+		_, out[i].Error = s.github.Status(out[i].Name)
 	}
 	return out, nil
 }
 
 func appsView(a *store.App, targets int) api.App {
-	return api.App{ID: a.ID, Name: a.Name, URL: a.URL, ClientID: a.ClientID, Slug: a.Slug, Targets: targets, CreatedAt: a.CreatedAt}
+	return api.App{
+		ID: a.ID, Name: a.Name, URL: a.URL, ClientID: a.ClientID, Slug: a.Slug, Targets: targets, CreatedAt: a.CreatedAt,
+		Disconnecting: !a.Removed.IsZero(),
+	}
 }
 
 func (s *Server) appsConnect(r *http.Request, who auth.Identity) (any, error) {

@@ -780,6 +780,7 @@ func TestAdminClock(t *testing.T) {
 	}))
 	defer remote.Close()
 	s := startServer(t)
+	github := &http.Client{Transport: s.admin.outside.watch(http.DefaultTransport)}
 	ask := func(n int, by time.Duration) (out []string) {
 		mu.Lock()
 		ahead = by
@@ -787,7 +788,7 @@ func TestAdminClock(t *testing.T) {
 		for range n {
 			r, err := http.NewRequestWithContext(context.Background(), "GET", remote.URL, nil)
 			adminCheck(t, err)
-			resp, err := s.github.HTTP.Do(r)
+			resp, err := github.Do(r)
 			adminCheck(t, err)
 			resp.Body.Close()
 		}

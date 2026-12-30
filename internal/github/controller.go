@@ -53,6 +53,9 @@ type Controller struct {
 	Jobs  config.Jobs
 	HTTP  *http.Client
 	Log   *slog.Logger
+	// Watch gets between the controller and HTTP's transport, for somebody who
+	// wants to see the traffic. It may be nil.
+	Watch func(http.RoundTripper) http.RoundTripper
 
 	once  sync.Once
 	kick  chan struct{}
@@ -61,6 +64,7 @@ type Controller struct {
 	roomMu   sync.Mutex
 	errorMu  sync.Mutex
 	problems map[string]string // what is wrong with a target as a whole, by ID
+	apps     map[string]status // by name
 
 	// Only Run uses these.
 	sources []*source
@@ -81,6 +85,20 @@ type duty struct {
 type running struct {
 	stop context.CancelFunc
 	done chan struct{}
+}
+
+// status is what people can know about an App as a whole.
+type status struct {
+	known   bool   // whether GitHub has said where it is installed
+	problem string // why GitHub does not say so
+}
+
+// Status reports whether GitHub has said where an App is installed, and if it does
+// not, why.
+func (c *Controller) Status(app string) (known bool, problem string) {
+	c.errorMu.Lock()
+	defer c.errorMu.Unlock()
+	return c.apps[app].known, c.apps[app].problem
 }
 
 func (c *Controller) init() {
@@ -113,8 +131,14 @@ func (c *Controller) Run(ctx context.Context) error {
 		return err
 	}
 	c.owner = string(owner)
-	c.HTTP = forPolls(c.HTTP)
-	defer c.HTTP.CloseIdleConnections()
+	client := forPolls(c.HTTP)
+	c.HTTP = client
+	defer client.CloseIdleConnections()
+	if c.Watch != nil {
+		watched := *client
+		watched.Transport = c.Watch(client.Transport)
+		c.HTTP = &watched
+	}
 	defer func() { c.stop(func(duty) bool { return true }) }()
 	for all := false; ; {
 		changed, offers := c.Fleet.Changed(fleet.Machines), c.offers()
@@ -363,8 +387,13 @@ func (c *Controller) arrange(ctx context.Context, targets []*store.Target) error
 			errs = append(errs, c.start(ctx, d, t))
 		}
 	}
+	apps := map[string]status{}
+	for _, s := range c.sources {
+		whole := &store.Target{Name: s.app.Name, URL: s.app.URL + "/" + s.app.Name}
+		apps[s.app.Name] = status{s.known, s.problem(nil, whole)}
+	}
 	c.errorMu.Lock()
-	c.problems = problems
+	c.problems, c.apps = problems, apps
 	c.errorMu.Unlock()
 	for _, t := range targets {
 		if t.Kind == "github" && t.Error != firstError(problems[t.ID], sets[t.ID]) {

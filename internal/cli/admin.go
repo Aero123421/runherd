@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -98,7 +99,11 @@ func (c *cli) githubCommand() *cobra.Command {
 		return show(ctx, c, "apps", func(list []api.App) {
 			rows := make([][]string, 0, len(list))
 			for _, a := range list {
-				rows = append(rows, []string{a.Name, a.ID, a.URL, count(a.Targets, "target", "targets"), cmp.Or(ago(a.CreatedAt), "in server.yaml")})
+				since := cmp.Or(ago(a.CreatedAt), "in server.yaml")
+				if a.Disconnecting {
+					since = "disconnecting"
+				}
+				rows = append(rows, []string{a.Name, a.ID, a.URL, count(a.Targets, "target", "targets"), since})
 			}
 			c.table("NAME ID GITHUB SERVES CONNECTED", rows)
 		})
@@ -107,7 +112,8 @@ func (c *cli) githubCommand() *cobra.Command {
 		if err := c.call(ctx, http.MethodDelete, "apps/"+seg(args[0]), nil, nil); err != nil {
 			return err
 		}
-		c.line("Forgotten. The App itself still exists at GitHub, delete it in its settings there.")
+		c.line("It takes no new jobs. When `runherd github list` no longer shows it, the last one has ended:")
+		c.line("then delete the App in its settings at GitHub.")
 		return nil
 	})
 	return group("github", "The connection to GitHub", connect, list, remove)
@@ -137,8 +143,21 @@ func (c *cli) connectGitHub(ctx context.Context, o github.ConnectOptions) error 
 }
 
 func (c *cli) gitlabCommand() *cobra.Command {
-	o := gitlab.RunnerOptions{}
-	conf := command("config", "Print a config.toml for gitlab-runner", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+	var o gitlab.RunnerOptions
+	conf := command("config", "Print the configuration for gitlab-runner", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+		var sizes []api.Size
+		if err := c.call(ctx, http.MethodGet, "sizes", nil, &sizes); err != nil {
+			return err
+		}
+		i := slices.IndexFunc(sizes, func(s api.Size) bool { return s.Name == o.Size })
+		if i < 0 {
+			return fmt.Errorf("there is no size %s, `runherd size list` shows the ones there are", o.Size)
+		}
+		o.Platform = sizes[i].Platform
+		o.Cache = &api.GitLabCacheResponse{}
+		if err := c.call(ctx, http.MethodGet, "gitlab/cache", nil, o.Cache); err != nil {
+			return err
+		}
 		var t api.CreateTokenResponse
 		req := api.CreateTokenRequest{
 			Name: "gitlab-" + o.Group + "-" + time.Now().Format("20060102-150405"),
@@ -147,17 +166,16 @@ func (c *cli) gitlabCommand() *cobra.Command {
 		if err := c.call(ctx, http.MethodPost, "tokens", req, &t); err != nil {
 			return err
 		}
-		if err := c.call(ctx, http.MethodGet, "gitlab/cache", nil, &o.Cache); err != nil {
-			return err
-		}
 		o.Access = t.Secret
 		_, err := fmt.Fprint(c.out, gitlab.RunnerConfig(o))
 		return err
 	})
+	conf.Long = "Prints a [[runners]] section for gitlab-runner's config.toml. It contains two secrets: an access token\n" +
+		"that is valid for a year, and the key of the cache."
+	conf.Flags().StringVar(&o.URL, "url", "https://gitlab.com", "the address of your GitLab")
 	conf.Flags().StringVar(&o.Size, "size", "runherd-linux", "size of the VMs")
-	conf.Flags().StringVar(&o.Group, "group", "gitlab", "name for the VMs of this gitlab-runner")
-	conf.Long = "Prints a complete config.toml for gitlab-runner. It contains two secrets: an access token that is\n" +
-		"valid for a year, and the key of the cache. Register the runner at GitLab and fill in its token."
+	conf.Flags().StringVar(&o.Group, "group", "gitlab", "a name for these VMs, another one for every section")
+	conf.Flags().IntVar(&o.MaxVMs, "max", 10, "how many VMs there may be at a time")
 	return group("gitlab", "The connection to GitLab", conf)
 }
 

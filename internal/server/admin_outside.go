@@ -14,7 +14,6 @@ import (
 // adminOutside watches the requests to GitHub: how many fail, and whether the
 // clock at the other end agrees with ours.
 type adminOutside struct {
-	next  http.RoundTripper
 	count func(code string) // "2xx" and so on, or "error" without an answer
 
 	mu    sync.Mutex
@@ -30,7 +29,14 @@ const (
 	adminClockAnswers = 3
 )
 
-func (o *adminOutside) RoundTrip(r *http.Request) (*http.Response, error) {
+func (o *adminOutside) watch(next http.RoundTripper) http.RoundTripper { return adminWatched{o, next} }
+
+type adminWatched struct {
+	*adminOutside
+	next http.RoundTripper
+}
+
+func (o adminWatched) RoundTrip(r *http.Request) (*http.Response, error) {
 	sent := time.Now()
 	resp, err := o.next.RoundTrip(r)
 	if err != nil {

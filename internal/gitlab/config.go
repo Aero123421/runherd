@@ -2,7 +2,6 @@ package gitlab
 
 import (
 	"bytes"
-	"cmp"
 	"encoding/json"
 	"strings"
 	"text/template"
@@ -12,20 +11,19 @@ import (
 
 // RunnerOptions is what RunnerConfig has to know.
 type RunnerOptions struct {
-	URL        string // of GitLab, https://gitlab.com when empty
-	Group      string // name of the runner, too
-	Size       string
-	Platform   api.Platform // of the size
-	AccessFile string       // where the access string is on gitlab-runner's machine
-	MaxVMs     int          // 10 when 0
-	Cache      *api.GitLabCacheResponse
+	URL      string // of GitLab
+	Group    string // name of the runner, too
+	Size     string
+	Platform api.Platform // of the size
+	Access   api.Secret   // the access string for the plugin
+	MaxVMs   int
+	Cache    *api.GitLabCacheResponse
 }
 
 // RunnerConfig returns a [[runners]] section for gitlab-runner's config.toml. The
 // runner's token is left out, because GitLab shows it only to whoever creates the
 // runner there.
 func RunnerConfig(o RunnerOptions) string {
-	o.URL, o.MaxVMs = cmp.Or(o.URL, "https://gitlab.com"), cmp.Or(o.MaxVMs, 10)
 	var b strings.Builder
 	if err := runnerConfig.Execute(&b, o); err != nil {
 		panic(err) // the template and its data are ours
@@ -50,16 +48,18 @@ var runnerConfig = template.Must(template.New("").Funcs(template.FuncMap{"q": to
   url = {{q .URL}}
   token = "glrt-..." # GitLab shows it when you create the runner there
   request_concurrency = 4 # ask for several jobs at a time
-  executor = "instance" # jobs run in the VM itself
 {{- if eq .Platform.OS "linux"}}
-  # For jobs with "image:", use the executor "docker-autoscaler" and add a section
-  # [runners.docker] with the image for jobs that name none, such as image = "alpine".
+  executor = "docker-autoscaler" # jobs run in containers; "instance" runs them in the VM itself
+
+  [runners.docker]
+    image = "ubuntu:24.04" # for jobs that name none
+    privileged = true # for Docker in Docker; the VM keeps the job apart from everything else
+{{- else}}
+  executor = "instance" # jobs run in the VM itself
 {{- end}}
 {{- if eq .Platform.OS "windows"}}
   shell = "powershell" # or "pwsh"
   environment = ["FF_USE_POWERSHELL_PATH_RESOLVER=1"] # for a gitlab-runner that is not on Windows
-{{- else}}
-  shell = "bash"
 {{- end}}
 
   [runners.autoscaler]
@@ -67,9 +67,10 @@ var runnerConfig = template.Must(template.New("").Funcs(template.FuncMap{"q": to
     capacity_per_instance = 1 # every job gets a VM of its own ...
     max_use_count = 1         # ... that nothing ran in before
     max_instances = {{.MaxVMs}} # no more than gitlab.max_vms in Runherd's configuration
+    update_interval_when_expecting = "250ms" # how soon a VM that has started is used
 
     [runners.autoscaler.plugin_config]
-      access_file = {{q .AccessFile}} # only gitlab-runner's user should be able to read it
+      access = {{q .Access.Reveal}}
       group = {{q .Group}} # every [[runners]] section needs another one
       size = {{q .Size}}
 

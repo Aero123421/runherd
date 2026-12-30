@@ -64,9 +64,9 @@ func adminMachine(t *testing.T, s *testServer, name string) *agent.Link {
 // jobs, one GitLab, and something in the cache.
 func adminWorld(t *testing.T, edit ...func(*config.Server)) *testServer {
 	t.Helper()
-	// An App that cannot sign leaves its targets as they are.
+	// An App that is still signing leaves its targets as they are.
 	app := func(c *config.Server) {
-		c.GitHub = []config.GitHub{{Name: "main", ClientID: "Iv1", SignCommand: []string{"false"}}}
+		c.GitHub = []config.GitHub{{Name: "main", ClientID: "Iv1", SignCommand: []string{"sleep", "60"}}}
 	}
 	s := startServer(t, append([]func(*config.Server){app}, edit...)...)
 	adminMachine(t, s, "big")
@@ -522,9 +522,8 @@ func TestAdminProblems(t *testing.T) {
 		t.Errorf("with GitLab only: %s", got)
 	}
 	adminCheck(t, s.db.PutApp(t.Context(), &store.App{ID: "app", Name: "ours", URL: "https://github.com", ClientID: "Iv1"}))
-	if got := find("ours"); !strings.Contains(got, "not installed anywhere") {
-		t.Errorf("an App without installations: %s", got)
-	}
+	s.github.Refresh()
+	eventually(t, "the problem of an App without a key", func() bool { return strings.Contains(find("ours"), "cannot be used") })
 
 	s = adminWorld(t)
 	c = s.person(api.RoleViewer)
