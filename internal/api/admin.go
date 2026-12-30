@@ -64,11 +64,15 @@ type Machine struct {
 	LastSeen     time.Time         `json:"last_seen"`
 	Drained      bool              `json:"drained"`
 	DrainReason  string            `json:"drain_reason,omitempty"`
+	RestingSince time.Time         `json:"resting_since,omitzero"` // a VM failed there before it had a job
 	RestingUntil time.Time         `json:"resting_until,omitzero"`
-	Facts        Facts             `json:"facts"`
-	State        AgentState        `json:"state"`
-	Used         Resources         `json:"used"`
-	Instances    int               `json:"instances"`
+	RestReason   string            `json:"rest_reason,omitempty"` // how it failed
+	// NoGitHubSince is set while runners in VMs there do not get through to GitHub.
+	NoGitHubSince time.Time  `json:"no_github_since,omitzero"`
+	Facts         Facts      `json:"facts"`
+	State         AgentState `json:"state"`
+	Used          Resources  `json:"used"`
+	Instances     int        `json:"instances"`
 }
 
 // Target is a GitHub repository, organization or enterprise that sends jobs here,

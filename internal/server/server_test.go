@@ -110,6 +110,12 @@ func (s *testServer) machine(name string, facts api.Facts) *agent.Link {
 	return l
 }
 
+// room reports whether a VM could start right now.
+func (s *testServer) room() bool {
+	why, never := s.fleet.Blocked("runherd-linux", nil)
+	return len(why) == 0 && !never
+}
+
 func eventually(t *testing.T, what string, cond func() bool) {
 	t.Helper()
 	for deadline := time.Now().Add(30 * time.Second); !cond(); time.Sleep(10 * time.Millisecond) {
@@ -170,7 +176,7 @@ func TestTunnel(t *testing.T) {
 		}
 	}()
 
-	eventually(t, "the image", func() bool { return s.fleet.Capacity(fleet.Launch{Size: "runherd-linux"}, 1) == 1 })
+	eventually(t, "the image", s.room)
 	i, err := s.fleet.Launch(t.Context(), fleet.Launch{Purpose: api.PurposeGitLab, Size: "runherd-linux", Group: "g"})
 	if err != nil {
 		t.Fatal(err)
@@ -208,8 +214,8 @@ func TestAccess(t *testing.T) {
 	if err := s.fleet.RemoveAgent(t.Context(), s.fleet.Machines()[0].ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.Do(t.Context(), http.MethodPost, "/agent/v1/sync", api.SyncRequest{Session: "a", Seq: 2}, nil); !httpjson.IsCode(err, api.CodeUnauthorized) {
-		t.Errorf("a removed machine is still let in: %v", err)
+	if _, err := m.Do(t.Context(), http.MethodPost, "/agent/v1/sync", api.SyncRequest{Session: "a", Seq: 2}, nil); !httpjson.IsCode(err, api.CodeRemoved) {
+		t.Errorf("a removed machine does not hear that it was removed: %v", err)
 	}
 }
 

@@ -13,6 +13,7 @@ import (
 
 	"runherd/internal/api"
 	"runherd/internal/config"
+	"runherd/internal/fleet"
 	"runherd/internal/github/githubtest"
 	"runherd/internal/store"
 )
@@ -224,7 +225,12 @@ func TestUninstalled(t *testing.T) {
 		w.github.Uninstall("acme")
 		w.c.Refresh()
 		w.within(10*time.Second, "the target to go", func() bool { return w.target("acme").Gone })
-		w.within(time.Minute, "the VM to end", func() bool { return len(w.fleet.Instances(nil)) == 0 })
+		none := func() bool { return len(w.fleet.Instances(nil)) == 0 }
+		w.within(time.Minute, "the VM to end", none)
+		if _, err := w.fleet.Launch(w.Context(), fleet.Launch{Purpose: api.PurposeGitHub, Size: "linux", TargetID: w.target("acme").ID}); err != nil {
+			w.Fatal(err)
+		}
+		w.within(10*time.Minute, "a VM that came too late to end", none)
 		time.Sleep(time.Hour)
 		if err := w.target("acme").Error; err != "" {
 			w.Error(err)
@@ -429,11 +435,19 @@ func TestIdleRequests(t *testing.T) {
 	})
 }
 
-// max_jobs is for all accounts of an App together.
+// max_jobs is for all accounts of an App together. Jobs that wait for a machine
+// do not count.
 func TestMaxJobs(t *testing.T) {
 	inWorld(t, func(w *world) {
+		off := w.machine("two", windows)
 		w.github.Install("acme", "Organization")
 		w.github.Install("me", "User", "me/site")
+		w.within(time.Minute, "scale sets", w.sets("acme linux", "acme windows", "me/site linux", "me/site windows"))
+		off()
+		for range 3 {
+			w.job("acme/app", "windows", time.Minute)
+		}
+		time.Sleep(3 * time.Minute)
 		var jobs []*githubtest.Job
 		for range 3 {
 			jobs = append(jobs, w.job("acme/app", "linux", time.Minute), w.job("me/site", "linux", time.Minute))
@@ -443,7 +457,7 @@ func TestMaxJobs(t *testing.T) {
 		var most atomic.Int32
 		go func() {
 			for sleep(ctx, time.Second) == nil {
-				n := len(w.fleet.Instances(func(i *store.Instance) bool { return i.State != api.InstanceEnding }))
+				n := len(w.fleet.Instances((*store.Instance).Placed))
 				most.Store(max(most.Load(), int32(n)))
 			}
 		}()

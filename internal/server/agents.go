@@ -44,21 +44,25 @@ func (s *Server) forAgents(fn func(r *http.Request, a *store.Agent) (any, error)
 	})
 }
 
+// errRemoved makes an agent end its VMs, so it is only for machines that are not on
+// record.
+var errRemoved = httpjson.Errorf(api.CodeRemoved, "this server has no record of this machine; add it again with a new join token")
+
 // agent returns the machine behind a request. Certificates that were replaced or
 // belong to a removed machine do not count.
 func (s *Server) agent(r *http.Request) (*store.Agent, error) {
 	agentID, serial := s.ca.Agent(r.TLS)
 	if agentID == "" {
-		return nil, httpjson.Errorf(api.CodeUnauthorized, "this needs a machine's certificate")
+		return nil, httpjson.Errorf(api.CodeUnauthorized, "this needs a machine's certificate; a machine that was away for more than 90 days has to be removed and added again")
 	}
 	a := s.fleet.Agent(agentID)
 	if a == nil {
-		return nil, httpjson.Errorf(api.CodeUnauthorized, "this machine is not enrolled")
+		return nil, errRemoved
 	}
 	// A database that was restored from a copy does not know the latest one.
 	latest := serial == a.CertSerial || pki.Newer(serial, a.CertSerial)
 	if !latest && serial != a.PrevSerial {
-		return nil, httpjson.Errorf(api.CodeUnauthorized, "this machine's certificate was replaced")
+		return nil, httpjson.Errorf(api.CodeUnauthorized, "a newer certificate has replaced this one; a machine that was copied or restored from a backup has to be added again")
 	}
 	if latest && (serial != a.CertSerial || a.PrevSerial != "") {
 		// The new certificate is in use, so the old one has served.
@@ -230,7 +234,7 @@ func (s *Server) sync(r *http.Request, a *store.Agent) (any, error) {
 	resp, err := s.fleet.Sync(r.Context(), a.ID, in)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
-		return nil, httpjson.Errorf(api.CodeUnauthorized, "this machine is not enrolled")
+		return nil, errRemoved
 	case errors.Is(err, fleet.ErrStale):
 		return nil, httpjson.Errorf(api.CodeConflict, "%v", err)
 	}

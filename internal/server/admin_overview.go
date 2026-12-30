@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"runherd/internal/api"
@@ -85,7 +84,7 @@ func (a adminAPI) problems(ctx context.Context, v *adminView, o *api.Overview) (
 	}
 	out = append(out, tokens...)
 	out = append(out, a.images.problems(a.Server)...)
-	out = append(out, a.admin.watch.problems(o.Machines)...)
+	out = append(out, machineProblems(o.Machines)...)
 	out = append(out, a.admin.audit.problems()...)
 	out = append(out, a.admin.outside.problems()...)
 	out = append(out, a.admin.listenerProblems()...)
@@ -235,21 +234,9 @@ func adminFew(lines []string) string {
 	return strings.Join(lines, "; ")
 }
 
-// adminWatch follows the VMs of this server and remembers what is gone from the
-// fleet by the time somebody asks.
-type adminWatch struct {
-	mu     sync.Mutex
-	failed map[string]adminFailure // the last one, by machine ID
-}
-
-type adminFailure struct {
-	reason string
-	at     time.Time
-}
-
-// run looks at all VMs whenever something has changed. VMs from before this
-// server started do not count.
-func (w *adminWatch) run(ctx context.Context, s *Server) {
+// watch looks at all VMs whenever something has changed, for the metrics. What
+// happened before this server started does not count.
+func (p *adminPart) watch(ctx context.Context, s *Server) {
 	seen := map[string]store.Instance{}
 	for first := true; ; first = false {
 		changed := s.fleet.Changed("")
@@ -257,7 +244,7 @@ func (w *adminWatch) run(ctx context.Context, s *Server) {
 		for _, i := range s.fleet.Instances(nil) {
 			live[i.ID] = i
 			if !first {
-				w.compare(ctx, s, seen[i.ID], i)
+				p.compare(ctx, s, seen[i.ID], i)
 			}
 		}
 		seen = live
@@ -277,14 +264,9 @@ func (w *adminWatch) run(ctx context.Context, s *Server) {
 }
 
 // compare takes note of what has happened to a VM. was is empty for a new one.
-func (w *adminWatch) compare(ctx context.Context, s *Server, was, is store.Instance) {
-	if is.Failed && !was.Failed && is.AgentID != "" {
-		w.mu.Lock()
-		w.failed[is.AgentID] = adminFailure{is.Reason, time.Now().UTC()}
-		w.mu.Unlock()
-	}
+func (p *adminPart) compare(ctx context.Context, s *Server, was, is store.Instance) {
 	if was.ReadyAt.IsZero() && !is.ReadyAt.IsZero() {
-		s.admin.metrics.boot.WithLabelValues(is.Size).Observe(fleet.BootTime(&is).Seconds())
+		p.metrics.boot.WithLabelValues(is.Size).Observe(fleet.BootTime(&is).Seconds())
 	}
 	if was.StartedAt.IsZero() && !is.StartedAt.IsZero() && is.JobID != "" {
 		j, err := s.db.Job(ctx, is.JobID)
@@ -295,16 +277,13 @@ func (w *adminWatch) compare(ctx context.Context, s *Server, was, is store.Insta
 			return
 		}
 		// The queue is on GitHub's clock.
-		s.admin.metrics.wait.WithLabelValues(is.Size).Observe(max(0, is.StartedAt.Sub(j.QueuedAt).Seconds()))
+		p.metrics.wait.WithLabelValues(is.Size).Observe(max(0, is.StartedAt.Sub(j.QueuedAt).Seconds()))
 	}
 }
 
-// problems tells which machines need help. Machines that people work on come and
-// go, so only dedicated ones are missed.
-func (w *adminWatch) problems(machines []api.Machine) []api.Problem {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	var out []api.Problem
+// machineProblems tells which machines need help. Machines that people work on
+// come and go, so only dedicated ones are missed.
+func machineProblems(machines []api.Machine) (out []api.Problem) {
 	for _, m := range machines {
 		switch {
 		case m.Drained:
@@ -313,13 +292,16 @@ func (w *adminWatch) problems(machines []api.Machine) []api.Problem {
 				Subject: m.Name, Message: "The machine is offline.", Since: m.LastSeen,
 				Fix: "Check that it runs, that its `runherd agent` service is started, and that it reaches this server. If it is gone for good, remove it with `runherd machine remove " + m.Name + "`.",
 			})
+		case !m.NoGitHubSince.IsZero():
+			out = append(out, api.Problem{
+				Subject: m.Name, Message: "VMs there do not get through to GitHub, so they get no jobs.", Since: m.NoGitHubSince,
+				Fix: "Find out what is in their way: a firewall, DNS (`network.dns` in the agent.yaml there), or a proxy that they need (`network.proxy` in server.yaml). The machine is tried again by itself.",
+			})
 		case !m.RestingUntil.IsZero():
-			p := api.Problem{Subject: m.Name, Message: "VMs do not start there", Since: m.LastSeen}
-			if f, ok := w.failed[m.ID]; ok {
-				p.Message, p.Since = p.Message+": "+f.reason, f.at
-			}
-			p.Fix = "The agent's log on " + m.Name + " says more. The machine is tried again by itself."
-			out = append(out, p)
+			out = append(out, api.Problem{
+				Subject: m.Name, Message: "VMs fail there before they get a job: " + m.RestReason, Since: m.RestingSince,
+				Fix: "The agent's log on " + m.Name + " says more. The machine is tried again by itself.",
+			})
 		}
 	}
 	return out

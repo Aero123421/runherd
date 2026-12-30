@@ -269,7 +269,7 @@ func (c *cli) targetCommand() *cobra.Command {
 		command("list", "List them", cobra.NoArgs, func(ctx context.Context, _ []string) error {
 			return show(ctx, c, "targets", c.targets)
 		}),
-		set("pause NAME", "Take no new jobs from one", true, "is paused. Its jobs wait at GitHub for up to a day."),
+		set("pause NAME", "Start no more jobs of one; running jobs go on", true, "is paused. Running jobs go on, and the others wait at GitHub for up to a day."),
 		set("resume NAME", "Take jobs again", false, "sends jobs again."))
 }
 
@@ -294,7 +294,7 @@ func (c *cli) sizeCommand() *cobra.Command {
 func (c *cli) pauseCommand() *cobra.Command {
 	var why string
 	cmd := command("pause", "Start nothing new anywhere; running jobs go on", cobra.NoArgs, func(ctx context.Context, _ []string) error {
-		return c.act(ctx, "pause", why, "Paused. Nothing new starts until `runherd resume`.")
+		return c.act(ctx, "pause", why, "Paused. Running jobs go on, and the others wait until `runherd resume`.")
 	})
 	cmd.Flags().StringVar(&why, "reason", "", "shown to others and kept in the audit log")
 	return cmd

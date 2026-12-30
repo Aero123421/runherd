@@ -28,7 +28,7 @@ is enforced, and what is *not* protected.
 | Read another repository's cache | Entries are looked up by the repository's ID in GitHub's signed token. Sharing is off unless configured, and never extends to forks. |
 | Fill the disk | Entry, repository and tier limits; the disk of a VM is bounded. |
 | Attack the host through a cache volume | The host never mounts or parses volumes; it only moves bytes. |
-| Mine coins forever | `jobs.max_duration`, enforced by agent and server. |
+| Mine coins forever | `jobs.max_duration`, enforced by the server, and for jobs of GitHub by the agent as well. |
 
 ## What someone in the LAN could try
 

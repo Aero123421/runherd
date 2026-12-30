@@ -62,7 +62,7 @@ func (a *Agent) serveGuests(ctx context.Context, l net.Listener) error {
 	}
 	handle("POST /guest/v1/hello", a.hello)
 	handle("GET /guest/v1/assignment", a.handOut)
-	handle("POST /guest/v1/authorized", a.authorized)
+	handle("POST /guest/v1/listening", a.listening)
 	handle("POST /guest/v1/job-started", a.jobStarted)
 	handle("POST /guest/v1/job-completed", a.jobCompleted)
 	handle("POST /guest/v1/exited", a.exited)
@@ -151,18 +151,18 @@ func (a *Agent) handOut(r *http.Request, i *instance) (any, error) {
 		return nil, httpjson.Errorf(api.CodeConflict, "the assignment is used up")
 	}
 	if i.HandedAt.IsZero() {
-		i.HandedAt = time.Now().UTC()
+		i.HandedAt = time.Now()
 		i.set(api.PhaseRunning, "")
 		a.poke()
 	}
 	return api.GuestAssignment{Assignment: *i.assignment}, nil
 }
 
-// authorized is called once the guest accepts GitLab's SSH key.
-func (a *Agent) authorized(r *http.Request, i *instance) (any, error) {
+// listening is called once a job could come.
+func (a *Agent) listening(r *http.Request, i *instance) (any, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	i.Status.GitLabAuthorized = true
+	i.Status.Listening = true
 	i.store()
 	a.poke()
 	return nil, nil

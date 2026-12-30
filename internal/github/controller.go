@@ -17,7 +17,6 @@ import (
 	"github.com/actions/scaleset"
 	"golang.org/x/sync/errgroup"
 
-	"runherd/internal/api"
 	"runherd/internal/config"
 	"runherd/internal/fleet"
 	"runherd/internal/id"
@@ -61,7 +60,6 @@ type Controller struct {
 	kick  chan struct{}
 	owner string // what our sessions at GitHub are called
 
-	roomMu   sync.Mutex
 	errorMu  sync.Mutex
 	problems map[string]string // what is wrong with a target as a whole, by ID
 	apps     map[string]status // by name
@@ -335,7 +333,11 @@ func (c *Controller) arrange(ctx context.Context, targets []*store.Target) error
 
 	idle := map[string]bool{} // targets that cannot send jobs
 	for _, t := range targets {
-		if t.Kind != "github" || t.Gone || served[t.ID] {
+		if t.Kind != "github" || served[t.ID] {
+			continue
+		}
+		if t.Gone {
+			idle[t.ID] = true // its worker may have started VMs until it stopped
 			continue
 		}
 		var s *source
@@ -375,7 +377,7 @@ func (c *Controller) arrange(ctx context.Context, targets []*store.Target) error
 		}
 		t.Gone = true
 	}
-	for _, i := range c.Fleet.Instances(func(i *store.Instance) bool { return idle[i.TargetID] && !i.HadJob() && i.State != api.InstanceEnding }) {
+	for _, i := range c.Fleet.Instances(func(i *store.Instance) bool { return idle[i.TargetID] && !i.HadJob() }) {
 		if err := c.Fleet.End(ctx, i.ID, "the GitHub App cannot be used there any more"); err != nil && !errors.Is(err, store.ErrNotFound) {
 			errs = append(errs, err)
 		}
@@ -416,7 +418,7 @@ func (c *Controller) disconnect(ctx context.Context, targets []*store.Target) er
 			status, _ = said(s.err)
 		}
 		refused := s.rest == nil || status == http.StatusUnauthorized || status == http.StatusNotFound
-		if s.known && !left || refused || time.Since(s.stored.Removed) > disconnectFor {
+		if s.known && !left || refused || c.Fleet.Since(s.stored.Removed) > disconnectFor {
 			c.Log.Info("the GitHub App is disconnected", "app", s.app.Name)
 			if err := c.DB.DeleteApp(ctx, s.stored.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
 				return err
@@ -519,26 +521,6 @@ func (c *Controller) report(ctx context.Context, targetID string) error {
 	return err
 }
 
-// room enforces max_jobs of an App over all of its workers.
-func (c *Controller) room(s *source) func(context.Context, int) (int, func()) {
-	return func(ctx context.Context, want int) (int, func()) {
-		if s.policy.MaxJobs == 0 {
-			return want, func() {}
-		}
-		c.roomMu.Lock()
-		targets, err := c.DB.Targets(ctx)
-		if err != nil {
-			return 0, c.roomMu.Unlock
-		}
-		mine := map[string]bool{}
-		for _, t := range targets {
-			mine[t.ID] = t.App == s.app.Name && t.Kind == "github"
-		}
-		used := len(c.Fleet.Instances(func(i *store.Instance) bool { return mine[i.TargetID] && i.State != api.InstanceEnding }))
-		return max(min(want, s.policy.MaxJobs-used), 0), c.roomMu.Unlock
-	}
-}
-
 func (c *Controller) start(ctx context.Context, d duty, t store.Target) error {
 	set, err := c.DB.ScaleSet(ctx, t.ID, d.label)
 	if errors.Is(err, store.ErrNotFound) {
@@ -555,7 +537,7 @@ func (c *Controller) start(ctx context.Context, d duty, t store.Target) error {
 	r := &running{stop: stop, done: make(chan struct{})}
 	c.running[d] = r
 	w := &worker{
-		c: c, duty: d, target: t, set: set, client: client, limit: &d.source.places[d.installation].limit, room: c.room(d.source),
+		c: c, duty: d, target: t, set: set, client: client, limit: &d.source.places[d.installation].limit,
 		log: c.Log.With("target", t.Name, "label", d.label), lock: make(chan struct{}, 1), news: make(chan struct{}, 1),
 	}
 	go func() {

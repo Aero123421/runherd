@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,10 +26,7 @@ func (h *Helper) runGitLab(ctx context.Context, a *api.GitLabAssignment) error {
 	if err := waitForSSH(ctx, "127.0.0.1:22"); err != nil {
 		return err
 	}
-	if err := h.retry(ctx, "report that the VM is ready", func() error {
-		_, err := h.agent.Do(ctx, http.MethodPost, "/guest/v1/authorized", nil, nil)
-		return err
-	}); err != nil {
+	if err := h.listening(ctx); err != nil {
 		return err
 	}
 	<-ctx.Done()

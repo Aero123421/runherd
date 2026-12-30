@@ -45,12 +45,15 @@ const (
 	// agentGrace is how long after that the server still knows a machine, so that
 	// one that was switched off for a while can renew its certificate.
 	agentGrace = 90 * 24 * time.Hour
-	// backdate forgives clocks that run behind.
-	backdate = 5 * time.Minute
 
 	keyCA      = "pki.ca"
 	keySigning = "pki.signing"
 )
+
+// always is when every certificate becomes valid. The time at which it was made
+// would lock machines out whose clock is behind, and all of them once the server's
+// clock was ahead just then and has been corrected.
+var always = time.Unix(0, 0)
 
 // CA signs certificates and image manifests.
 type CA struct {
@@ -82,7 +85,7 @@ func Open(ctx context.Context, s *store.Store, box *secrets.Box) (*CA, error) {
 		tmpl := &x509.Certificate{
 			SerialNumber:          serial(""),
 			Subject:               pkix.Name{CommonName: "Runherd CA"},
-			NotBefore:             time.Now().Add(-backdate),
+			NotBefore:             always,
 			NotAfter:              time.Now().Add(caLife),
 			KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
 			BasicConstraintsValid: true,
@@ -211,7 +214,7 @@ func (ca *CA) issueAgent(csrPEM, agentID, last string, end time.Time) (certPEM, 
 	tmpl := &x509.Certificate{
 		SerialNumber: serial(last),
 		Subject:      pkix.Name{CommonName: agentID},
-		NotBefore:    end.Add(-AgentLife - backdate),
+		NotBefore:    always,
 		NotAfter:     end,
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
@@ -251,7 +254,7 @@ func (ca *CA) serverCert() (*tls.Certificate, error) {
 	tmpl := &x509.Certificate{
 		SerialNumber: serial(""),
 		Subject:      pkix.Name{CommonName: "Runherd server"},
-		NotBefore:    time.Now().Add(-backdate),
+		NotBefore:    always,
 		NotAfter:     time.Now().Add(serverLife),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
@@ -298,7 +301,7 @@ func (ca *CA) Agent(state *tls.ConnectionState) (agentID, serialNumber string) {
 		return "", ""
 	}
 	leaf := state.PeerCertificates[0]
-	if now := time.Now(); now.Before(leaf.NotBefore) || now.After(leaf.NotAfter.Add(agentGrace)) || leaf.CheckSignatureFrom(ca.cert) != nil {
+	if time.Now().After(leaf.NotAfter.Add(agentGrace)) || leaf.CheckSignatureFrom(ca.cert) != nil {
 		return "", ""
 	}
 	for _, u := range leaf.URIs {

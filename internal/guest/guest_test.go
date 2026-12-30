@@ -20,6 +20,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -469,13 +470,13 @@ func TestForwarderStreams(t *testing.T) {
 	github.StartTLS()
 	defer github.Close()
 
-	proxied := 0
+	var proxied atomic.Bool
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodConnect || r.Header.Get("Proxy-Authorization") == "" {
 			t.Errorf("the proxy got %s %s", r.Method, r.URL)
 			return
 		}
-		proxied++
+		proxied.Store(true)
 		to, err := net.Dial("tcp", r.Host)
 		if err != nil {
 			t.Error(err)
@@ -540,7 +541,7 @@ func TestForwarderStreams(t *testing.T) {
 		}
 		conn.Close()
 	}
-	if proxied == 0 {
+	if !proxied.Load() {
 		t.Error("the proxy was not used")
 	}
 }
@@ -622,6 +623,20 @@ func TestHooks(t *testing.T) {
 	}
 	if _, err := hook("completed"); err != nil {
 		t.Errorf("a finished job fails: %v", err)
+	}
+}
+
+// TestRunnerOutput has what the runner says arrive in pieces.
+func TestRunnerOutput(t *testing.T) {
+	heard := 0
+	o := &runnerOutput{listening: func() { heard++ }}
+	for _, s := range []string{"Connected to GitHub\n", "Runner connect error. Retrying", "14:00:00Z: Listening", " for", " Jobs\n", "Listening for Jobs\n"} {
+		if n, err := o.Write([]byte(s)); n != len(s) || err != nil {
+			t.Fatal(n, err)
+		}
+		if want := strings.Contains(s, "Jobs"); want != (heard == 1) {
+			t.Errorf("after %q: heard %d times", s, heard)
+		}
 	}
 }
 

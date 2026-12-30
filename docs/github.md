@@ -48,6 +48,9 @@ warm:
   runherd-linux: { count: 2, hours: "mon-fri 08:00-20:00" }
 ```
 
+`runherd pause` starts no more jobs anywhere, and `runherd target pause acme` none of one account. Jobs that run go on
+to their end. The others wait at GitHub until `runherd resume` or `runherd target resume acme`, also for up to a day.
+
 ## Public repositories and forks
 
 A pull request from a fork contains code from a stranger. Runherd refuses such jobs before any of their code runs, and

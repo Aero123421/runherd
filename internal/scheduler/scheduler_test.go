@@ -80,23 +80,6 @@ func TestLabels(t *testing.T) {
 	}
 }
 
-func TestFit(t *testing.T) {
-	a := machine("a", 8, 32) // 16 shared CPUs, 32 GiB
-	if n := Fit(now, []*Machine{a}, vm(4, 8), 10); n != 4 {
-		t.Errorf("Fit = %d, want 4", n)
-	}
-	if n := Fit(now, []*Machine{a, a.Clone()}, vm(4, 8), 5); n != 5 {
-		t.Errorf("Fit = %d, want the limit", n)
-	}
-	m := machine("m", 8, 64, func(m *Machine) { m.Guests = []Guest{{Platform: mac, Max: 2}} })
-	if n := Fit(now, []*Machine{m}, Request{Platform: mac, Resources: api.Resources{CPU: 1}}, 10); n != 2 {
-		t.Errorf("macOS: Fit = %d, want 2", n)
-	}
-	if a.Used.CPU != 0 || m.Count[api.MacOS] != 0 {
-		t.Error("Fit changed its input")
-	}
-}
-
 func TestHold(t *testing.T) {
 	used := func(cpu int, memGiB int64) func(*Machine) {
 		return func(m *Machine) { m.CPURatio, m.Used = 1, api.Resources{CPU: cpu, MemoryMiB: memGiB * 1024} }

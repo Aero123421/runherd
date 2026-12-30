@@ -33,7 +33,6 @@ type adminPart struct {
 	web     *auth.Web      // nil without the web interface
 	cert    *uiCertificate // nil without https
 	audit   adminAudit
-	watch   adminWatch
 	outside adminOutside
 	metrics metricsPart
 	tokens  sync.Mutex // held while the name of a new token is checked
@@ -45,7 +44,6 @@ type adminPart struct {
 func (p *adminPart) open(_ context.Context, s *Server) error {
 	p.started = time.Now().UTC()
 	p.faults = map[string]adminFault{}
-	p.watch.failed = map[string]adminFailure{}
 	if err := p.openUI(s); err != nil {
 		return err
 	}
@@ -58,7 +56,7 @@ func (p *adminPart) open(_ context.Context, s *Server) error {
 func (p *adminPart) run(ctx context.Context, s *Server) error {
 	g, ctx := errgroup.WithContext(ctx)
 	g.Go(func() error { p.audit.run(ctx, s); return nil })
-	g.Go(func() error { p.watch.run(ctx, s); return nil })
+	g.Go(func() error { p.watch(ctx, s); return nil })
 	g.Go(func() error { p.socket(ctx, s); return nil })
 	g.Go(func() error { p.ui(ctx, s); return nil })
 	g.Go(func() error { p.metrics.run(ctx, s); return nil })

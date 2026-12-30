@@ -34,9 +34,10 @@ type record struct {
 	Spec      api.InstanceSpec   `json:"spec"` // without the assignment
 	TokenHash string             `json:"token_hash"`
 	Status    api.InstanceStatus `json:"status"`
-	CreatedAt time.Time          `json:"created_at"`
-	// HandedAt is when the guest first received its assignment.
-	HandedAt   time.Time `json:"handed_at,omitzero"`
+	// Limits count from these two. They are not in UTC, because that would drop the
+	// monotonic clock, and somebody who sets the clock would end VMs.
+	CreatedAt  time.Time `json:"created_at"`
+	HandedAt   time.Time `json:"handed_at,omitzero"` // when the guest first received its assignment
 	MaxSeconds int64     `json:"max_seconds,omitempty"`
 	// AllowForks is the policy for the job that is about to start.
 	AllowForks bool  `json:"allow_forks,omitempty"`
@@ -118,6 +119,11 @@ func (a *Agent) adopt(ctx context.Context) error {
 			_ = os.Remove(f)
 			continue
 		}
+		// The clock may have been wrong when these were written.
+		r.CreatedAt = time.Now()
+		if !r.HandedAt.IsZero() {
+			r.HandedAt = r.CreatedAt
+		}
 		i := a.newInstance(r)
 		if !running[r.Spec.ID] {
 			i.set(api.PhaseFailed, "the VM was gone when the agent started")
@@ -141,7 +147,7 @@ func (a *Agent) create(ctx context.Context, spec api.InstanceSpec) *instance {
 	token := id.Secret()
 	spec.Assignment = nil
 	i := a.newInstance(record{
-		Spec: spec, TokenHash: secrets.Hash(token), CreatedAt: time.Now().UTC(),
+		Spec: spec, TokenHash: secrets.Hash(token), CreatedAt: time.Now(),
 		Status: api.InstanceStatus{ID: spec.ID, Phase: api.PhaseBooting},
 	})
 	a.instances[spec.ID] = i

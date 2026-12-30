@@ -65,7 +65,7 @@ There is not much to do: results are where they always are, in the job's log at 
 | `runherd status` | what runs, what waits, and what needs attention with how to fix it |
 | `runherd job show ID` | why a job waits |
 | `runherd machine drain NAME` | let a machine finish its jobs before you work on it |
-| `runherd pause` | start nothing new anywhere |
+| `runherd pause` | start nothing new anywhere; running jobs go on |
 | `runherd doctor` | find out what is wrong with this machine |
 | `runherd ui` | the same in a browser |
 

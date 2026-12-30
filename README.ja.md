@@ -65,7 +65,7 @@ sudo runherd join TOKEN --shared --cpu 4 --memory 8GiB
 | `runherd status` | 動いているもの、待っているもの、対処が必要なことと直し方 |
 | `runherd job show ID` | ジョブが待っている理由 |
 | `runherd machine drain NAME` | マシンをいじる前に、今のジョブだけ終わらせる |
-| `runherd pause` | 全体で新しいジョブを始めない |
+| `runherd pause` | 全体で新しいジョブを始めない。動いているジョブは続く |
 | `runherd doctor` | このマシンの問題を調べる |
 | `runherd ui` | 同じことをブラウザで |
 

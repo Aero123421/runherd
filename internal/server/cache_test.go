@@ -133,7 +133,8 @@ func (m *cacheMachine) vm(l fleet.Launch) string {
 	}
 	m.state.Instances = append(m.state.Instances, api.InstanceStatus{ID: i.ID, Phase: api.PhaseReady})
 	m.sync()
-	if err := m.s.fleet.Assign(m.s.t.Context(), i.ID, api.Assignment{}); err != nil {
+	// The server itself gives GitLab's VMs their work, and may be faster.
+	if err := m.s.fleet.Assign(m.s.t.Context(), i.ID, api.Assignment{}); err != nil && !errors.Is(err, fleet.ErrState) {
 		m.s.t.Fatal(err)
 	}
 	return i.ID

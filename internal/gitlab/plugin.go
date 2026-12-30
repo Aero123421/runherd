@@ -147,7 +147,10 @@ func (g *InstanceGroup) Update(ctx context.Context, report func(id string, state
 				vm.listener.Close()
 			}
 			delete(g.vms, id)
-			report(id, provider.StateDeleted)
+			// Not StateDeleted: gitlab-runner ignores that for a VM that it has
+			// not heard of yet, and would then wait for it forever. It strikes a
+			// VM that is deleting off its list with the next update.
+			report(id, provider.StateDeleting)
 		}
 	}
 	return nil

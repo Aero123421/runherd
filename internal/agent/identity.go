@@ -246,8 +246,7 @@ func (l *Link) Do(ctx context.Context, method, path string, in, out any) (bool, 
 // renew gets a new certificate when a third of the current one's life is over.
 func (l *Link) renew(ctx context.Context) error {
 	cert, _ := l.certificate()
-	life := cert.Leaf.NotAfter.Sub(cert.Leaf.NotBefore)
-	if time.Until(cert.Leaf.NotAfter) > life*2/3 {
+	if time.Until(cert.Leaf.NotAfter) > pki.AgentLife*2/3 {
 		return nil
 	}
 	return l.replace(ctx)

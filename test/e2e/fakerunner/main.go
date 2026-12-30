@@ -64,7 +64,7 @@ func run() error {
 	}
 
 	var job githubtest.JobMessage
-	for {
+	for listening := false; ; {
 		status, err := call("/runner/job", nil, &job)
 		if err != nil {
 			time.Sleep(50 * time.Millisecond)
@@ -72,6 +72,10 @@ func run() error {
 		}
 		if status == http.StatusUnauthorized {
 			return fmt.Errorf("the runner registration has been deleted")
+		}
+		if !listening {
+			fmt.Println("Listening for Jobs")
+			listening = true
 		}
 		if status == http.StatusOK {
 			break

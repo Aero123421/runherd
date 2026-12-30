@@ -243,8 +243,9 @@ type InstanceStatus struct {
 	Runner  string        `json:"runner_version,omitempty"`
 	Job     *JobReport    `json:"job,omitempty"`
 	Result  *RunResult    `json:"result,omitempty"`
-	// GitLabAuthorized is set once the guest accepts the assignment's SSH key.
-	GitLabAuthorized bool `json:"gitlab_authorized,omitempty"`
+	// Listening is set once GitHub's runner waits for its job, or the SSH server
+	// for GitLab's.
+	Listening bool `json:"listening,omitempty"`
 }
 
 // JobReport is what the job-started hook saw. The hook runs before any code

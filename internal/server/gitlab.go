@@ -117,10 +117,8 @@ func (p *gitlabPart) upkeep(ctx context.Context, now time.Time) error {
 		case i.State == api.InstanceEnding:
 		case now.Sub(heard) > gitlabSilence:
 			err = p.s.fleet.End(ctx, i.ID, "its gitlab-runner has not been heard of for "+gitlabSilence.String())
-		case i.SSHKey == "": // launch is about to store it, unless the server stopped there
-			if now.Sub(i.CreatedAt) > time.Minute {
-				err = p.s.fleet.End(ctx, i.ID, "the server stopped while it made the VM")
-			}
+		case i.StartedAt.IsZero() && p.conns[i.ID] == 0 && p.s.fleet.Paused() != nil:
+			err = p.s.fleet.End(ctx, i.ID, "new work is paused")
 		case i.State == api.InstanceReady:
 			err = p.s.fleet.Assign(ctx, i.ID, api.Assignment{GitLab: &api.GitLabAssignment{AuthorizedKey: i.SSHKey}})
 		}
@@ -143,7 +141,7 @@ func (p *gitlabPart) vms(group string) []store.Instance {
 }
 
 func gitlabView(i *store.Instance) api.GitLabInstance {
-	return api.GitLabInstance{ID: i.ID, State: i.State, Platform: i.Platform, Usable: i.SSHReady && i.State != api.InstanceEnding}
+	return api.GitLabInstance{ID: i.ID, State: i.State, Platform: i.Platform, Usable: i.Listening && i.State != api.InstanceEnding}
 }
 
 func (p *gitlabPart) list(r *http.Request, who auth.Identity) (any, error) {
@@ -204,8 +202,10 @@ func (p *gitlabPart) launch(r *http.Request, who auth.Identity) (any, error) {
 		if i.State == api.InstanceEnding {
 			continue
 		}
-		used++
-		if i.Group == in.Group && i.SSHKey != "" && i.SSHKey != authorized {
+		if i.Placed() {
+			used++
+		}
+		if i.Group == in.Group && i.SSHKey != authorized {
 			if in.Count > 0 || p.conns[i.ID] > 0 {
 				return nil, httpjson.Errorf(api.CodeConflict, "the group %s is in use by another gitlab-runner. Every [[runners]] section needs a group of its own in plugin_config. If the other one has crashed, this passes within minutes", in.Group)
 			}
@@ -232,10 +232,10 @@ func (p *gitlabPart) launch(r *http.Request, who auth.Identity) (any, error) {
 	p.heard[in.Group] = time.Now()
 	out := []api.GitLabInstance{}
 	for range n {
-		i, err := s.fleet.Launch(r.Context(), fleet.Launch{Purpose: api.PurposeGitLab, Size: in.Size, Group: in.Group, Machines: s.cfg.GitLab.Machines})
-		if err == nil {
-			err = s.fleet.Update(r.Context(), i.ID, func(i *store.Instance) { i.SSHKey = authorized })
-		}
+		i, err := s.fleet.Launch(r.Context(), fleet.Launch{
+			Purpose: api.PurposeGitLab, Size: in.Size, Group: in.Group, SSHKey: authorized,
+			Machines: s.cfg.GitLab.Machines, Max: s.cfg.GitLab.MaxVMs,
+		})
 		if err != nil {
 			if len(out) == 0 {
 				return nil, err
@@ -322,7 +322,7 @@ func (p *gitlabPart) dial(r *http.Request) (store.Instance, io.ReadWriteCloser, 
 	if err != nil {
 		return none, nil, err
 	}
-	if !i.SSHReady || i.State == api.InstanceEnding {
+	if !i.Listening || i.State == api.InstanceEnding {
 		return none, nil, httpjson.Errorf(api.CodeConflict, "the VM is %s and does not accept SSH connections", i.State)
 	}
 	p.mu.Lock()

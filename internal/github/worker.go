@@ -35,6 +35,9 @@ const (
 	// settleFor is how long GitHub may take to notice by itself that a job is
 	// over after its VM has ended.
 	settleFor = 2 * time.Minute
+	// joblessFor is how long a runner may be without a job while some wait. One
+	// that works gets a job within seconds.
+	joblessFor = 10 * time.Minute
 	// cleanEvery limits how often leftover runners are looked at.
 	cleanEvery = 20 * time.Second
 	// maxWaiting bounds how many VMs of one scale set wait for a place.
@@ -69,9 +72,6 @@ type worker struct {
 	limit  *limit
 	log    *slog.Logger
 	news   chan struct{} // GitHub said something
-	// room returns how many more VMs the App may start, and reserves them until
-	// release is called.
-	room func(ctx context.Context, want int) (n int, release func())
 
 	// lock keeps message handling and reconcile apart. It is a channel so that
 	// waiting for it ends with the context.
@@ -672,7 +672,7 @@ func (w *worker) reconcile(ctx context.Context) (ask bool, err error) {
 		if i.HadJob() {
 			busy[i.ID] = true
 		}
-		if !i.HadJob() || time.Since(i.FinishedAt) > settleFor {
+		if !i.HadJob() || w.c.Fleet.Since(i.FinishedAt) > settleFor {
 			stale = append(stale, i)
 		}
 	}
@@ -693,22 +693,34 @@ func (w *worker) reconcile(ctx context.Context) (ask bool, err error) {
 	if w.leave && !w.c.Fleet.Offered(w.label, w.source.policy.Machines) {
 		want = 0 // no machine will ever come for the jobs that still wait
 	}
+	if ask && want > 0 {
+		idle = slices.DeleteFunc(idle, func(i store.Instance) bool {
+			if w.c.Fleet.Since(i.AssignedAt) < joblessFor {
+				return false
+			}
+			gone, err := w.dismiss(ctx, &i, func() error { return w.c.Fleet.GiveUp(ctx, i.ID) })
+			errs = append(errs, err)
+			return gone
+		})
+	}
 	have := len(idle) + len(ready) + len(waiting)
-	if register := min(want-len(idle), len(ready)); ask && register > 0 {
+	if register := min(want-len(idle), len(ready)); ask && !paused && register > 0 {
 		errs = append(errs, w.register(ctx, ready[:register]))
+		ready = ready[register:] // those with a runner may have a job by now
 	}
 	switch {
+	case paused: // the jobs stay at GitHub
+		w.surplusSince = time.Time{}
+		errs = append(errs, w.shrink(ctx, have, waiting, ready, idle, ask, "new work is paused"))
 	case have < want:
 		w.surplusSince = time.Time{}
-		if !paused {
-			errs = append(errs, w.launch(ctx, min(want-have, maxWaiting-len(waiting))))
-		}
+		errs = append(errs, w.launch(ctx, min(want-have, maxWaiting-len(waiting))))
 	case have == want:
 		w.surplusSince = time.Time{}
 	case w.surplusSince.IsZero() && !w.leave:
 		w.surplusSince = time.Now()
 	case w.leave || time.Since(w.surplusSince) >= surplusFor:
-		errs = append(errs, w.shrink(ctx, have-max(want, 0), waiting, ready, idle, ask))
+		errs = append(errs, w.shrink(ctx, have-max(want, 0), waiting, ready, idle, ask, "no job needs it"))
 	}
 	if w.leave && w.counted && want <= 0 && have == 0 && len(busy) == 0 {
 		w.end(errLeft)
@@ -798,11 +810,10 @@ func (w *worker) checkDrift(ctx context.Context) error {
 }
 
 func (w *worker) launch(ctx context.Context, n int) error {
-	n, release := w.room(ctx, n)
-	defer release()
 	for range n {
 		_, err := w.c.Fleet.Launch(ctx, fleet.Launch{
-			Purpose: api.PurposeGitHub, Size: w.label, TargetID: w.target.ID, ScaleSetID: w.set.ID, Machines: w.source.policy.Machines,
+			Purpose: api.PurposeGitHub, Size: w.label, TargetID: w.target.ID, ScaleSetID: w.set.ID,
+			App: w.source.app.Name, Max: w.source.policy.MaxJobs, Machines: w.source.policy.Machines,
 		})
 		if err != nil {
 			return err
@@ -862,9 +873,9 @@ func (w *worker) registerOne(ctx context.Context, i store.Instance, waited time.
 	})
 }
 
-// shrink ends n VMs that no job needs, the least useful first. Registered
-// runners go last, and only when GitHub confirms that they have no job.
-func (w *worker) shrink(ctx context.Context, n int, waiting, ready, idle []store.Instance, ask bool) error {
+// shrink ends n VMs without a job, the least useful first. Registered runners go
+// last, and only when GitHub confirms that they have no job.
+func (w *worker) shrink(ctx context.Context, n int, waiting, ready, idle []store.Instance, ask bool, why string) error {
 	slices.Reverse(waiting) // newest first
 	slices.SortStableFunc(waiting, func(a, b store.Instance) int {
 		return cmp.Compare(boolInt(a.State == api.InstanceBooting), boolInt(b.State == api.InstanceBooting))
@@ -873,7 +884,7 @@ func (w *worker) shrink(ctx context.Context, n int, waiting, ready, idle []store
 		if n <= 0 {
 			return nil
 		}
-		if err := w.c.Fleet.End(ctx, i.ID, "no job needs it"); err != nil && !errors.Is(err, store.ErrNotFound) {
+		if err := w.c.Fleet.End(ctx, i.ID, why); err != nil && !errors.Is(err, store.ErrNotFound) {
 			return err
 		}
 		n--
@@ -882,22 +893,31 @@ func (w *worker) shrink(ctx context.Context, n int, waiting, ready, idle []store
 		if n <= 0 || !ask {
 			return nil
 		}
-		err := w.removeRunner(ctx, &i)
-		if errors.Is(err, scaleset.JobStillRunningError) {
-			continue
-		}
+		gone, err := w.dismiss(ctx, &i, func() error { return w.c.Fleet.End(ctx, i.ID, why) })
 		if err != nil {
 			return err
 		}
-		if err := w.c.Fleet.End(ctx, i.ID, "no job needs it"); err != nil && !errors.Is(err, store.ErrNotFound) {
-			return err
+		if gone {
+			n--
 		}
-		if err := w.c.Fleet.RunnerRemoved(ctx, i.ID); err != nil {
-			return err
-		}
-		n--
 	}
 	return nil
+}
+
+// dismiss ends a VM whose runner waits for a job, unless GitHub says that it has
+// got one.
+func (w *worker) dismiss(ctx context.Context, i *store.Instance, end func() error) (gone bool, err error) {
+	err = w.removeRunner(ctx, i)
+	if errors.Is(err, scaleset.JobStillRunningError) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if err := end(); err != nil && !errors.Is(err, store.ErrNotFound) {
+		return false, err
+	}
+	return true, w.c.Fleet.RunnerRemoved(ctx, i.ID)
 }
 
 func boolInt(b bool) int {

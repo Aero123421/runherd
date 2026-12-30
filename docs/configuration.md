@@ -120,7 +120,7 @@ github:                             # example
 
 ```yaml server.yaml
 jobs:
-  max_duration: 6h                  # a VM is destroyed after this time, whatever it does
+  max_duration: 6h                  # how long a job may take; then its VM is destroyed
   boot_timeout: 5m                  # a VM that is not ready by then is replaced
 
 network:
@@ -211,7 +211,8 @@ limits:                             # what all VMs together may use
                                     # or 8GiB if that is more.
   disk: 200GiB                      # example. Default: all but a reserve.
   vms: 4                            # example. Default: as many as fit.
-cpu_ratio: 2                        # how many CPUs of VMs share a real one; jobs often wait for disk and network
+cpu_ratio: 2                        # how many CPUs of VMs share a real one; jobs often wait for disk and network.
+                                    # Default: 1 if there is a limits.cpu, otherwise 2.
 
 cache:
   tiers:                            # example. Default: one directory in data_dir.
