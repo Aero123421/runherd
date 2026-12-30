@@ -61,7 +61,8 @@ used up its time as well, and for the VM that has written the most when the mach
 Instance states: `pending → booting → ready → assigned → running → ending → gone`. What can go wrong on the way:
 
 - A VM or its runner ends before a job has started. It is replaced, and its machine rests for 1, 2, 4, 8 and then 15
-  minutes, so that the replacement goes elsewhere. This begins anew once a job has started there.
+  minutes, so that the replacement goes elsewhere. This begins anew once a job has started there. VMs that fail
+  together count once.
 - A runner has no job for ten minutes although some wait. The server takes it away at GitHub, which refuses if it has
   one after all, and replaces the VM. Its machine rests only if the runner never said that it listens for jobs. Then
   `runherd status` shows that VMs there do not get through to GitHub, until one does.

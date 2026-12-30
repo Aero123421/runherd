@@ -353,7 +353,7 @@ func TestDisconnectedApp(t *testing.T) {
 		w.within(5*time.Second, "scale sets", w.sets("acme linux", "me/one linux"))
 		job := w.job("acme/site", "linux", 10*time.Minute)
 		time.Sleep(time.Minute)
-		app.Removed = time.Now()
+		app.Removed = time.Now().Add(-2 * disconnectFor) // by a clock that was wrong
 		if err := w.db.PutApp(w.Context(), app); err != nil {
 			w.Fatal(err)
 		}
@@ -457,7 +457,7 @@ func TestMaxJobs(t *testing.T) {
 		var most atomic.Int32
 		go func() {
 			for sleep(ctx, time.Second) == nil {
-				n := len(w.fleet.Instances((*store.Instance).Placed))
+				n := len(w.fleet.Instances(func(i *store.Instance) bool { return i.Placed() && i.App == "app" }))
 				most.Store(max(most.Load(), int32(n)))
 			}
 		}()
@@ -471,7 +471,7 @@ func TestMaxJobs(t *testing.T) {
 // A personal account has no runners of its own, so each of its repositories needs a
 // scale set and a long poll.
 func TestManyRepositories(t *testing.T) {
-	for proto, connections := range map[string]int{"HTTP/1.1": 70, "HTTP/2.0": 1} {
+	for proto, connections := range map[string]int{"HTTP/1.1": 150, "HTTP/2.0": 1} {
 		t.Run(proto, func(t *testing.T) {
 			inWorld(t, func(w *world) {
 				var repos []string

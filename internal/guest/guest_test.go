@@ -712,6 +712,19 @@ func TestRunnerOutput(t *testing.T) {
 	}
 }
 
+// TestLeftBehind has a job leave a program behind that still has the output.
+func TestLeftBehind(t *testing.T) {
+	v := newVM(t)
+	err := os.WriteFile(filepath.Join(v.RunnerDir, "run.sh"), []byte("#!/bin/sh\nsleep 20 2>/dev/null &\n"), 0o755)
+	if err := errors.Join(err, v.saveState()); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if code := v.runGitHub(t.Context(), "jit", new(runnerOutput)); code != 0 || time.Since(start) > 15*time.Second {
+		t.Errorf("the runner ended with %d after %v", code, time.Since(start))
+	}
+}
+
 func TestWaitForSSH(t *testing.T) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

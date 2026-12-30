@@ -72,6 +72,12 @@ func TestReplacedWhileWorking(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 
 	old, _ := l.certificate()
+	if err := l.renew(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if now, _ := l.certificate(); now != old {
+		t.Error("a new certificate was replaced at once")
+	}
 	if err := l.replace(t.Context()); err != nil {
 		t.Fatal(err)
 	}

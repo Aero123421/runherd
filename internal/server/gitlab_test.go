@@ -32,6 +32,7 @@ import (
 	"runherd/internal/gitlab"
 	"runherd/internal/httpjson"
 	"runherd/internal/pki"
+	"runherd/internal/store"
 	"runherd/internal/vm/vmtest"
 )
 
@@ -419,6 +420,25 @@ func TestGitLabRules(t *testing.T) {
 
 	if err := gitlabEnd(t, c, out[1].ID); err != nil {
 		t.Error(err)
+	}
+
+	// Those that wait for a machine do not count, but only one more gets it.
+	drain := func(yes bool) {
+		t.Helper()
+		if _, err := s.fleet.UpdateAgent(t.Context(), s.fleet.Machines()[0].ID, func(a *store.Agent) error { a.Drained = yes; return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	placed := func() int {
+		return len(s.fleet.Instances(func(i *store.Instance) bool { return i.Purpose == api.PurposeGitLab && i.Placed() }))
+	}
+	drain(true)
+	want("", api.GitLabInstancesRequest{Count: 1})
+	want("", api.GitLabInstancesRequest{Count: 1})
+	drain(false)
+	eventually(t, "a VM to get the machine", func() bool { return placed() > 2 })
+	if n := placed(); n != 3 {
+		t.Errorf("%d VMs have a machine, want 3", n)
 	}
 	if err := s.fleet.Pause(t.Context(), &api.Pause{Reason: "lunch"}); err != nil {
 		t.Fatal(err)

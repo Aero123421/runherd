@@ -68,8 +68,12 @@ type Server struct {
 	code      string // for the App that was just made
 	requests  map[string]int
 	ids       map[string]int // of repositories, by name
-	open      map[net.Conn]bool
-	accepted  int
+
+	// connMu guards the rest. It is not mu, because a handler may hold that while it
+	// waits for its connection.
+	connMu   sync.Mutex
+	open     map[net.Conn]bool
+	accepted int
 }
 
 type install struct {
@@ -181,8 +185,8 @@ func prepare(t testing.TB) *Server {
 	s.EnableHTTP2 = true
 	s.TLS = &tls.Config{NextProtos: []string{"h2", "http/1.1"}} // the client chooses, as at GitHub
 	s.Config.ConnState = func(c net.Conn, state http.ConnState) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
+		s.connMu.Lock()
+		defer s.connMu.Unlock()
 		switch state {
 		case http.StateNew:
 			s.open[c] = true
@@ -324,8 +328,8 @@ func (s *Server) Requests() map[string]int {
 
 // Connections returns how many connections are open and how many there were.
 func (s *Server) Connections() (open, accepted int) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
 	return len(s.open), s.accepted
 }
 
@@ -1020,11 +1024,19 @@ func (s *Server) queue(w http.ResponseWriter, r *http.Request) *set {
 	return v
 }
 
+// wake lets the handlers that wait look again. Without the lock, one that is just
+// about to wait would miss it.
+func (s *Server) wake() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cond.Broadcast()
+}
+
 func (s *Server) poll(w http.ResponseWriter, r *http.Request) {
 	last, _ := strconv.Atoi(r.FormValue("lastMessageId"))
-	timeout := time.AfterFunc(s.PollTime, s.cond.Broadcast)
+	timeout := time.AfterFunc(s.PollTime, s.wake)
 	defer timeout.Stop()
-	defer context.AfterFunc(r.Context(), s.cond.Broadcast)()
+	defer context.AfterFunc(r.Context(), s.wake)()
 	deadline := time.Now().Add(s.PollTime)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1180,9 +1192,9 @@ func (s *Server) auth(r *http.Request) *runner {
 }
 
 func (s *Server) runnerJob(w http.ResponseWriter, r *http.Request) {
-	timeout := time.AfterFunc(time.Second, s.cond.Broadcast)
+	timeout := time.AfterFunc(time.Second, s.wake)
 	defer timeout.Stop()
-	defer context.AfterFunc(r.Context(), s.cond.Broadcast)()
+	defer context.AfterFunc(r.Context(), s.wake)()
 	deadline := time.Now().Add(time.Second)
 	s.mu.Lock()
 	defer s.mu.Unlock()

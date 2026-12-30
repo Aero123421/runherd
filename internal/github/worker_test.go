@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"runherd/internal/api"
+	"runherd/internal/config"
 	"runherd/internal/github/githubtest"
 	"runherd/internal/store"
 )
@@ -266,9 +268,10 @@ func TestDeadConnections(t *testing.T) {
 }
 
 // The server alone is cut off, from GitHub and from its machines. A runner that
-// waits gets a job just before its machine is back, or just after.
+// waits gets a job just before its machine is back, or just after. Or it never
+// does, because the App is uninstalled while the server restarts.
 func TestCutOff(t *testing.T) {
-	for _, first := range []string{"job", "machine"} {
+	for _, first := range []string{"job", "machine", "goodbye"} {
 		t.Run(first+" first", func(t *testing.T) {
 			inWorld(t, func(w *world) {
 				is := func(state api.InstanceState) func() bool {
@@ -290,6 +293,15 @@ func TestCutOff(t *testing.T) {
 					return true
 				})
 				w.within(3*time.Minute, "the VM to be given up", is(api.InstanceEnding))
+				if first == "goodbye" {
+					w.stop()
+					w.github.Uninstall("acme")
+					w.github.Intercept(noJobs)
+					w.serve()
+					w.within(time.Minute, "the VM to end", func() bool { return len(w.fleet.Instances(nil)) == 0 })
+					time.Sleep(time.Minute) // for the runner's last request
+					return
+				}
 				if first == "machine" {
 					w.online.Store(w.fleet)
 					time.Sleep(time.Minute)
@@ -569,7 +581,9 @@ func TestNoJob(t *testing.T) {
 				w.within(time.Minute, "a scale set", w.sets("acme linux"))
 				w.github.Intercept(answer)
 				job := w.job("acme/site", "linux", time.Minute)
-				time.Sleep(joblessFor)
+				time.Sleep(joblessFor / 2)
+				w.restart(func(*config.GitHub) {}) // its time begins anew
+				time.Sleep(joblessFor - time.Second)
 				if len(w.github.Runners()) != 1 {
 					w.Error("the runner was given up too early")
 				}
@@ -594,18 +608,24 @@ func TestRestoredDatabase(t *testing.T) {
 	inWorld(t, func(w *world) {
 		w.github.Install("acme", "Organization")
 		time.Sleep(time.Minute)
-		// A job from back then, whose end nobody will tell us.
+		// A job from back then, whose end nobody will tell us. By the clock of that
+		// time its VM ends tomorrow.
 		set, err := w.db.ScaleSet(w.Context(), w.target("acme").ID, "linux")
 		if err != nil {
 			w.Fatal(err)
 		}
 		old := &store.Job{ID: "job-old", ScaleSetID: set.ID, TargetID: set.TargetID, RequestID: 1, State: api.JobRunning, Repo: "acme/site", QueuedAt: time.Now()}
-		if err := w.db.PutJob(w.Context(), old); err != nil {
+		vm := &store.Instance{
+			ID: "ins-old", Purpose: api.PurposeGitHub, Size: "linux", TargetID: set.TargetID, ScaleSetID: set.ID,
+			State: api.InstanceGone, Runner: "linux-old", JobID: old.ID, FinishedAt: time.Now().Add(24 * time.Hour),
+		}
+		if err := errors.Join(w.db.PutJob(w.Context(), old), w.db.PutInstance(w.Context(), vm)); err != nil {
 			w.Fatal(err)
 		}
 		w.within(10*time.Minute, "the old job to be closed", func() bool {
 			j, err := w.db.Job(w.Context(), old.ID)
 			return err == nil && j.State == api.JobCompleted && j.Result == "gone"
 		})
+		w.succeeds(3*time.Minute, w.job("acme/site", "linux", time.Minute))
 	})
 }

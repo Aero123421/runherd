@@ -55,22 +55,30 @@ func (b *slowBackend) Destroy(_ context.Context, id string) error {
 
 func (b *slowBackend) Images() vm.Images { return noImages{} }
 
+func (b *slowBackend) Configure(context.Context, api.Reach) error { return nil }
+
 type noImages struct{}
 
 func (noImages) Want(api.AgentSettings)   {}
 func (noImages) States() []api.ImageState { return nil }
 
-// TestRefusals has a server that refuses a machine in one way or another.
+// TestRefusals has a server that refuses a machine in one way or another, but not
+// always.
 func TestRefusals(t *testing.T) {
 	log := slog.New(slog.DiscardHandler)
 	var requests, gone atomic.Int32
+	answer := httpjson.Handle(log, func(*http.Request) (any, error) {
+		switch n := requests.Add(1); {
+		case n%3 > 0 || gone.Load() > 0:
+			return nil, httpjson.Errorf(api.CodeRemoved, "go away")
+		case n%2 > 0:
+			return nil, httpjson.Errorf(api.CodeUnauthorized, "go away")
+		}
+		return api.SyncResponse{Instances: []api.InstanceSpec{{ID: "ins-1"}}}, nil
+	})
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Connection", "close") // time stands still while one is open
-		code := api.CodeRemoved
-		if requests.Add(1)%3 == 0 && gone.Load() == 0 {
-			code = api.CodeUnauthorized
-		}
-		httpjson.WriteError(log, w, r, httpjson.Errorf(code, "go away"))
+		answer.ServeHTTP(w, r)
 	}))
 	defer s.Close()
 	synctest.Test(t, func(t *testing.T) {
@@ -93,6 +101,41 @@ func TestRefusals(t *testing.T) {
 		gone.Store(1)
 		if err := <-done; !errors.Is(err, ErrRemoved) || a.VMs() != 0 {
 			t.Errorf("a machine that was removed has %d VMs, %v", a.VMs(), err)
+		}
+	})
+}
+
+// TestOldTimes takes over VMs from an agent that ran while the clock was wrong.
+func TestOldTimes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := &slowBackend{vms: map[string]bool{"boots": true, "works": true}}
+		a := &Agent{
+			Options: Options{Backend: b, VMDir: t.TempDir(), Log: slog.New(slog.DiscardHandler)},
+			wake:    make(chan struct{}, 1), instances: map[string]*instance{},
+		}
+		old := time.Now().Add(-9 * time.Hour)
+		for _, r := range []record{
+			{Spec: api.InstanceSpec{ID: "boots", BootSeconds: 3600}, Status: api.InstanceStatus{Phase: api.PhaseBooting}, CreatedAt: old},
+			{Spec: api.InstanceSpec{ID: "works"}, Status: api.InstanceStatus{Phase: api.PhaseRunning}, CreatedAt: old, HandedAt: old, MaxSeconds: 3600},
+		} {
+			a.newInstance(r).store()
+		}
+		if err := a.adopt(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		ctx, stop := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() { a.watch(ctx); close(done) }()
+		defer func() { stop(); <-done }()
+		for _, over := range []bool{false, true} {
+			time.Sleep(50 * time.Minute)
+			a.mu.Lock()
+			for id, i := range a.instances {
+				if i.Status.Phase.Ended() != over {
+					t.Errorf("the VM that %s is %s: %s", id, i.Status.Phase, i.Status.Message)
+				}
+			}
+			a.mu.Unlock()
 		}
 	})
 }

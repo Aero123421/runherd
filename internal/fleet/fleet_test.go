@@ -213,8 +213,9 @@ func TestWarmVMs(t *testing.T) {
 	}
 
 	// A job takes one, and another one follows.
-	if i, _ := p.Instance(p.launch("small", "x")); i.State != api.InstanceReady {
-		t.Errorf("a job did not get a VM that was ready: %s", i.State)
+	i, err := p.Launch(t.Context(), Launch{Purpose: api.PurposeGitLab, Size: "small", Group: "g", SSHKey: "key"})
+	if err != nil || i.State != api.InstanceReady || i.Purpose != api.PurposeGitLab || i.Group != "g" || i.SSHKey != "key" {
+		t.Errorf("a job did not get a VM that was ready: %+v, %v", i, err)
 	}
 	p.step(time.Second)
 	if n := len(p.warmOnes()); n != 2 {
@@ -256,6 +257,15 @@ func TestWarmVMs(t *testing.T) {
 	if w := p.warmOnes(); len(w) != 2 || slices.ContainsFunc(w, isOld) {
 		t.Errorf("%d VMs wait, some of them for more than a day", len(w))
 	}
+
+	// A job does not go where VMs fail, even if one waits there.
+	p.fails(p.launch("small", "x"))
+	p.step(time.Second)
+	next := p.launch("small", "x")
+	if p.on(next) != "" || len(p.warmOnes()) == 0 {
+		t.Errorf("the job is on %q, which rests", p.on(next))
+	}
+	p.end(next)
 
 	// The owner of the machine is back.
 	p.state["a"].Accepting, p.state["a"].Reason = false, "its owner uses it"
@@ -423,20 +433,26 @@ func TestFailures(t *testing.T) {
 	wants(time.Minute)
 }
 
-// TestRunnerEnds has runners end without a job.
+// TestRunnerEnds has runners end without a job. The one that ends with 1 does so
+// because it has been removed at GitHub.
 func TestRunnerEnds(t *testing.T) {
-	for code, want := range map[int]string{0: "its runner ended without a job", 7: "its runner ended without a job (exit code 7)"} {
+	for code, want := range map[int]string{0: "its runner ended without a job", 7: "its runner ended without a job (exit code 7)", 1: ""} {
 		p := newPool(t, Config{})
 		p.add("m", 8, 64)
 		p.step(0)
 		id := p.launch("small", "x")
 		p.step(0)
 		p.assign(id)
+		if want == "" {
+			if err := p.RunnerRemoved(t.Context(), id); err != nil {
+				t.Fatal(err)
+			}
+		}
 		p.says(id, func(s *api.InstanceStatus) {
 			s.Phase, s.Listening, s.Result = api.PhaseExited, true, &api.RunResult{ExitCode: code}
 		})
 		p.step(0)
-		if rest, why := p.rests("m"); rest != time.Minute || why != want {
+		if rest, why := p.rests("m"); (rest == time.Minute) != (want != "") || why != want {
 			t.Errorf("rests for %v: %s", rest, why)
 		}
 	}
@@ -571,6 +587,18 @@ func TestRestart(t *testing.T) {
 		p.is(id, api.InstanceAssigned)
 	}
 	p.step(time.Hour + 2*time.Minute)
+	p.is(id, api.InstanceEnding)
+
+	// Or it was wrong when the job ended, and the VM did not.
+	id = p.launch("small", "x")
+	p.step(0)
+	p.assign(id)
+	if err := p.Finished(t.Context(), id); err != nil {
+		t.Fatal(err)
+	}
+	p.clock = p.clock.Add(-9 * time.Hour)
+	p.restart(cfg)
+	p.step(2 * time.Minute)
 	p.is(id, api.InstanceEnding)
 }
 

@@ -106,7 +106,11 @@ func (w *world) serve() {
 	}
 	var wg sync.WaitGroup
 	wg.Go(func() { f.Run(ctx) })
-	wg.Go(func() { _ = w.c.Run(ctx) })
+	wg.Go(func() {
+		if sleep(ctx, time.Millisecond) == nil { // so that it finds what the test installs now
+			_ = w.c.Run(ctx)
+		}
+	})
 	w.stop = sync.OnceFunc(func() { cancel(); wg.Wait() })
 	w.Cleanup(w.stop)
 }
