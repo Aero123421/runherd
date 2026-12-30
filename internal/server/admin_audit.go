@@ -252,11 +252,11 @@ func (l *adminAudit) tidy(ctx context.Context, s *Server) error {
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
-	// The mark comes first. If the server ends here, events before the start do not
-	// count, and go the next time.
-	if err == nil {
+	if err == nil && seq <= m.Seq { // later ones are not copied yet
 		m.Start, m.StartHash = seq, hash
 	}
+	// The mark comes first. If the server ends here, events before the start do not
+	// count, and go the next time.
 	if err := l.set(ctx, s, m); err != nil {
 		return err
 	}
