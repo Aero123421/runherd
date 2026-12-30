@@ -32,7 +32,8 @@ Entra ID, Okta, Google Workspace, Keycloak or Authentik. There are no passwords 
 - `users` are e-mail addresses that the provider calls verified (`email_verified`). Entra ID never does, so use groups.
 - `groups` are taken from the claim `groups`, or another one with `groups_claim`. Entra ID sends it only after you have
   added a groups claim to the app registration, under *Token configuration*, and then with the object IDs of the groups
-  instead of their names. Google Workspace sends no groups, so use addresses.
+  instead of their names. In a large company choose *Groups assigned to the application* there, because the claim is
+  missing for people in more than 200 groups. Google Workspace sends no groups, so use addresses.
 
 | Role | May |
 |---|---|
@@ -41,13 +42,14 @@ Entra ID, Okta, Google Workspace, Keycloak or Authentik. There are no passwords 
 | admin | everything: machines, credentials, tokens, images, the audit log |
 
 With `targets`, a role only counts for these accounts (`acme`) or repositories (`acme/website`). What concerns everyone,
-such as machines and images, needs a role without them. Changed roles apply at the next request, and removing somebody from a group ends what they may do as
-soon as their session ends (`auth.session`, 12 hours).
+such as machines and images, needs a role without them. Changed roles apply at the next request, and removing somebody
+from a group ends what they may do as soon as their session ends (`auth.session`, 12 hours).
 
 The interface is a listener of its own that has nothing in common with the port for machines. It loads nothing from
 elsewhere, has no function that shows a secret or opens a shell, and answers only to its own name.
 
-A proxy with TLS in front works as well: set `ui.url` to the public address and let `ui.listen` be `127.0.0.1:7480`.
+A proxy with TLS in front works as well: set `ui.url` to the public address and let `ui.listen` be `127.0.0.1:7480`. The
+same settings are right for a tunnel that opens no port in your network, such as Cloudflare Tunnel with Access in front.
 
 ## Command line and automation
 
