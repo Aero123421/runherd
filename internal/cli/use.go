@@ -1,0 +1,362 @@
+package cli
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"runherd/internal/api"
+	"runherd/internal/config"
+)
+
+func ratio(a, b int64) string { return fmt.Sprintf("%d/%d", a, b) }
+
+func seg(s string) string { return url.PathEscape(s) }
+
+// --- machines
+
+func (c *cli) machineCommand() *cobra.Command {
+	list := command("list", "List all machines", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+		return show(ctx, c, "machines", c.machines)
+	})
+	details := command("show NAME", "Show one machine", cobra.ExactArgs(1), func(ctx context.Context, args []string) error {
+		return show(ctx, c, "machines/"+seg(args[0]), c.machine)
+	})
+	var why string
+	drain := command("drain NAME", "Let a machine finish its jobs and give it no new ones", cobra.ExactArgs(1), func(ctx context.Context, args []string) error {
+		return c.updateMachine(ctx, args[0], api.UpdateMachineRequest{Drained: new(true), Reason: why}, "gets no new jobs")
+	})
+	drain.Flags().StringVar(&why, "reason", "", "shown to others and kept in the audit log")
+	resume := command("resume NAME", "Give a drained machine jobs again", cobra.ExactArgs(1), func(ctx context.Context, args []string) error {
+		return c.updateMachine(ctx, args[0], api.UpdateMachineRequest{Drained: new(false)}, "gets jobs again")
+	})
+	label := command("label NAME KEY=VALUE... KEY-...", "Set labels, or remove them with a dash at the end", cobra.MinimumNArgs(2), c.labelMachine)
+	remove := command("remove NAME", "Remove a machine; its certificate stops working at once", cobra.ExactArgs(1), func(ctx context.Context, args []string) error {
+		if err := c.call(ctx, http.MethodDelete, "machines/"+seg(args[0]), nil, nil); err != nil {
+			return err
+		}
+		c.line("%s is removed. Run `runherd service remove agent` on it to clean up there.", args[0])
+		return nil
+	})
+	return group("machine", "The machines that run jobs", list, details, c.addMachineCommand(), drain, resume, label, remove)
+}
+
+func (c *cli) updateMachine(ctx context.Context, name string, req api.UpdateMachineRequest, done string) error {
+	var m api.Machine
+	if err := c.call(ctx, http.MethodPatch, "machines/"+seg(name), req, &m); err != nil {
+		return err
+	}
+	return c.print(m, func() { c.line("%s %s.", m.Name, done) })
+}
+
+func (c *cli) labelMachine(ctx context.Context, args []string) error {
+	var m api.Machine
+	if err := c.call(ctx, http.MethodGet, "machines/"+seg(args[0]), nil, &m); err != nil {
+		return err
+	}
+	set := maps.Clone(m.Labels)
+	if set == nil {
+		set = map[string]string{}
+	}
+	for _, a := range args[1:] {
+		if k, ok := strings.CutSuffix(a, "-"); ok && !strings.Contains(a, "=") {
+			delete(set, k)
+			continue
+		}
+		k, v, ok := strings.Cut(a, "=")
+		if !ok || k == "" {
+			return fmt.Errorf("%q is neither KEY=VALUE nor KEY-", a)
+		}
+		set[k] = v
+	}
+	return c.updateMachine(ctx, args[0], api.UpdateMachineRequest{Labels: set}, "has the labels: "+cmp.Or(labels(set), "none"))
+}
+
+func (c *cli) addMachineCommand() *cobra.Command {
+	var set map[string]string
+	var valid string
+	var uses int
+	cmd := command("add", "Print the command that adds a machine", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+		ttl, err := config.ParseDuration(valid)
+		if err != nil {
+			return err
+		}
+		var j api.CreateJoinResponse
+		if err := c.call(ctx, http.MethodPost, "join", api.CreateJoinRequest{Labels: set, TTLSeconds: int64(ttl.D().Seconds()), Uses: uses}, &j); err != nil {
+			return err
+		}
+		return c.print(j, func() {
+			token := j.Join.Reveal()
+			c.line("Install Runherd on the new machine and run this there:\n")
+			c.line("  Linux      sudo runherd join %s", token)
+			c.line("  Mac        runherd join %s", token)
+			c.line("  Windows    runherd join %s", token)
+			c.line("             (in a terminal opened with \"Run as administrator\")\n")
+			c.line("Add --shared on a PC that somebody works on: it then only takes jobs while nobody uses it.")
+			c.line("The command works for %s until %s.", count(uses, "machine", "machines"), j.ExpiresAt.Local().Format("Mon 15:04"))
+		})
+	})
+	cmd.Flags().StringToStringVar(&set, "label", nil, "labels for the machine, KEY=VALUE")
+	cmd.Flags().StringVar(&valid, "valid", "1h", "how long the command works")
+	cmd.Flags().IntVar(&uses, "uses", 1, "how many machines may use it")
+	return cmd
+}
+
+func (c *cli) machine(m api.Machine) {
+	f, s := m.Facts, m.State
+	c.line("%s is %s.", m.Name, machineStatus(m))
+	c.line("  %s, %s, agent %s, %d CPUs, %d GiB of memory", f.Platform, cmp.Or(f.OSVersion, "unknown version"), f.AgentVersion, f.CPUs, f.MemoryMiB>>10)
+	c.line("  For jobs: %d CPUs (shared up to %s times), %d GiB of memory, %d GiB of disk", s.Room.CPU, strconv.FormatFloat(s.CPURatio, 'g', 3, 64), s.Room.MemoryMiB>>10, s.Room.DiskGiB)
+	c.line("  In use: %s with %d CPUs and %d GiB", count(m.Instances, "VM", "VMs"), m.Used.CPU, m.Used.MemoryMiB>>10)
+	for _, b := range f.Backends {
+		guests := make([]string, 0, len(b.Guests))
+		for _, g := range b.Guests {
+			guests = append(guests, g.String())
+		}
+		c.line("  Runs %s with %s", strings.Join(guests, " and "), b.Name)
+	}
+	if len(m.Labels) > 0 {
+		c.line("  Labels: %s", labels(m.Labels))
+	}
+	if len(s.Images) > 0 {
+		c.line("")
+		rows := make([][]string, 0, len(s.Images))
+		for _, i := range s.Images {
+			rows = append(rows, []string{i.Name, i.Phase, i.Message})
+		}
+		c.table("IMAGE STATE DETAILS", rows)
+	}
+	if len(s.Tiers) > 0 {
+		c.line("")
+		rows := make([][]string, 0, len(s.Tiers))
+		for _, t := range s.Tiers {
+			rows = append(rows, []string{t.Path, t.Kind, size(t.Used) + " of " + size(t.Capacity), strconv.Itoa(t.Blobs)})
+		}
+		c.table("CACHE KIND USED FILES", rows)
+	}
+}
+
+// --- jobs
+
+func (c *cli) jobCommand() *cobra.Command {
+	var state, repo, why string
+	var limit int
+	list := command("list", "List jobs, newest first", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+		q := url.Values{"limit": {strconv.Itoa(limit)}}
+		if state != "" {
+			q.Set("state", state)
+		}
+		if repo != "" {
+			q.Set("repo", repo)
+		}
+		return show(ctx, c, "jobs?"+q.Encode(), c.jobs)
+	})
+	list.Flags().StringVar(&state, "state", "", "only queued, assigned, running or completed jobs")
+	list.Flags().StringVar(&repo, "repo", "", "only this repository, OWNER/NAME")
+	list.Flags().IntVar(&limit, "limit", 30, "how many")
+	details := command("show ID", "Show one job, and why it waits", cobra.ExactArgs(1), func(ctx context.Context, args []string) error {
+		return show(ctx, c, "jobs/"+seg(args[0]), c.job)
+	})
+	stop := command("stop ID", "Stop a job by turning off its VM", cobra.ExactArgs(1), func(ctx context.Context, args []string) error {
+		return c.act(ctx, "jobs/"+seg(args[0])+"/stop", why, "The job is stopped.")
+	})
+	stop.Flags().StringVar(&why, "reason", "", "kept in the audit log")
+	return group("job", "Jobs that wait, run or ran here", list, details, stop)
+}
+
+func (c *cli) act(ctx context.Context, path, reason, done string) error {
+	if err := c.call(ctx, http.MethodPost, path, api.ReasonRequest{Reason: reason}, nil); err != nil {
+		return err
+	}
+	c.line("%s", done)
+	return nil
+}
+
+// jobTime says how long a job has been in its state, or how long it took.
+func jobTime(j api.Job) string {
+	switch {
+	case !j.FinishedAt.IsZero() && !j.StartedAt.IsZero():
+		return span(j.FinishedAt.Sub(j.StartedAt)) + ", " + ago(j.FinishedAt)
+	case !j.FinishedAt.IsZero():
+		return ago(j.FinishedAt)
+	case !j.StartedAt.IsZero():
+		return "for " + span(time.Since(j.StartedAt))
+	}
+	return "for " + span(time.Since(j.QueuedAt))
+}
+
+func (c *cli) jobs(list []api.Job) {
+	rows := make([][]string, 0, len(list))
+	for _, j := range list {
+		rows = append(rows, []string{j.ID, cmp.Or(j.Result, string(j.State)), jobTime(j), j.Repo, j.Name, j.Label, j.Machine})
+	}
+	c.table("ID STATE TIME REPOSITORY JOB SIZE MACHINE", rows)
+}
+
+func (c *cli) job(j api.JobDetail) {
+	c.line("%s in %s: %s, %s", j.Name, j.Repo, cmp.Or(j.Result, string(j.State)), jobTime(j.Job))
+	if j.URL != "" {
+		c.line("  %s", j.URL)
+	}
+	c.line("  Asked for %s, waited %s", j.Label, span(waited(j.Job)))
+	if j.Machine != "" {
+		c.line("  On %s in VM %s", j.Machine, j.Instance)
+	}
+	if j.VM != nil && j.VM.Reason != "" {
+		c.line("  The VM: %s", j.VM.Reason)
+	}
+	if o := j.Outcome; o != nil {
+		c.line("  Used up to %.1f GiB of memory; %d cache hits, %d misses", float64(o.PeakMemoryMiB)/1024, o.CacheHits, o.CacheMisses)
+	}
+	if len(j.Waiting) > 0 {
+		c.line("\nWhy it waits:")
+		for _, w := range j.Waiting {
+			c.line("  %s", w)
+		}
+	}
+}
+
+func waited(j api.Job) time.Duration {
+	switch {
+	case !j.StartedAt.IsZero():
+		return j.StartedAt.Sub(j.QueuedAt)
+	case !j.FinishedAt.IsZero():
+		return j.FinishedAt.Sub(j.QueuedAt)
+	}
+	return time.Since(j.QueuedAt)
+}
+
+// --- VMs, targets, sizes
+
+func (c *cli) vmCommand() *cobra.Command {
+	list := command("list", "List all VMs", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+		return show(ctx, c, "vms", func(list []api.Instance) {
+			rows := make([][]string, 0, len(list))
+			for _, v := range list {
+				rows = append(rows, []string{v.ID, string(v.State), ago(v.CreatedAt), v.Size, v.Machine, v.Job, v.Reason})
+			}
+			c.table("ID STATE CREATED SIZE MACHINE JOB DETAILS", rows)
+		})
+	})
+	var why string
+	stop := command("stop ID", "Turn off a VM; a job in it fails", cobra.ExactArgs(1), func(ctx context.Context, args []string) error {
+		return c.act(ctx, "vms/"+seg(args[0])+"/stop", why, "The VM is turned off.")
+	})
+	stop.Flags().StringVar(&why, "reason", "", "kept in the audit log")
+	return group("vm", "The virtual machines", list, stop)
+}
+
+func (c *cli) targetCommand() *cobra.Command {
+	set := func(use, short string, paused bool, done string) *cobra.Command {
+		return command(use, short, cobra.ExactArgs(1), func(ctx context.Context, args []string) error {
+			var t api.Target
+			if err := c.call(ctx, http.MethodPatch, "targets/"+seg(args[0]), api.UpdateTargetRequest{Paused: &paused}, &t); err != nil {
+				return err
+			}
+			return c.print(t, func() { c.line("%s %s", t.Name, done) })
+		})
+	}
+	return group("target", "The repositories and organizations that send jobs",
+		command("list", "List them", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+			return show(ctx, c, "targets", c.targets)
+		}),
+		set("pause NAME", "Take no new jobs from one", true, "is paused. Its jobs wait at GitHub for up to a day."),
+		set("resume NAME", "Take jobs again", false, "sends jobs again."))
+}
+
+func (c *cli) sizeCommand() *cobra.Command {
+	list := command("list", "List what can be written after runs-on", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+		return show(ctx, c, "sizes", func(list []api.Size) {
+			rows := make([][]string, 0, len(list))
+			for _, s := range list {
+				status := count(s.Machines, "machine", "machines")
+				if s.Problem != "" {
+					status = s.Problem
+				}
+				rows = append(rows, []string{s.Name, s.Platform.String(), strconv.Itoa(s.Resources.CPU),
+					fmt.Sprintf("%d GiB", s.Resources.MemoryMiB>>10), fmt.Sprintf("%d GiB", s.Resources.DiskGiB), status})
+			}
+			c.table("RUNS-ON SYSTEM CPUS MEMORY DISK AVAILABLE", rows)
+		})
+	})
+	return group("size", "The sizes of VMs that jobs can ask for", list)
+}
+
+func (c *cli) pauseCommand() *cobra.Command {
+	var why string
+	cmd := command("pause", "Start nothing new anywhere; running jobs go on", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+		return c.act(ctx, "pause", why, "Paused. Nothing new starts until `runherd resume`.")
+	})
+	cmd.Flags().StringVar(&why, "reason", "", "shown to others and kept in the audit log")
+	return cmd
+}
+
+func (c *cli) resumeCommand() *cobra.Command {
+	return command("resume", "End a pause", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+		return c.act(ctx, "resume", "", "Jobs start again.")
+	})
+}
+
+// --- cache
+
+func (c *cli) cacheCommand() *cobra.Command {
+	summary := command("show", "Show how full it is and how much it helps", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+		return show(ctx, c, "cache", func(s api.CacheSummary) {
+			c.line("%s in %s", size(s.Bytes), count(s.Entries, "entry", "entries"))
+			if all := s.Hits + s.Misses; all > 0 {
+				c.line("%d of %d lookups were hits (%d %%)", s.Hits, all, s.Hits*100/all)
+			}
+			if len(s.Repos) > 0 {
+				c.line("")
+				rows := make([][]string, 0, len(s.Repos))
+				for _, r := range s.Repos {
+					rows = append(rows, []string{r.Repo, size(r.Bytes), strconv.Itoa(r.Entries), ago(r.UsedAt)})
+				}
+				c.table("REPOSITORY SIZE ENTRIES USED", rows)
+			}
+		})
+	})
+	list := command("list REPOSITORY", "List what a repository has cached", cobra.ExactArgs(1), func(ctx context.Context, args []string) error {
+		return show(ctx, c, "cache/entries?"+url.Values{"repo": {args[0]}}.Encode(), func(list []api.CacheEntry) {
+			rows := make([][]string, 0, len(list))
+			for _, e := range list {
+				rows = append(rows, []string{e.Key, size(e.Size), e.Scope, ago(e.CreatedAt), ago(e.UsedAt)})
+			}
+			c.table("KEY SIZE BRANCH SAVED USED", rows)
+		})
+	})
+	var prefix string
+	var all bool
+	clear := command("clear [REPOSITORY]", "Delete cached data", cobra.MaximumNArgs(1), func(ctx context.Context, args []string) error {
+		q := url.Values{}
+		switch {
+		case len(args) == 1 && !all:
+			q.Set("repo", args[0])
+		case len(args) == 1 || !all:
+			return errors.New("name a repository, or use --all for the cache of all of them")
+		}
+		if prefix != "" {
+			q.Set("prefix", prefix)
+		}
+		var r api.PurgeResponse
+		if err := c.call(ctx, http.MethodDelete, "cache/entries?"+q.Encode(), nil, &r); err != nil {
+			return err
+		}
+		return c.print(r, func() { c.line("%s deleted", count(int(r.Entries), "entry", "entries")) })
+	})
+	clear.Flags().StringVar(&prefix, "prefix", "", "only keys that start with this")
+	clear.Flags().BoolVar(&all, "all", false, "of all repositories")
+	return group("cache", "The cache of all jobs", summary, list, clear)
+}
+
+func sortedKeys[V any](m map[string]V) []string { return slices.Sorted(maps.Keys(m)) }

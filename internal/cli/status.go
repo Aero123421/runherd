@@ -1,0 +1,102 @@
+package cli
+
+import (
+	"context"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"runherd/internal/api"
+)
+
+func (c *cli) statusCommand() *cobra.Command {
+	return command("status", "Show what is going on and what needs attention", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+		return show(ctx, c, "overview", c.overview)
+	})
+}
+
+func (c *cli) overview(o api.Overview) {
+	online := 0
+	for _, m := range o.Machines {
+		if m.Online {
+			online++
+		}
+	}
+	c.line("%d of %s online, %s running, %d waiting", online, count(len(o.Machines), "machine", "machines"),
+		count(o.Running, "job", "jobs"), o.Queued)
+	if o.Cache.Entries > 0 {
+		c.line("The cache holds %s in %s.", size(o.Cache.Bytes), count(o.Cache.Entries, "entry", "entries"))
+	}
+	if p := o.Paused; p != nil {
+		c.line("\nPaused by %s %s%s. Nothing new starts until `runherd resume`.", p.By, ago(p.At), reason(p.Reason))
+	}
+	if len(o.Problems) > 0 {
+		c.line("\nThis needs attention:")
+		for _, p := range o.Problems {
+			c.line("  %s: %s", p.Subject, p.Message)
+			if p.Fix != "" {
+				c.line("    %s", p.Fix)
+			}
+		}
+	}
+	if len(o.Machines) > 0 {
+		c.line("")
+		c.machines(o.Machines)
+	}
+	if len(o.Targets) > 0 {
+		c.line("")
+		c.targets(o.Targets)
+	}
+}
+
+func reason(s string) string {
+	if s == "" {
+		return ""
+	}
+	return " (" + s + ")"
+}
+
+func machineStatus(m api.Machine) string {
+	switch {
+	case !m.Online && m.LastSeen.IsZero():
+		return "never seen"
+	case !m.Online:
+		return "offline for " + span(time.Since(m.LastSeen))
+	case m.Drained:
+		return "drained" + reason(m.DrainReason)
+	case !m.State.Accepting:
+		return "not now" + reason(m.State.Reason)
+	case time.Now().Before(m.RestingUntil):
+		return "resting for " + span(time.Until(m.RestingUntil))
+	}
+	return "ready"
+}
+
+func (c *cli) machines(list []api.Machine) {
+	rows := make([][]string, 0, len(list))
+	for _, m := range list {
+		room := m.State.Room
+		rows = append(rows, []string{
+			m.Name, machineStatus(m), m.Facts.Platform.String(), count(m.Instances, "VM", "VMs"),
+			ratio(int64(m.Used.CPU), int64(room.CPU)) + " CPUs",
+			ratio(m.Used.MemoryMiB>>10, room.MemoryMiB>>10) + " GiB", labels(m.Labels),
+		})
+	}
+	c.table("MACHINE STATUS SYSTEM RUNNING CPU MEMORY LABELS", rows)
+}
+
+func (c *cli) targets(list []api.Target) {
+	rows := make([][]string, 0, len(list))
+	for _, t := range list {
+		status := "ready"
+		switch {
+		case t.Paused:
+			status = "paused"
+		case t.Error != "":
+			status = t.Error
+		}
+		rows = append(rows, []string{t.Name, count(t.Running, "job", "jobs"), count(t.Queued, "job", "jobs"), strings.Join(t.Labels, " "), status})
+	}
+	c.table("TARGET RUNNING WAITING RUNS-ON STATUS", rows)
+}

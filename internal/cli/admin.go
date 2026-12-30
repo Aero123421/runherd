@@ -1,0 +1,327 @@
+package cli
+
+import (
+	"bufio"
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"runherd/internal/api"
+	"runherd/internal/client"
+	"runherd/internal/config"
+	"runherd/internal/github"
+	"runherd/internal/gitlab"
+	"runherd/internal/host"
+	"runherd/internal/image"
+	"runherd/internal/pki"
+	"runherd/internal/store"
+)
+
+// --- images
+
+func (c *cli) imageCommand() *cobra.Command {
+	list := command("list", "List images and where they are ready", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+		return show(ctx, c, "images", func(list []api.Image) {
+			rows := make([][]string, 0, len(list))
+			for _, i := range list {
+				state, runner := "in use", ""
+				if !i.Active {
+					state = "not in use"
+				}
+				if i.Manifest != nil {
+					runner = i.Manifest.RunnerVersion
+				}
+				where := make([]string, 0, len(i.Machines))
+				for _, m := range i.Machines {
+					text := m.Machine + ": " + m.Phase
+					if m.Message != "" {
+						text += " (" + m.Message + ")"
+					}
+					where = append(where, text)
+				}
+				rows = append(rows, []string{i.Name, i.ID, state, ago(i.CreatedAt), runner, strings.Join(where, ", ")})
+			}
+			c.table("IMAGE BUILD STATE MADE RUNNER MACHINES", rows)
+		})
+	})
+	build := command("build NAME", "Make a new build now instead of waiting for the weekly one", cobra.ExactArgs(1), func(ctx context.Context, args []string) error {
+		if err := c.call(ctx, http.MethodPost, "images/"+seg(args[0])+"/build", struct{}{}, nil); err != nil {
+			return err
+		}
+		c.line("A new build of %s starts soon. `runherd image list` shows how far it is.", args[0])
+		return nil
+	})
+	activate := command("activate BUILD", "Use this build from now on, for example one that was imported", cobra.ExactArgs(1), func(ctx context.Context, args []string) error {
+		var i api.Image
+		if err := c.call(ctx, http.MethodPost, "images/"+seg(args[0])+"/activate", struct{}{}, &i); err != nil {
+			return err
+		}
+		return c.print(i, func() { c.line("New VMs use this build of %s from now on.", i.Name) })
+	})
+	var file string
+	load := command("import NAME FILE", "Give an image made by hand to the agent on this machine", cobra.ExactArgs(2), func(ctx context.Context, args []string) error {
+		cfg, err := config.LoadAgent(file)
+		if err != nil {
+			return err
+		}
+		if err := image.Import(ctx, host.ImageDir(cfg), args[0], args[1]); err != nil {
+			return err
+		}
+		c.line("The agent takes it from here. When `runherd image list` shows it, start using it with `runherd image activate`.")
+		return nil
+	})
+	load.Flags().StringVar(&file, "config", config.DefaultFile("agent"), "the agent's configuration")
+	return group("image", "What VMs boot from", list, build, activate, load)
+}
+
+// --- GitHub and GitLab
+
+func (c *cli) githubCommand() *cobra.Command {
+	var o github.ConnectOptions
+	connect := command("connect", "Connect your account or an organization (opens a browser)", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+		return c.connectGitHub(ctx, o)
+	})
+	connectFlags(connect, &o)
+	list := command("list", "List the connected GitHub Apps", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+		return show(ctx, c, "apps", func(list []api.App) {
+			rows := make([][]string, 0, len(list))
+			for _, a := range list {
+				rows = append(rows, []string{a.Name, a.ID, a.URL, count(a.Targets, "target", "targets"), cmp.Or(ago(a.CreatedAt), "in server.yaml")})
+			}
+			c.table("NAME ID GITHUB SERVES CONNECTED", rows)
+		})
+	})
+	remove := command("remove ID", "Forget a GitHub App; delete it at GitHub as well", cobra.ExactArgs(1), func(ctx context.Context, args []string) error {
+		if err := c.call(ctx, http.MethodDelete, "apps/"+seg(args[0]), nil, nil); err != nil {
+			return err
+		}
+		c.line("Forgotten. The App itself still exists at GitHub, delete it in its settings there.")
+		return nil
+	})
+	return group("github", "The connection to GitHub", connect, list, remove)
+}
+
+func connectFlags(cmd *cobra.Command, o *github.ConnectOptions) {
+	cmd.Flags().StringVar(&o.Organization, "org", "", "an organization instead of your own account")
+	cmd.Flags().StringVar(&o.URL, "url", "https://github.com", "the address of your GitHub Enterprise Server")
+	cmd.Flags().StringVar(&o.Name, "app-name", "", "name of the GitHub App")
+}
+
+func (c *cli) connectGitHub(ctx context.Context, o github.ConnectOptions) error {
+	if _, err := c.open(); err != nil {
+		return err // before anything is made at GitHub
+	}
+	o.Open, o.Out = openBrowser, c.out
+	req, err := github.Connect(ctx, o)
+	if err != nil {
+		return err
+	}
+	var a api.App
+	if err := c.call(ctx, http.MethodPost, "apps", req, &a); err != nil {
+		return fmt.Errorf("the App was made at GitHub but not saved here: %w", err)
+	}
+	c.line("GitHub is connected as %s.", a.Name)
+	return nil
+}
+
+func (c *cli) gitlabCommand() *cobra.Command {
+	o := gitlab.RunnerOptions{}
+	conf := command("config", "Print a config.toml for gitlab-runner", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+		var t api.CreateTokenResponse
+		req := api.CreateTokenRequest{Name: "gitlab " + o.Group, Role: api.RoleGitLab, Targets: []string{o.Group}, TTLSeconds: int64((365 * config.Day).Seconds())}
+		if err := c.call(ctx, http.MethodPost, "tokens", req, &t); err != nil {
+			return err
+		}
+		if err := c.call(ctx, http.MethodGet, "gitlab/cache", nil, &o.Cache); err != nil {
+			return err
+		}
+		o.Access = t.Secret
+		_, err := fmt.Fprint(c.out, gitlab.RunnerConfig(o))
+		return err
+	})
+	conf.Flags().StringVar(&o.Size, "size", "runherd-linux", "size of the VMs")
+	conf.Flags().StringVar(&o.Group, "group", "gitlab", "name for the VMs of this gitlab-runner")
+	conf.Long = "Prints a complete config.toml for gitlab-runner. It contains two secrets: an access token that is\n" +
+		"valid for a year, and the key of the cache. Register the runner at GitLab and fill in its token."
+	return group("gitlab", "The connection to GitLab", conf)
+}
+
+// --- access
+
+func (c *cli) tokenCommand() *cobra.Command {
+	var role, valid string
+	var targets []string
+	create := command("create NAME", "Make an access token for a person or a program", cobra.ExactArgs(1), func(ctx context.Context, args []string) error {
+		ttl, err := config.ParseDuration(valid)
+		if err != nil {
+			return err
+		}
+		var t api.CreateTokenResponse
+		req := api.CreateTokenRequest{Name: args[0], Role: api.Role(role), Targets: targets, TTLSeconds: int64(ttl.D().Seconds())}
+		if err := c.call(ctx, http.MethodPost, "tokens", req, &t); err != nil {
+			return err
+		}
+		return c.print(t, func() {
+			c.line("%s", t.Secret.Reveal())
+			c.line("\nThis is shown only once and works until %s. Use it with `runherd login` or as %s.", t.Token.ExpiresAt.Local().Format(time.DateOnly), client.Env)
+		})
+	})
+	create.Flags().StringVar(&role, "role", "viewer", "viewer, operator, admin or gitlab")
+	create.Flags().StringSliceVar(&targets, "target", nil, "only for these targets")
+	create.Flags().StringVar(&valid, "valid", "90d", "how long it works")
+	list := command("list", "List access tokens", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+		return show(ctx, c, "tokens", func(list []api.Token) {
+			rows := make([][]string, 0, len(list))
+			for _, t := range list {
+				rows = append(rows, []string{t.ID, t.Name, string(t.Role), strings.Join(t.Targets, " "), t.CreatedBy, ago(t.UsedAt), t.ExpiresAt.Local().Format(time.DateOnly)})
+			}
+			c.table("ID NAME ROLE TARGETS MADE-BY USED EXPIRES", rows)
+		})
+	})
+	remove := command("delete ID", "Delete an access token", cobra.ExactArgs(1), func(ctx context.Context, args []string) error {
+		if err := c.call(ctx, http.MethodDelete, "tokens/"+seg(args[0]), nil, nil); err != nil {
+			return err
+		}
+		c.line("The token no longer works.")
+		return nil
+	})
+	return group("token", "Access tokens for people and programs", create, list, remove)
+}
+
+func (c *cli) auditCommand() *cobra.Command {
+	var limit int
+	var after int64
+	list := command("list", "List what people did, newest first", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+		q := url.Values{"limit": {strconv.Itoa(limit)}}
+		if after > 0 {
+			q.Set("after", strconv.FormatInt(after, 10))
+		}
+		return show(ctx, c, "audit?"+q.Encode(), func(list []api.AuditEvent) {
+			rows := make([][]string, 0, len(list))
+			for _, e := range list {
+				detail := ""
+				if len(e.Detail) > 0 {
+					b, _ := json.Marshal(e.Detail)
+					detail = string(b)
+				}
+				rows = append(rows, []string{strconv.FormatInt(e.Seq, 10), e.At.Local().Format(time.DateTime), e.Actor, e.Action, e.Object, detail})
+			}
+			c.table("NO TIME WHO DID TO DETAILS", rows)
+		})
+	})
+	list.Flags().IntVar(&limit, "limit", 50, "how many")
+	list.Flags().Int64Var(&after, "after", 0, "only events after this number, oldest first")
+	verify := command("verify", "Check that nobody changed or removed an entry", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+		var v api.AuditVerifyResponse
+		if err := c.call(ctx, http.MethodGet, "audit/verify", nil, &v); err != nil {
+			return err
+		}
+		if err := c.print(v, func() {
+			if v.Problem == "" {
+				c.line("All %d entries are intact.", v.Checked)
+			}
+		}); err != nil {
+			return err
+		}
+		if v.Problem != "" {
+			return errors.New(v.Problem)
+		}
+		return nil
+	})
+	return group("audit", "The record of everything people did", list, verify)
+}
+
+func (c *cli) loginCommand() *cobra.Command {
+	return command("login", "Use a server that runs somewhere else", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+		c.line("Paste an access token. `runherd token create` makes one on the server.")
+		text, err := bufio.NewReader(c.in).ReadString('\n')
+		if text = strings.TrimSpace(text); text == "" {
+			return cmp.Or(err, errors.New("nothing was entered"))
+		}
+		a, err := pki.ParseAccess(text)
+		if err != nil {
+			return err
+		}
+		who, err := client.Get[api.WhoAmI](ctx, client.New(a), "whoami")
+		if err != nil {
+			return err
+		}
+		if err := client.Save(a); err != nil {
+			return err
+		}
+		c.line("You are %s with the role %s.", who.Name, who.Role)
+		return nil
+	})
+}
+
+func (c *cli) logoutCommand() *cobra.Command {
+	return command("logout", "Forget the access token of this account", cobra.NoArgs, func(context.Context, []string) error {
+		return client.Forget()
+	})
+}
+
+func (c *cli) uiCommand() *cobra.Command {
+	return command("ui", "Open the web interface", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+		var l api.LoginLinkResponse
+		if err := c.call(ctx, http.MethodPost, "login-link", struct{}{}, &l); err != nil {
+			return err
+		}
+		return c.print(l, func() {
+			if openBrowser(l.URL.Reveal()) == nil {
+				c.line("Your browser opens the web interface.")
+				return
+			}
+			c.line("Open this address in a browser. It works once, until %s:\n\n  %s", l.ExpiresAt.Local().Format("15:04"), l.URL.Reveal())
+		})
+	})
+}
+
+func openBrowser(address string) error {
+	name, args := "xdg-open", []string{address}
+	switch {
+	case runtime.GOOS == "darwin":
+		name = "open"
+	case runtime.GOOS == "windows":
+		name, args = "rundll32", []string{"url.dll,FileProtocolHandler", address}
+	case os.Geteuid() == 0, os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "":
+		return errors.New("there is no desktop here")
+	}
+	return exec.Command(name, args...).Run()
+}
+
+// --- backup
+
+func (c *cli) backupCommand() *cobra.Command {
+	var file string
+	cmd := command("backup FILE", "Copy the database of the server on this machine, also while it runs", cobra.ExactArgs(1), func(ctx context.Context, args []string) error {
+		cfg, err := config.LoadServer(file)
+		if err != nil {
+			return err
+		}
+		if cfg.Database != "" {
+			return errors.New("this server keeps its data in PostgreSQL, use pg_dump")
+		}
+		if err := store.Copy(ctx, cfg.DataDir, args[0]); err != nil {
+			return err
+		}
+		c.line("%s is complete.", args[0])
+		if cfg.MasterKey.File != "" {
+			c.line("Its secrets can only be read with the master key. Keep a copy of %s somewhere else.", cfg.MasterKey.File)
+		}
+		return nil
+	})
+	cmd.Flags().StringVar(&file, "config", config.DefaultFile("server"), "the server's configuration")
+	return cmd
+}

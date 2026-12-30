@@ -1,0 +1,341 @@
+// Package host puts the agent of this machine together from its parts.
+package host
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/sync/errgroup"
+
+	"runherd/internal/agent"
+	"runherd/internal/api"
+	"runherd/internal/blob"
+	"runherd/internal/cache"
+	"runherd/internal/config"
+	"runherd/internal/guestbin"
+	"runherd/internal/hostinfo"
+	"runherd/internal/image"
+	"runherd/internal/presence"
+	"runherd/internal/version"
+	"runherd/internal/vm"
+)
+
+// backend is the hypervisor of this system.
+type backend interface {
+	vm.Backend
+	vm.Builder
+}
+
+// ImageDir is where the image manager of an agent works.
+func ImageDir(cfg config.Agent) string { return filepath.Join(cfg.DataDir, "images") }
+
+// Run is the agent of this machine. It returns nil only when parent ended.
+func Run(parent context.Context, cfg config.Agent, log *slog.Logger) error {
+	link, err := agent.OpenLink(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	peerTLS, err := link.PeerTLS()
+	if err != nil {
+		return err
+	}
+	internet, err := outbound(cfg)
+	if err != nil {
+		return err
+	}
+	g, ctx := errgroup.WithContext(parent)
+	blobs, err := blob.Open(ctx, blob.Options{Tiers: tiers(cfg), DemoteAfter: cfg.Cache.DemoteAfter.D(), Log: log})
+	if err != nil {
+		return err
+	}
+	store := cache.New(cache.Options{Blobs: blobs, Server: link, Peer: peerTLS, Log: log})
+	images := image.New(image.Options{Dir: ImageDir(cfg), Blobs: blobs, Bring: store.Bring, Server: link, HTTP: internet, Log: log})
+	b, err := openBackend(cfg, images, log)
+	if err != nil {
+		return err
+	}
+	images.SetBuilder(b)
+
+	info, err := hostinfo.Read()
+	if err != nil {
+		return err
+	}
+	m := &machine{cfg: cfg, info: info, backend: b, link: link, log: log, wake: make(chan struct{}, 1)}
+	m.owner = presence.Watch(ctx, log)
+	if cfg.Peer.Listen != "off" {
+		l, err := net.Listen("tcp", cfg.Peer.Listen)
+		if err != nil {
+			// Others fetch from elsewhere or do without.
+			log.Error("other machines cannot copy cached data from this one", "error", err)
+		} else {
+			m.peers = true
+			g.Go(func() error { return store.ServePeers(ctx, l) })
+		}
+	}
+	m.probe(ctx)
+	m.look()
+	a, err := agent.New(ctx, agent.Options{
+		Link: link, VMDir: cfg.VMDir, Backend: b, Cache: store, Log: log,
+		GuestBinary: func(p api.Platform) (string, error) { return guestbin.Extract(filepath.Join(cfg.DataDir, "guest"), p) },
+		Facts:       m.currentFacts, State: m.currentState, Wake: m.wake,
+	})
+	if err != nil {
+		return err
+	}
+	g.Go(func() error { return blobs.Run(ctx) })
+	g.Go(func() error { return store.Run(ctx) })
+	g.Go(func() error { return images.Run(ctx) })
+	g.Go(func() error { m.pass(ctx, images.Changed()); return nil })
+	if own, ok := b.(interface {
+		Run(context.Context) error
+		Changed() <-chan struct{}
+	}); ok { // Macs prepare macOS images by themselves
+		g.Go(func() error { return own.Run(ctx) })
+		g.Go(func() error { m.pass(ctx, own.Changed()); return nil })
+	}
+	g.Go(func() error { m.watch(ctx, a.VMs); return nil })
+	g.Go(func() error { return a.Run(ctx) })
+	log.Info("ready", "machine", cfg.Name)
+	switch err := g.Wait(); {
+	case parent.Err() != nil:
+		return nil
+	case errors.Is(err, agent.ErrRemoved):
+		// Starting again would not help. Joining again restarts the service.
+		log.Error(err.Error())
+		<-parent.Done()
+		return nil
+	default:
+		return err
+	}
+}
+
+// Check finds out whether this machine can run VMs, and describes it.
+func Check(ctx context.Context, cfg config.Agent) (api.Facts, error) {
+	log := slog.New(slog.DiscardHandler)
+	info, err := hostinfo.Read()
+	if err != nil {
+		return api.Facts{}, err
+	}
+	b, err := openBackend(cfg, image.New(image.Options{Dir: ImageDir(cfg), Log: log}), log)
+	if err != nil {
+		return api.Facts{}, err
+	}
+	found, err := b.Probe(ctx)
+	if err != nil {
+		return api.Facts{}, err
+	}
+	m := &machine{cfg: cfg, info: info}
+	return m.describe(found), nil
+}
+
+// outbound is the client for downloads from the internet.
+func outbound(cfg config.Agent) (*http.Client, error) {
+	proxy := http.ProxyFromEnvironment
+	if cfg.Proxy != "" {
+		u, err := url.Parse(cfg.Proxy)
+		if err != nil {
+			return nil, errors.New("proxy: not a valid address")
+		}
+		proxy = http.ProxyURL(u)
+	}
+	return &http.Client{Transport: &http.Transport{
+		Proxy: proxy, ForceAttemptHTTP2: true, TLSHandshakeTimeout: 15 * time.Second, ResponseHeaderTimeout: time.Minute,
+		DialContext: (&net.Dialer{Timeout: 15 * time.Second}).DialContext,
+	}}, nil
+}
+
+// tiers limits the cache on a computer that is there for somebody's own work.
+func tiers(cfg config.Agent) []config.Tier {
+	out := append([]config.Tier(nil), cfg.Cache.Tiers...)
+	for i := range out {
+		if t := &out[i]; t.Max == 0 && cfg.Mode == "shared" {
+			if d, err := hostinfo.Space(t.Path); err == nil {
+				t.Max = min(config.Bytes(d.Total/10), 50*config.GiB)
+			}
+		}
+	}
+	return out
+}
+
+// machine knows the condition of this machine and tells the agent when it
+// changes.
+type machine struct {
+	cfg     config.Agent
+	info    hostinfo.Info
+	backend vm.Backend
+	link    *agent.Link
+	owner   *presence.Watcher
+	peers   bool // other machines can copy blobs from this one
+	log     *slog.Logger
+	wake    chan struct{}
+
+	mu      sync.Mutex
+	facts   api.Facts
+	problem string // why it cannot run VMs
+	state   api.AgentState
+}
+
+func (m *machine) currentFacts(context.Context) (api.Facts, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.facts, nil
+}
+
+func (m *machine) currentState() api.AgentState {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.state
+}
+
+func (m *machine) poke() {
+	select {
+	case m.wake <- struct{}{}:
+	default:
+	}
+}
+
+// pass makes the agent report whenever c is signalled.
+func (m *machine) pass(ctx context.Context, c <-chan struct{}) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-c:
+			m.poke()
+		}
+	}
+}
+
+func (m *machine) describe(b ...api.BackendFacts) api.Facts {
+	return api.Facts{
+		Hostname: m.info.Hostname, Platform: api.HostPlatform(), OSVersion: m.info.OSVersion, AgentVersion: version.Version,
+		CPUs: m.info.CPUs, MemoryMiB: m.info.MemoryMiB, Backends: b,
+	}
+}
+
+// probe finds out what this machine can run. People install or repair a
+// hypervisor while the agent runs.
+func (m *machine) probe(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	b, err := m.backend.Probe(ctx)
+	if ctx.Err() != nil {
+		return
+	}
+	facts, problem := m.describe(b), ""
+	if err != nil {
+		facts, problem = m.describe(), "it cannot run VMs: "+err.Error()
+	}
+	if m.peers {
+		facts.PeerURL = m.peerURL()
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if problem != m.problem {
+		if problem != "" {
+			m.log.Error("this machine cannot run VMs", "error", err)
+		}
+		m.problem = problem
+	}
+	if !reflect.DeepEqual(facts, m.facts) {
+		m.facts = facts
+		m.poke()
+	}
+}
+
+// peerURL is where other machines reach this one's cache. It may change with the
+// network.
+func (m *machine) peerURL() string {
+	if m.cfg.Peer.URL != "" {
+		return strings.TrimRight(m.cfg.Peer.URL, "/")
+	}
+	host, port, err := net.SplitHostPort(m.cfg.Peer.Listen)
+	if err != nil {
+		return ""
+	}
+	if ip := net.ParseIP(host); host == "" || ip != nil && ip.IsUnspecified() {
+		a, err := m.link.LocalAddr()
+		if err != nil || a.IsLoopback() {
+			return ""
+		}
+		host = a.String()
+	}
+	return "https://" + net.JoinHostPort(host, port)
+}
+
+// look brings the state up to date.
+func (m *machine) look() {
+	s := api.AgentState{Mode: m.cfg.Mode, CPURatio: m.cfg.CPURatio, MaxVMs: m.cfg.Limits.VMs}
+	s.Accepting, s.Reason = presence.Judge(&m.cfg, time.Now(), m.owner.Idle(), presence.OnBattery())
+	disk, err := hostinfo.Space(m.cfg.VMDir)
+	if err != nil {
+		s.Accepting, s.Reason = false, "its disk cannot be read: "+err.Error()
+	} else if hostinfo.LowDisk(disk) {
+		s.Accepting, s.Reason = false, fmt.Sprintf("its disk is almost full, %s are left", config.Bytes(disk.Free))
+	}
+	s.Room = hostinfo.Room(m.info, m.cfg.Limits, disk)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.problem != "" {
+		s.Accepting, s.Reason = false, m.problem
+	}
+	if !reflect.DeepEqual(s, m.state) {
+		m.state = s
+		m.poke()
+	}
+}
+
+// watch follows what changes on this machine: its owner comes and goes, the disk
+// fills up, a hypervisor gets installed.
+func (m *machine) watch(ctx context.Context, vms func() int) {
+	var awake context.CancelFunc
+	yields := false
+	probed := time.Now()
+	for t := time.NewTicker(3 * time.Second); ; {
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			if awake != nil {
+				awake()
+			}
+			return
+		case <-t.C:
+		}
+		if time.Since(probed) > time.Minute {
+			m.probe(ctx)
+			probed = time.Now()
+		}
+		m.look()
+
+		// Jobs that already run go on when the owner comes back, but step aside.
+		if busy := m.cfg.Mode == "shared" && m.owner.Idle() < m.cfg.Shared.IdleAfter.D(); busy != yields {
+			if err := m.backend.Yield(ctx, busy); err != nil {
+				m.log.Warn("could not change the priority of the VMs", "error", err)
+			}
+			yields = busy
+		}
+		switch working := vms() > 0; {
+		case working && awake == nil:
+			var hold context.Context
+			hold, awake = context.WithCancel(ctx)
+			go func() {
+				if err := presence.KeepAwake(hold); err != nil && hold.Err() == nil {
+					m.log.Warn("this machine may go to sleep while jobs run", "error", err)
+				}
+			}()
+		case !working && awake != nil:
+			awake()
+			awake = nil
+		}
+	}
+}
