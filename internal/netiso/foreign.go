@@ -1,0 +1,153 @@
+//go:build linux
+
+package netiso
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/netip"
+	"os"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
+)
+
+// Other firewalls on this machine have tables of their own, and a packet has to
+// get through all of them. Accepting it in ours does not help when theirs drops
+// it. What guests may do is still decided by our rules alone.
+
+// coexist lets guests through the firewalls that can be told to: iptables, which
+// Docker and ufw use, and firewalld. Both forget it when they are reloaded.
+func coexist(log *slog.Logger) {
+	const (
+		from  = "-i rh+ -m comment --comment runherd -j ACCEPT"
+		to    = "-o rh+ -m comment --comment runherd -j ACCEPT"
+		reply = "-o rh+ -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment runherd -j ACCEPT"
+	)
+	for _, c := range []struct {
+		name  string
+		rules []string
+	}{
+		{"INPUT", []string{from}},
+		{"OUTPUT", []string{to}},
+		{"FORWARD", []string{from, reply}},
+		// Docker puts its rules before all others whenever it starts. This chain
+		// is the first of them, and it leaves the contents to us.
+		{"DOCKER-USER", []string{from, reply}},
+	} {
+		have, err := run("", "iptables", "-w", "5", "-S", c.name)
+		if err != nil || have == "-P "+c.name+" ACCEPT\n" {
+			continue // no iptables, no such chain, or nothing in it that stops anybody
+		}
+		// Not all versions print a rule in the same way, and a rule that we do not
+		// recognize would be added again and again.
+		if strings.Count(have, "runherd") >= len(c.rules) {
+			continue
+		}
+		for _, rule := range c.rules {
+			if _, err := run("", "iptables", append([]string{"-w", "5", "-I", c.name}, strings.Fields(rule)...)...); err != nil {
+				log.Error("could not let guests through the other firewall on this machine", "chain", c.name, "error", err)
+			}
+		}
+	}
+	// Here rh+ also stands for all interfaces whose names begin with rh.
+	if table, err := run("", "nft", "list", "table", "inet", "firewalld"); err == nil && !strings.Contains(table, `"rh*"`) {
+		if _, err := run("", "firewall-cmd", "--zone=trusted", "--add-interface=rh+"); err != nil {
+			log.Error("could not let guests through firewalld", "error", err)
+		}
+	}
+}
+
+// Check says what keeps this machine from giving guests a network, one sentence
+// for each problem. It changes nothing.
+func (n *Network) Check() error {
+	if os.Geteuid() != 0 {
+		return errors.New("the agent must run as root to set up a network for guests; run it as a system service")
+	}
+	var problems []error
+	bad := func(format string, args ...any) { problems = append(problems, fmt.Errorf(format, args...)) }
+
+	if _, err := run("", "nft", "--version"); err != nil {
+		bad("nft is missing, install the package nftables")
+	} else if chains, err := run("", "nft", "-j", "list", "chains"); err != nil {
+		bad("nft does not work, so this machine cannot protect its network from guests: %w", err)
+	} else {
+		problems = append(problems, obstacles(chains)...)
+	}
+	if unix.Access("/dev/net/tun", unix.R_OK|unix.W_OK) != nil {
+		bad("/dev/net/tun is missing, load the kernel module with: modprobe tun")
+	}
+	if sysctl("ip_forward") != "1" && unix.Access(sysctls+"ip_forward", unix.W_OK) != nil {
+		bad("this machine does not forward the traffic of guests and the agent may not change that, run: sysctl -w net.ipv4.ip_forward=1")
+	}
+	if sysctl("conf/all/arp_ignore") != "0" {
+		bad("this machine does not answer guests that look for it, run: sysctl -w net.ipv4.conf.all.arp_ignore=0")
+	}
+	addresses, err := netlink.AddrList(nil, netlink.FAMILY_V4)
+	if err != nil {
+		bad("cannot list the addresses of this machine: %w", err)
+	}
+	for _, a := range addresses {
+		ip, _ := netip.AddrFromSlice(a.IP.To4())
+		bits, _ := a.Mask.Size()
+		if p := netip.PrefixFrom(ip, bits).Masked(); a.Label != hostLabel && p.Overlaps(n.subnet) {
+			bad("this machine has the address %s, and guests use %s: set network.subnet in agent.yaml to a private network that is not in use here, such as 192.168.213.0/24", a.IPNet, n.subnet)
+		}
+	}
+	return errors.Join(problems...)
+}
+
+const sysctls = "/proc/sys/net/ipv4/"
+
+func sysctl(name string) string {
+	b, _ := os.ReadFile(sysctls + name)
+	return strings.TrimSpace(string(b))
+}
+
+// chain is part of what nft prints as JSON.
+type chain struct {
+	Family, Table, Name, Type, Hook, Policy string
+}
+
+// lastDrop matches a rule that stops everything that has come so far.
+var lastDrop = regexp.MustCompile(`^(counter .*|log .*)?\b(drop|reject\b.*)$`)
+
+// obstacles looks for rules of other tables that stop guests. nft prints its
+// chains as JSON.
+func obstacles(chains string) (problems []error) {
+	var all struct {
+		Nftables []struct{ Chain *chain }
+	}
+	if err := json.Unmarshal([]byte(chains), &all); err != nil {
+		return []error{fmt.Errorf("cannot read the list of firewall rules: %w", err)}
+	}
+	for _, e := range all.Nftables {
+		c := e.Chain
+		if c == nil || c.Type != "filter" || !slices.Contains([]string{"input", "forward", "output"}, c.Hook) || !slices.Contains([]string{"ip", "inet"}, c.Family) {
+			continue
+		}
+		// coexist takes care of iptables and firewalld.
+		if c.Table == "runherd" || c.Table == "firewalld" || c.Family == "ip" && c.Table == "filter" && c.Name == strings.ToUpper(c.Hook) {
+			continue
+		}
+		text, err := run("", "nft", "list", "chain", c.Family, c.Table, c.Name)
+		if err != nil || strings.Contains(text, `"rh`) {
+			continue // it has just gone, or somebody has thought of guests
+		}
+		lines := strings.Split(strings.TrimSpace(text), "\n")
+		if last := strings.TrimSpace(lines[max(0, len(lines)-3)]); c.Policy != "drop" && !lastDrop.MatchString(last) {
+			continue
+		}
+		add := map[string]string{
+			"input": `iifname "rh*" accept`, "output": `oifname "rh*" accept`,
+			"forward": `iifname "rh*" accept; oifname "rh*" ct state established,related accept`,
+		}[c.Hook]
+		problems = append(problems, fmt.Errorf("the firewall of this machine stops guests: put these rules at the top of chain %s in the nftables table %s %s: %s", c.Name, c.Family, c.Table, add))
+	}
+	return problems
+}

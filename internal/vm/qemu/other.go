@@ -1,0 +1,32 @@
+//go:build !linux
+
+// Package qemu runs VMs with QEMU and KVM, on Linux only.
+package qemu
+
+import (
+	"errors"
+	"log/slog"
+
+	"runherd/internal/config"
+	"runherd/internal/vm"
+)
+
+// Options for New.
+type Options struct {
+	Dir     string        // vm_dir: everything about VMs lives here
+	Images  vm.ImageFiles // QCOW2 files
+	Network config.AgentNetwork
+	Nested  bool // guests may use virtualization themselves
+	Log     *slog.Logger
+}
+
+// Backend is empty on this system.
+type Backend struct {
+	vm.Backend
+	vm.Builder
+}
+
+// New fails.
+func New(Options) (*Backend, error) {
+	return nil, errors.New("the backend qemu needs Linux; set backend in agent.yaml to auto")
+}
