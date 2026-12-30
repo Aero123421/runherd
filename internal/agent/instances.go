@@ -146,11 +146,15 @@ func (a *Agent) create(ctx context.Context, spec api.InstanceSpec) *instance {
 	i.busy = true
 	boot := api.Bootstrap{Version: 1, Instance: spec.ID, AgentURL: a.guestURL, Token: api.Secret(token)}
 	go func() {
-		// Starting must not stop halfway when the agent does; the next process
-		// adopts the VM.
-		err := a.Backend.Start(context.WithoutCancel(ctx), vm.Spec{
-			ID: spec.ID, Platform: spec.Platform, Resources: spec.Resources, Image: spec.Image, Bootstrap: boot,
-		})
+		helper, err := a.GuestBinary(spec.Platform)
+		if err == nil {
+			// Starting must not stop halfway when the agent does; the next
+			// process adopts the VM.
+			err = a.Backend.Start(context.WithoutCancel(ctx), vm.Spec{
+				ID: spec.ID, Platform: spec.Platform, Resources: spec.Resources, Image: spec.Image,
+				Bootstrap: boot, GuestBinary: helper,
+			})
+		}
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		i.busy = false

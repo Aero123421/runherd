@@ -5,8 +5,9 @@ package api
 // job runs, the guest belongs to whoever wrote the job: agents believe the
 // first job report and treat everything later as untrusted.
 
-// Bootstrap is the only thing a VM is born with. It reaches the guest on a
-// read-only disk (label RUNHERD) or a shared folder as bootstrap.json.
+// Bootstrap is the only thing a VM is born with. It reaches the guest as
+// bootstrap.json on a read-only disk (label RUNHERD) or in a shared folder, next
+// to the runherd-guest program itself.
 type Bootstrap struct {
 	Version  int           `json:"version"` // 1
 	Instance string        `json:"instance"`

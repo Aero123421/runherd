@@ -147,3 +147,13 @@ func TestJoin(t *testing.T) {
 		}
 	}
 }
+
+func TestAccess(t *testing.T) {
+	a := Access{Servers: []string{"https://a:7443"}, Fingerprint: "f", Token: "t"}
+	if got, err := ParseAccess(a.String()); err != nil || got.Token != "t" {
+		t.Errorf("got %+v, %v", got, err)
+	}
+	if _, err := ParseAccess(Join{Servers: a.Servers, Fingerprint: "f", Secret: "s"}.String()); err == nil {
+		t.Error("a join token passes for an access token")
+	}
+}

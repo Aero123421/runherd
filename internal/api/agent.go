@@ -123,21 +123,58 @@ type AgentSettings struct {
 	// is not public stays blocked.
 	AllowPrivate []string    `json:"allow_private,omitempty"`
 	Images       []ImageSpec `json:"images,omitempty"`
+	// SigningKey checks the signatures of images.
+	SigningKey string `json:"signing_key,omitempty"`
 }
 
-// ImageSpec is an image the machine should have ready.
+// ImageSpec is an image the machine should have ready. Linux images are built by
+// one machine, signed by the server and copied by the others; macOS and Windows
+// images are prepared by each machine for itself.
 type ImageSpec struct {
 	Name     string   `json:"name"`
 	Platform Platform `json:"platform"`
-	// Digest is empty when the machine builds or pulls the image by itself.
+	// Digest is the build to have. Empty while there is none, and for images
+	// that machines prepare by themselves.
 	Digest string `json:"digest,omitempty"`
 	Size   int64  `json:"size,omitempty"`
-	// Source is backend specific, such as a registry reference for macOS.
-	Source string `json:"source,omitempty"`
-	// Signature is the server's signature over the manifest.
-	Manifest  string   `json:"manifest,omitempty"`
-	Signature string   `json:"signature,omitempty"`
-	Peers     []string `json:"peers,omitempty"`
+	// Manifest is the JSON of an ImageManifest, and Signature the server's
+	// signature over it.
+	Manifest  string       `json:"manifest,omitempty"`
+	Signature string       `json:"signature,omitempty"`
+	Sources   []BlobSource `json:"sources,omitempty"`
+	// Build asks this machine for a new build. It goes on using Digest until the
+	// new one is announced.
+	Build *ImageBuild `json:"build,omitempty"`
+}
+
+// ImageBuild is how to make an image.
+type ImageBuild struct {
+	ID string `json:"id"` // new for each attempt
+	// Source is a cloud image (Linux) or a registry reference (macOS).
+	Source string `json:"source"`
+	// Provision is a script that runs as root at the end.
+	Provision string `json:"provision,omitempty"`
+}
+
+// ImageManifest says what is in an image. Its digest is that of the disk.
+type ImageManifest struct {
+	Name          string    `json:"name"`
+	Platform      Platform  `json:"platform"`
+	Digest        string    `json:"digest"`
+	Size          int64     `json:"size"` // bytes to copy
+	DiskGiB       int64     `json:"disk_gib"`
+	RunnerVersion string    `json:"runner_version"`
+	Source        string    `json:"source"`
+	SourceDigest  string    `json:"source_digest"`
+	BuiltAt       time.Time `json:"built_at"`
+}
+
+// ImageBuiltRequest reports a finished or failed build. The disk is in the
+// machine's blob store.
+type ImageBuiltRequest struct {
+	Build    string         `json:"build"`
+	Manifest *ImageManifest `json:"manifest,omitempty"`
+	Error    string         `json:"error,omitempty"`
 }
 
 // InstancePhase is what an agent observes about a VM.

@@ -116,6 +116,16 @@ type Job struct {
 	FinishedAt time.Time `json:"finished_at,omitzero"`
 }
 
+// JobDetail is a job with everything that explains its state.
+type JobDetail struct {
+	Job
+	// Waiting says why the job has not started, one line per machine.
+	Waiting []string   `json:"waiting,omitempty"`
+	VM      *Instance  `json:"vm,omitempty"`
+	Report  *JobReport `json:"report,omitempty"`
+	Outcome *RunResult `json:"outcome,omitempty"`
+}
+
 // InstanceState is where a VM is in its life, seen from the server.
 type InstanceState string
 
@@ -203,6 +213,85 @@ type CreateJoinRequest struct {
 type CreateJoinResponse struct {
 	Join      Secret    `json:"join"`
 	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// UpdateMachineRequest changes what is set. Labels replaces all labels.
+type UpdateMachineRequest struct {
+	Labels  map[string]string `json:"labels,omitempty"`
+	Drained *bool             `json:"drained,omitempty"`
+	Reason  string            `json:"reason,omitempty"`
+}
+
+// UpdateTargetRequest changes what is set.
+type UpdateTargetRequest struct {
+	Paused *bool `json:"paused,omitempty"`
+}
+
+// Size is a label with its shape and whether it can be used right now.
+type Size struct {
+	Name      string    `json:"name"`
+	Platform  Platform  `json:"platform"`
+	Resources Resources `json:"resources"`
+	Image     string    `json:"image"`
+	Machines  int       `json:"machines"` // that could run it
+	Problem   string    `json:"problem,omitempty"`
+}
+
+// Image is one build of an image, or one that machines prepare by themselves.
+type Image struct {
+	ID        string         `json:"id,omitempty"`
+	Name      string         `json:"name"`
+	Platform  Platform       `json:"platform"`
+	Active    bool           `json:"active"`
+	Manifest  *ImageManifest `json:"manifest,omitempty"`
+	BuiltOn   string         `json:"built_on,omitempty"` // machine
+	CreatedAt time.Time      `json:"created_at,omitzero"`
+	Machines  []ImageMachine `json:"machines,omitempty"`
+}
+
+// ImageMachine is how far an image is on one machine.
+type ImageMachine struct {
+	Machine string `json:"machine"`
+	Phase   string `json:"phase"`
+	Message string `json:"message,omitempty"`
+}
+
+// WhoAmI describes the caller.
+type WhoAmI struct {
+	Name    string   `json:"name"`
+	Role    Role     `json:"role"`
+	Targets []string `json:"targets,omitempty"`
+}
+
+// PurgeResponse says how much was dropped.
+type PurgeResponse struct {
+	Entries int64 `json:"entries"`
+}
+
+// AuditVerifyResponse says whether the audit log is intact.
+type AuditVerifyResponse struct {
+	Checked int64  `json:"checked"`
+	Problem string `json:"problem,omitempty"`
+}
+
+// App is a connected GitHub App without its key.
+type App struct {
+	ID        string    `json:"id,omitempty"` // empty: from the configuration file
+	Name      string    `json:"name"`
+	URL       string    `json:"url"`
+	ClientID  string    `json:"client_id"`
+	Slug      string    `json:"slug,omitempty"`
+	Targets   int       `json:"targets"`
+	CreatedAt time.Time `json:"created_at,omitzero"`
+}
+
+// GitLabCacheResponse is what goes into gitlab-runner's [runners.cache.s3].
+type GitLabCacheResponse struct {
+	ServerAddress string `json:"server_address"`
+	Bucket        string `json:"bucket"`
+	Region        string `json:"region"`
+	AccessKey     string `json:"access_key"`
+	SecretKey     Secret `json:"secret_key"`
 }
 
 // ReasonRequest goes with operations worth explaining in the audit log.

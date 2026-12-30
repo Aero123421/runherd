@@ -14,7 +14,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -39,6 +38,13 @@ type Server struct {
 	ca     *pki.CA
 	fleet  *fleet.Fleet
 	github *github.Controller
+	http   *http.Client // for everything outside
+
+	// Parts with a file of their own.
+	admin  adminPart
+	cache  cachePart
+	images imagesPart
+	gitlab gitlabPart
 
 	// Addr is the address of the listener once Run has opened it.
 	Addr  chan string
@@ -148,16 +154,31 @@ func (s *Server) open(ctx context.Context) (err error) {
 	}, s.log); err != nil {
 		return err
 	}
-	client, err := outbound(s.cfg)
-	if err != nil {
+	if s.http, err = outbound(s.cfg); err != nil {
 		return err
 	}
 	s.github = &github.Controller{
-		DB: s.db, Box: s.box, Fleet: s.fleet, Apps: s.cfg.GitHub, Sizes: s.cfg.Sizes, Jobs: s.cfg.Jobs, HTTP: client, Log: s.log,
+		DB: s.db, Box: s.box, Fleet: s.fleet, Apps: s.cfg.GitHub, Sizes: s.cfg.Sizes, Jobs: s.cfg.Jobs, HTTP: s.http, Log: s.log,
+	}
+	for _, p := range s.parts() {
+		if err := p.open(ctx, s); err != nil {
+			return err
+		}
 	}
 	close(s.ready)
 	return nil
 }
+
+// part is a piece of the server that nothing else depends on.
+type part interface {
+	// open runs once this server leads, before routes and run.
+	open(ctx context.Context, s *Server) error
+	routes(s *Server, mux *http.ServeMux)
+	// run works in the background until ctx ends. An error stops the server.
+	run(ctx context.Context, s *Server) error
+}
+
+func (s *Server) parts() []part { return []part{&s.admin, &s.cache, &s.images, &s.gitlab} }
 
 func (s *Server) serve(ctx context.Context) error {
 	l, err := (&net.ListenConfig{}).Listen(ctx, "tcp", s.cfg.Listen)
@@ -188,6 +209,14 @@ func (s *Server) serve(ctx context.Context) error {
 		return nil
 	})
 	g.Go(func() error { s.fleet.Run(ctx); return nil })
+	for _, p := range s.parts() {
+		g.Go(func() error {
+			if err := p.run(ctx, s); ctx.Err() == nil {
+				return err
+			}
+			return nil
+		})
+	}
 	g.Go(func() error {
 		if err := s.github.Run(ctx); ctx.Err() == nil {
 			return err
@@ -197,22 +226,18 @@ func (s *Server) serve(ctx context.Context) error {
 	return g.Wait()
 }
 
-// settings is what every machine should know.
+// settings is what every machine should know. The fleet calls it with its lock
+// held.
 func (s *Server) settings(a *store.Agent) api.AgentSettings {
-	out := api.AgentSettings{AllowPrivate: s.cfg.Network.AllowPrivate}
-	for name, img := range s.cfg.Images {
-		p := api.Platform{OS: img.OS, Arch: img.Arch}
-		if slices.ContainsFunc(a.Facts.Backends, func(b api.BackendFacts) bool { return slices.Contains(b.Guests, p) }) {
-			out.Images = append(out.Images, api.ImageSpec{Name: name, Platform: p, Source: img.Source})
-		}
-	}
-	slices.SortFunc(out.Images, func(a, b api.ImageSpec) int { return strings.Compare(a.Name, b.Name) })
-	return out
+	return api.AgentSettings{AllowPrivate: s.cfg.Network.AllowPrivate, SigningKey: s.ca.SigningKey(), Images: s.images.specs(s, a)}
 }
 
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	s.agentRoutes(mux)
+	for _, p := range s.parts() {
+		p.routes(s, mux)
+	}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, "ok") })
 	return mux
 }

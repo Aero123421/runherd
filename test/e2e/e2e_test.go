@@ -156,6 +156,7 @@ func (w *world) machine(name string, room api.Resources, labels map[string]strin
 		ctx, cancel := context.WithCancel(context.Background())
 		a, err := agent.New(ctx, agent.Options{
 			DataDir: dir, VMDir: filepath.Join(dir, "records"), Backend: b, Facts: facts,
+			GuestBinary: func(api.Platform) (string, error) { return b.Guest, nil },
 			State: func() api.AgentState {
 				return api.AgentState{Mode: "dedicated", Accepting: true, Room: room, CPURatio: 2}
 			},

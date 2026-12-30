@@ -1,0 +1,38 @@
+# Contributing
+
+Bug reports and small fixes are welcome as they are. Please open an issue before a larger change, so that we can agree on
+the direction first.
+
+## Building and testing
+
+```bash
+go build ./cmd/...
+```
+
+```bash
+go test ./...
+```
+
+The tests need no network, no virtual machine and no root. Some do more when they can:
+
+| Variable | Effect |
+|---|---|
+| `RUNHERD_TEST_POSTGRES=postgres://…` | also test against PostgreSQL; needs the right to create databases |
+| `RUNHERD_TEST_VM=1` | boot a real VM with QEMU (slow without KVM) |
+| `RUNHERD_TEST_ROOT=1` | test the firewall in a network namespace, as root |
+
+`test/e2e` runs a whole installation in one process, with a fake GitHub and VMs that are really processes. Start there
+when you change how things fit together.
+
+## Style
+
+- Read [docs/architecture.md](docs/architecture.md) first. Its five rules matter more than anything below.
+- Plain Go: standard library first, `log/slog`, `context` as the first parameter, errors wrapped with what was attempted.
+- Comments say why, or what a caller may rely on. They do not repeat the code.
+- Messages that people see say what is wrong and what to do about it, in simple words.
+- No option without someone who needs it. A good default is better.
+- Tests check behaviour that matters, with real dependencies where possible. No mocks of our own packages.
+
+## Security
+
+Please report vulnerabilities as described in [SECURITY.md](SECURITY.md), not in a public issue.

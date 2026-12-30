@@ -21,6 +21,8 @@ type Options struct {
 	DataDir string // identity
 	VMDir   string // records of running VMs
 	Backend vm.Backend
+	// GuestBinary returns the runherd-guest program for a platform.
+	GuestBinary func(api.Platform) (string, error)
 	// Facts describes the machine; State its present condition apart from images.
 	Facts func(ctx context.Context) (api.Facts, error)
 	State func() api.AgentState
@@ -36,8 +38,12 @@ type Options struct {
 
 // Cache is what guests can reach apart from their own work.
 type Cache interface {
-	// ServeGuest answers a request from a VM. The caller has checked which VM it
-	// is and has removed its token.
+	// ServeHTTP answers everything outside /guest/v1/. Such requests carry no
+	// token of the VM: their address is signed, by the cache itself (/blobs/) or
+	// by gitlab-runner (S3).
+	http.Handler
+	// ServeGuest answers a request below /guest/v1/cache/. The caller has
+	// checked which VM it is and has removed its token.
 	ServeGuest(w http.ResponseWriter, r *http.Request, instance string)
 	// Volume finds a cached volume and brings it onto this machine. The path is
 	// empty when there is none.

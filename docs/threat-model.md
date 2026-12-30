@@ -1,0 +1,62 @@
+# Threat model
+
+CI runs code that somebody else wrote, on machines inside your network. This page says who is trusted with what, how that
+is enforced, and what is *not* protected.
+
+## Who is trusted
+
+| Who | Trusted with |
+|---|---|
+| Administrators | everything |
+| Operators | stopping, pausing and resuming work |
+| The server | all credentials: GitHub App keys, the CA, the cache policy |
+| An agent | its own VMs and the bytes of the cache it holds; nothing about other machines |
+| People with write access to a repository | whatever its jobs can do, inside a VM, for that repository |
+| A job's code | nothing outside its VM and its repository's cache |
+| Pull requests from forks | nothing; they do not run unless `allow_forks` is set |
+
+## What a job could try
+
+| Attempt | What stops it |
+|---|---|
+| Reach machines in the LAN, the host, or other VMs | Each VM has a point-to-point link to its host. The host's firewall drops private, link-local and CGNAT ranges, IPv6, and forged addresses. Guests reach the internet and three ports of the host: DNS and the agent's guest port. Exceptions need `network.allow_private`. |
+| Leave something for the next job | VMs are destroyed, never reused. |
+| Break out of the VM | Hardware virtualization; QEMU runs unprivileged with few devices. A hypervisor escape is not covered further. |
+| Get a second assignment or another VM's | Assignments are bound to a per-VM token and end with the first job report. |
+| Lie about its repository | The hook reports before any code of the repository runs, and only the first report counts. Cache access also needs GitHub's signed token. |
+| Poison the cache of a trusted branch | Pull requests write to a scope that no branch reads. Writes to a branch's scope need an allowlisted event. `pull_request_target`, `issue_comment` and `workflow_run` are not on the list. |
+| Read another repository's cache | Entries are looked up by the repository in GitHub's signed token. Sharing is off unless configured. |
+| Fill the disk | Entry, repository and tier limits; the disk of a VM is bounded. |
+| Attack the host through a cache volume | The host never mounts or parses volumes; it only moves bytes. |
+| Mine coins forever | `jobs.max_duration`, enforced by agent and server. |
+
+## What someone in the LAN could try
+
+- **Pose as the server or an agent.** Everything uses TLS 1.3 with a private CA. The join token carries the CA's
+  fingerprint, lives for an hour and serves one machine by default. Agent certificates live for 48 hours, and removing a
+  machine invalidates its certificate at once.
+- **Fetch cached data from an agent.** The peer port only talks to other agents of the same server, and blobs have
+  unguessable names.
+- **Attack the web interface.** It listens on localhost unless told otherwise, is separate from the machines' port, uses
+  no passwords (single sign-on, or a one-time link from the command line), and has no function that shows a secret or
+  opens a shell. State-changing requests need a same-origin check, and pages load no scripts from elsewhere.
+
+## A compromised agent
+
+It can see and change the jobs that run on it, including their secrets, and read or corrupt cache data it holds. Other
+agents check every copied blob against its digest, and only data that the server's index refers to is ever used. It cannot
+act as another machine, add machines, or read credentials. Remove it with `runherd machine remove`; its certificate stops
+working immediately. Consider everything built on it since suspect.
+
+## A stolen database
+
+Secrets in it are sealed with the master key, which is kept in a separate file or a KMS. Tokens are stored as hashes. The
+audit log is a hash chain, so removing or changing entries shows.
+
+## Not protected
+
+- Secrets that a workflow hands to its own job. Whoever controls the code of the job has them.
+- Data that jobs send to the internet.
+- Machines on which `network.unprotected` is set, where guests share the host's network.
+- On macOS and Windows, isolation depends on Tart's Softnet and on Hyper-V's port ACLs. The agent refuses to start VMs
+  without them unless `network.unprotected` is set.

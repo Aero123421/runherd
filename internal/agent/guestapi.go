@@ -48,6 +48,9 @@ func (a *Agent) serveGuests(ctx context.Context, l net.Listener) error {
 		r.Header.Del("X-Runherd-Token")
 		a.Cache.ServeGuest(w, r, i.Spec.ID)
 	})
+	if a.Cache != nil {
+		mux.Handle("/", a.Cache)
+	}
 	s := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
 	go func() {
 		<-ctx.Done()

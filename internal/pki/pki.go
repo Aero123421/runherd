@@ -380,3 +380,30 @@ func ParseJoin(s string) (Join, error) {
 	}
 	return j, nil
 }
+
+// Access is what a client needs to use the admin API, in one string: where the
+// server is, how to recognize it, and an API token.
+type Access struct {
+	Servers     []string `json:"u"`
+	Fingerprint string   `json:"f"`
+	Token       string   `json:"t"`
+}
+
+const accessPrefix = "rht1."
+
+// String is the form people copy and paste.
+func (a Access) String() string {
+	b, _ := json.Marshal(a)
+	return accessPrefix + base64.RawURLEncoding.EncodeToString(b)
+}
+
+// ParseAccess reads what String returned.
+func ParseAccess(s string) (Access, error) {
+	var a Access
+	body, ok := strings.CutPrefix(strings.TrimSpace(s), accessPrefix)
+	b, err := base64.RawURLEncoding.DecodeString(body)
+	if !ok || err != nil || json.Unmarshal(b, &a) != nil || len(a.Servers) == 0 || a.Fingerprint == "" || a.Token == "" {
+		return a, errors.New("this is not an access token, make one with `runherd token create` on the server")
+	}
+	return a, nil
+}

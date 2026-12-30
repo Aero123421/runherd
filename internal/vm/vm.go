@@ -16,9 +16,13 @@ type Spec struct {
 	Platform  api.Platform
 	Resources api.Resources
 	Image     string // name, as in api.ImageSpec
-	// Bootstrap goes into the VM. The backend fills in Network when its guests
-	// need static addresses.
-	Bootstrap api.Bootstrap
+	// Bootstrap and GuestBinary go into the VM on a read-only medium labelled
+	// RUNHERD, as bootstrap.json and runherd-guest (runherd-guest.exe). The image
+	// itself only knows how to find and start that program, so agent and helper
+	// always have the same version. The backend fills in Bootstrap.Network when
+	// its guests need static addresses.
+	Bootstrap   api.Bootstrap
+	GuestBinary string
 }
 
 // State is what a backend knows about one VM.
