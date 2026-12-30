@@ -35,7 +35,8 @@
     }
 
     # A program that runs cannot be replaced or removed, only renamed.
-    if (Test-Path $program) { Move-Item $program "$program.$([DateTime]::Now.Ticks).old" }
+    $updated = Test-Path $program # who has it knows the first steps
+    if ($updated) { Move-Item $program "$program.$([DateTime]::Now.Ticks).old" }
     Move-Item "$program.new" $program
 
     # .NET would write the machine's path with the present values of %SystemRoot% and others instead of their names.
@@ -49,7 +50,6 @@
 
     & $program version
     # Running jobs do not notice the restart.
-    $updated = $false
     foreach ($part in 'server', 'agent') {
         if (Get-Service "runherd-$part" -ErrorAction SilentlyContinue | Where-Object Status -eq Running) {
             & $program service restart $part

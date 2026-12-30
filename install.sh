@@ -14,6 +14,7 @@ fail() {
 
 # Everything is in here, so that a download that breaks off does nothing.
 main() {
+	umask 022 # what this makes is for everybody
 	case $(uname -s)/$(uname -m) in
 	Linux/x86_64) file=runherd-linux-x64 ;;
 	Linux/aarch64) file=runherd-linux-arm64 ;;
@@ -41,12 +42,14 @@ main() {
 	$sudo mkdir -p "$dir"
 	$sudo curl -fL --progress-bar -o "$dir/runherd.new" "$from/$file"
 	if command -v sha256sum >/dev/null; then
-		have=$(sha256sum "$dir/runherd.new")
+		have=$($sudo sha256sum "$dir/runherd.new") # with a strict umask, only root can read it
 	else
-		have=$(shasum -a 256 "$dir/runherd.new")
+		have=$($sudo shasum -a 256 "$dir/runherd.new")
 	fi
 	[ "${have%% *}" = "$want" ] || fail "The download is damaged: $dir/runherd.new does not have the expected checksum."
 
+	updated=
+	[ ! -e "$dir/runherd" ] || updated=yes # who has it knows the first steps
 	$sudo chmod 0755 "$dir/runherd.new"
 	$sudo mv "$dir/runherd.new" "$dir/runherd"
 	"$dir/runherd" version
@@ -58,7 +61,6 @@ main() {
 	fi
 
 	# Parts that run already go on with the new version. Running jobs do not notice.
-	updated=
 	for part in server agent; do
 		if [ "$(uname -s)" = Linux ]; then
 			if systemctl is-active --quiet "runherd-$part" 2>/dev/null; then
