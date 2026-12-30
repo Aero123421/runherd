@@ -168,9 +168,6 @@ func openBackend(t *testing.T, o Options, m *machineForTest) *Backend {
 // blank writes an empty disk.
 func blank(t *testing.T, path string, format disk.Format, size int64) {
 	t.Helper()
-	if _, err := exec.LookPath("qemu-img"); err != nil {
-		t.Skip(err)
-	}
 	raw := filepath.Join(t.TempDir(), "raw")
 	if err := os.WriteFile(raw, nil, 0o600); err != nil {
 		t.Fatal(err)

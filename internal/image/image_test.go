@@ -15,7 +15,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -381,9 +380,6 @@ func (f builder) Build(ctx context.Context, b vm.Build) error { return f(ctx, b)
 // build from it.
 func (x *machine) cloud(id string) api.ImageSpec {
 	x.t.Helper()
-	if _, err := exec.LookPath("qemu-img"); err != nil {
-		x.t.Skip(err)
-	}
 	file := filepath.Join(x.t.TempDir(), "cloud.img")
 	raw := bytes.Repeat([]byte("cloud"), 200_000)
 	raw = raw[:len(raw)/512*512]

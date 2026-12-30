@@ -46,6 +46,15 @@ func linuxName(image, path string) string {
 
 // createLinux makes a VM with the content of a QCOW2 file as its disk.
 func (b *Backend) createLinux(ctx context.Context, name, file string) error {
+	// The file came from somewhere else. One that refers to other files would let a
+	// guest read them.
+	info, err := disk.Stat(file)
+	if err != nil {
+		return err
+	}
+	if info.Backing != "" {
+		return fmt.Errorf("%s is only the difference to another file (%s); an image has to be complete", file, info.Backing)
+	}
 	if _, err := b.tart(ctx, "create", "--linux", "--disk-size=1", name); err != nil {
 		return err
 	}
@@ -79,7 +88,17 @@ func (b *Backend) Build(ctx context.Context, job vm.Build) (err error) {
 	if err := os.RemoveAll(result); err != nil {
 		return err
 	}
-	if err := disk.Convert(ctx, result, disk.QCOW2, filepath.Join(b.vmDir(name), "disk.img")); err != nil {
+	// The guest can have written anything to its disk, also what makes it look like
+	// an image that is based on any file of this Mac.
+	raw := filepath.Join(b.vmDir(name), "disk.img")
+	info, err := disk.Stat(raw)
+	if err != nil {
+		return err
+	}
+	if info.Format != disk.Raw {
+		return fmt.Errorf("the VM made its disk look like a %s file; no system starts from that", info.Format)
+	}
+	if err := disk.Convert(ctx, result, disk.QCOW2, raw); err != nil {
 		return err
 	}
 	return os.Rename(result, job.Disk)

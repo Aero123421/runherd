@@ -63,9 +63,6 @@ func (b *Backend) Build(ctx context.Context, v vm.Build) (err error) {
 	if err := disk.Convert(ctx, part, disk.QCOW2, vhdx); err != nil {
 		return err
 	}
-	if err := flush(part); err != nil {
-		return err
-	}
 	return os.Rename(part, v.Disk)
 }
 

@@ -168,9 +168,7 @@ func (i *images) base(ctx context.Context, spec api.ImageSpec, failed failure) (
 	defer os.Remove(part)
 	start := time.Now()
 	if want == disk.QCOW2 {
-		if err = disk.Convert(ctx, part, disk.VHDX, src); err == nil {
-			err = flush(part)
-		}
+		err = disk.Convert(ctx, part, disk.VHDX, src)
 	} else if os.Link(src, part) != nil { // it is on another volume
 		err = copyFile(ctx, part, src)
 	}
