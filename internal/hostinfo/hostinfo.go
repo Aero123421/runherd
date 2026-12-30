@@ -34,8 +34,8 @@ func Read() (Info, error) {
 
 const gib = 1 << 30
 
-// DiskReserve is what stays free on a file system, whatever happens. Without it
-// a full disk would take down the machine and not just a job.
+// DiskReserve is what VMs and the cache leave free on a file system. Without it a
+// full disk would take down the machine and not just a job.
 func DiskReserve(total int64) int64 { return min(total/20, 20*gib) }
 
 // Disk is a file system, in bytes.

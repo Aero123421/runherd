@@ -250,6 +250,9 @@ func (b *Backend) start(ctx context.Context, name string, s vm.Spec) error {
 	if err := b.configure(ctx, name, s.Resources); err != nil {
 		return err
 	}
+	if err := os.WriteFile(b.sizeFile(name), []byte(strconv.FormatInt(b.diskSize(name), 10)), 0o600); err != nil {
+		return err
+	}
 	// Nobody needs the disk after a crash of the Mac, so it need not wait for the
 	// hardware.
 	args := []string{medium, "--root-disk-opts=caching=cached,sync=none"}
@@ -434,10 +437,27 @@ func (b *Backend) List(context.Context) ([]vm.State, error) {
 	}
 	list := make([]vm.State, 0, len(running))
 	for name, r := range running {
-		list = append(list, vm.State{ID: strings.TrimPrefix(name, guestPrefix), Running: r})
+		s := vm.State{ID: strings.TrimPrefix(name, guestPrefix), Running: r}
+		if begin, err := os.ReadFile(b.sizeFile(name)); err == nil {
+			n, _ := strconv.ParseInt(string(begin), 10, 64)
+			s.Written = max(0, b.diskSize(name)-n)
+		}
+		list = append(list, s)
 	}
 	return list, errors.Join(err1, err2)
 }
+
+// diskSize is the space that the disk of a VM takes up. What it shares with its
+// image counts as well, so sizeFile keeps the size from before the start.
+func (b *Backend) diskSize(name string) int64 {
+	info, err := os.Stat(filepath.Join(b.vmDir(name), "disk.img"))
+	if err != nil {
+		return 0
+	}
+	return allocated(info)
+}
+
+func (b *Backend) sizeFile(name string) string { return filepath.Join(b.guestDir(name), "disk-size") }
 
 // holder returns the process that runs a VM, or 0.
 func (b *Backend) holder(name string) int {

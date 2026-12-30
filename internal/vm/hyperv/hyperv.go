@@ -352,7 +352,11 @@ func (b *Backend) List(ctx context.Context) ([]vm.State, error) {
 	}
 	var out []vm.State
 	for _, id := range slices.Sorted(maps.Keys(states)) {
-		out = append(out, vm.State{ID: id, Running: states[id]})
+		s := vm.State{ID: id, Running: states[id]}
+		if info, err := os.Stat(b.path("vms", id, "disk.vhdx")); err == nil {
+			s.Written = info.Size() // the file holds only what differs from the image
+		}
+		out = append(out, s)
 	}
 	return out, nil
 }

@@ -52,6 +52,9 @@ func TestMacOSGuest(t *testing.T) {
 	ctx := context.Background()
 	b := fakeMac(t, filepath.Join(t.TempDir(), "with a space"))
 	b.image(t, "macos-arm64", "bld_1")
+	if err := os.WriteFile(filepath.Join(b.vmDir("runherd-macos-macos-arm64,bld_1"), "disk.img"), make([]byte, 100_000), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := b.Start(ctx, guest(t, "ins_1", api.MacOS, "macos-arm64")); err != nil {
 		t.Fatal(err)
 	}
@@ -83,6 +86,28 @@ func TestMacOSGuest(t *testing.T) {
 	next := fakeMac(t, b.o.Dir)
 	if got := list(t, next); !got["ins_1"] || len(got) != 1 {
 		t.Errorf("after a restart: %v", got)
+	}
+	// What it writes counts, what it had from its image does not.
+	written := func() int64 {
+		all, err := next.List(ctx)
+		if err != nil || len(all) != 1 {
+			t.Fatalf("%v, %v", all, err)
+		}
+		return all[0].Written
+	}
+	if n := written(); n != 0 {
+		t.Errorf("a new VM has written %d bytes", n)
+	}
+	disk, err := os.OpenFile(filepath.Join(b.vmDir("runherd-vm-ins_1"), "disk.img"), os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := disk.WriteAt(make([]byte, 1<<20), 1<<30); err != nil {
+		t.Fatal(err)
+	}
+	disk.Close()
+	if n := written(); n < 1<<20 || n > 2<<20 {
+		t.Errorf("it has written 1 MiB, not %d bytes", n)
 	}
 	if err := next.Destroy(ctx, "ins_1"); err != nil {
 		t.Fatal(err)

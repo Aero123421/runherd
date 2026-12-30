@@ -323,8 +323,11 @@ func TestList(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := os.WriteFile(b.path("vms", "b", "disk.vhdx"), make([]byte, 5000), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	got, err := b.List(t.Context())
-	if want := []vm.State{{ID: "a", Running: true}, {ID: "b"}, {ID: "c", Running: true}, {ID: "half"}}; err != nil || !slices.Equal(got, want) {
+	if want := []vm.State{{ID: "a", Running: true}, {ID: "b", Written: 5000}, {ID: "c", Running: true}, {ID: "half"}}; err != nil || !slices.Equal(got, want) {
 		t.Errorf("%v, %v", got, err)
 	}
 	// Nobody may take a VM for gone because Hyper-V does not answer.
