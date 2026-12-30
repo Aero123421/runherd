@@ -23,6 +23,7 @@ import (
 	"runherd/internal/config"
 	"runherd/internal/github/githubtest"
 	"runherd/internal/server"
+	"runherd/internal/store/storetest"
 	"runherd/internal/vm"
 	"runherd/internal/vm/vmtest"
 )
@@ -73,12 +74,7 @@ func newWorld(t *testing.T, edit ...func(*config.Server)) *world {
 		t.Fatal(err)
 	}
 	// A fixed port lets agents find the server again after a restart.
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := l.Addr().String()
-	l.Close()
+	addr := freeAddr(t)
 	w.cfg = config.Server{
 		DataDir: filepath.Join(dir, "server"), Listen: addr, URLs: []string{"https://" + addr}, CAFile: ca,
 		UI:     config.UI{Listen: "off"},
@@ -94,28 +90,47 @@ func newWorld(t *testing.T, edit ...func(*config.Server)) *world {
 	return w
 }
 
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	return l.Addr().String()
+}
+
 // start runs a server until stop is called or the test ends.
 func (w *world) start() {
 	w.t.Helper()
+	w.server, w.stop = w.run(w.cfg, "server")
+	w.t.Cleanup(func() { w.stop() })
+	w.leads(w.server)
+}
+
+// run starts a server, which need not lead at once.
+func (w *world) run(cfg config.Server, name string) (s *server.Server, stop func()) {
+	w.t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	s, err := server.New(ctx, w.cfg, w.log.With("who", "server"))
+	s, err := server.New(ctx, cfg, w.log.With("who", name))
 	if err != nil {
 		w.t.Fatal(err)
 	}
 	done := make(chan error, 1)
 	go func() { done <- s.Run(ctx) }()
-	w.server = s
-	w.stop = sync.OnceFunc(func() {
+	return s, sync.OnceFunc(func() {
 		cancel()
 		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
-			w.t.Errorf("server: %v", err)
+			w.t.Errorf("%s: %v", name, err)
 		}
 	})
-	w.t.Cleanup(func() { w.stop() })
+}
+
+// leads waits until s leads.
+func (w *world) leads(s *server.Server) {
+	w.t.Helper()
 	select {
 	case <-s.Addr:
-	case err := <-done:
-		w.t.Fatalf("the server ended: %v", err)
 	case <-time.After(20 * time.Second):
 		w.t.Fatal("the server did not start")
 	}
@@ -403,6 +418,47 @@ func TestRestarts(t *testing.T) {
 		t.Errorf("%d VMs for 4 jobs", n)
 	}
 	eventually(t, "all runners to be gone", func() bool { return len(w.github.Runners()) == 0 })
+}
+
+// TestTakeover has two servers on one database. The second one goes on when the
+// first disappears.
+func TestTakeover(t *testing.T) {
+	t.Parallel()
+	database := storetest.PostgresURL(t)
+	var standby config.Server
+	w := newWorld(t, func(c *config.Server) {
+		c.Database, c.MasterKey.File = database, filepath.Join(t.TempDir(), "master.key")
+		other := freeAddr(t)
+		c.URLs = append(c.URLs, "https://"+other)
+		standby = *c
+		standby.Listen, standby.DataDir = other, t.TempDir()
+	})
+	if err := standby.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	w.github.Install("acme", "Organization")
+	m := w.machine("one", big, nil)
+	g := newGate(t)
+	running := w.github.Queue(&githubtest.Job{Repo: "acme/site", Label: "runherd-linux", Name: "running", Script: g.script()})
+	g.started(t, 1)
+
+	second, stop := w.run(standby, "standby")
+	t.Cleanup(stop)
+	select {
+	case <-second.Addr:
+		t.Fatal("two servers lead at the same time")
+	case <-time.After(300 * time.Millisecond):
+	}
+	w.stop()
+	meanwhile := w.github.Queue(&githubtest.Job{Repo: "acme/site", Label: "runherd-linux", Name: "meanwhile", Script: "true"})
+	w.leads(second)
+	w.ok(meanwhile)
+	g.open(t)
+	w.ok(running)
+	m.empty(t)
+	if n := len(m.Specs); n != 2 {
+		t.Errorf("%d VMs for 2 jobs", n)
+	}
 }
 
 func TestWarmVMs(t *testing.T) {
