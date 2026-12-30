@@ -77,7 +77,9 @@ func Join(ctx context.Context, dir, joinToken, name string, facts api.Facts) err
 	for _, server := range j.Servers {
 		var resp api.EnrollResponse
 		c := httpjson.Client{HTTP: client, Base: server}
-		if _, err := c.Do(ctx, http.MethodPost, "/agent/v1/enroll", req, &resp); err != nil {
+		if _, err := c.Do(ctx, http.MethodPost, "/agent/v1/enroll", req, &resp); httpjson.Decided(err) {
+			return err
+		} else if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", server, err))
 			continue
 		}
@@ -229,8 +231,7 @@ func (l *Link) Do(ctx context.Context, method, path string, in, out any) (bool, 
 			l.prefer(server)
 			return got, nil
 		}
-		var e *api.Error
-		if errors.As(err, &e) && e.Code != api.CodeNotLeader && e.Code != api.CodeUnavailable {
+		if httpjson.Decided(err) {
 			l.prefer(server)
 			return false, err
 		}

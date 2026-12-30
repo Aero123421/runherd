@@ -24,6 +24,7 @@ import (
 	"runherd/internal/config"
 	"runherd/internal/guestbin"
 	"runherd/internal/hostinfo"
+	"runherd/internal/id"
 	"runherd/internal/image"
 	"runherd/internal/presence"
 	"runherd/internal/version"
@@ -84,8 +85,9 @@ func Run(parent context.Context, cfg config.Agent, log *slog.Logger) error {
 			g.Go(func() error { return store.ServePeers(ctx, l) })
 		}
 	}
-	m.probe(ctx)
-	m.look()
+	if err := m.await(ctx); err != nil {
+		return nil // parent has ended
+	}
 	a, err := agent.New(ctx, agent.Options{
 		Link: link, VMDir: cfg.VMDir, Backend: b, Cache: store, Log: log,
 		GuestBinary: func(p api.Platform) (string, error) { return guestbin.Extract(filepath.Join(cfg.DataDir, "guest"), p) },
@@ -244,6 +246,27 @@ func (m *machine) describe(b ...api.BackendFacts) api.Facts {
 	return api.Facts{
 		Hostname: m.info.Hostname, Platform: api.HostPlatform(), OSVersion: m.info.OSVersion, AgentVersion: version.Version,
 		CPUs: m.info.CPUs, MemoryMiB: m.info.MemoryMiB, Backends: b,
+	}
+}
+
+// await returns once this machine can run VMs. After a start of the machine the
+// hypervisor may need a moment. When it needs a person, the server shows why.
+func (m *machine) await(ctx context.Context) error {
+	for {
+		m.probe(ctx)
+		m.look()
+		if m.problem == "" {
+			return ctx.Err()
+		}
+		req := api.SyncRequest{Session: id.New("ses"), Seq: 1, Facts: m.facts, State: m.state, Instances: []api.InstanceStatus{}}
+		if _, err := m.link.Do(ctx, http.MethodPost, "/agent/v1/sync", req, nil); err != nil && ctx.Err() == nil {
+			m.log.Warn("cannot reach the server", "error", err)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Second):
+		}
 	}
 }
 

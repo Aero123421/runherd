@@ -144,6 +144,13 @@ func (c *Client) Do(ctx context.Context, method, path string, in, out any) (bool
 	return true, json.NewDecoder(limited).Decode(out)
 }
 
+// Decided reports whether err is a server's own answer, so that asking another
+// address would not help.
+func Decided(err error) bool {
+	var e *api.Error
+	return errors.As(err, &e) && e.Code != api.CodeNotLeader && e.Code != api.CodeUnavailable
+}
+
 // IsCode reports whether err is an api.Error with the code.
 func IsCode(err error, code string) bool {
 	var e *api.Error

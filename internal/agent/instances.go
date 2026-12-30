@@ -24,6 +24,7 @@ type instance struct {
 	assigned  chan struct{}
 	attached  map[string]api.AttachResponse // by serial
 	busy      bool                          // a goroutine starts or destroys the VM
+	started   time.Time                     // when this process had started it
 	destroyed bool
 	save      func(record) // nil in tests
 }
@@ -159,7 +160,7 @@ func (a *Agent) create(ctx context.Context, spec api.InstanceSpec) *instance {
 		}
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		i.busy = false
+		i.busy, i.started = false, time.Now()
 		if err != nil {
 			a.Log.Error("could not start a VM", "instance", spec.ID, "error", err)
 			i.set(api.PhaseFailed, "the VM did not start: "+err.Error())
@@ -189,11 +190,17 @@ func (a *Agent) destroy(ctx context.Context, i *instance) {
 	id := i.Spec.ID
 	go func() {
 		err := a.Backend.Destroy(context.WithoutCancel(ctx), id)
+		if err != nil {
+			a.Log.Error("could not destroy a VM, trying again", "instance", id, "error", err)
+			select {
+			case <-ctx.Done():
+			case <-time.After(10 * time.Second):
+			}
+		}
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		i.busy = false
 		if err != nil {
-			a.Log.Error("could not destroy a VM, trying again", "instance", id, "error", err)
 			return
 		}
 		i.destroyed = true
@@ -212,6 +219,7 @@ func (a *Agent) destroy(ctx context.Context, i *instance) {
 // that never end.
 func (a *Agent) watch(ctx context.Context) {
 	const every = 2 * time.Second
+	problem := ""
 	for t := time.NewTicker(every); ; {
 		select {
 		case <-ctx.Done():
@@ -219,13 +227,16 @@ func (a *Agent) watch(ctx context.Context) {
 			return
 		case <-t.C:
 		}
+		asked := time.Now()
 		vms, err := a.Backend.List(ctx)
 		if err != nil {
-			if ctx.Err() == nil {
+			if ctx.Err() == nil && err.Error() != problem {
+				problem = err.Error()
 				a.Log.Warn("could not list VMs", "error", err)
 			}
 			continue
 		}
+		problem = ""
 		running := map[string]bool{}
 		for _, v := range vms {
 			running[v.ID] = v.Running
@@ -235,7 +246,7 @@ func (a *Agent) watch(ctx context.Context) {
 		now := time.Now()
 		for id, i := range a.instances {
 			switch {
-			case i.busy || i.Status.Phase.Ended():
+			case i.busy || i.Status.Phase.Ended() || i.started.After(asked): // the list may be older than the VM
 			case !running[id]:
 				changed = i.set(api.PhaseFailed, "the VM stopped by itself") || changed
 			case i.Status.Phase == api.PhaseBooting && now.Sub(i.CreatedAt) > time.Duration(i.Spec.BootSeconds)*time.Second:

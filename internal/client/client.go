@@ -133,10 +133,10 @@ func (c *Client) Do(ctx context.Context, method, path string, in, out any) error
 	for i, server := range c.servers {
 		h := httpjson.Client{HTTP: c.http, Base: server, Token: c.token}
 		_, err := h.Do(ctx, method, "/api/v1/"+path, in, out)
-		var e *api.Error
-		if err == nil || errors.As(err, &e) && e.Code != api.CodeNotLeader && e.Code != api.CodeUnavailable {
+		if err == nil || httpjson.Decided(err) {
 			c.servers[0], c.servers[i] = c.servers[i], c.servers[0]
-			if e != nil {
+			var e *api.Error
+			if errors.As(err, &e) {
 				return errors.New(e.Message)
 			}
 			return nil
