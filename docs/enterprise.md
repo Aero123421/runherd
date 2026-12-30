@@ -76,7 +76,8 @@ sudo runherd audit verify    # finds entries that were changed or removed
 ```
 
 `audit.file` writes a copy of every entry as JSON lines for your log collector. Whoever controls the server and its
-database can also rewrite the chain, so the copy is what counts for an investigation.
+database can also rewrite the chain, so the copy is what counts for an investigation. The server itself drops entries
+after `audit.retention`, 400 days by default, and too early if its clock is that far ahead.
 
 ## Keys
 
