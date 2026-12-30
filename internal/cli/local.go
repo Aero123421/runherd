@@ -394,6 +394,7 @@ func (c *cli) setupCommand() *cobra.Command {
 			if len(apps) == 0 {
 				c.line("")
 				if err := c.connectGitHub(ctx, o); err != nil {
+					c.line("GitHub is not connected yet. `runherd github connect` does that later.")
 					return err
 				}
 			}

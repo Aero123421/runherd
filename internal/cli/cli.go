@@ -6,6 +6,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -34,11 +35,15 @@ func Run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	root.SetIn(in)
 	root.SetOut(out)
 	root.SetErr(errOut)
-	if err := root.ExecuteContext(ctx); err != nil {
+	switch err := root.ExecuteContext(ctx); {
+	case err == nil:
+		return 0
+	case errors.Is(err, errStopped):
+		return 130 // as shells have it
+	default:
 		fmt.Fprintln(printable{errOut}, "runherd:", err)
 		return 1
 	}
-	return 0
 }
 
 const (
@@ -81,13 +86,21 @@ func (c *cli) root() *cobra.Command {
 	return root
 }
 
+// errStopped is the error of a command that the person at the terminal has stopped,
+// who needs no message about that.
+var errStopped = errors.New("stopped")
+
 // command makes a command. It ends early when the person at the terminal stops
 // it.
 func command(use, short string, args cobra.PositionalArgs, run func(ctx context.Context, args []string) error) *cobra.Command {
 	return &cobra.Command{Use: use, Short: short, Args: args, RunE: func(cmd *cobra.Command, args []string) error {
 		ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 		defer stop()
-		return run(ctx, args)
+		err := run(ctx, args)
+		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+			return errStopped
+		}
+		return err
 	}}
 }
 

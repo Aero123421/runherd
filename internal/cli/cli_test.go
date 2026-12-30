@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"maps"
@@ -12,6 +14,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/spf13/cobra"
 
 	"runherd/internal/api"
 	"runherd/internal/client"
@@ -64,6 +68,26 @@ func TestSizeList(t *testing.T) {
 	cmd.SetArgs([]string{"list"})
 	if err := cmd.ExecuteContext(t.Context()); err != nil || !strings.Contains(out.String(), " 1.5 GiB ") || !strings.Contains(out.String(), " 128 GiB ") {
 		t.Errorf("%v, %q", err, &out)
+	}
+}
+
+// Ctrl-C needs no message, but trouble does.
+func TestStopped(t *testing.T) {
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	for _, press := range []bool{false, true} {
+		cmd := command("wait", "", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+			if press {
+				stop()
+				<-ctx.Done()
+			}
+			return fmt.Errorf("no answer: %w", context.Canceled)
+		})
+		cmd.SilenceErrors, cmd.SilenceUsage = true, true
+		cmd.SetArgs([]string{})
+		if err := cmd.ExecuteContext(ctx); errors.Is(err, errStopped) != press || err == nil {
+			t.Errorf("stopped: %v, %v", press, err)
+		}
 	}
 }
 
