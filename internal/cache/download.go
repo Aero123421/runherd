@@ -223,11 +223,7 @@ func (c *Cache) sent(v *vm, h *held, n int64, err error) {
 // serve answers GET and HEAD with ranges. It returns how many bytes it sent, and why
 // the blob could not be read if that was so.
 func serve(w http.ResponseWriter, r *http.Request, digest string, modified time.Time, f *blob.File) (int64, error) {
-	source := &reading{File: f}
-	var content io.ReadSeeker = io.NewSectionReader(source, 0, f.Size())
-	if p := plain(f); p != nil {
-		content = p
-	}
+	content := &reading{File: f}
 	// Who reads slower than this on average does not read.
 	conn := http.NewResponseController(w)
 	_ = conn.SetWriteDeadline(time.Now().Add(5*time.Minute + time.Duration(f.Size()>>20)*time.Second))
@@ -241,18 +237,27 @@ func serve(w http.ResponseWriter, r *http.Request, digest string, modified time.
 	w.Header().Set("ETag", `"`+strings.TrimPrefix(digest, "sha256:")+`"`)
 	m := &meter{ResponseWriter: w}
 	http.ServeContent(m, r, "", modified, content)
-	return m.sent, source.err
+	return m.sent, content.err
 }
 
 // reading remembers why a blob could not be read, which http.ServeContent does not
-// tell.
+// tell. It leaves the way to sendfile open: net/http finds the SyscallConn of the
+// blob's file.
 type reading struct {
 	*blob.File
 	err error
 }
 
-func (r *reading) ReadAt(p []byte, off int64) (int, error) {
-	n, err := r.File.ReadAt(p, off)
+func (r *reading) Seek(offset int64, whence int) (int64, error) {
+	n, err := r.File.Seek(offset, whence)
+	if err != nil {
+		r.err = err
+	}
+	return n, err
+}
+
+func (r *reading) Read(p []byte) (int, error) {
+	n, err := r.File.Read(p)
 	if err != nil && !errors.Is(err, io.EOF) {
 		r.err = err
 	}

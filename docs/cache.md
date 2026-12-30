@@ -12,8 +12,8 @@ does, and the job reads while the copy still arrives.
 | `docker/build-push-action` with `cache-to: type=gha` | layers are kept here instead of at GitHub |
 | `cache:` in GitLab | after the setup in [gitlab.md](gitlab.md) |
 
-The end of the job's log says what was restored, from where, and how long it took. A cache that cannot be reached never
-fails a job; it only costs the time to do the work again.
+At GitHub, the end of the job's log says what was restored, from where, and how long it took. A cache that cannot be
+reached never fails a job; it only costs the time to do the work again.
 
 ## Directories with many small files
 

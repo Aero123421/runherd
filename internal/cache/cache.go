@@ -14,8 +14,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -29,6 +27,9 @@ import (
 const (
 	// serverTimeout bounds calls to the server that a job waits for.
 	serverTimeout = 5 * time.Second
+	// reserveTimeout is longer, because the server may have to wait for GitHub to
+	// say that the job has started.
+	reserveTimeout = 15 * time.Second
 	// holdFor is how long a blob is kept ready for a guest that does not come.
 	holdFor = 5 * time.Minute
 	// addressLife bounds signed addresses. Most end earlier, with their VM.
@@ -183,7 +184,11 @@ func (c *Cache) trouble(v *vm, what string, err error) {
 
 // ask calls the server while a job waits.
 func (c *Cache) ask(ctx context.Context, call string, in, out any) error {
-	ctx, cancel := context.WithTimeout(ctx, serverTimeout)
+	limit := serverTimeout
+	if call == "reserve" {
+		limit = reserveTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	_, err := c.o.Server.Do(ctx, http.MethodPost, "/agent/v1/cache/"+call, in, out)
 	return err
@@ -269,9 +274,13 @@ func (c *Cache) bring(ctx context.Context, digest string, size int64, sources []
 // and says which for the job's log. Its content is certain to come.
 func (c *Cache) open(ctx context.Context, digest string, size int64, sources []api.BlobSource) (f *blob.File, from string, err error) {
 	if f, err := c.o.Blobs.Open(digest); err == nil {
-		from := "this machine"
-		if p := plain(f); p != nil {
-			from = disk(p.Name(), c.o.Blobs.Tiers())
+		switch f.Kind() {
+		case "ssd":
+			from = "this machine's SSD"
+		case "hdd":
+			from = "this machine's hard disk"
+		default: // somebody else has just asked for it
+			from = "another machine"
 		}
 		return f, from, nil
 	}
@@ -281,29 +290,6 @@ func (c *Cache) open(ctx context.Context, digest string, size int64, sources []a
 		return c.fetch(ctx, size, sources)
 	})
 	return f, "another machine", err
-}
-
-// plain returns the file behind a blob that is here completely, or nil. Only that
-// can be handed to the kernel, which sends it without copying.
-func plain(f any) *os.File {
-	if p, ok := f.(interface{ OSFile() *os.File }); ok {
-		return p.OSFile()
-	}
-	return nil
-}
-
-// disk says where a file is, for the job's log.
-func disk(path string, tiers []api.TierState) string {
-	for _, t := range tiers {
-		if rel, err := filepath.Rel(t.Path, path); err != nil || !filepath.IsLocal(rel) {
-			continue
-		}
-		if t.Kind == "hdd" {
-			return "this machine's hard disk"
-		}
-		return "this machine's SSD"
-	}
-	return "this machine"
 }
 
 // entry is something that the job's log tells about.

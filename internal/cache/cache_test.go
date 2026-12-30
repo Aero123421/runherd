@@ -373,19 +373,6 @@ func TestTrouble(t *testing.T) {
 	}
 }
 
-func TestDisk(t *testing.T) {
-	tiers := []api.TierState{{Path: "/mnt/cache", Kind: "ssd"}, {Path: "/mnt/cache-hdd", Kind: "hdd"}}
-	for path, want := range map[string]string{
-		"/mnt/cache/blobs/ab":     "this machine's SSD",
-		"/mnt/cache-hdd/blobs/ab": "this machine's hard disk",
-		"/srv/ab":                 "this machine",
-	} {
-		if got := disk(path, tiers); got != want {
-			t.Errorf("%s is on %s, not on %s", path, got, want)
-		}
-	}
-}
-
 func TestVolume(t *testing.T) {
 	t.Parallel()
 	m := newMachine(t, newServer(), nil)
@@ -496,17 +483,25 @@ func TestInventory(t *testing.T) {
 		t.Error(err)
 	}
 
-	// Long reports come in parts, of which only the first replaces what is known.
+	// Long reports come in parts, each of which replaces what is known about the
+	// digests from its beginning to its end.
 	s.set(func() { s.reports = nil })
-	if err := m.report(t.Context(), api.InventoryRequest{Full: true, Blobs: make([]api.BlobState, 2*maxReport+1)}); err != nil {
+	blobs := make([]api.BlobState, 2*maxReport+1)
+	for i := range blobs {
+		blobs[i].Digest = fmt.Sprintf("sha256:%064x", len(blobs)-i)
+	}
+	if err := m.report(t.Context(), api.InventoryRequest{Full: true, Blobs: blobs}); err != nil {
 		t.Fatal(err)
 	}
 	var sizes []int
+	from := ""
 	for i, r := range s.reports {
 		sizes = append(sizes, len(r.Blobs))
-		if r.Full != (i == 0) {
-			t.Errorf("part %d has full = %v", i, r.Full)
+		outside := func(b api.BlobState) bool { return b.Digest < r.From || r.To != "" && b.Digest >= r.To }
+		if !r.Full || r.From != from || (r.To == "") != (i == 2) || slices.ContainsFunc(r.Blobs, outside) {
+			t.Errorf("part %d has full = %v and goes from %q to %q", i, r.Full, r.From, r.To)
 		}
+		from = r.To
 	}
 	if !slices.Equal(sizes, []int{maxReport, maxReport, 1}) {
 		t.Errorf("parts of %v", sizes)

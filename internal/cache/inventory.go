@@ -1,8 +1,10 @@
 package cache
 
 import (
+	"cmp"
 	"context"
 	"net/http"
+	"slices"
 	"time"
 
 	"runherd/internal/api"
@@ -15,8 +17,6 @@ const (
 	// disagree.
 	recountEvery = time.Hour
 	// maxReport is how many blobs fit into one message, see httpjson.MaxBody.
-	// Hardly any machine has more: while a report is under way in parts, the server
-	// does not know about the rest.
 	maxReport = 100_000
 )
 
@@ -55,11 +55,17 @@ func (c *Cache) Run(ctx context.Context) error {
 	}
 }
 
-// report sends an inventory, in parts if it is long.
+// report sends an inventory, in parts if it is long. Each part of a full one says
+// which digests it is about, so that the server forgets no others.
 func (c *Cache) report(ctx context.Context, in api.InventoryRequest) error {
+	slices.SortFunc(in.Blobs, func(a, b api.BlobState) int { return cmp.Compare(a.Digest, b.Digest) })
 	for {
 		rest := in.Blobs[min(len(in.Blobs), maxReport):]
 		in.Blobs = in.Blobs[:len(in.Blobs)-len(rest)]
+		in.To = ""
+		if in.Full && len(rest) > 0 {
+			in.To = rest[0].Digest
+		}
 		var out api.InventoryResponse
 		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		_, err := c.o.Server.Do(ctx, http.MethodPost, "/agent/v1/cache/inventory", in, &out)
@@ -71,6 +77,6 @@ func (c *Cache) report(ctx context.Context, in api.InventoryRequest) error {
 		if len(rest) == 0 {
 			return nil
 		}
-		in = api.InventoryRequest{Blobs: rest}
+		in = api.InventoryRequest{Full: in.Full, From: in.To, Blobs: rest}
 	}
 }

@@ -439,12 +439,16 @@ func TestUnreadable(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := &reading{File: f}
-	if b, err := io.ReadAll(io.NewSectionReader(source, 0, 100)); string(b) != "content" || err != nil || source.err != nil {
+	if b, err := io.ReadAll(source); string(b) != "content" || err != nil || source.err != nil {
 		t.Errorf("read %q, %v, %v", b, err, source.err)
 	}
 	f.Close()
-	if _, err := source.ReadAt(make([]byte, 1), 0); err == nil || source.err != err {
+	if _, err := source.Read(make([]byte, 1)); err == nil || source.err != err {
 		t.Errorf("reading a closed file gave %v, %v", err, source.err)
+	}
+	source.err = nil
+	if _, err := source.Seek(0, io.SeekStart); err == nil || source.err != err {
+		t.Errorf("seeking in a closed file gave %v, %v", err, source.err)
 	}
 }
 
