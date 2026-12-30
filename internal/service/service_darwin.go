@@ -10,6 +10,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // Both parts are launch agents of the person who installs them and start at login.
@@ -109,11 +110,30 @@ func install(ctx context.Context, d Definition) error {
 	if err := os.WriteFile(p.plist, []byte(plist(program, d, p.logs)), 0o644); err != nil {
 		return err
 	}
-	_ = launchctl(ctx, "bootout", p.domain+"/"+d.Role.label()) // an older one
+	if err := bootout(ctx, p, d.Role); err != nil { // an older one
+		return err
+	}
 	if err := launchctl(ctx, "bootstrap", p.domain, p.plist); err != nil {
 		return err
 	}
 	return launchctl(ctx, "enable", p.domain+"/"+d.Role.label())
+}
+
+// bootout stops a service if it runs and waits until launchd has let go of it.
+// Before that, launchd refuses to take it in again.
+func bootout(ctx context.Context, p location, r Role) error {
+	target := p.domain + "/" + r.label()
+	loaded := func() bool { return launchctl(ctx, "print", target) == nil }
+	if !loaded() {
+		return nil
+	}
+	err := launchctl(ctx, "bootout", target)
+	for deadline := time.Now().Add(20 * time.Second); loaded(); time.Sleep(200 * time.Millisecond) {
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			return errors.Join(fmt.Errorf("%s does not stop", r.label()), err)
+		}
+	}
+	return nil
 }
 
 // Remove stops the service and forgets it. Data stays.
@@ -125,7 +145,7 @@ func Remove(ctx context.Context, r Role) error {
 	if _, err := os.Stat(p.plist); errors.Is(err, fs.ErrNotExist) {
 		return ErrNotInstalled
 	}
-	return errors.Join(launchctl(ctx, "bootout", p.domain+"/"+r.label()), os.Remove(p.plist))
+	return errors.Join(bootout(ctx, p, r), os.Remove(p.plist))
 }
 
 func start(ctx context.Context, r Role) error {
@@ -142,15 +162,7 @@ func Stop(ctx context.Context, r Role) error {
 	if err != nil {
 		return err
 	}
-	return launchctl(ctx, "bootout", p.domain+"/"+r.label())
-}
-
-func restart(ctx context.Context, r Role) error {
-	p, err := where(r)
-	if err != nil {
-		return err
-	}
-	return launchctl(ctx, "kickstart", "-k", p.domain+"/"+r.label())
+	return bootout(ctx, p, r)
 }
 
 // Status asks the system about the service.

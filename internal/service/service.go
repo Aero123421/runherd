@@ -56,8 +56,16 @@ func Install(ctx context.Context, d Definition) error {
 // Start starts the service.
 func Start(ctx context.Context, r Role) error { return settled(ctx, r, start(ctx, r)) }
 
-// Restart restarts the service.
-func Restart(ctx context.Context, r Role) error { return settled(ctx, r, restart(ctx, r)) }
+// Restart restarts the service. Its definition is renewed, because other settings
+// or another version may need another one.
+func Restart(ctx context.Context, d Definition) error {
+	if s, err := Status(ctx, d.Role); err != nil {
+		return err
+	} else if !s.Installed {
+		return ErrNotInstalled
+	}
+	return Install(ctx, d)
+}
 
 // settled notices a service that ends right after its start.
 func settled(ctx context.Context, r Role, err error) error {

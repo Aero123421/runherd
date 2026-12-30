@@ -191,7 +191,7 @@ func (s *Server) serve(ctx context.Context) error {
 	s.log.Info("ready", "address", l.Addr().String())
 	g, ctx := errgroup.WithContext(ctx)
 	srv := &http.Server{
-		Handler: s.routes(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute,
+		Handler: s.routes(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: time.Minute, IdleTimeout: 2 * time.Minute,
 		ErrorLog:    slog.NewLogLogger(s.log.Handler(), slog.LevelDebug),
 		BaseContext: func(net.Listener) context.Context { return ctx },
 	}

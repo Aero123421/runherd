@@ -166,10 +166,6 @@ func Stop(ctx context.Context, r Role) error {
 	return with(r, func(s *mgr.Service) error { return stop(ctx, s) })
 }
 
-func restart(ctx context.Context, r Role) error {
-	return errors.Join(Stop(ctx, r), start(ctx, r))
-}
-
 // Status asks the system about the service.
 func Status(_ context.Context, r Role) (st State, err error) {
 	err = with(r, func(s *mgr.Service) error {

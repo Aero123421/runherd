@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -107,28 +106,42 @@ func run(role service.Role, l config.Log, managed bool, fn func(context.Context,
 	})
 }
 
+// define returns how a role runs in the background with its present settings.
+func define(role service.Role) (service.Definition, error) {
+	file := config.DefaultFile(string(role))
+	d := service.Definition{Role: role, Args: []string{"--" + asService, "--config", file}}
+	if role == service.Agent {
+		_, err := config.LoadAgent(file)
+		return d, err
+	}
+	cfg, err := config.LoadServer(file)
+	if err != nil {
+		return d, err
+	}
+	d.Files = append(cfg.Files(), file)
+	for _, dir := range []string{cfg.DataDir, filepath.Dir(cfg.Audit.File), filepath.Dir(cfg.Log.File)} {
+		if filepath.IsAbs(dir) && dir != config.DefaultDir(string(role)) {
+			d.Writable = append(d.Writable, dir)
+		}
+	}
+	return d, nil
+}
+
 // install makes a role run in the background from now on.
-func install(ctx context.Context, role service.Role, file string) error {
-	file, err := filepath.Abs(file)
+func install(ctx context.Context, role service.Role) error {
+	d, err := define(role)
 	if err != nil {
 		return err
 	}
-	d := service.Definition{Role: role, Args: []string{"--" + asService, "--config", file}}
-	if role == service.Server {
-		cfg, err := config.LoadServer(file)
-		if err != nil {
-			return err
-		}
-		d.Files = append(cfg.Files(), file)
-		for _, dir := range []string{cfg.DataDir, filepath.Dir(cfg.Audit.File), filepath.Dir(cfg.Log.File)} {
-			if filepath.IsAbs(dir) && dir != config.DefaultDir(string(role)) {
-				d.Writable = append(d.Writable, dir)
-			}
-		}
-	} else if _, err := config.LoadAgent(file); err != nil {
+	return service.Install(ctx, d)
+}
+
+func restart(ctx context.Context, role service.Role) error {
+	d, err := define(role)
+	if err != nil {
 		return err
 	}
-	return service.Install(ctx, d)
+	return service.Restart(ctx, d)
 }
 
 func remove(ctx context.Context, role service.Role) error {
@@ -165,11 +178,6 @@ func (c *cli) serviceCommand() *cobra.Command {
 			return nil
 		})
 	}
-	var file string
-	add := do("install", "Run it in the background, now and after every start of the machine", "runs in the background", func(ctx context.Context, r service.Role) error {
-		return install(ctx, r, cmp.Or(file, config.DefaultFile(string(r))))
-	})
-	add.Flags().StringVar(&file, "config", "", "configuration file")
 	status := command("status", "Show which parts run on this machine", cobra.NoArgs, func(ctx context.Context, _ []string) error {
 		for _, r := range service.Roles {
 			s, err := service.Status(ctx, r)
@@ -184,11 +192,12 @@ func (c *cli) serviceCommand() *cobra.Command {
 		}
 		return nil
 	})
-	return group("service", "The background services on this machine", status, add,
+	return group("service", "The background services on this machine", status,
+		do("install", "Run it in the background, now and after every start of the machine", "runs in the background", install),
 		do("remove", "Stop it for good; its data stays", "is removed, its data stays", remove),
 		do("start", "Start it", "runs", service.Start),
 		do("stop", "Stop it until the next start of the machine", "is stopped", service.Stop),
-		do("restart", "Restart it, for example after a change of its configuration", "runs again", service.Restart))
+		do("restart", "Restart it, for example after a change of its configuration", "runs again", restart))
 }
 
 // --- joining
@@ -275,7 +284,7 @@ func (c *cli) join(ctx context.Context, cfg config.Agent, facts api.Facts, token
 	if err := agent.Join(ctx, cfg.DataDir, token, cfg.Name, facts); err != nil {
 		return err
 	}
-	if err := install(ctx, service.Agent, config.DefaultFile(string(service.Agent))); err != nil {
+	if err := install(ctx, service.Agent); err != nil {
 		return err
 	}
 	c.line("This machine has joined as %s.", cfg.Name)
@@ -336,8 +345,7 @@ func (c *cli) setupCommand() *cobra.Command {
 }
 
 func (c *cli) setupServer(ctx context.Context) error {
-	file := config.DefaultFile(string(service.Server))
-	cfg, err := config.LoadServer(file)
+	cfg, err := config.LoadServer(config.DefaultFile(string(service.Server)))
 	if err != nil {
 		return err
 	}
@@ -351,7 +359,7 @@ func (c *cli) setupServer(ctx context.Context) error {
 		c.line("The server runs already.")
 		return nil
 	}
-	if err := install(ctx, service.Server, file); err != nil {
+	if err := install(ctx, service.Server); err != nil {
 		return err
 	}
 	for deadline := time.Now().Add(30 * time.Second); ; {
@@ -376,7 +384,7 @@ func (c *cli) setupAgent(ctx context.Context, cfg config.Agent, facts api.Facts)
 		var m api.Machine
 		if c.call(ctx, http.MethodGet, "machines/"+seg(l.AgentID()), nil, &m) == nil {
 			c.line("This machine has joined already as %s.", m.Name)
-			return install(ctx, service.Agent, config.DefaultFile(string(service.Agent)))
+			return install(ctx, service.Agent)
 		}
 	}
 	var j api.CreateJoinResponse

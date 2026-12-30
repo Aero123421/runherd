@@ -93,6 +93,7 @@ func (s *Server) JoinToken(ctx context.Context, by string, req api.CreateJoinReq
 }
 
 func (s *Server) enroll(r *http.Request) (any, error) {
+	r.Body = http.MaxBytesReader(nil, r.Body, 64<<10) // anybody may call this
 	var in api.EnrollRequest
 	if err := httpjson.Read(r, &in); err != nil {
 		return nil, err

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -290,5 +291,20 @@ func TestCertificates(t *testing.T) {
 	}
 	if err := whoami(first); !httpjson.IsCode(err, api.CodeUnauthorized) {
 		t.Errorf("the old certificate works again: %v", err)
+	}
+}
+
+// TestStrangers sends more than somebody who has not signed in may.
+func TestStrangers(t *testing.T) {
+	s := startServer(t)
+	stranger := s.person(api.RoleViewer)
+	stranger.Token = ""
+	in := api.EnrollRequest{Name: "x", CSR: strings.Repeat("x", 100<<10)}
+	if _, err := stranger.Do(t.Context(), http.MethodPost, "/agent/v1/enroll", in, nil); !httpjson.IsCode(err, api.CodeBadRequest) {
+		t.Errorf("a huge request was read: %v", err)
+	}
+	in.CSR = "x"
+	if _, err := stranger.Do(t.Context(), http.MethodPost, "/agent/v1/enroll", in, nil); !httpjson.IsCode(err, api.CodeUnauthorized) {
+		t.Errorf("no join token was needed: %v", err)
 	}
 }

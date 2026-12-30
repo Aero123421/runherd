@@ -14,7 +14,8 @@ import (
 
 const (
 	unitDir = "/etc/systemd/system/"
-	// Account runs the server, which needs no rights on the machine.
+	// Account runs the server, which needs no rights on the machine except for
+	// ports such as 443.
 	Account = "runherd"
 )
 
@@ -45,7 +46,8 @@ StateDirectoryMode=0700
 ` + writable + `UMask=0077
 LimitNOFILE=65536
 NoNewPrivileges=yes
-CapabilityBoundingSet=
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 ProtectSystem=strict
 ProtectHome=yes
 ProtectProc=invisible
@@ -218,10 +220,6 @@ func Remove(ctx context.Context, r Role) error {
 }
 
 func start(ctx context.Context, r Role) error { return systemctl(ctx, "start", r.name()+".service") }
-
-func restart(ctx context.Context, r Role) error {
-	return systemctl(ctx, "restart", r.name()+".service")
-}
 
 // Stop stops the service until the next boot.
 func Stop(ctx context.Context, r Role) error { return systemctl(ctx, "stop", r.name()+".service") }
