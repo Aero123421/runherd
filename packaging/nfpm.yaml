@@ -33,6 +33,6 @@ scripts:
 # What a machine needs to run VMs. A server alone does without.
 overrides:
   deb:
-    recommends: [qemu-system-x86 | qemu-system-arm, qemu-utils, nftables]
+    recommends: [qemu-system-x86 | qemu-system-arm, nftables]
   rpm:
-    recommends: [qemu-kvm, qemu-img, nftables]
+    recommends: [qemu-kvm, nftables]

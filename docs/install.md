@@ -12,9 +12,9 @@ mini, a small PC or a VM that is always on makes a good server; it needs little.
 
   | | |
   |---|---|
-  | Debian, Ubuntu (x64) | `sudo apt install qemu-system-x86 qemu-utils nftables` |
-  | Debian, Ubuntu (arm64) | `sudo apt install qemu-system-arm qemu-efi-aarch64 qemu-utils nftables` |
-  | Fedora, RHEL | `sudo dnf install qemu-kvm qemu-img nftables` |
+  | Debian, Ubuntu (x64) | `sudo apt install qemu-system-x86 nftables` |
+  | Debian, Ubuntu (arm64) | `sudo apt install qemu-system-arm qemu-efi-aarch64 nftables` |
+  | Fedora, RHEL | `sudo dnf install qemu-kvm nftables` |
   | Arch | `sudo pacman -S qemu-base nftables` |
 
 - systemd, for `runherd setup` and `runherd join`. Without it, let your service manager run `runherd server` and

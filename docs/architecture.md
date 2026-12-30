@@ -179,7 +179,8 @@ Runherd builds Linux and macOS images itself. An image made by hand has to offer
 
 - Something that finds the medium labelled `RUNHERD` and runs `runherd-guest run --bootstrap <medium>/bootstrap.json` from
   it. Nothing else about Runherd is in the image.
-  - Linux: a service that runs as root at boot, with `--user runner`. The medium is a CD.
+  - Linux: a service that runs as root at boot, with `--user runner`. The medium is a CD or a disk with the file system
+    of one, so look for the label.
   - Windows: a task that runs with the highest privileges when the user `runner` is logged on automatically, so that jobs
     can open windows. The medium is a CD.
   - macOS: a launch agent of the user that is logged in automatically, so that simulators and interface tests work. The

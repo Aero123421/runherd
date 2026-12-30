@@ -223,6 +223,12 @@ func shell(t *testing.T, dir, script string) {
 // newVMWithVolumes returns a VM whose disks are plain files, which the kernel
 // mounts as well. The test must run in mount and process namespaces of its own.
 func newVMWithVolumes(t *testing.T) *vm {
+	var u unix.Utsname
+	var major, minor int
+	_ = unix.Uname(&u)
+	if _, err := fmt.Sscanf(unix.ByteSliceToString(u.Release[:]), "%d.%d", &major, &minor); err != nil || major < 6 || major == 6 && minor < 12 {
+		t.Skip("only Linux 6.12 and newer mount plain files")
+	}
 	if others, err := otherNamespaces(); err != nil || len(others) > 0 {
 		t.Fatalf("this test can see the mounts of %d other namespaces: %v", len(others), err)
 	}
