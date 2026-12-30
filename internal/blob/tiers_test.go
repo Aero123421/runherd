@@ -418,6 +418,9 @@ func TestPromotion(t *testing.T) {
 					t.Error(err)
 					return
 				}
+				if k := f.Kind(); k != "hdd" {
+					t.Errorf("read from %q", k)
+				}
 				if i == 0 { // reads only a part, as ranges of a download do
 					check(t, f.Close())
 					return
@@ -441,6 +444,12 @@ func TestPromotion(t *testing.T) {
 		if got := [][]string{files(t, fast), files(t, slow)}; !cmp.Equal(got, [][]string{{name(d, true)}, {name(d, true)}}) {
 			t.Errorf("files on the SSD and the HDD: %v", got)
 		}
+		f, err := s.Open(d)
+		check(t, err)
+		if k := f.Kind(); k != "ssd" {
+			t.Errorf("read from %q after the copy", k)
+		}
+		check(t, f.Close())
 		_, moved, _, full := s.Changes(before)
 		if diff := cmp.Diff([]api.BlobState{{Digest: d, Size: int64(len(want)), Tier: "ssd"}}, moved); diff != "" || full {
 			t.Error(diff)
@@ -449,7 +458,7 @@ func TestPromotion(t *testing.T) {
 		// Nobody has to stay until the end.
 		time.Sleep(4 * 24 * time.Hour)
 		s.tidy(t.Context())
-		f, err := s.Open(d)
+		f, err = s.Open(d)
 		check(t, err)
 		check(t, f.Close())
 		synctest.Wait()

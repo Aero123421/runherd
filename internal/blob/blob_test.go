@@ -377,6 +377,9 @@ func TestTransferEndsWithItsLastFollower(t *testing.T) {
 		check(t, err)
 		second, err := s.Fetch(t.Context(), digestOf(want), 300_000, get)
 		check(t, err)
+		if k := second.Kind(); k != "" {
+			t.Errorf("another machine's blob comes from %q", k)
+		}
 		cancel()
 		check(t, first.Close())
 		_, err = w.Write(want[:200_000])

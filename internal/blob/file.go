@@ -48,6 +48,18 @@ func (s *Store) file(t *tier, f *os.File, size int64) *File {
 // Size is the length of the whole blob.
 func (f *File) Size() int64 { return f.size }
 
+// Kind says what kind of disk of this machine the content comes from: "ssd", "hdd",
+// or nothing if it comes from elsewhere.
+func (f *File) Kind() string {
+	switch {
+	case f.from == nil:
+		return f.t.kind()
+	case f.from.source != nil:
+		return "hdd"
+	}
+	return ""
+}
+
 // direct says whether f can be read without waiting for anything else.
 func (f *File) direct() bool {
 	if f.from == nil {
