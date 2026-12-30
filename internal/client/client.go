@@ -1,0 +1,150 @@
+// Package client calls the admin API of a server.
+package client
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"runherd/internal/api"
+	"runherd/internal/config"
+	"runherd/internal/httpjson"
+	"runherd/internal/pki"
+	"runherd/internal/private"
+)
+
+// Client is a connection to one installation.
+type Client struct {
+	http    *http.Client
+	servers []string // the one that worked last comes first
+	token   api.Secret
+	// Name says in messages where this leads.
+	Name string
+}
+
+// New uses an access token.
+func New(a pki.Access) *Client {
+	return &Client{
+		http: &http.Client{Timeout: time.Minute, Transport: &http.Transport{
+			TLSClientConfig: pki.PinnedTLS(a.Fingerprint), ForceAttemptHTTP2: true, TLSHandshakeTimeout: 10 * time.Second,
+			DialContext: (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
+		}},
+		servers: a.Servers, token: api.Secret(a.Token), Name: strings.Join(a.Servers, " or "),
+	}
+}
+
+// SocketName is the file in the server's data directory that lets whoever may
+// open it in as an administrator.
+const SocketName = "admin.sock"
+
+// Local uses the socket of a server on this machine.
+func Local(socket string) *Client {
+	return &Client{
+		http: &http.Client{Timeout: time.Minute, Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+			},
+		}},
+		servers: []string{"http://runherd"}, Name: socket,
+	}
+}
+
+// Env names the variable that may hold an access token.
+const Env = "RUNHERD_ACCESS"
+
+// Open finds the way to a server: the access token in the environment, the one
+// from `runherd login`, or a server on this machine.
+func Open() (*Client, error) {
+	access := os.Getenv(Env)
+	if access == "" {
+		b, err := os.ReadFile(accessFile())
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		access = strings.TrimSpace(string(b))
+	}
+	if access != "" {
+		a, err := pki.ParseAccess(access)
+		if err != nil {
+			return nil, err
+		}
+		return New(a), nil
+	}
+	socket := filepath.Join(ServerDir(), SocketName)
+	switch c, err := net.Dial("unix", socket); {
+	case err == nil:
+		c.Close()
+		return Local(socket), nil
+	case errors.Is(err, fs.ErrPermission):
+		return nil, errors.New("there is a server on this machine, but only root may use it: try again with sudo")
+	}
+	return nil, errors.New("no server found: run this on the server's machine, or sign in with `runherd login` and an access token that `runherd token create` printed there")
+}
+
+// ServerDir is the data directory of the server on this machine, if there is one.
+func ServerDir() string {
+	if c, err := config.LoadServer(config.DefaultFile("server")); err == nil {
+		return c.DataDir
+	}
+	return config.DefaultDir("server")
+}
+
+func accessFile() string {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		dir = config.DefaultDir("")
+	}
+	return filepath.Join(dir, "runherd", "access")
+}
+
+// Save keeps an access token for Open.
+func Save(a pki.Access) error {
+	if err := private.Dir(filepath.Dir(accessFile())); err != nil {
+		return err
+	}
+	return private.Write(accessFile(), []byte(a.String()+"\n"))
+}
+
+// Forget removes what Save kept.
+func Forget() error {
+	if err := os.Remove(accessFile()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// Do calls an endpoint below /api/v1/. With several servers it finds the one that
+// leads.
+func (c *Client) Do(ctx context.Context, method, path string, in, out any) error {
+	var errs []error
+	for i, server := range c.servers {
+		h := httpjson.Client{HTTP: c.http, Base: server, Token: c.token}
+		_, err := h.Do(ctx, method, "/api/v1/"+path, in, out)
+		var e *api.Error
+		if err == nil || errors.As(err, &e) && e.Code != api.CodeNotLeader && e.Code != api.CodeUnavailable {
+			c.servers[0], c.servers[i] = c.servers[i], c.servers[0]
+			if e != nil {
+				return errors.New(e.Message)
+			}
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		errs = append(errs, err)
+	}
+	return fmt.Errorf("cannot reach the server: %w", errors.Join(errs...))
+}
+
+// Get fetches an answer of type T.
+func Get[T any](ctx context.Context, c *Client, path string) (v T, err error) {
+	err = c.Do(ctx, http.MethodGet, path, nil, &v)
+	return v, err
+}
