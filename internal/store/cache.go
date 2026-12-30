@@ -1,12 +1,12 @@
 package store
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -17,13 +17,13 @@ import (
 const schemaCache = `
 CREATE TABLE cache_entries (
 	id SERIALKEY,
-	kind TEXT NOT NULL, repo_id TEXT NOT NULL, scope TEXT NOT NULL, key TEXT NOT NULL, version TEXT NOT NULL,
+	kind TEXT NOT NULL, repo_id TEXT NOT NULL, scope TEXT NOT NULL, key BYTEORDER NOT NULL, version TEXT NOT NULL,
 	repo TEXT NOT NULL, shared TEXT NOT NULL,
 	digest TEXT NOT NULL, size BIGINT NOT NULL, meta TEXT NOT NULL,
 	created_at BIGINT NOT NULL, used_at BIGINT NOT NULL, lost_since BIGINT NOT NULL,
 	UNIQUE (kind, repo_id, scope, version, key)
 );
-CREATE INDEX cache_entries_shared ON cache_entries (shared, kind, version);
+CREATE INDEX cache_entries_shared ON cache_entries (shared, kind, version, key);
 CREATE INDEX cache_entries_digest ON cache_entries (digest);
 CREATE INDEX cache_entries_used ON cache_entries (used_at);
 
@@ -56,6 +56,9 @@ const (
 	maxUploads = 200
 	// unusedAnswer bounds one answer of UnusedBlobs. The rest is in the next one.
 	unusedAnswer = 10_000
+	// maxTries is how many entries a lookup tries for a key. One is enough unless
+	// machines are off.
+	maxTries = 100
 )
 
 // CacheScope is a place entries can be read from: what one ref of one
@@ -106,43 +109,67 @@ func scanEntry(row interface{ Scan(...any) error }) (*api.CacheEntry, error) {
 
 // find returns the best entry for a key: an exact match before the newest entry
 // whose key starts with it. allowed, if given, decides by the name of the
-// repository that wrote an entry.
-func (s *Store) find(ctx context.Context, where string, args []any, key string, allowed func(repo string) bool) (*api.CacheEntry, error) {
-	query := "SELECT " + entryColumns + " FROM cache_entries WHERE " + where + ` AND substr(key, 1, ?) = ?
-		ORDER BY CASE WHEN key = ? THEN 0 ELSE 1 END, created_at DESC, id DESC`
-	if allowed == nil {
-		query += " LIMIT 1"
+// repository that wrote an entry. An entry whose bytes nobody can deliver, which
+// is when deliver fails with ErrNotFound, leaves its place to the next one.
+func (s *Store) find(ctx context.Context, where string, args []any, key string, allowed func(repo string) bool, deliver func(digest string) error) (*api.CacheEntry, error) {
+	for _, match := range []struct {
+		where string
+		args  []any
+	}{
+		{" AND key = ?", []any{key}},
+		{" AND key > ? AND key < ?", []any{key, key + string(utf8.MaxRune)}}, // starts with it
+	} {
+		entries, err := s.newest(ctx, where+match.where, slices.Concat(args, match.args), allowed)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range entries {
+			if err := deliver(e.Digest); !errors.Is(err, ErrNotFound) {
+				return e, err
+			}
+		}
 	}
-	rows, err := s.db.QueryContext(ctx, s.sql(query), append(args, utf8.RuneCountInString(key), key, key)...)
+	return nil, ErrNotFound
+}
+
+// newest returns the newest entries that are allowed, as many as a lookup tries.
+func (s *Store) newest(ctx context.Context, where string, args []any, allowed func(repo string) bool) ([]*api.CacheEntry, error) {
+	query := "SELECT " + entryColumns + " FROM cache_entries WHERE " + where + " ORDER BY created_at DESC, id DESC"
+	if allowed == nil {
+		query += " LIMIT " + strconv.Itoa(maxTries)
+	}
+	rows, err := s.db.QueryContext(ctx, s.sql(query), args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	for rows.Next() {
+	var out []*api.CacheEntry
+	for len(out) < maxTries && rows.Next() {
 		e, err := scanEntry(rows)
 		if err != nil {
 			return nil, err
 		}
 		if allowed == nil || allowed(e.Repo) {
-			return e, nil
+			out = append(out, e)
 		}
 	}
-	return nil, cmp.Or(rows.Err(), ErrNotFound)
+	return out, rows.Err()
 }
 
 // FindCache returns the best entry the way GitHub documents it: scopes in order,
 // within a scope the keys in order, and for each key an exact match before the
-// newest entry whose key starts with it. It marks the entry as used.
-func (s *Store) FindCache(ctx context.Context, kind api.CacheKind, scopes []CacheScope, keys []string, version string) (*api.CacheEntry, error) {
+// newest entry whose key starts with it. It passes over entries for which deliver
+// fails with ErrNotFound, and marks the one it returns as used.
+func (s *Store) FindCache(ctx context.Context, kind api.CacheKind, scopes []CacheScope, keys []string, version string, deliver func(digest string) error) (*api.CacheEntry, error) {
 	for _, sc := range scopes {
 		for _, key := range keys {
-			e, err := s.find(ctx, "kind = ? AND repo_id = ? AND scope = ? AND version = ?", []any{string(kind), sc.RepoID, sc.Ref, version}, key, nil)
+			e, err := s.find(ctx, "kind = ? AND repo_id = ? AND scope = ? AND version = ?", []any{string(kind), sc.RepoID, sc.Ref, version}, key, nil, deliver)
 			if errors.Is(err, ErrNotFound) {
 				continue
 			} else if err != nil {
 				return nil, err
 			}
-			return e, s.UseCache(ctx, e.ID)
+			return e, s.UseCache(ctx, e)
 		}
 	}
 	return nil, ErrNotFound
@@ -151,15 +178,15 @@ func (s *Store) FindCache(ctx context.Context, kind api.CacheKind, scopes []Cach
 // FindSharedCache is FindCache for what the default branches of other
 // repositories on the same GitHub server wrote. allowed decides by the name of
 // the repository.
-func (s *Store) FindSharedCache(ctx context.Context, kind api.CacheKind, server, notRepoID string, keys []string, version string, allowed func(repo string) bool) (*api.CacheEntry, error) {
+func (s *Store) FindSharedCache(ctx context.Context, kind api.CacheKind, server, notRepoID string, keys []string, version string, allowed func(repo string) bool, deliver func(digest string) error) (*api.CacheEntry, error) {
 	for _, key := range keys {
-		e, err := s.find(ctx, "shared = ? AND kind = ? AND version = ? AND repo_id <> ?", []any{server, string(kind), version, notRepoID}, key, allowed)
+		e, err := s.find(ctx, "shared = ? AND kind = ? AND version = ? AND repo_id <> ?", []any{server, string(kind), version, notRepoID}, key, allowed, deliver)
 		if errors.Is(err, ErrNotFound) {
 			continue
 		} else if err != nil {
 			return nil, err
 		}
-		return e, s.UseCache(ctx, e.ID)
+		return e, s.UseCache(ctx, e)
 	}
 	return nil, ErrNotFound
 }
@@ -171,9 +198,14 @@ func (s *Store) CacheEntry(ctx context.Context, kind api.CacheKind, sc CacheScop
 	return e, s.wrap(err)
 }
 
-// UseCache marks an entry as used, which keeps it longer.
-func (s *Store) UseCache(ctx context.Context, id int64) error {
-	_, err := s.db.ExecContext(ctx, s.sql("UPDATE cache_entries SET used_at = ? WHERE id = ?"), ms(s.now()), id)
+// UseCache marks an entry as used, which keeps it longer. The time may be an hour
+// off, because writing it for every job would slow all of them down.
+func (s *Store) UseCache(ctx context.Context, e *api.CacheEntry) error {
+	now := s.now()
+	if now.Sub(e.UsedAt).Abs() < time.Hour {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, s.sql("UPDATE cache_entries SET used_at = ? WHERE id = ?"), ms(now), e.ID)
 	return err
 }
 
@@ -440,16 +472,22 @@ func (s *Store) CacheEntries(ctx context.Context, repo string, limit int) ([]*ap
 	return out, rows.Err()
 }
 
-// CountCache adds a hit or a miss to a repository's day.
-func (s *Store) CountCache(ctx context.Context, repo string, hit bool) error {
-	hits, misses := 0, 1
-	if hit {
-		hits, misses = 1, 0
-	}
-	_, err := s.db.ExecContext(ctx, s.sql(`INSERT INTO cache_days (day, repo, hits, misses) VALUES (?, ?, ?, ?)
-		ON CONFLICT (day, repo) DO UPDATE SET hits = cache_days.hits + excluded.hits, misses = cache_days.misses + excluded.misses`),
-		s.now().Format(time.DateOnly), repo, hits, misses)
-	return err
+// CacheCount is how many lookups found something, and how many did not.
+type CacheCount struct{ Hits, Misses int64 }
+
+// CountCache adds lookups to the day of each repository.
+func (s *Store) CountCache(ctx context.Context, repos map[string]CacheCount) error {
+	day := s.now().Format(time.DateOnly)
+	return s.tx(ctx, func(q querier) error {
+		for repo, n := range repos {
+			if _, err := q.ExecContext(ctx, s.sql(`INSERT INTO cache_days (day, repo, hits, misses) VALUES (?, ?, ?, ?)
+				ON CONFLICT (day, repo) DO UPDATE SET hits = cache_days.hits + excluded.hits, misses = cache_days.misses + excluded.misses`),
+				day, repo, n.Hits, n.Misses); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // CacheSummary adds up the cache, with hits and misses of the last days.

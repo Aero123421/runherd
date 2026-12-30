@@ -62,7 +62,7 @@ func (s *Store) create(size int64, hdds bool) (*Writer, error) {
 			}
 		}
 	}
-	return nil, fmt.Errorf("%w: no disk can take %s", ErrFull, config.Bytes(size))
+	return nil, fmt.Errorf("%w: %s are needed, but no disk of the cache can take more than %s", ErrFull, config.Bytes(size), config.Bytes(s.most()))
 }
 
 func (s *Store) newWriter(t *tier, size int64, evict bool) (*Writer, error) {

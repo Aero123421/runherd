@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	mathrand "math/rand/v2"
 	"net/http"
 	"strings"
 	"sync"
@@ -90,8 +91,8 @@ type vm struct {
 
 	mu      sync.Mutex
 	held    map[string]*held   // by digest
-	uploads map[string]*upload // by ID
-	made    int                // uploads so far, for their IDs
+	uploads map[string]*upload // by number
+	made    int                // the last upload's number
 	blocks  int                // of all unfinished uploads
 	pins    []func()
 	entries []entry              // for the job's log, at most maxLines
@@ -106,7 +107,9 @@ func (c *Cache) vm(id string) *vm {
 	v := c.vms[id]
 	if v == nil {
 		v = &vm{id: id, slots: make(chan struct{}, maxRequests), held: map[string]*held{},
-			uploads: map[string]*upload{}, logged: map[string]time.Time{}}
+			uploads: map[string]*upload{}, logged: map[string]time.Time{},
+			// A number that was given out before the agent restarted must not mean a new upload.
+			made: mathrand.IntN(1 << 30)}
 		v.ctx, v.end = context.WithCancel(context.Background())
 		c.vms[id] = v
 	}

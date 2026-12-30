@@ -67,8 +67,10 @@ type AgentState struct {
 	// owner uses it. Reason says why, for people.
 	Accepting bool   `json:"accepting"`
 	Reason    string `json:"reason,omitempty"`
-	// Room is the most that guests may use on this machine in total.
-	Room Resources `json:"room"`
+	// Room is the most that guests may use on this machine in total. Building is
+	// what the VM takes of it that prepares an image, while there is one.
+	Room     Resources `json:"room"`
+	Building Resources `json:"building,omitzero"`
 	// CPURatio is how many guest CPUs may share one CPU of Room.
 	CPURatio float64 `json:"cpu_ratio"`
 	// MaxVMs bounds the number of VMs. Zero means that only Room does.
@@ -159,6 +161,9 @@ type ImageBuild struct {
 	// Provision is a script that runs as root at the end.
 	Provision string `json:"provision,omitempty"`
 }
+
+// CanBuild reports whether a machine with this room can build a Linux image.
+func CanBuild(room Resources) bool { return room.CPU >= 2 && room.MemoryMiB >= 2<<10 }
 
 // ImageManifest says what is in an image. Its digest is that of the disk.
 type ImageManifest struct {

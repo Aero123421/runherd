@@ -20,6 +20,8 @@ import (
 
 	"runherd/internal/api"
 	"runherd/internal/blob"
+	"runherd/internal/config"
+	"runherd/internal/hostinfo"
 	"runherd/internal/httpjson"
 	"runherd/internal/pki"
 	"runherd/internal/vm"
@@ -46,6 +48,7 @@ type Options struct {
 type Manager struct {
 	o       Options
 	builder vm.Builder
+	room    func() api.Resources
 	wake    chan struct{} // capacity 1
 	changed chan struct{} // capacity 1
 	work    sync.WaitGroup
@@ -55,7 +58,8 @@ type Manager struct {
 	heard  bool // the server has spoken since this process started
 	images map[string]*image
 
-	building  string // ID of the build that runs
+	building  string        // ID of the build that runs
+	size      api.Resources // of its VM
 	stopBuild context.CancelFunc
 	built     string               // ID of the last build that ended
 	importing bool                 // a file from Dir/import is being taken in
@@ -79,11 +83,14 @@ type result struct {
 	Name   string                `json:"name"`
 	Report api.ImageBuiltRequest `json:"report"`
 	// ID is what the server calls the image, once it has the report. The image is
-	// kept beyond that: it may be the only copy until somebody activates it. Instead
-	// is what the server wanted at that moment; once it wants something else, the
-	// wait is over.
-	ID      string `json:"id,omitempty"`
-	Instead string `json:"instead,omitempty"`
+	// kept beyond that, because there may be no other copy: until somebody activates
+	// it, while it is in use, and after that, so that people can go back to it, until
+	// yet another one is in use or a new one needs the room, see fit. While is the
+	// build that the server wants all that time, and Used says that it once was this
+	// one.
+	ID    string `json:"id,omitempty"`
+	While string `json:"while,omitempty"`
+	Used  bool   `json:"used,omitempty"`
 
 	release func() // of the blob, if there is one
 }
@@ -177,9 +184,16 @@ func (m *Manager) save() {
 	}
 }
 
-// SetBuilder says who can run the VM that prepares an image. Call it before Run;
-// without it this machine cannot build.
-func (m *Manager) SetBuilder(b vm.Builder) { m.builder = b }
+// SetBuilder says who can run the VM that prepares an image, and what VMs may use
+// on this machine. Call it before Run; without it this machine cannot build.
+func (m *Manager) SetBuilder(b vm.Builder, room func() api.Resources) { m.builder, m.room = b, room }
+
+// Building is what the build of an image takes on this machine now.
+func (m *Manager) Building() api.Resources {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.size
+}
 
 // Changed is signalled when States has changed.
 func (m *Manager) Changed() <-chan struct{} { return m.changed }
@@ -248,16 +262,20 @@ func (m *Manager) Want(s api.AgentSettings) {
 	if !slices.ContainsFunc(m.kept.Wanted, func(s api.ImageSpec) bool { return s.Build != nil && s.Build.ID == m.building }) {
 		m.stopBuild() // somebody else does it, or nobody wants it
 	}
+	for _, r := range m.kept.Results {
+		if spec := m.wanted(r.Name); spec != nil && !moved && (spec.Digest == r.digest() || r.While == r.digest()) {
+			r.While, r.Used = spec.Digest, true // it is in use now, or was until now
+		}
+	}
 	m.tidy()
 	m.save()
 }
 
-// tidy lets go of images that were made here once they are in use or out of date.
+// tidy lets go of images that were made here once they are out of date.
 func (m *Manager) tidy() {
 	m.forget(func(r *result) bool {
-		spec, i := m.wanted(r.Name), m.images[r.Name]
-		return r.ID != "" && (spec == nil || spec.Digest != r.Instead && spec.Digest != r.digest() ||
-			i != nil && i.ready != nil && i.ready.digest == r.digest())
+		spec := m.wanted(r.Name)
+		return r.ID != "" && (spec == nil || spec.Digest != r.While)
 	})
 }
 
@@ -272,6 +290,30 @@ func (m *Manager) forget(match func(*result) bool) {
 		}
 		return true
 	})
+}
+
+// fit repeats fn while that finds no room for an image and older ones can give way:
+// those that are only here so that people can go back to them, the oldest first.
+func (m *Manager) fit(fn func() error) error {
+	err := fn()
+	for errors.Is(err, blob.ErrFull) && m.giveWay() {
+		err = fn()
+	}
+	return err
+}
+
+func (m *Manager) giveWay() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	i := slices.IndexFunc(m.kept.Results, func(r *result) bool { return r.ID != "" && r.Used && r.While != r.digest() })
+	if i < 0 {
+		return false
+	}
+	old := m.kept.Results[i]
+	m.o.Log.Info("an older image gives way, because there is no room for a new one", "image", old.Name, "id", old.ID)
+	m.forget(func(r *result) bool { return r == old })
+	m.save()
+	return true
 }
 
 // use makes l the build that new VMs start from. It takes over the reference.
@@ -315,7 +357,7 @@ func (m *Manager) States() []api.ImageState {
 // hint says what has to happen for an image that is not here.
 func (m *Manager) hint(spec api.ImageSpec) string {
 	for _, r := range m.kept.Results {
-		if r.Name == spec.Name && r.ID != "" && r.Report.Build == "" {
+		if r.Name == spec.Name && r.ID != "" && r.Report.Build == "" && !r.Used {
 			return fmt.Sprintf("The image that was imported here waits for an administrator: `runherd image activate %s`", r.ID)
 		}
 	}
@@ -497,7 +539,6 @@ func (m *Manager) fetch(ctx context.Context, i *image, spec api.ImageSpec, key s
 	}
 	i.fails = 0
 	m.use(spec.Name, l, spec)
-	m.tidy()
 	m.save()
 	i.phase, i.message = "", ""
 	poke(m.changed)
@@ -517,22 +558,38 @@ func (m *Manager) bring(ctx context.Context, spec api.ImageSpec, key string) (*l
 			return nil, errNobody
 		}
 		m.say(spec.Name, "fetching", "Copying a build from another machine.")
-		if err = m.o.Bring(ctx, spec.Digest, spec.Size, spec.Sources); err == nil {
+		err = m.fit(func() error { return m.o.Bring(ctx, spec.Digest, spec.Size, spec.Sources) })
+		if err == nil {
 			path, release, err = m.o.Blobs.Pin(ctx, spec.Digest)
 		}
 	}
 	if err != nil {
-		return nil, explain(err, spec.Size)
+		return nil, explain(err)
 	}
 	return &local{digest: spec.Digest, path: path, users: 1, release: release}, nil
 }
 
 // explain adds what to do to an error of the blob store.
-func explain(err error, size int64) error {
+func explain(err error) error {
 	if errors.Is(err, blob.ErrFull) {
-		return fmt.Errorf("there is no room for the image (%.1f GB); free some space, or let the cache use more with cache.tiers in agent.yaml", float64(size)/1e9)
+		return fmt.Errorf("%w; free some space, or let the cache use more with cache.tiers in agent.yaml", err)
 	}
 	return err
+}
+
+// enough makes sure that there is space for work files of that size, and that the
+// disk keeps its reserve.
+func enough(space func(dir string) (hostinfo.Disk, error), dir string, size int64) error {
+	d, err := space(dir)
+	if err != nil {
+		return err
+	}
+	reserve := hostinfo.DiskReserve(d.Total)
+	if free := max(d.Free-reserve, 0); free < size {
+		return fmt.Errorf("%w on the disk of %s: this takes %s, and %s are left besides a reserve of %s; delete something, or move data_dir to a larger disk",
+			blob.ErrFull, dir, config.Bytes(size), config.Bytes(free), config.Bytes(reserve))
+	}
+	return nil
 }
 
 // check makes sure that the server vouches for exactly this build.
@@ -588,10 +645,10 @@ func (m *Manager) tell(ctx context.Context, r *result) {
 		m.forget(func(x *result) bool { return x == r })
 	} else {
 		// Of several that wait for their activation only the last is worth its space.
-		m.forget(func(x *result) bool { return x != r && x.ID != "" && x.Name == r.Name })
+		m.forget(func(x *result) bool { return x != r && x.ID != "" && x.Name == r.Name && !x.Used })
 		r.ID = got.ID
 		if spec := m.wanted(r.Name); spec != nil {
-			r.Instead = spec.Digest
+			r.While = spec.Digest
 		}
 		m.o.Log.Info("the server has the new image", "image", r.Name, "id", r.ID, "active", got.Active)
 		m.tidy()

@@ -13,9 +13,12 @@ import (
 
 	"runherd/internal/api"
 	"runherd/internal/disk"
+	"runherd/internal/hostinfo"
 )
 
 const partial = ".part" // the ending of a file that is still being copied
+
+var diskSpace = hostinfo.Space // tests have their own
 
 // Import hands an image file to the agent on this machine, whose Options.Dir is
 // dir. The agent takes it in within seconds, or when it starts. The image is used
@@ -55,6 +58,13 @@ func Import(ctx context.Context, dir, name, file string) error {
 		return err
 	}
 	defer in.Close()
+	copied, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	if err := enough(diskSpace, dir, copied.Size()); err != nil {
+		return fmt.Errorf("%w, or let the cache use less with cache.tiers in agent.yaml", err)
+	}
 	to := filepath.Join(dir, importDir, name)
 	// The agent may run as another user, who has to be able to read the file.
 	out, err := os.OpenFile(to+partial, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
@@ -156,6 +166,14 @@ func (m *Manager) convert(ctx context.Context, spec api.ImageSpec, file string) 
 		format = disk.VHDX
 	}
 	if info.Format != format {
+		from, err := os.Stat(file)
+		if err == nil {
+			// The copy is about as large, unless the file is compressed or mostly zeros.
+			err = m.fit(func() error { return enough(m.o.Blobs.Space, m.o.Dir, from.Size()) })
+		}
+		if err != nil {
+			return nil, nil, err
+		}
 		to := filepath.Join(m.o.Dir, workDir, "imported")
 		defer os.Remove(to)
 		if err := disk.Convert(ctx, to, format, file); err != nil {

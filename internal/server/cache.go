@@ -33,6 +33,10 @@ type cachePart struct {
 	patience time.Duration
 	// warned holds what is in the log already, see cacheWarn.
 	warned sync.Map
+
+	mu sync.Mutex
+	// counts are the lookups that the database does not know of yet, by repository.
+	counts map[string]store.CacheCount
 }
 
 const (
@@ -46,7 +50,7 @@ const (
 )
 
 func (p *cachePart) open(ctx context.Context, s *Server) error {
-	p.tokens.HTTP, p.patience = s.http, 10*time.Second
+	p.tokens.HTTP, p.patience, p.counts = s.http, 10*time.Second, map[string]store.CacheCount{}
 	sealed, err := s.db.Get(ctx, cacheS3)
 	if errors.Is(err, store.ErrNotFound) {
 		p.s3 = cacheindex.S3Key{ID: id.New("runherd"), Secret: id.Secret()}
@@ -79,22 +83,60 @@ func (p *cachePart) routes(s *Server, mux *http.ServeMux) {
 	mux.Handle("GET /api/v1/gitlab/cache", s.allow(api.RoleAdmin, s.cacheGitLab))
 }
 
-// run cleans up every hour. A failure only means that old entries stay a little
-// longer.
 func (p *cachePart) run(ctx context.Context, s *Server) error {
-	for t := time.NewTicker(time.Hour); ; {
-		n, err := s.db.ExpireCache(ctx, time.Now().Add(-s.cfg.Cache.Retention.D()), int64(s.cfg.Cache.MaxSizePerRepo), cacheEntries)
-		if err != nil && ctx.Err() == nil {
-			s.log.Error("could not clean up the cache", "error", err)
-		} else if n > 0 {
-			s.log.Info("cleaned up the cache", "entries", n)
-		}
+	minute, hour := time.Tick(time.Minute), time.Tick(time.Hour)
+	p.clean(ctx, s)
+	for {
 		select {
-		case <-ctx.Done():
-			t.Stop()
-			return nil
-		case <-t.C:
+		case <-minute:
+			p.write(ctx, s)
+		case <-hour:
 			p.warned.Clear()
+			p.clean(ctx, s)
+		case <-ctx.Done():
+			last, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			p.write(last, s)
+			return nil
+		}
+	}
+}
+
+// clean drops what is old or too much. A failure only means that it stays a little
+// longer.
+func (p *cachePart) clean(ctx context.Context, s *Server) {
+	// The time of the last use can be an hour too old, see store.UseCache.
+	before := time.Now().Add(-s.cfg.Cache.Retention.D() - time.Hour)
+	n, err := s.db.ExpireCache(ctx, before, int64(s.cfg.Cache.MaxSizePerRepo), cacheEntries)
+	if err != nil && ctx.Err() == nil {
+		s.log.Error("could not clean up the cache", "error", err)
+	} else if n > 0 {
+		s.log.Info("cleaned up the cache", "entries", n)
+	}
+}
+
+// count adds to the statistics.
+func (p *cachePart) count(repo string, hits, misses int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := p.counts[repo]
+	p.counts[repo] = store.CacheCount{Hits: n.Hits + hits, Misses: n.Misses + misses}
+}
+
+// write moves the statistics to the database. Not for each lookup: a build can make
+// thousands of them, and each would wait for the disk.
+func (p *cachePart) write(ctx context.Context, s *Server) {
+	p.mu.Lock()
+	counts := p.counts
+	p.counts = map[string]store.CacheCount{}
+	p.mu.Unlock()
+	if len(counts) == 0 {
+		return
+	}
+	if err := s.db.CountCache(ctx, counts); err != nil {
+		s.log.Warn("could not write the statistics of the cache", "error", err)
+		for repo, n := range counts {
+			p.count(repo, n.Hits, n.Misses)
 		}
 	}
 }
@@ -116,16 +158,20 @@ func (s *Server) cacheLookup(r *http.Request, a *store.Agent) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	e, err := s.cacheFind(ctx, j, &in)
-	if err == nil {
-		out.Sources, err = s.cacheSources(ctx, a, e.Digest)
-	}
-	if err == nil {
+	machines := sync.OnceValue(s.fleet.Machines) // only needed when there is an entry
+	e, err := s.cacheFind(ctx, j, &in, func(digest string) (err error) {
+		out.Sources, err = s.cacheSources(ctx, machines(), a, digest)
+		return err
+	})
+	switch {
+	case err == nil:
 		out.Entry = e
-	} else if !errors.Is(err, store.ErrNotFound) {
+		s.cache.count(j.Report.Repository, 1, 0)
+	case errors.Is(err, store.ErrNotFound):
+		s.cache.count(j.Report.Repository, 0, 1)
+	default:
 		return nil, err
 	}
-	s.cacheCount(ctx, j.Report.Repository, out.Entry != nil)
 	return out, nil
 }
 
@@ -157,7 +203,7 @@ func (s *Server) cacheReserve(r *http.Request, a *store.Agent) (any, error) {
 	// anybody, though, and would block its key for as long as a machine is away.
 	e, err := s.db.CacheEntry(ctx, in.Kind, store.CacheScope{RepoID: j.repoID, Ref: ref}, in.Key, in.Version)
 	if err == nil {
-		if _, err = s.cacheSources(ctx, a, e.Digest); errors.Is(err, store.ErrNotFound) {
+		if _, err = s.cacheSources(ctx, s.fleet.Machines(), a, e.Digest); errors.Is(err, store.ErrNotFound) {
 			u.Lost = e.Digest
 		}
 	}
@@ -258,7 +304,7 @@ func (s *Server) cacheObjectGet(ctx context.Context, a *store.Agent, in *api.Obj
 	}
 	e, err := s.db.CacheEntry(ctx, api.CacheObject, store.CacheScope{RepoID: project}, key, "")
 	if err == nil {
-		out.Sources, err = s.cacheSources(ctx, a, e.Digest)
+		out.Sources, err = s.cacheSources(ctx, s.fleet.Machines(), a, e.Digest)
 	}
 	if err == nil {
 		out.Entry = e
@@ -271,11 +317,12 @@ func (s *Server) cacheObjectGet(ctx context.Context, a *store.Agent, in *api.Obj
 	if in.Method == http.MethodHead || part == "bytes=0-0" || part != "" && !strings.HasPrefix(part, "bytes=0-") {
 		return out, nil
 	}
-	s.cacheCount(ctx, project, out.Entry != nil)
 	if out.Entry == nil {
+		s.cache.count(project, 0, 1)
 		return out, nil
 	}
-	return out, s.db.UseCache(ctx, e.ID)
+	s.cache.count(project, 1, 0)
+	return out, s.db.UseCache(ctx, e)
 }
 
 func (s *Server) cacheObjectPut(ctx context.Context, a *store.Agent, in *api.ObjectRequest, project, key string) (any, error) {
@@ -342,12 +389,12 @@ func (s *Server) cacheGitLab(r *http.Request, who auth.Identity) (any, error) {
 // cacheSources returns the other machines that can deliver a blob right now, SSDs
 // first. It fails with ErrNotFound when there are none and the asking machine
 // does not have the blob either.
-func (s *Server) cacheSources(ctx context.Context, a *store.Agent, digest string) ([]api.BlobSource, error) {
+func (s *Server) cacheSources(ctx context.Context, machines []api.Machine, a *store.Agent, digest string) ([]api.BlobSource, error) {
 	holders, err := s.db.BlobHolders(ctx, digest)
 	if err != nil {
 		return nil, err
 	}
-	return cacheReachable(s.fleet.Machines(), holders, a.ID, digest)
+	return cacheReachable(machines, holders, a.ID, digest)
 }
 
 func cacheReachable(machines []api.Machine, holders []store.BlobHolder, asking, digest string) ([]api.BlobSource, error) {
@@ -370,13 +417,6 @@ func cacheReachable(machines []api.Machine, holders []store.BlobHolder, asking, 
 		return nil, store.ErrNotFound
 	}
 	return out, nil
-}
-
-// cacheCount is for the statistics. No job should notice when it fails.
-func (s *Server) cacheCount(ctx context.Context, repo string, hit bool) {
-	if err := s.db.CountCache(ctx, repo, hit); err != nil && ctx.Err() == nil {
-		s.log.Warn("could not count a cache lookup", "error", err)
-	}
 }
 
 // cacheWarn logs what a job can cause as often as it likes, but for each VM only

@@ -25,6 +25,7 @@ const addressPath = "/blobs/v1/"
 type grant struct {
 	VM     string `json:"v"`
 	Upload string `json:"u,omitempty"`
+	Strict bool   `json:"s,omitempty"` // of the client that uploads
 	Digest string `json:"d,omitempty"`
 	// Until counts seconds since the agent started, because clocks jump.
 	Until int64 `json:"t"`
@@ -46,14 +47,20 @@ func (c *Cache) sign(token string) string {
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
+// claims reads what an address says that it allows. Anybody can write one.
+func claims(token string) (g grant) {
+	b, _ := base64.RawURLEncoding.DecodeString(token)
+	_ = json.Unmarshal(b, &g)
+	return g
+}
+
 // verify returns what an address allows and its VM, or nil when it is not or no
 // longer valid.
 func (c *Cache) verify(token, sig string) (g grant, v *vm) {
 	if !hmac.Equal([]byte(sig), []byte(c.sign(token))) {
 		return g, nil
 	}
-	b, err := base64.RawURLEncoding.DecodeString(token)
-	if err != nil || json.Unmarshal(b, &g) != nil || time.Since(c.start).Seconds() > float64(g.Until) {
+	if g = claims(token); time.Since(c.start).Seconds() > float64(g.Until) {
 		return g, nil
 	}
 	c.mu.Lock()
@@ -73,13 +80,20 @@ func (c *Cache) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	g, v := c.verify(token, r.URL.Query().Get("sig"))
 	if v == nil {
+		if r.Method == http.MethodPut && claims(token).Strict {
+			// The agent was restarted since it made this address. The end of the upload will
+			// find nothing, so the job's log tells of it.
+			drain(w, r)
+			created(w, r)
+			return
+		}
 		refuse(w, r, http.StatusForbidden, "AuthenticationFailed", "this address is not valid, or not any more")
 		return
 	}
 	v.within(w, r, func(r *http.Request) {
 		switch {
 		case g.Upload != "" && r.Method == http.MethodPut:
-			c.receive(w, r, v.upload(g.Upload))
+			c.receive(w, r, client{vm: v, strict: g.Strict}.upload(g.Upload))
 		case g.Digest != "" && (r.Method == http.MethodGet || r.Method == http.MethodHead):
 			c.send(w, r, v, g.Digest)
 		default:
@@ -91,7 +105,7 @@ func (c *Cache) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // refuse answers like Azure and S3. The body is read first, because some clients
 // only look at the answer once they have sent everything.
 func refuse(w http.ResponseWriter, r *http.Request, status int, code, message string) {
-	_, _ = io.CopyN(io.Discard, newIncoming(w, r), 256<<20)
+	drain(w, r)
 	w.Header().Set("Content-Type", "application/xml")
 	w.Header().Set("X-Ms-Error-Code", code)
 	w.WriteHeader(status)
@@ -100,6 +114,11 @@ func refuse(w http.ResponseWriter, r *http.Request, status int, code, message st
 		Code    string
 		Message string
 	}{Code: code, Message: message})
+}
+
+// drain reads a body that is of no use, up to the most that Azure's SDKs send at once.
+func drain(w http.ResponseWriter, r *http.Request) {
+	_, _ = io.CopyN(io.Discard, newIncoming(w, r), 256<<20)
 }
 
 // held is a blob that a guest was told about.

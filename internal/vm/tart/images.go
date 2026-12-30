@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -17,6 +16,7 @@ import (
 
 	"runherd/images/macos"
 	"runherd/internal/api"
+	"runherd/internal/config"
 	"runherd/internal/hostinfo"
 )
 
@@ -38,7 +38,7 @@ type images struct {
 	progress map[string]*progress
 	building string // ID of the build in the works
 	cancel   context.CancelFunc
-	reserved bool // one macOS VM belongs to the build in the works
+	reserved api.Resources // for the VM of the build in the works, one of two with macOS
 	reported time.Time
 }
 
@@ -159,19 +159,19 @@ func (i *images) ready(image string) (string, error) {
 func (i *images) guestLimit() int {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if i.reserved {
+	if i.reserved != (api.Resources{}) {
 		return maxMacOS - 1
 	}
 	return maxMacOS
 }
 
-func (i *images) run(ctx context.Context) error {
+func (i *images) run(ctx context.Context, room func() api.Resources) error {
 	i.b.tidy(ctx)
 	for ctx.Err() == nil {
 		i.clean(ctx)
 		spec, wait := i.next(time.Now())
 		if spec != nil {
-			i.attempt(ctx, *spec)
+			i.attempt(ctx, *spec, room())
 			continue
 		}
 		select {
@@ -201,7 +201,7 @@ func (i *images) next(now time.Time) (*api.ImageSpec, time.Duration) {
 	return nil, wait
 }
 
-func (i *images) attempt(ctx context.Context, spec api.ImageSpec) {
+func (i *images) attempt(ctx context.Context, spec api.ImageSpec, room api.Resources) {
 	id, log := spec.Build.ID, i.b.o.Log.With("image", spec.Name, "build", spec.Build.ID)
 	if _, err := i.b.check(ctx); err != nil {
 		i.fail(id, err, false) // somebody has to do something on this Mac
@@ -214,10 +214,10 @@ func (i *images) attempt(ctx context.Context, spec api.ImageSpec) {
 	i.building, i.cancel = id, cancel
 	i.mu.Unlock()
 
-	err := i.prepare(ctx, spec)
+	err := i.prepare(ctx, spec, room)
 
 	i.mu.Lock()
-	i.building, i.cancel, i.reserved = "", nil, false
+	i.building, i.cancel, i.reserved = "", nil, api.Resources{}
 	if err == nil {
 		delete(i.progress, id)
 	}
@@ -266,22 +266,26 @@ func (i *images) report(build, phase, message string) {
 	p.phase, p.message = phase, message
 }
 
-func (i *images) prepare(ctx context.Context, spec api.ImageSpec) error {
+func (i *images) prepare(ctx context.Context, spec api.ImageSpec, room api.Resources) error {
+	size, err := builderSize(room)
+	if err != nil {
+		return err
+	}
 	source := reference(spec.Build.Source)
 	if err := i.fetch(ctx, spec.Build.ID, source); err != nil {
 		return fmt.Errorf("could not download %s: %w", source, err)
 	}
-	if err := i.reserve(ctx, spec.Build.ID); err != nil {
+	if err := i.reserve(ctx, spec.Build.ID, size); err != nil {
 		return err
 	}
 	i.report(spec.Build.ID, "building", "starting a VM from "+source)
-	return i.build(ctx, spec, source)
+	return i.build(ctx, spec, source, size)
 }
 
 // workSpace is what has to be free on the disk while an image is prepared.
 const workSpace = 20e9
 
-func (i *images) build(ctx context.Context, spec api.ImageSpec, source string) (err error) {
+func (i *images) build(ctx context.Context, spec api.ImageSpec, source string, size api.Resources) (err error) {
 	const name = workPrefix + "macos"
 	b := i.b
 	if err := errors.Join(b.space(workSpace), b.remove(ctx, name)); err != nil {
@@ -302,7 +306,7 @@ func (i *images) build(ctx context.Context, spec api.ImageSpec, source string) (
 	if _, err := b.tart(ctx, "clone", source, name); err != nil {
 		return err
 	}
-	if err := b.configure(ctx, name, builderSize()); err != nil {
+	if err := b.configure(ctx, name, size); err != nil {
 		return err
 	}
 	m, err := b.boot(ctx, name)
@@ -318,19 +322,19 @@ func (i *images) build(ctx context.Context, spec api.ImageSpec, source string) (
 
 // builderSize is the VM in which an image is prepared. Its disk is as large as the
 // default for macOS guests, so that those need not make it larger when they start.
-func builderSize() api.Resources {
-	r := api.Resources{CPU: min(4, runtime.NumCPU()), MemoryMiB: 8 << 10, DiskGiB: 100}
-	if info, err := hostinfo.Read(); err == nil {
-		r.MemoryMiB = min(r.MemoryMiB, max(4<<10, info.MemoryMiB/2))
+func builderSize(room api.Resources) (api.Resources, error) {
+	if room.CPU < 2 || room.MemoryMiB < 4<<10 { // macOS does not start with less
+		return api.Resources{}, fmt.Errorf("it takes a VM with at least 2 CPUs and 4GiB of memory, but on this Mac VMs may only use %d and %s (see limits in agent.yaml)",
+			room.CPU, config.Bytes(room.MemoryMiB)*config.MiB)
 	}
-	return r
+	return api.Resources{CPU: min(4, room.CPU), MemoryMiB: min(8<<10, room.MemoryMiB), DiskGiB: 100}, nil
 }
 
 // reserve waits until one of the two macOS VMs is free. The server hears first
 // that there is room for one guest less, so that it does not start one meanwhile.
-func (i *images) reserve(ctx context.Context, build string) error {
+func (i *images) reserve(ctx context.Context, build string, size api.Resources) error {
 	i.mu.Lock()
-	i.reserved = true
+	i.reserved = size
 	i.mu.Unlock()
 	i.report(build, "building", "waiting for room for a macOS VM")
 	poke(i.changed)

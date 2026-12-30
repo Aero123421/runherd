@@ -319,6 +319,9 @@ func (f *Fleet) machines() []*scheduler.Machine {
 				m.Images = append(m.Images, img.Name)
 			}
 		}
+		if b := a.row.State.Building; b.CPU > 0 { // a VM as well, but not one of ours
+			m.Reserve(scheduler.Request{Resources: b})
+		}
 		out = append(out, m)
 		byID[m.ID] = m
 	}

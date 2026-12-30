@@ -116,7 +116,11 @@ func (c *cli) machine(m api.Machine) {
 	c.line("%s is %s.", m.Name, machineStatus(m))
 	c.line("  %s, %s, agent %s, %d CPUs, %d GiB of memory", f.Platform, cmp.Or(f.OSVersion, "unknown version"), f.AgentVersion, f.CPUs, f.MemoryMiB>>10)
 	c.line("  For jobs: %d CPUs (shared up to %s times), %d GiB of memory, %d GiB of disk", s.Room.CPU, strconv.FormatFloat(s.CPURatio, 'g', 3, 64), s.Room.MemoryMiB>>10, s.Room.DiskGiB)
-	c.line("  In use: %s with %d CPUs and %d GiB", count(m.Instances, "VM", "VMs"), m.Used.CPU, m.Used.MemoryMiB>>10)
+	busy := count(m.Instances, "VM", "VMs")
+	if s.Building.CPU > 0 {
+		busy += " and an image build"
+	}
+	c.line("  In use: %s with %d CPUs and %d GiB", busy, m.Used.CPU, m.Used.MemoryMiB>>10)
 	for _, b := range f.Backends {
 		guests := make([]string, 0, len(b.Guests))
 		for _, g := range b.Guests {

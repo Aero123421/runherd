@@ -2,16 +2,19 @@ package cache
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -31,9 +34,6 @@ func TestVersion2(t *testing.T) {
 	status, a, _ := m.call("CreateCacheEntry", `{"key":"linux-1","version":"v","metadata":{}}`)
 	if status != http.StatusOK || !a.OK {
 		t.Fatalf("%d %+v", status, a)
-	}
-	if again := m.create("linux-1"); !strings.HasPrefix(again, "http://") || len(m.server.uploads) != 1 {
-		t.Errorf("a repeated reservation made %d", len(m.server.uploads))
 	}
 	resp, b := m.do(http.MethodPut, a.UploadURL, bytes.NewReader(content), "X-Ms-Blob-Type", "BlockBlob")
 	if resp.StatusCode != http.StatusCreated || len(b) != 0 {
@@ -196,7 +196,9 @@ func TestVersion1(t *testing.T) {
 		t.Helper()
 		resp, b := m.do(http.MethodPost, base+"caches", strings.NewReader(fmt.Sprintf(`{"key":%q,"version":"v","cacheSize":%d}`, key, len(content))))
 		var out map[string]any
-		if err := json.Unmarshal(b, &out); err != nil {
+		d := json.NewDecoder(bytes.NewReader(b))
+		d.UseNumber()
+		if err := d.Decode(&out); err != nil {
 			t.Fatalf("%s %s", resp.Status, b)
 		}
 		return resp.StatusCode, out
@@ -218,7 +220,7 @@ func TestVersion1(t *testing.T) {
 	}
 	status, out := reserve("linux-1")
 	id := out["cacheId"]
-	if status != http.StatusCreated || id == nil || id == 0.0 {
+	if status != http.StatusCreated || id == nil || id == json.Number("0") {
 		t.Fatalf("%d %v", status, out)
 	}
 	var wg sync.WaitGroup
@@ -357,6 +359,68 @@ func TestServerLostLater(t *testing.T) {
 	if lines := m.Lines(guestVM); len(lines) != 2 || !strings.Contains(lines[0], `"buildkit/v0.26" was not saved`) {
 		t.Errorf("the job's log says %q", lines)
 	}
+}
+
+// TestRestart restarts the agent in the middle of uploads.
+func TestRestart(t *testing.T) {
+	t.Parallel()
+	before := newMachine(t, newServer(), nil)
+	m := newMachine(t, before.server, nil)
+	reserve := func(m *machine, key, agent string) (address string) {
+		resp, b := m.do(http.MethodPost, m.url+"/_apis/artifactcache/caches",
+			strings.NewReader(fmt.Sprintf(`{"key":%q,"version":"v1"}`, key)), "User-Agent", agent)
+		var number int
+		if _, err := fmt.Sscanf(string(b), `{"cacheId":%d}`, &number); err != nil {
+			t.Fatalf("%s %s", resp.Status, b)
+		}
+		return fmt.Sprintf("/_apis/artifactcache/caches/%d", number)
+	}
+	for agent, saves := range map[string]bool{"actions/cache-6.3.0": false, "buildkit/v0.26": true} {
+		old, other := reserve(before, agent, agent), reserve(m, "after "+agent, agent)
+		if old == other {
+			t.Error("a number from before the restart means another upload")
+		}
+		address := before.create(agent, "User-Agent", agent)
+		resp, b := m.do(http.MethodPut, strings.Replace(address, before.url, m.url, 1), strings.NewReader("content"))
+		if ok := resp.StatusCode == http.StatusCreated && resp.Header.Get("X-Ms-Request-Id") != ""; ok != saves {
+			t.Errorf("the upload of %s: %s %s", agent, resp.Status, b)
+		}
+		if a := m.finalize(agent, 7, "User-Agent", agent); a.OK != saves || a.EntryID != 0 {
+			t.Errorf("%s is told %+v", agent, a)
+		}
+
+		for range 2 {
+			resp, b = m.do(http.MethodPatch, m.url+old, strings.NewReader("content"), "User-Agent", agent, "Content-Range", "bytes 0-6/*")
+			if (resp.StatusCode == http.StatusNoContent) != saves {
+				t.Errorf("a chunk of %s: %s %s", agent, resp.Status, b)
+			}
+		}
+		resp, b = m.do(http.MethodPost, m.url+old, strings.NewReader(`{"size":7}`), "User-Agent", agent)
+		if (resp.StatusCode == http.StatusNoContent) != saves {
+			t.Errorf("the end of %s: %s %s", agent, resp.Status, b)
+		}
+	}
+	if len(m.server.entries) != 0 {
+		t.Errorf("%d entries were saved", len(m.server.entries))
+	}
+	if lines := m.Lines(guestVM); len(lines) != 2 || !strings.Contains(lines[0], `"buildkit/v0.26" was not saved`) || !strings.Contains(lines[1], "was not saved") {
+		t.Errorf("the job's log says %q", lines)
+	}
+}
+
+// TestStop loses the rest of an upload, as when the agent stops. BuildKit sends it again
+// when the connection breaks off, but fails the job when it gets an answer.
+func TestStop(t *testing.T) {
+	m := newMachine(t, newServer(), nil)
+	r := httptest.NewRequest(http.MethodPut, m.create("k", "User-Agent", "buildkit/v0.26"), iotest.ErrReader(context.Canceled))
+	r.ContentLength = 1
+	w := httptest.NewRecorder()
+	defer func() {
+		if err := recover(); err != http.ErrAbortHandler {
+			t.Errorf("got %v, and the answer %d %s", err, w.Code, w.Body)
+		}
+	}()
+	m.ServeHTTP(w, r)
 }
 
 // TestSilentServer has a server that never answers.

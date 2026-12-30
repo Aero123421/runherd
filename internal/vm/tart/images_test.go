@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,12 +23,15 @@ import (
 
 const base = "ghcr.io/cirruslabs/macos-tahoe-base:latest"
 
+// roomy is what VMs may use on the Mac of the tests.
+var roomy = api.Resources{CPU: 3, MemoryMiB: 6 << 10, DiskGiB: 500}
+
 // prepare runs the preparation of images until the test ends or stop is called.
 func prepare(t *testing.T, b *Backend) (stop func()) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- b.Run(ctx) }()
+	go func() { done <- b.Run(ctx, func() api.Resources { return roomy }) }()
 	stop = func() {
 		cancel()
 		if err := <-done; err != nil {
@@ -99,12 +101,11 @@ func TestPrepareAnImage(t *testing.T) {
 		c, _, _ = strings.Cut(c, "|/bin/sh")
 		short = append(short, c)
 	}
-	size := builderSize()
 	if d := cmp.Diff([]string{
 		"pull|pull|" + base,
 		"tart|clone|" + base + "|runherd-work-macos",
 		"tart|get|runherd-work-macos|--format=json",
-		fmt.Sprintf("tart|set|runherd-work-macos|--random-mac|--cpu=%d|--memory=%d|--disk-size=108", size.CPU, size.MemoryMiB),
+		"tart|set|runherd-work-macos|--random-mac|--cpu=3|--memory=6144|--disk-size=108",
 		"tart|run|runherd-work-macos",
 		"tart|exec|runherd-work-macos|true",
 		"tart|exec|-i|runherd-work-macos|sudo|-n",
@@ -117,7 +118,9 @@ func TestPrepareAnImage(t *testing.T) {
 	if scripts, err := os.ReadFile(filepath.Join(b.path("fake"), "scripts")); err != nil || string(scripts) != macos.Provision+"echo mine" {
 		t.Errorf("other scripts ran: %v, %s", err, scripts)
 	}
-	eventually(t, "nothing is left of the work", func() bool { return b.holder("runherd-work-macos") == 0 && room(t, b) == 2 })
+	eventually(t, "nothing is left of the work", func() bool {
+		return b.holder("runherd-work-macos") == 0 && room(t, b) == 2 && b.Building() == (api.Resources{})
+	})
 	b.empty(t)
 }
 
@@ -139,12 +142,14 @@ func TestNewBuildOfAnImage(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if room(t, b) != 2 {
+	if room(t, b) != 2 || b.Building() != (api.Resources{}) {
 		t.Error("guests have to wait for a download")
 	}
 	b.tell(t, "pull-hangs", "")
 	// Both macOS VMs run jobs. The new image waits until one is done.
-	eventually(t, "the server hears that there is less room", func() bool { return room(t, b) == 1 })
+	eventually(t, "the server hears that there is less room", func() bool {
+		return room(t, b) == 1 && b.Building() == api.Resources{CPU: 3, MemoryMiB: 6 << 10, DiskGiB: 100}
+	})
 	reaches(t, b, "macos-arm64", "ready", "waiting for room")
 	if err := b.Destroy(ctx, "ins_1"); err != nil {
 		t.Fatal(err)
@@ -176,6 +181,14 @@ func TestPreparationFails(t *testing.T) {
 	}
 	want(b, wanted("macos-arm64", "bld_2", base, "")) // the owner has repaired it
 	reaches(t, b, "macos-arm64", "ready", "")
+}
+
+func TestSmallMac(t *testing.T) {
+	for _, room := range []api.Resources{{CPU: 1, MemoryMiB: 64 << 10}, {CPU: 8, MemoryMiB: 3 << 10}} {
+		if size, err := builderSize(room); err == nil || !strings.Contains(err.Error(), "at least 2 CPUs and 4GiB") {
+			t.Errorf("in %+v the VM has %+v, %v", room, size, err)
+		}
+	}
 }
 
 func TestPausesGrow(t *testing.T) {

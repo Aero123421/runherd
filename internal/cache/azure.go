@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"runherd/internal/api"
@@ -47,6 +48,10 @@ func (c *Cache) receive(w http.ResponseWriter, r *http.Request, u *upload) {
 		refuse(w, r, http.StatusBadRequest, "UploadFailed", reason(err))
 		return
 	}
+	created(w, r)
+}
+
+func created(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC().Format(http.TimeFormat)
 	h := w.Header()
 	h.Set("Date", now)
@@ -102,9 +107,10 @@ func blockNumber(id string) (int64, bool) {
 // incoming is a body that must keep coming. It remembers whether the client failed
 // to send it.
 type incoming struct {
-	r    *http.Request
-	conn *http.ResponseController
-	err  error
+	r     *http.Request
+	conn  *http.ResponseController
+	heard *atomic.Pointer[time.Time] // of the upload that it is for, if any
+	err   error
 }
 
 func newIncoming(w http.ResponseWriter, r *http.Request) *incoming {
@@ -112,7 +118,11 @@ func newIncoming(w http.ResponseWriter, r *http.Request) *incoming {
 }
 
 func (i *incoming) Read(p []byte) (int, error) {
-	_ = i.conn.SetReadDeadline(time.Now().Add(silence))
+	now := time.Now()
+	_ = i.conn.SetReadDeadline(now.Add(silence))
+	if i.heard != nil {
+		i.heard.Store(&now)
+	}
 	if i.err = i.r.Context().Err(); i.err != nil {
 		return 0, i.err // the new deadline has replaced the one from the end of the VM
 	}

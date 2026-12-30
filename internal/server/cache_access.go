@@ -79,13 +79,13 @@ func (s *Server) cacheIdentify(ctx context.Context, a *store.Agent, instance str
 
 // cacheFind returns the best entry that a job may read: from its own repository
 // what the token lists, then, if the configuration allows it, what the default
-// branches of related repositories saved.
-func (s *Server) cacheFind(ctx context.Context, j *cacheJob, in *api.CacheLookupRequest) (*api.CacheEntry, error) {
+// branches of related repositories saved. deliver is the one of store.FindCache.
+func (s *Server) cacheFind(ctx context.Context, j *cacheJob, in *api.CacheLookupRequest, deliver func(digest string) error) (*api.CacheEntry, error) {
 	var scopes []store.CacheScope
 	for _, ref := range j.token.Readable() {
 		scopes = append(scopes, store.CacheScope{RepoID: j.repoID, Ref: ref})
 	}
-	e, err := s.db.FindCache(ctx, in.Kind, scopes, in.Keys, in.Version)
+	e, err := s.db.FindCache(ctx, in.Kind, scopes, in.Keys, in.Version, deliver)
 	if !errors.Is(err, store.ErrNotFound) || s.cfg.Cache.Scope == "repository" {
 		return e, err
 	}
@@ -102,7 +102,7 @@ func (s *Server) cacheFind(ctx context.Context, j *cacheJob, in *api.CacheLookup
 	}
 	e, err = s.db.FindSharedCache(ctx, in.Kind, j.host, j.repoID, in.Keys, in.Version, func(repo string) bool {
 		return cacheindex.Shares(s.cfg.Cache, j.Report.Repository, repo)
-	})
+	}, deliver)
 	if err != nil {
 		return nil, err
 	}

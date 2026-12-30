@@ -34,7 +34,7 @@ func (p *imagesPart) routes(s *Server, mux *http.ServeMux) {
 		return p.reported(r.Context(), s, a, in)
 	}))
 	mux.Handle("GET /api/v1/images", s.allow(api.RoleViewer, func(r *http.Request, _ auth.Identity) (any, error) {
-		return p.list(s), nil
+		return p.list(r.Context(), s)
 	}))
 	mux.Handle("POST /api/v1/images/{name}/build", s.allow(api.RoleAdmin, func(r *http.Request, who auth.Identity) (any, error) {
 		return nil, p.ask(r.Context(), s, who, r.PathValue("name"))
@@ -184,6 +184,9 @@ func (p *imagesPart) activate(ctx context.Context, s *Server, who auth.Identity,
 	if err := s.audit(ctx, who, "image.activate", b.Name, map[string]any{"id": id, "digest": b.Digest}); err != nil {
 		return nil, err
 	}
+	if b.Recipe == "" {
+		*p.task(b.Name) = imagesWork{} // a build on its way would replace what the person has chosen
+	}
 	if err := p.use(ctx, s, b); err != nil {
 		return nil, err
 	}
@@ -191,7 +194,7 @@ func (p *imagesPart) activate(ctx context.Context, s *Server, who auth.Identity,
 }
 
 // list shows all builds, and as a row of its own the one that is being made.
-func (p *imagesPart) list(s *Server) []api.Image {
+func (p *imagesPart) list(ctx context.Context, s *Server) ([]api.Image, error) {
 	machines := s.fleet.Machines()
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -228,20 +231,29 @@ func (p *imagesPart) list(s *Server) []api.Image {
 		}
 		for _, b := range builds {
 			row := imagesDescribe(b)
-			for _, m := range able {
-				switch st := imagesState(m.State, name); {
-				case st.Digest == b.Digest:
-					row.Machines = append(row.Machines, api.ImageMachine{Machine: m.Name, Phase: st.Phase, Message: st.Message})
-				case b.Active && st.Phase == "ready":
-					row.Machines = append(row.Machines, api.ImageMachine{Machine: m.Name, Phase: "missing", Message: strings.TrimSpace("still uses an older build. " + st.Message)})
-				case b.Active:
-					row.Machines = append(row.Machines, api.ImageMachine{Machine: m.Name, Phase: cmp.Or(st.Phase, "missing"), Message: st.Message})
+			if !b.Active {
+				holders, err := p.holders(ctx, s, b.Digest, name, machines, true) // as activate does
+				if err != nil {
+					return nil, err
 				}
+				for _, h := range holders {
+					row.Machines = append(row.Machines, api.ImageMachine{Machine: imagesMachine(machines, h.Agent), Phase: "ready"})
+				}
+				row.Usable = len(holders) > 0 && b.ID != w.ID
+				out = append(out, row)
+				continue
+			}
+			for _, m := range able {
+				st := imagesState(m.State, name)
+				if st.Digest != b.Digest && st.Phase == "ready" {
+					st.Phase, st.Message = "missing", strings.TrimSpace("still uses an older build. "+st.Message)
+				}
+				row.Machines = append(row.Machines, api.ImageMachine{Machine: m.Name, Phase: cmp.Or(st.Phase, "missing"), Message: st.Message})
 			}
 			out = append(out, row)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // judge says what is wrong with an image, for people.
@@ -255,6 +267,9 @@ func (p *imagesPart) judge(report func(string, api.Problem), name string, img co
 			imported = b
 		}
 	}
+	// Runherd makes no build for a system without a source, and none in place of
+	// an image that a person has chosen.
+	byHand := !imagesBuilds(img) || active != nil && active.Recipe == ""
 	switch {
 	case w.Failures > 0:
 		report("failed/"+name, api.Problem{
@@ -278,14 +293,17 @@ func (p *imagesPart) judge(report func(string, api.Problem), name string, img co
 		})
 	case active == nil && img.OS != api.MacOS && !imagesBuilds(img):
 		report("missing/"+name, api.Problem{Subject: name, Message: "There is no image, so no VM can start from it.", Fix: imagesHow(name, img)})
-	case active != nil && !p.lost[name].IsZero() && now.Sub(p.lost[name]) > imagesLostTime && !imagesBuilds(img):
+	case active != nil && !p.lost[name].IsZero() && now.Sub(p.lost[name]) > imagesLostTime && byHand:
+		fix := "Start " + active.BuiltOn + " or another machine that has it, or import the image again."
+		if imagesBuilds(img) {
+			fix += " To go back to the standard image, run `runherd image build " + name + "`."
+		}
 		report("lost/"+name, api.Problem{
-			Subject: name, Since: p.lost[name], Message: "No machine that has the image is online, so others cannot get it.",
-			Fix: "Start " + active.BuiltOn + " or another machine that has it, or import the image again.",
+			Subject: name, Since: p.lost[name], Message: "No machine that has the image is online, so others cannot get it.", Fix: fix,
 		})
 	case active != nil && now.Sub(active.CreatedAt) > imagesOld:
 		fix := "Build a new one: `runherd image build " + name + "`."
-		if !imagesBuilds(img) {
+		if byHand {
 			fix = imagesHow(name, img)
 		}
 		report("old/"+name, api.Problem{

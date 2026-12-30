@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -26,6 +28,7 @@ import (
 const (
 	cacheV1 = "/_apis/artifactcache/"
 	cacheV2 = "/twirp/github.actions.results.api.v1.CacheService/"
+	nowhere = "/_runherd/cache/nowhere" // takes any upload and throws it away
 
 	maxCacheAnswer = 1 << 20 // they only hold keys and addresses
 )
@@ -44,6 +47,7 @@ type github struct{ origin, proxy *url.URL }
 // forwarder is the server that the job's cache clients talk to.
 type forwarder struct {
 	forwarding
+	lost    string // the file that says that something was thrown away
 	log     *slog.Logger
 	github  atomic.Pointer[github]
 	volumes *volumes
@@ -81,7 +85,7 @@ func (h *Helper) startForwarder(ctx context.Context) (*forwarder, error) {
 		URL:    "http://" + net.JoinHostPort(host, port),
 		Key:    api.Secret(rand.Text()),
 		Direct: []string{host, agent.Hostname(), api.CacheHost},
-	}, h.Log)
+	}, filepath.Join(h.StateDir, lostFile), h.Log)
 	srv := &http.Server{
 		Handler: f, ReadHeaderTimeout: 10 * time.Second,
 		ErrorLog: slog.NewLogLogger(h.Log.Handler(), slog.LevelDebug),
@@ -98,8 +102,8 @@ func (h *Helper) startForwarder(ctx context.Context) (*forwarder, error) {
 	return f, nil
 }
 
-func newForwarder(agent *url.URL, token api.Secret, self forwarding, log *slog.Logger) *forwarder {
-	f := &forwarder{forwarding: self, log: log, volumes: newVolumes(agent.String(), token, log)}
+func newForwarder(agent *url.URL, token api.Secret, self forwarding, lost string, log *slog.Logger) *forwarder {
+	f := &forwarder{forwarding: self, lost: lost, log: log, volumes: newVolumes(agent.String(), token, log)}
 	errorLog := slog.NewLogLogger(log.Handler(), slog.LevelDebug)
 	cache := &url.URL{Scheme: agent.Scheme, Host: agent.Host, Path: "/guest/v1/cache/actions"}
 
@@ -130,7 +134,7 @@ func newForwarder(agent *url.URL, token api.Secret, self forwarding, log *slog.L
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			f.log.Warn("the cache is not available", "path", r.URL.Path, "error", err)
-			miss(w, r)
+			f.miss(w, r)
 		},
 	}
 
@@ -162,6 +166,7 @@ func newForwarder(agent *url.URL, token api.Secret, self forwarding, log *slog.L
 	mux.Handle("POST /_runherd/upstream", httpjson.Handle(log, f.setUpstream))
 	mux.Handle("POST /_runherd/volumes/restore", httpjson.Handle(log, f.restore))
 	mux.Handle("POST /_runherd/volumes/save", httpjson.Handle(log, f.save))
+	mux.HandleFunc("PUT "+nowhere, f.throwAway)
 	f.own = mux
 	return f
 }
@@ -227,10 +232,13 @@ func (f *forwarder) setUpstream(r *http.Request) (any, error) {
 // miss says that nothing is in the cache and nothing can be stored, in the words
 // that GitHub's clients accept as normal. They would repeat a request that failed
 // for a minute before they carry on without the cache.
-func miss(w http.ResponseWriter, r *http.Request) {
+func (f *forwarder) miss(w http.ResponseWriter, r *http.Request) {
 	const reason = "Runherd's cache is not available"
 	h, v2 := w.Header(), strings.Contains(r.URL.Path, cacheV2)
+	reads := r.Method == http.MethodGet || strings.HasSuffix(r.URL.Path, "/GetCacheEntryDownloadURL")
 	switch {
+	case !reads && api.StrictCacheClient(r.UserAgent()):
+		f.throwAway(w, r)
 	case v2 && strings.HasPrefix(r.Header.Get("Content-Type"), "application/protobuf"):
 		// An empty message is one in which nothing is set, "ok" least of all.
 		h.Set("Content-Type", "application/protobuf")
@@ -244,6 +252,22 @@ func miss(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusConflict)
 		_, _ = io.WriteString(w, `{"message":"`+reason+`"}`)
 	}
+}
+
+// throwAway tells a strict client that it has saved an entry. The answer has what
+// each of its requests needs: where to upload to in both versions of the protocol,
+// and what Azure says of an upload. The job's log tells the truth at the end.
+func (f *forwarder) throwAway(w http.ResponseWriter, r *http.Request) {
+	if r.Body != nil {
+		_, _ = io.Copy(io.Discard, r.Body)
+	}
+	if err := os.WriteFile(f.lost, nil, 0o644); err != nil {
+		f.log.Warn("the job's log will not say that its cache was not saved", "error", err)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Ms-Request-Id", "none") // BuildKit crashes without one
+	w.WriteHeader(http.StatusCreated)
+	fmt.Fprintf(w, `{"ok":true,"signed_upload_url":%q,"cacheId":-1}`, f.URL+nowhere)
 }
 
 func bearer(r *http.Request) api.Secret {

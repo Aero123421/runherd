@@ -425,7 +425,7 @@ func TestEnded(t *testing.T) {
 	conn := m.begin(upload, jsBlockID(1), content, 1<<20)
 	defer conn.Close()
 	eventually(t, "the upload", func() bool {
-		u := m.vm(guestVM).upload("2")
+		u := client{vm: m.vm(guestVM), kind: api.CacheActions}.find("unfinished", "v")
 		u.mu.Lock()
 		defer u.mu.Unlock()
 		return u.busy == 1

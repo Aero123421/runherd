@@ -129,8 +129,18 @@ func (b *Backend) Name() string { return "tart" }
 // Images returns the images that VMs boot from.
 func (b *Backend) Images() vm.Images { return b.images }
 
-// Run prepares macOS images until ctx ends.
-func (b *Backend) Run(ctx context.Context) error { return b.images.run(ctx) }
+// Run prepares macOS images until ctx ends, in a VM that does not use more than
+// room.
+func (b *Backend) Run(ctx context.Context, room func() api.Resources) error {
+	return b.images.run(ctx, room)
+}
+
+// Building is what the VM takes that prepares a macOS image, while there is one.
+func (b *Backend) Building() api.Resources {
+	b.images.mu.Lock()
+	defer b.images.mu.Unlock()
+	return b.images.reserved
+}
 
 // Changed is signalled when a state of a macOS image has changed.
 func (b *Backend) Changed() <-chan struct{} { return b.images.changed }

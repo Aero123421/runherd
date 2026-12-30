@@ -243,6 +243,7 @@ type Image struct {
 	Name      string         `json:"name"`
 	Platform  Platform       `json:"platform"`
 	Active    bool           `json:"active"`
+	Usable    bool           `json:"usable,omitempty"` // not active, but a machine has it, so it can be activated
 	Manifest  *ImageManifest `json:"manifest,omitempty"`
 	BuiltOn   string         `json:"built_on,omitempty"` // machine
 	CreatedAt time.Time      `json:"created_at,omitzero"`

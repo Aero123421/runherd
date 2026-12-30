@@ -29,9 +29,7 @@ func TestMetrics(t *testing.T) {
 	}
 	_, err := s.db.ActivateImage(ctx, "img_new")
 	adminCheck(t, err)
-	for _, hit := range []bool{true, true, false} {
-		adminCheck(t, s.db.CountCache(ctx, "acme/app", hit))
-	}
+	adminCheck(t, s.db.CountCache(ctx, map[string]store.CacheCount{"acme/app": {Hits: 2, Misses: 1}}))
 
 	// A VM boots within 7 seconds and gets a job that has waited for a minute and
 	// a half.

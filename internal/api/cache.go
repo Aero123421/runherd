@@ -1,6 +1,9 @@
 package api
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // Agents store cached bytes; the server decides who may read and write which
 // entry and knows which machine has which bytes. An agent never decides about
@@ -17,6 +20,12 @@ const (
 	CacheVolume  CacheKind = "volume"  // file system images mounted by the Runherd cache action
 	CacheObject  CacheKind = "object"  // GitLab's distributed cache objects
 )
+
+// StrictCacheClient tells by its user agent whether a client of GitHub's cache fails
+// the job when it cannot save an entry. BuildKit fails the whole build.
+func StrictCacheClient(userAgent string) bool {
+	return strings.HasPrefix(userAgent, "buildkit/") || strings.HasPrefix(userAgent, "go-actions-cache/")
+}
 
 // CacheEntry is one saved cache.
 type CacheEntry struct {

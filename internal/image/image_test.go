@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -44,6 +45,9 @@ type machine struct {
 	web   *httptest.Server
 	files map[string][]byte // on web
 
+	free atomic.Int64  // on the disk
+	room api.Resources // for VMs
+
 	mu      sync.Mutex
 	remote  map[string][]byte // blobs of other machines
 	bring   error
@@ -53,16 +57,21 @@ type machine struct {
 	*Manager
 }
 
+func init() {
+	diskSpace = func(string) (hostinfo.Disk, error) { return hostinfo.Disk{Total: 1 << 30, Free: 1 << 30}, nil }
+}
+
 func newMachine(t *testing.T) *machine {
 	t.Helper()
-	x := &machine{t: t, dir: t.TempDir(), remote: map[string][]byte{}, files: map[string][]byte{}}
+	x := &machine{t: t, dir: t.TempDir(), remote: map[string][]byte{}, files: map[string][]byte{}, room: api.Resources{CPU: 16, MemoryMiB: 64 << 10}}
+	x.free.Store(1 << 40)
 	var err error
 	if _, x.key, err = ed25519.GenerateKey(nil); err != nil {
 		t.Fatal(err)
 	}
 	x.blobs, err = blob.Open(t.Context(), blob.Options{
 		Tiers: []config.Tier{{Path: t.TempDir()}}, Log: slog.New(slog.DiscardHandler),
-		Space: func(string) (hostinfo.Disk, error) { return hostinfo.Disk{Total: 1 << 40, Free: 1 << 40}, nil },
+		Space: func(string) (hostinfo.Disk, error) { return hostinfo.Disk{Total: 1 << 40, Free: x.free.Load()}, nil },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -84,7 +93,7 @@ func (x *machine) start(b vm.Builder) (stop func()) {
 		Dir: x.dir, Blobs: x.blobs, Bring: x.fetchFrom, Server: x, HTTP: x.web.Client(), Log: slog.New(slog.DiscardHandler),
 	})
 	if b != nil {
-		x.SetBuilder(b)
+		x.SetBuilder(b, func() api.Resources { return x.room })
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -371,6 +380,79 @@ func TestRestart(t *testing.T) {
 	x.ready(spec)
 }
 
+// TestRollback goes from build to build on the machine that makes them, and back.
+// Besides the one in use the cache must not drop the one before it.
+func TestRollback(t *testing.T) {
+	t.Parallel()
+	x := newMachine(t)
+	fails := builder(func(context.Context, vm.Build) error { return errors.New("KVM is busy") })
+	stop := x.start(fails)
+	use := func(spec api.ImageSpec, idle int64) {
+		t.Helper()
+		x.want(spec)
+		x.ready(spec)
+		x.eventually(fmt.Sprint(idle, " bytes that the cache may drop"), func() bool { return x.blobs.Idle(x.dir) == idle })
+	}
+	made := func(id string, size int) api.ImageSpec {
+		t.Helper()
+		file := filepath.Join(t.TempDir(), id)
+		if err := os.WriteFile(file, bytes.Repeat([]byte(id), size), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		b, release, err := x.store(t.Context(), file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reports := len(x.reported())
+		man := &api.ImageManifest{Name: "linux", Platform: linuxX64, Digest: b.Digest, Size: b.Size}
+		x.finish(&result{Name: "linux", Report: api.ImageBuiltRequest{Build: id, Manifest: man}, release: release})
+		poke(x.wake)
+		x.eventually("the report", func() bool { return len(x.reported()) > reports })
+		spec := x.signed("linux", linuxX64, b.Digest, b.Size)
+		spec.Sources = nil
+		return spec
+	}
+	use(x.elsewhere("linux", ""), 0)
+	a := made("a", 1)
+	use(a, 0)
+	b := made("b", 10)
+	use(b, 0)
+
+	stop()
+	x.images["linux"].ready.done() // like all others, this one ends with the process
+	for _, r := range x.kept.Results {
+		r.release()
+	}
+	x.start(fails)
+	use(b, 0)
+	use(a, 0)
+
+	c := made("c", 100)
+	use(c, 10)
+	use(x.elsewhere("linux", "made by another machine"), 11)
+
+	// When there is no room left, the old one is not worth more than a new one.
+	x.free.Store(2 * hostinfo.DiskReserve(1<<40))
+	d := made("d", 100)
+	use(d, 23)
+	e := made("e", 20)
+	use(e, 0)
+	other := x.elsewhere("other", "an image that needs the room of d")
+	x.want(e, other)
+	x.ready(other)
+	if _, _, err := x.store(t.Context(), filepath.Join(x.dir, recordFile)); !errors.Is(err, blob.ErrFull) {
+		t.Errorf("only images in use are left, and they stay: %v", err)
+	}
+
+	// A build needs room to work in.
+	x.free.Store(1 << 40)
+	use(made("f", 20), other.Size)
+	x.free.Store(hostinfo.DiskReserve(1<<40) + workSpace - other.Size - 1)
+	if _, _, err := x.make(t.Context(), x.cloud("img")); err == nil || !strings.Contains(err.Error(), "KVM is busy") {
+		t.Errorf("the build failed: %v", err)
+	}
+}
+
 // builder is a hypervisor.
 type builder func(ctx context.Context, b vm.Build) error
 
@@ -419,20 +501,21 @@ func installs(b vm.Build) error {
 func TestBuild(t *testing.T) {
 	t.Parallel()
 	x := newMachine(t)
+	x.room.CPU = 3 // less than the 4 that a build would like
 	order := x.cloud("img-1")
 	builds := 0
 	b := builder(func(_ context.Context, b vm.Build) error {
 		builds++
 		info, err := disk.Stat(b.Disk)
-		if err != nil || info.Format != disk.QCOW2 || info.Size != diskGiB<<30 || b.Resources.DiskGiB != diskGiB || b.Resources.CPU < 1 || b.Platform != linuxX64 {
+		if err != nil || info.Format != disk.QCOW2 || info.Size != diskGiB<<30 || b.Resources != (api.Resources{CPU: 3, MemoryMiB: 4 << 10, DiskGiB: diskGiB}) || b.Platform != linuxX64 {
 			t.Errorf("build = %+v, disk = %+v, %v", b, info, err)
 		}
 		seed, err := os.ReadFile(b.Seed)
 		if err != nil || !bytes.Contains(seed, []byte("#cloud-config")) || !bytes.Contains(seed, []byte("echo the owner's part")) || !bytes.Contains(seed, []byte("img-1")) {
 			t.Errorf("the seed is not complete: %v", err)
 		}
-		if s := x.state("linux"); s.Phase != "building" || s.Message == "" {
-			t.Errorf("state = %+v", s)
+		if s := x.state("linux"); s.Phase != "building" || s.Message == "" || x.Building() != b.Resources {
+			t.Errorf("state = %+v, building = %+v", s, x.Building())
 		}
 		return installs(b)
 	})
@@ -444,6 +527,9 @@ func TestBuild(t *testing.T) {
 		defer x.Manager.mu.Unlock()
 		return x.unheard > 0
 	})
+	if got := x.Building(); got != (api.Resources{}) {
+		t.Errorf("after the build it still takes %+v", got)
+	}
 	stop()
 
 	// The report survives the restart, and nothing is built twice.
@@ -502,6 +588,8 @@ func TestBuildFails(t *testing.T) {
 		want    []string
 	}{
 		"no hypervisor":  {want: []string{"no hypervisor"}},
+		"small machine":  {builder: works, change: func(x *machine, _ *api.ImageBuild) { x.room.MemoryMiB = 1536 }, want: []string{"at least 2 CPUs and 2GiB", "only use 16 and 1.5GiB"}},
+		"full disk":      {builder: works, change: func(x *machine, _ *api.ImageBuild) { x.free.Store(30 << 30) }, want: []string{"this takes 20GiB, and 10GiB are left"}},
 		"VM":             {builder: builder(func(context.Context, vm.Build) error { return errors.New("KVM is busy") }), want: []string{"KVM is busy", "shows nothing"}},
 		"script":         {builder: console("starting\nrunherd-image img-1 failed at \"Updating\", line 7\nbye"), want: []string{`the installation failed at "Updating", line 7`, "starting", "bye"}},
 		"crash":          {builder: console(strings.Repeat("noise\n", 20_000) + "kernel panic"), want: []string{"before everything was installed", "kernel panic"}},
@@ -607,6 +695,16 @@ func TestImport(t *testing.T) {
 	refused("windows", text, "not a disk image")
 	refused("windows", thin, "only the difference")
 	refused("windows", filepath.Join(dir, "nothing"), "nothing")
+	huge := filepath.Join(dir, "huge.raw")
+	if err := errors.Join(os.WriteFile(huge, append(make([]byte, 510), 0x55, 0xaa), 0o600), os.Truncate(huge, 1<<30)); err != nil {
+		t.Fatal(err)
+	}
+	refused("windows", huge, "this takes 1GiB, and 972.8MiB are left")
+	x.free.Store(20<<30 + 1000)
+	if _, _, err := x.convert(t.Context(), windows, raw); err == nil || !strings.Contains(err.Error(), "and 1000B are left") {
+		t.Errorf("a copy that does not fit: %v", err)
+	}
+	x.free.Store(1 << 40)
 
 	if err := Import(t.Context(), x.dir, "windows", raw); err != nil {
 		t.Fatal(err)

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"runherd/internal/api"
 )
@@ -214,6 +215,50 @@ func TestLateBlock(t *testing.T) {
 	equal(t, "restored", m.restore("k"), []byte("content"))
 }
 
+// TestSameEntry has builds in one VM that share a layer and save it at the same time.
+func TestSameEntry(t *testing.T) {
+	t.Parallel()
+	m := newMachine(t, newServer(), nil)
+	content := randomBytes(100_000)
+	for _, agent := range []string{"actions/cache-6.3.0", "buildkit/v0.26"} {
+		addresses := make(chan string, 8)
+		var wg sync.WaitGroup
+		create := func() {
+			status, a, raw := m.call("CreateCacheEntry", fmt.Sprintf(`{"key":%q,"version":"v"}`, agent), "User-Agent", agent)
+			if a.OK {
+				addresses <- a.UploadURL
+			} else if status != http.StatusConflict || !strings.Contains(raw, `"code":"already_exists"`) {
+				t.Errorf("%s: %d %s", agent, status, raw)
+			}
+		}
+		for range cap(addresses) {
+			wg.Go(create)
+		}
+		wg.Wait()
+		address := <-addresses
+		m.putBlock(address, goBlockID(0), content[:50_000])
+		create()
+		m.putBlock(address, goBlockID(1), content[50_000:])
+		m.putList(address, goBlockID(0), goBlockID(1))
+		if a := m.finalize(agent, len(content), "User-Agent", agent); !a.OK || len(addresses) != 0 {
+			t.Errorf("%s: %+v, and %d others may save it too", agent, a, len(addresses))
+		}
+		equal(t, agent, m.restore(agent), content)
+	}
+
+	// Others get the entry once nothing has come for long, however long it takes.
+	address := m.create("slow")
+	u, before := client{vm: m.vm(guestVM), kind: api.CacheActions}.find("slow", "v"), time.Now().Add(-silence)
+	u.heard.Store(&before)
+	m.putBlock(address, goBlockID(0), content)
+	if status, _, raw := m.call("CreateCacheEntry", `{"key":"slow","version":"v"}`); status != http.StatusConflict {
+		t.Errorf("an upload that goes on loses its entry: %d %s", status, raw)
+	}
+	u.heard.Store(&before)
+	m.save("slow", content)
+	equal(t, "the second attempt", m.restore("slow"), content)
+}
+
 func TestIncomplete(t *testing.T) {
 	t.Parallel()
 	m := newMachine(t, newServer(), nil)
@@ -319,16 +364,16 @@ func TestLimits(t *testing.T) {
 		t.Errorf("one block too many: %v", err)
 	}
 	u.close()
-	for range maxUploads {
-		if err := v.add(&upload{vm: v}); err != nil {
+	for n := range maxUploads {
+		if err := v.add(&upload{vm: v, key: fmt.Sprint(n)}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := v.add(&upload{vm: v}); err == nil {
+	if err := v.add(&upload{vm: v, key: "one more"}); err == nil {
 		t.Error("there is no limit for unfinished uploads")
 	}
-	v.uploads["7"].over.Store(true)
-	if err := v.add(&upload{vm: v}); err != nil {
+	v.latest(&upload{key: "7"}).over.Store(true)
+	if err := v.add(&upload{vm: v, key: "one more"}); err != nil {
 		t.Errorf("finished uploads take up room: %v", err)
 	}
 	v.uploads = nil // they are not real
