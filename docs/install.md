@@ -180,6 +180,13 @@ switched on or has woken up. What counts as using it:
 | macOS | keyboard, mouse, a program that keeps the display on, such as a film or a video call |
 | Windows | keyboard, mouse, a program that fills the screen, such as a film, a game or a presentation |
 
+If a computer with Linux never takes a job, something may keep its sound card open without a sound. Then this command
+prints `RUNNING` in silence too:
+
+```bash
+grep state /proc/asound/card*/pcm*p/sub*/status
+```
+
 When somebody returns, no new jobs start, and those that run go on with low priority. The same happens when the times of
 `--hours` end. Jobs get half of the memory at most, or 8 GiB if that is more.
 
