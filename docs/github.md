@@ -40,6 +40,20 @@ jobs:
 `runherd size list` shows all of them and how many machines can run each. Service containers, job containers and Docker
 work as on GitHub's own machines. If all machines are busy, jobs wait at GitHub, for up to a day.
 
+If your machines may be switched off for longer, let a variable decide. Without it, jobs run on GitHub's machines:
+
+```yaml
+    runs-on: ${{ vars.LINUX || 'ubuntu-latest' }}
+```
+
+```bash
+gh variable set LINUX --body runherd-linux     # --org NAME: for all repositories of an organization
+```
+
+```bash
+gh variable delete LINUX
+```
+
 Jobs start faster with VMs that are booted in advance:
 
 ```yaml
@@ -62,6 +76,12 @@ github:
 ```
 
 VMs keep such code away from your network and from other jobs, but it can use your CPUs and your internet connection.
+To run it on GitHub's machines instead, write in the workflow:
+
+```yaml
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'runherd-linux' }}
+```
+
 Also let GitHub ask for approval first: *Settings → Actions → General → Approval for running fork pull request workflows*.
 
 ## Who may use which machines
