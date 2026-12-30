@@ -81,7 +81,7 @@ func (p *imagesPart) imported(ctx context.Context, s *Server, a *store.Agent, m 
 	}
 	img := s.cfg.Images[m.Name]
 	switch {
-	case !slices.Contains(imagesUsed(s.cfg), m.Name):
+	case !slices.Contains(imagesUsed(s.cfg.Sizes), m.Name):
 		return nil, httpjson.Errorf(api.CodeNotFound, "no size in server.yaml uses an image named %s", imagesCut(m.Name, 100))
 	case img.OS == api.MacOS:
 		return nil, httpjson.Errorf(api.CodeBadRequest, "every Mac prepares %s by itself; set images.%s.source instead", m.Name, m.Name)
@@ -140,7 +140,7 @@ func (p *imagesPart) ask(ctx context.Context, s *Server, who auth.Identity, name
 	switch {
 	case !who.Can(api.RoleAdmin):
 		return httpjson.Errorf(api.CodeForbidden, "images belong to all targets, and you may only change %s", strings.Join(who.Targets, ", "))
-	case !slices.Contains(imagesUsed(s.cfg), name):
+	case !slices.Contains(imagesUsed(s.cfg.Sizes), name):
 		return httpjson.Errorf(api.CodeNotFound, "no size in server.yaml uses an image named %s", name)
 	case !imagesBuilds(img) && img.OS != api.MacOS:
 		return httpjson.Errorf(api.CodeBadRequest, "%s cannot be built, because it has no source; %s", name, imagesHow(name, img))
@@ -198,7 +198,7 @@ func (p *imagesPart) list(ctx context.Context, s *Server) ([]api.Image, error) {
 	machines := s.fleet.Machines()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	names := imagesUsed(s.cfg)
+	names := imagesUsed(s.cfg.Sizes)
 	for _, b := range p.all {
 		names = append(names, b.Name)
 	}

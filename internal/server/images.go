@@ -217,7 +217,7 @@ func (p *imagesPart) specs(s *Server, a *store.Agent) []api.ImageSpec {
 	if v := p.view.Load(); v != nil {
 		plans = v.plans
 	}
-	for _, name := range imagesUsed(s.cfg) {
+	for _, name := range imagesUsed(s.cfg.Sizes) {
 		platform := imagesPlatform(s.cfg.Images[name])
 		if !imagesOffers(a.Facts.Backends, platform) {
 			continue
@@ -281,7 +281,7 @@ func (p *imagesPart) update(ctx context.Context, s *Server) error {
 		bad[key] = q
 	}
 	view := &imagesView{plans: map[string]imagesPlan{}}
-	for _, name := range imagesUsed(s.cfg) {
+	for _, name := range imagesUsed(s.cfg.Sizes) {
 		img, w := s.cfg.Images[name], p.task(name)
 		able := slices.DeleteFunc(slices.Clone(machines), func(m api.Machine) bool { return !imagesOffers(m.Facts.Backends, imagesPlatform(img)) })
 		if len(able) == 0 {
@@ -557,9 +557,9 @@ func (p *imagesPart) choose(able []api.Machine, img config.Image, failed string,
 
 // imagesUsed returns the names of the images that a size uses, sorted. Machines
 // need no others, and a Mac that only runs Linux should not prepare 60 GB of macOS.
-func imagesUsed(cfg config.Server) []string {
+func imagesUsed(sizes map[string]config.Size) []string {
 	var out []string
-	for _, size := range cfg.Sizes {
+	for _, size := range sizes {
 		out = append(out, size.Image)
 	}
 	slices.Sort(out)
