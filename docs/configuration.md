@@ -86,7 +86,7 @@ images:                             # example. See images.md. Entries change the
     source: https://cloud-images.ubuntu.com/minimal/releases/noble/release/ubuntu-24.04-minimal-cloudimg-amd64.img
     provision: |                    # runs as root at the end of the build, for tools that all jobs need
       apt-get install -y postgresql-client
-    rebuild: 7d                     # how old an image may get; GitHub refuses runners older than about a month
+    rebuild: 7d                     # how old an image may get. Much more than two weeks is risky: GitHub gives no jobs to old runners.
     builders: { trusted: "yes" }    # only machines with these labels build it. Default: any machine.
 ```
 

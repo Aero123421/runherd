@@ -7,8 +7,9 @@ by you, because nobody may hand out copies of Windows.
 sudo runherd image list
 ```
 
-GitHub refuses runners that are more than about a month behind, so images are made new every week (`rebuild`). The
-previous one stays for a rollback: `runherd image list` shows its ID, and `runherd image activate ID` goes back to it.
+Every image contains GitHub's runner, and GitHub gives no more jobs to a runner when a newer version has been out for 63
+days, or for 30 with GitHub Enterprise Server. So images are made new every week (`rebuild`). The previous one stays for a
+rollback: `runherd image list` shows its ID, and `runherd image activate ID` goes back to it.
 
 ## Linux
 

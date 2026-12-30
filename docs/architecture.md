@@ -169,8 +169,8 @@ Every machine runs Linux VMs. Macs also run macOS VMs and Windows machines Windo
 Blobs are copied from machine to machine. The server signs a manifest with the digest, and every agent checks both before
 it uses an image. Backends that cannot boot QCOW2 convert the file once (`internal/disk`).
 
-GitHub refuses runners that are more than about a month behind a release, so images are rebuilt every week. The previous
-build stays for a rollback. An imported image is only used after an administrator has activated it: whoever controls one
+GitHub gives no jobs to a runner when a newer version has been out for 63 days, or 30 with GitHub Enterprise Server, so
+images are rebuilt every week. The previous build stays for a rollback. An imported image is only used after an administrator has activated it: whoever controls one
 machine must not be able to hand an image to all others.
 
 ### What an image provides

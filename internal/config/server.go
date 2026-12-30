@@ -152,8 +152,8 @@ type Image struct {
 	Source string `yaml:"source,omitempty"`
 	// Provision is a script that runs as root at the end of a build.
 	Provision string `yaml:"provision,omitempty"`
-	// Rebuild is how old an image may get. GitHub refuses runners that lag too
-	// far behind, so keep this well under a month.
+	// Rebuild is how old an image may get. GitHub gives no jobs to runners that lag
+	// too far behind, so keep this well under a month.
 	Rebuild Duration `yaml:"rebuild,omitempty"`
 	// Builders are labels that a machine needs to build or import this image.
 	// All other machines run what it makes. Default: any machine can.
