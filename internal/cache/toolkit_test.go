@@ -145,7 +145,7 @@ func TestToolkit(t *testing.T) {
 			}
 
 			// The server is gone.
-			s.err = errors.New("connection refused")
+			s.set(func() { s.err = errors.New("connection refused") })
 			if result, _ := j.run(t, "restore", "tree", "linux-1"); result != "null" {
 				t.Errorf("restored %s without a server", result)
 			}
