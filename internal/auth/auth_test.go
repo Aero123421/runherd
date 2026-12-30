@@ -1,0 +1,271 @@
+package auth
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"net/url"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coreos/go-oidc/v3/oidc"
+
+	"runherd/internal/api"
+	"runherd/internal/config"
+	"runherd/internal/secrets"
+)
+
+func TestSees(t *testing.T) {
+	for _, tt := range []struct {
+		targets []string
+		target  string
+		want    bool
+	}{
+		{nil, "acme", true},
+		{[]string{"acme"}, "acme", true},
+		{[]string{"acme"}, "ACME/app", true},
+		{[]string{"acme"}, "acmes/app", false},
+		{[]string{"acme/app"}, "acme/app", true},
+		{[]string{"acme/app"}, "acme/lib", false},
+		{[]string{"acme/app"}, "acme", false},
+		{[]string{""}, "acme", false},
+	} {
+		i := Identity{Role: api.RoleViewer, Targets: tt.targets}
+		if got := i.Sees(tt.target); got != tt.want || i.CanFor(api.RoleViewer, tt.target) != tt.want || i.CanFor(api.RoleOperator, tt.target) {
+			t.Errorf("%q sees %q: %v", tt.targets, tt.target, got)
+		}
+	}
+}
+
+func TestAssign(t *testing.T) {
+	rules := []config.RoleRule{
+		{Role: api.RoleOperator, Groups: []string{"ci"}, Targets: []string{"acme"}},
+		{Role: api.RoleViewer, Users: []string{"Jane@Example.com"}},
+		{Role: api.RoleOperator, Groups: []string{"more"}, Targets: []string{"me"}},
+		{Role: api.RoleOperator, Groups: []string{"leads"}},
+		{Role: api.RoleAdmin, Groups: []string{"lab"}, Targets: []string{"lab"}},
+	}
+	for _, tt := range []struct {
+		email   string
+		groups  []string
+		role    api.Role
+		targets []string
+	}{
+		{"", nil, "", nil},
+		{"eve@example.com", []string{"CI", "ci "}, "", nil},
+		{"jane@example.com", nil, api.RoleViewer, nil},
+		{"jane@example.com", []string{"ci"}, api.RoleOperator, []string{"acme"}}, // the higher role, with its limits
+		{"", []string{"more", "ci"}, api.RoleOperator, []string{"acme", "me"}},
+		{"", []string{"ci", "leads"}, api.RoleOperator, nil},
+		{"", []string{"leads", "lab"}, api.RoleAdmin, []string{"lab"}},
+	} {
+		role, targets, ok := assign(rules, tt.email, tt.groups)
+		if role != tt.role || !slices.Equal(targets, tt.targets) || ok != (tt.role != "") {
+			t.Errorf("%s %q = %s %q %v, want %s %q", tt.email, tt.groups, role, targets, ok, tt.role, tt.targets)
+		}
+	}
+	// The long s folds to an s, but it is another mailbox.
+	if _, _, ok := assign([]config.RoleRule{{Role: api.RoleAdmin, Users: []string{"boss@example.com"}}}, "bo\u017fs@example.com", nil); ok {
+		t.Error("an address that only looks alike has a role")
+	}
+}
+
+func TestLimiter(t *testing.T) {
+	var l limiter
+	tries := func(address string) (n int) {
+		for l.allow(netip.MustParseAddr(address)) {
+			n++
+		}
+		return n
+	}
+	if n := tries("192.0.2.1"); n < triesAtOnce || n > triesAtOnce+2 {
+		t.Errorf("%d attempts at once", n)
+	}
+	if tries("192.0.2.2") == 0 {
+		t.Error("another address has to wait too")
+	}
+	tries("2001:db8:1:2::1")
+	if n := tries("2001:db8:1:2:ffff::1"); n > 2 {
+		t.Errorf("%d more attempts from the same network", n)
+	}
+	if tries("2001:db8:1:3::1") == 0 {
+		t.Error("another network has to wait too")
+	}
+	for i := range 2 * maxAddresses {
+		l.allow(netip.MustParseAddr(fmt.Sprintf("10.%d.%d.%d", i>>16, i>>8&255, i&255)))
+	}
+	if len(l.addresses) > maxAddresses {
+		t.Errorf("remembers %d addresses", len(l.addresses))
+	}
+}
+
+func TestAddress(t *testing.T) {
+	for _, tt := range []struct{ remote, forwarded, want string }{
+		{"192.0.2.1:1234", "", "192.0.2.1"},
+		{"192.0.2.1:1234", "198.51.100.1", "192.0.2.1"}, // anybody can write that
+		{"127.0.0.1:1234", "", "127.0.0.1"},
+		{"127.0.0.1:1234", "10.0.0.1, 198.51.100.1", "198.51.100.1"},
+		{"[::1]:1234", "2001:db8::1", "2001:db8::1"},
+		{"127.0.0.1:1234", "unknown", "127.0.0.1"},
+		{"[::ffff:192.0.2.1]:1234", "", "192.0.2.1"},
+	} {
+		r := &http.Request{RemoteAddr: tt.remote, Header: http.Header{}}
+		if tt.forwarded != "" {
+			r.Header.Set("X-Forwarded-For", tt.forwarded)
+		}
+		if got := address(r).String(); got != tt.want {
+			t.Errorf("%s for %q = %s, want %s", tt.remote, tt.forwarded, got, tt.want)
+		}
+	}
+}
+
+func TestNewWeb(t *testing.T) {
+	for address, want := range map[string]string{
+		"https://ci.example.com": "https://ci.example.com", "https://ci.example.com/": "https://ci.example.com", "http://localhost:7480": "http://localhost:7480",
+		"https://example.com/ci": "", "ci.example.com": "", "": "",
+	} {
+		w, err := NewWeb(Config{URL: address})
+		if (err != nil) != (want == "") || err == nil && w.URL != want {
+			t.Errorf("%q = %v", address, err)
+		}
+	}
+}
+
+// testWeb returns a way in without a database, and how many events it has sent to
+// the audit log.
+func testWeb(t *testing.T) (w *Web, audited *int) {
+	t.Helper()
+	audited = new(int)
+	w, err := NewWeb(Config{
+		URL: "http://localhost", HTTP: http.DefaultClient, Log: slog.New(slog.DiscardHandler),
+		Audit: func(context.Context, Identity, string, string, map[string]any) error { *audited++; return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w, audited
+}
+
+func TestLinks(t *testing.T) {
+	w, _ := testWeb(t)
+	token := func() string {
+		t.Helper()
+		address, _, err := w.Link("local:root")
+		if err != nil {
+			t.Fatal(err)
+		}
+		u, _ := url.Parse(address)
+		return u.Query().Get("token")
+	}
+	once := token()
+	if l, ok := w.links.find(once, true); !ok || l.by != "local:root" {
+		t.Errorf("a new link: %+v %v", l, ok)
+	}
+	if _, ok := w.links.find(once, true); ok {
+		t.Error("a link works twice")
+	}
+	old := token()
+	for key, l := range w.links.open {
+		l.until = time.Now().Add(-time.Second)
+		w.links.open[key] = l
+	}
+	if _, ok := w.links.find(old, true); ok {
+		t.Error("a link works after its time")
+	}
+	for range maxLinks {
+		token()
+	}
+	if _, _, err := w.Link("local:root"); err == nil {
+		t.Error("there can be any number of links")
+	}
+}
+
+// TestRefuse is a stranger who wants to fill the database.
+func TestRefuse(t *testing.T) {
+	w, audited := testWeb(t)
+	for range 1000 {
+		rec := httptest.NewRecorder()
+		w.refuse(rec, httptest.NewRequest("POST", "/auth/link", nil), Identity{Name: "unknown"}, http.StatusForbidden, "why", "Not you.")
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "Not you.") {
+			t.Fatalf("%d %s", rec.Code, rec.Body)
+		}
+	}
+	if *audited < 100 || *audited > 105 {
+		t.Errorf("%d events", *audited)
+	}
+}
+
+// TestFlow comes back from the identity provider in time, too late, and with
+// something that this server has not made.
+func TestFlow(t *testing.T) {
+	w, _ := testWeb(t)
+	var err error
+	if w.Box, err = secrets.Open(t.Context(), config.KeySource{File: filepath.Join(t.TempDir(), "key")}, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		purpose string
+		left    time.Duration
+		want    bool
+	}{{flowCookie, time.Minute, true}, {flowCookie, -time.Second, false}, {"something else", time.Minute, false}} {
+		plain, err := json.Marshal(flow{State: "s", Until: time.Now().Add(tt.left)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sealed, err := w.Box.Seal(tt.purpose, plain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest("GET", "/auth/callback", nil)
+		r.AddCookie(w.cookie(flowCookie, base64.RawURLEncoding.EncodeToString(sealed), http.SameSiteLaxMode, flowFor))
+		if _, ok := w.flow(r); ok != tt.want {
+			t.Errorf("%s with %v left: %v", tt.purpose, tt.left, ok)
+		}
+	}
+}
+
+// TestDiscover has a provider that does not always answer.
+func TestDiscover(t *testing.T) {
+	w, _ := testWeb(t)
+	down, asked := true, 0
+	p := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		asked++
+		if down {
+			http.Error(rw, "closed", http.StatusServiceUnavailable)
+			return
+		}
+		rw.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(rw, `{"issuer":"http://%s","authorization_endpoint":"a","token_endpoint":"t","jwks_uri":"k"}`, r.Host)
+	}))
+	defer p.Close()
+	w.Auth.OIDC = &config.OIDC{Issuer: p.URL}
+	for _, step := range []struct {
+		name  string
+		down  bool
+		after time.Duration // since the step before
+		ok    bool
+		asked int // in total
+	}{
+		{"down from the start", true, 0, false, 1},
+		{"at the same moment", true, 0, false, 1},
+		{"up", false, time.Minute, true, 2},
+		{"soon after", true, time.Minute, true, 2},
+		{"down, but known", true, providerFor, true, 3},
+		{"still down", true, time.Minute, true, 3},
+	} {
+		down = step.down
+		w.idp.at = w.idp.at.Add(-step.after)
+		remote, err := w.discover(oidc.ClientContext(t.Context(), w.client()))
+		if (err == nil && remote != nil) != step.ok || asked != step.asked {
+			t.Errorf("%s: %v %v, asked %d times", step.name, remote, err, asked)
+		}
+	}
+}

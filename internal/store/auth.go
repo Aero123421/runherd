@@ -18,15 +18,16 @@ type Token struct {
 	Hash string
 }
 
-// Session is a signed-in browser. Its ID is the hash of the cookie.
+// Session is a signed-in browser. It says who signed in; what they may do is
+// looked up on every request.
 type Session struct {
-	ID        string
-	User      string
-	Name      string
-	Role      api.Role
-	Targets   []string
-	CSRF      string
+	ID        string   // hash of the cookie
+	Name      string   // as in the audit log
+	Email     string   // empty unless the identity provider has verified it
+	Groups    []string // as the identity provider told
+	Link      bool     // signed in with a one-time link, which makes an administrator
 	CreatedAt time.Time
+	SeenAt    time.Time // last request, give or take a minute
 	ExpiresAt time.Time
 }
 
@@ -40,6 +41,13 @@ func (s *Store) TokenByHash(ctx context.Context, hash string) (*Token, error) {
 	return tokens.get(ctx, s, s.db, "hash = ?", hash)
 }
 func (s *Store) PutToken(ctx context.Context, t *Token) error { return tokens.put(ctx, s, s.db, t) }
+
+// TouchToken remembers that a token was used just now. It never brings back one
+// that was deleted in the meantime.
+func (s *Store) TouchToken(ctx context.Context, id string) error {
+	_, err := tokens.update(ctx, s, id, func(t *Token) error { t.UsedAt = s.now(); return nil })
+	return err
+}
 func (s *Store) DeleteToken(ctx context.Context, id string) error {
 	n, err := tokens.delete(ctx, s, s.db, "id = ?", id)
 	if err == nil && n == 0 {
@@ -57,7 +65,20 @@ func (s *Store) Session(ctx context.Context, id string) (*Session, error) {
 func (s *Store) PutSession(ctx context.Context, v *Session) error {
 	return sessions.put(ctx, s, s.db, v)
 }
+
+// TouchSession remembers that a session was used just now. It never brings back
+// one that was signed out in the meantime.
+func (s *Store) TouchSession(ctx context.Context, id string) error {
+	_, err := sessions.update(ctx, s, id, func(v *Session) error { v.SeenAt = s.now(); return nil })
+	return err
+}
 func (s *Store) DeleteSession(ctx context.Context, id string) error {
 	_, err := sessions.delete(ctx, s, s.db, "id = ?", id)
+	return err
+}
+
+// ExpireSessions drops sessions that have ended.
+func (s *Store) ExpireSessions(ctx context.Context) error {
+	_, err := sessions.delete(ctx, s, s.db, "expires_at < ?", ms(s.now()))
 	return err
 }
