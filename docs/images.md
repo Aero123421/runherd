@@ -34,6 +34,20 @@ sudo runherd image build linux-x64
 
 If the script fails, the old image stays in use, and `runherd status` shows the end of its output.
 
+Every VM starts without container images. A job with `postgres` as a service downloads it each time, and Docker Hub
+limits how often one address may do that. Put the ones that you use a lot into the image:
+
+```yaml
+# server.yaml
+images:
+  linux-x64:
+    provision: |
+      docker pull postgres:17
+      docker pull node:24
+```
+
+If you have a registry mirror of your own, write it to `/etc/docker/daemon.json` in the same way.
+
 The machine that builds the image decides what is in it. If you do not trust all machines alike, choose the builders:
 
 ```yaml
