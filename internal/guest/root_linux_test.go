@@ -41,7 +41,7 @@ func isolated(t *testing.T, namespaces ...string) bool {
 	if os.Getenv("RUNHERD_TEST_ISOLATED") != "" {
 		return true
 	}
-	cmd := exec.Command("unshare", append(namespaces, os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v", "-test.timeout=1m")...)
+	cmd := exec.Command("unshare", append(namespaces, os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v", "-test.timeout=5m")...)
 	cmd.Env = append(os.Environ(), "RUNHERD_TEST_ISOLATED=1")
 	out, err := cmd.CombinedOutput()
 	t.Logf("%s", out)

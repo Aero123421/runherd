@@ -458,6 +458,26 @@ func TestConfigure(t *testing.T) {
 	}
 }
 
+// Without the rules that do not fit, a VM would reach what it must not.
+func TestTooManyNetworks(t *testing.T) {
+	b, m := testBackend(t)
+	withBase(t, b)
+	var many api.Reach
+	for i := range 201 {
+		many.Block = append(many.Block, netip.PrefixFrom(netip.AddrFrom4([4]byte{130, 92, byte(i), 0}), 24))
+	}
+	for what, err := range map[string]error{
+		"Configure": b.Configure(t.Context(), many), "Start": b.Start(t.Context(), testSpec(t, "vm-1")),
+	} {
+		if err == nil || !strings.Contains(err.Error(), "200 networks") {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+	if len(m.requests(t, "start")) != 0 {
+		t.Error("the VM was started")
+	}
+}
+
 func TestYield(t *testing.T) {
 	b, m := testBackend(t)
 	withBase(t, b)

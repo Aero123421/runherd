@@ -536,6 +536,18 @@ func TestAllowPrivate(t *testing.T) {
 	}
 	reach("10.1.2.3:80", false)
 	reach("172.20.0.6:80", true)
+
+	// So does taking it back while the disk is full. The file is written later.
+	must(t, os.Mkdir(l.file+".new", 0o700)) // in the way
+	if err := again.Set(api.Reach{}); err == nil {
+		t.Error("nobody is told that the file is not up to date")
+	}
+	reach("172.20.0.6:80", false)
+	must(t, os.Remove(l.file+".new"))
+	must(t, again.Set(api.Reach{}))
+	if next := l.start(config.AgentNetwork{}); len(next.reach.Allow) != 0 {
+		t.Errorf("the next process of the agent allows %v", next.reach.Allow)
+	}
 }
 
 // TestNeighbours is a machine that comes into a network whose addresses are public.

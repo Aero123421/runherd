@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"runherd/internal/api"
+	"runherd/internal/vm"
 )
 
 // Server is server.yaml.
@@ -537,17 +538,19 @@ func (c *Server) validate() error {
 		}
 	}
 	if c.Network.Proxy != "" {
-		contains := func(list []Network, a netip.Addr) bool {
-			return slices.ContainsFunc(list, func(n Network) bool { return n.Contains(a) })
-		}
 		// The address may hold a password, so it is not repeated.
 		u, err := url.Parse(c.Network.Proxy)
 		if err != nil || u.Scheme != "http" && u.Scheme != "https" || u.Hostname() == "" || strings.Trim(u.Path, "/")+u.RawQuery+u.Fragment != "" {
 			bad("network.proxy: must look like http://proxy.example.com:3128")
-		} else if addr, _ := netip.ParseAddr(u.Hostname()); addr.IsLoopback() || u.Hostname() == "localhost" {
+		} else if isLoopbackName(u.Hostname()) {
 			bad("network.proxy: jobs cannot reach a proxy on the machine itself")
-		} else if (addr.IsPrivate() || contains(c.Network.Block, addr)) && !contains(c.Network.AllowPrivate, addr) {
-			bad("network.proxy: jobs cannot reach %s, so name it in network.allow_private as well", addr)
+		} else if addr, err := netip.ParseAddr(u.Hostname()); err == nil {
+			alone, reach := netip.PrefixFrom(addr, addr.BitLen()), c.Network.Reach()
+			if addr.Is6() {
+				bad("network.proxy: jobs only have IPv4, so give the proxy's IPv4 address or its name")
+			} else if vm.Within(alone, slices.Concat(vm.Reserved, reach.Block)) && !vm.Within(alone, reach.Allow) {
+				bad("network.proxy: jobs cannot reach %s, so name it in network.allow_private as well", addr)
+			}
 		}
 	}
 	for i, name := range c.Network.NoProxy {
