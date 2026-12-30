@@ -718,6 +718,28 @@ func TestClose(t *testing.T) {
 	}
 }
 
+func TestLeave(t *testing.T) {
+	l := newLab(t, config.AgentNetwork{})
+	// Another test may have left the address behind.
+	sh(t, `ip addr del 10.213.0.1/32 dev lo 2>/dev/null
+		iptables -P FORWARD DROP; iptables -P INPUT DROP; iptables -A INPUT -p tcp --dport 7443 -m comment --comment "our runherd server" -j ACCEPT`)
+	const look = "nft -s list ruleset; iptables -S; ip addr show dev lo"
+	before := sh(t, look)
+	l.listen(l.net)
+	l.guest(5)
+	if during := sh(t, look); strings.Count(during, ours) != 3 || !strings.Contains(during, "table arp runherd") || !strings.Contains(during, hostLabel) {
+		t.Error(during)
+	}
+	must(t, l.net.Close(5))
+	l.stop()
+	for range 2 {
+		must(t, l.start(config.AgentNetwork{}).Leave())
+		if after := sh(t, look); after != before {
+			t.Errorf("before:\n%s\nafter:\n%s", before, after)
+		}
+	}
+}
+
 func TestLimits(t *testing.T) {
 	l := newLab(t, config.AgentNetwork{})
 	l.listen(l.net)

@@ -82,7 +82,7 @@ func FuzzDHCP(f *testing.F) {
 	f.Add(dhcpFrame(mac, discover, 0, 0, 55, 2, 1, 3))
 	f.Add(dhcpFrame(mac, request, 50, 4, 10, 213, 0, 6))
 	f.Fuzz(func(t *testing.T, frame []byte) {
-		if a := l.answer(frame); a != nil && len(a) > 600 {
+		if a := l.answer(frame); len(a) > 600 {
 			t.Errorf("%d bytes", len(a))
 		}
 	})

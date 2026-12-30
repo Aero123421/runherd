@@ -144,8 +144,8 @@ func Check(ctx context.Context, cfg config.Agent) (api.Facts, error) {
 	return m.describe(found), nil
 }
 
-// Clean destroys the VMs that an agent has left behind. Nobody would end them
-// after the agent is gone for good.
+// Clean destroys the VMs that an agent has left behind, because nobody would end
+// them after it is gone for good, and what they needed on this machine.
 func Clean(ctx context.Context, cfg config.Agent) error {
 	log := slog.New(slog.DiscardHandler)
 	b, err := openBackend(cfg, image.New(image.Options{Dir: ImageDir(cfg), Log: log}), log)
@@ -156,7 +156,15 @@ func Clean(ctx context.Context, cfg config.Agent) error {
 	for _, v := range vms {
 		err = errors.Join(err, b.Destroy(ctx, v.ID))
 	}
-	return err
+	if err != nil {
+		return fmt.Errorf("virtual machines may still run: %w", err)
+	}
+	if own, ok := b.(interface{ Leave(context.Context) error }); ok {
+		if err := own.Leave(ctx); err != nil {
+			return fmt.Errorf("the network for virtual machines is still set up: %w", err)
+		}
+	}
+	return nil
 }
 
 // outbound is the client for downloads from the internet.

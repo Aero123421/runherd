@@ -22,9 +22,10 @@ more when they can:
 | Variable | Effect |
 |---|---|
 | `RUNHERD_TEST_POSTGRES=postgres://…` | also test against PostgreSQL; needs the right to create databases |
-| `RUNHERD_TEST_VM=1` | boot a real VM with QEMU (slow without KVM) |
+| `RUNHERD_TEST_VM=1` | boot a real VM with QEMU (slow without KVM), as root; needs `RUNHERD_TEST_IMAGE` |
+| `RUNHERD_TEST_IMAGE=/path/to/image` | the cloud image for it, such as `ubuntu-24.04-minimal-cloudimg-amd64.img`; it is not changed |
 | `RUNHERD_TEST_SLOW=1` | run GitLab's own test for plugins against ours, about 20 seconds |
-| `RUNHERD_TEST_ROOT=1` | test the firewall in a network namespace, and the cache on small disks that fill up, fail or lose power, as root; needs `mkfs.ext4` and `mkfs.xfs` |
+| `RUNHERD_TEST_ROOT=1` | test the firewall and QEMU in a network namespace, and the cache on small disks that fill up, fail or lose power, as root; needs nftables, iptables, QEMU, `mkfs.ext4` and `mkfs.xfs` |
 
 `test/e2e` runs a whole installation in one process, with a fake GitHub and VMs that are really processes. Start there
 when you change how things fit together.

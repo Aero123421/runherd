@@ -153,7 +153,7 @@ func remove(ctx context.Context, role service.Role) error {
 		err = host.Clean(ctx, cfg)
 	}
 	if err != nil {
-		return fmt.Errorf("the service is gone, but virtual machines may still run: %w", err)
+		return fmt.Errorf("the service is gone, but something is left: %w", err)
 	}
 	return nil
 }

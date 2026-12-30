@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -74,13 +75,15 @@ type Peer struct {
 // AgentNetwork is the guests' private network.
 type AgentNetwork struct {
 	// Subnet is the network of the guests. Linux cuts it into one small network
-	// per guest, Windows uses it as a whole. It must not overlap with a network the
-	// machine is in.
+	// per guest, Windows uses it as a whole, and macOS chooses one by itself. It
+	// must not overlap with a network the machine is in. VMs that run while it is
+	// changed are ended.
 	Subnet string `yaml:"subnet,omitempty"`
 	// DNS servers to ask on behalf of guests. Default: the machine's own.
 	DNS []string `yaml:"dns,omitempty"`
 	// Unprotected runs guests even when this machine cannot keep them away from
-	// the local network. Only for isolated machines and trusted jobs.
+	// the local network. Only for isolated machines and trusted jobs. Linux can
+	// always do it, so there it has no effect.
 	Unprotected bool `yaml:"unprotected,omitempty"`
 }
 
@@ -145,7 +148,7 @@ func (c *Agent) Finish() error {
 	if c.Peer.Listen == "" {
 		c.Peer.Listen = ":7444"
 	}
-	if c.Network.Subnet == "" {
+	if c.Network.Subnet == "" && runtime.GOOS != "darwin" {
 		c.Network.Subnet = "10.213.0.0/16"
 	}
 	if c.Shared.IdleAfter == 0 {
@@ -185,7 +188,7 @@ func (c *Agent) validate() error {
 			seen[p] = true
 		}
 	}
-	if p, err := netip.ParsePrefix(c.Network.Subnet); err != nil || !p.Addr().Is4() || !p.Addr().IsPrivate() || p.Bits() > 24 || p != p.Masked() {
+	if p, err := netip.ParsePrefix(c.Network.Subnet); c.Network.Subnet != "" && (err != nil || !p.Addr().Is4() || !p.Addr().IsPrivate() || p.Bits() > 24 || p != p.Masked()) {
 		bad("network.subnet: %q must be a private IPv4 network of at least /24, such as 10.213.0.0/16", c.Network.Subnet)
 	}
 	for i, d := range c.Network.DNS {

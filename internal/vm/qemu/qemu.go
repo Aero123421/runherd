@@ -79,6 +79,7 @@ type guest struct {
 
 	// Backend.mu guards the rest.
 	starting bool
+	lost     bool             // its address is not one of ours any more
 	unwanted bool             // nobody has to be told when QEMU ends
 	qemu     *os.Process      // nil when there is none
 	result   *os.ProcessState // how QEMU has ended, if this process had started it
@@ -92,8 +93,9 @@ type record struct {
 	Address string `json:"address"`
 }
 
-// New finds the VMs that an earlier process of the agent has started. The machine
-// need not be ready for VMs, see Probe.
+// New finds the VMs that an earlier process of the agent has started. It leaves
+// them alone, because the agent may still be running. The machine need not be ready
+// for VMs, see Probe.
 func New(o Options) (*Backend, error) {
 	if err := os.MkdirAll(o.Dir, 0o700); err != nil {
 		return nil, err
@@ -131,23 +133,34 @@ func New(o Options) (*Backend, error) {
 		}
 		g.number, g.qemu = r.Number, running[r.Number]
 		delete(running, r.Number)
-		if g.qemu != nil && (r.Number > network.Max() || r.Address != network.Guest(r.Number).Address) {
-			o.Log.Error("stopping a VM that has lost its network, because network.subnet has changed", "vm", g.id)
-			g.unwanted = true
-			_ = g.qemu.Kill()
-		} else if g.qemu != nil {
-			network.Restore(g.number)
+		if g.qemu != nil {
+			if g.lost = r.Number > network.Max() || r.Address != network.Guest(r.Number).Address; !g.lost {
+				network.Restore(g.number)
+			}
 		}
 		b.guests[g.id] = g
 	}
 	for number, p := range running {
 		o.Log.Warn("there is a VM that does not belong to vm_dir; stop its process if vm_dir has changed", "pid", p.Pid, "interface", netiso.LinkName(number))
 	}
-	// Whatever the earlier process has told Yield, nobody remembers it.
-	if err := b.Yield(context.Background(), false); err != nil {
-		o.Log.Warn("VMs that run already may stay slow", "error", err)
-	}
 	return b, nil
+}
+
+// adopt takes over the VMs that New has found.
+func (b *Backend) adopt(ctx context.Context) {
+	b.mu.Lock()
+	for _, g := range b.guests {
+		if g.lost && b.running(g) {
+			b.log.Error("stopping a VM that has lost its network, because network.subnet has changed", "vm", g.id)
+			g.unwanted = true
+			_ = g.qemu.Kill()
+		}
+	}
+	b.mu.Unlock()
+	// Whatever the earlier process has told Yield, nobody remembers it.
+	if err := b.Yield(ctx, false); err != nil {
+		b.log.Warn("VMs that run already may stay slow", "error", err)
+	}
 }
 
 func (b *Backend) guest(id string) *guest {
@@ -164,6 +177,7 @@ func (b *Backend) Images() vm.Images { return b.images }
 // Listen implements vm.Backend. Until ctx ends, it also keeps the logs of VMs
 // small and guards their network.
 func (b *Backend) Listen(ctx context.Context, port int) (net.Listener, string, error) {
+	b.adopt(ctx)
 	l, err := b.net.Listen(ctx, port)
 	if err != nil {
 		return nil, "", err
@@ -195,6 +209,9 @@ func (b *Backend) trimLogs() {
 		}
 	}
 }
+
+// Leave takes back what guests needed on this machine, once there are none.
+func (b *Backend) Leave(context.Context) error { return b.net.Leave() }
 
 // Configure implements vm.Backend.
 func (b *Backend) Configure(_ context.Context, allowPrivate []string) error {
@@ -485,6 +502,11 @@ func (b *Backend) boot(g *guest, m *machine) error {
 	b.mu.Lock()
 	g.qemu = cmd.Process
 	b.mu.Unlock()
+	// The agent is protected from being ended when memory runs out, and QEMU has
+	// inherited that. A VM should go before anything else on this machine.
+	if err := os.WriteFile(fmt.Sprintf("/proc/%d/oom_score_adj", cmd.Process.Pid), []byte("500"), 0); err != nil {
+		b.log.Warn("other programs may be ended before a new VM when memory runs out", "vm", g.id, "error", err)
+	}
 	socket.Close()
 	m.close()
 	if err := control.greet(); err != nil {

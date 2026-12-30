@@ -114,6 +114,7 @@ func (l *lab) restart() {
 	b, err := New(l.options)
 	must(l.t, err)
 	b.emulate = true
+	b.adopt(l.t.Context())
 	l.Backend = b
 }
 
@@ -264,6 +265,9 @@ func isolated(t *testing.T, g, other *guest) {
 	if environment, err := os.ReadFile(proc + "environ"); err != nil || len(environment) > 0 {
 		t.Errorf("the environment is %q, %v", environment, err)
 	}
+	if score, err := os.ReadFile(proc + "oom_score_adj"); err != nil || string(score) != "500\n" {
+		t.Errorf("when memory runs out, others end before it: %q, %v", score, err)
+	}
 	if session, err := unix.Getsid(g.qemu.Pid); err != nil || session != g.qemu.Pid {
 		t.Errorf("session %d, %v", session, err)
 	}
@@ -377,6 +381,12 @@ func TestLeftovers(t *testing.T) {
 
 	// A VM keeps its address, so it cannot follow to another network.
 	l.options.Network.Subnet = "10.214.0.0/24"
+	doctor, err := New(l.options)
+	must(t, err)
+	time.Sleep(50 * time.Millisecond)
+	if list, err := doctor.List(t.Context()); err != nil || len(list) != 1 || !list[0].Running {
+		t.Errorf("just looking at the machine has ended a VM: %v, %v", list, err)
+	}
 	l.restart()
 	waitFor(t, "the end of a VM without a network", 5*time.Second, func() bool { return l.states() == "lost:false" })
 }
@@ -417,6 +427,9 @@ func TestYield(t *testing.T) {
 	check("a", unix.SCHED_NORMAL)
 	check("b", unix.SCHED_NORMAL)
 	must(t, l.Yield(ctx, true))
+	_, err := New(l.options) // as `runherd doctor` does
+	must(t, err)
+	check("a", unix.SCHED_IDLE)
 	l.restart()
 	check("a", unix.SCHED_NORMAL)
 }

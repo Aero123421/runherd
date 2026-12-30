@@ -144,6 +144,11 @@ sudo runherd machine remove NAME     # on the server; the machine's certificate 
 sudo runherd service remove agent    # on the machine; "server" for the server
 ```
 
+Removing the agent ends its VMs and takes back what they needed on the machine: on Linux the nftables tables
+`inet runherd` and `arp runherd`, the address 10.213.0.1 of the interface `lo`, the iptables rules with the comment
+`runherd` and the interfaces `rh+` in firewalld's zone `trusted`; on Windows the virtual switch, the NAT network and the
+firewall rules named `runherd`. IP forwarding stays on, because others may use it by now.
+
 The data stays in the directories named in [configuration.md](configuration.md) until you delete them.
 
 ## When something does not work

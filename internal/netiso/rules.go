@@ -35,18 +35,21 @@ var private = []netip.Prefix{
 	netip.MustParsePrefix("240.0.0.0/4"),
 }
 
-// rules replaces both tables in one transaction. A table of the family inet does
-// not see ARP, so that needs one of its own.
+// noRules deletes both tables, whether they are there or not. A table of the family
+// inet does not see ARP, so that needs one of its own.
+const noRules = `table inet runherd
+delete table inet runherd
+table arp runherd
+delete table arp runherd
+`
+
+// rules replaces both tables in one transaction.
 //
 // Traffic from guests is checked twice, before anything else has seen it and again
 // when it is forwarded: a port forwarding of somebody else may lead from a private
 // address to a public one, or the other way round. The chain output keeps back what
 // services of this machine announce to all its neighbours.
-var rules = template.Must(template.New("").Parse(`table inet runherd
-delete table inet runherd
-table arp runherd
-delete table arp runherd
-
+var rules = template.Must(template.New("").Parse(noRules + `
 table inet runherd {
 	set guests {
 		type ifname . ether_addr . ipv4_addr

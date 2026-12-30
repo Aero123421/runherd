@@ -298,6 +298,11 @@ func (b *Backend) Listen(ctx context.Context, port int) (net.Listener, string, e
 	return l, "http://" + address, nil
 }
 
+// Leave takes back what guests needed on this machine, once there are none.
+func (b *Backend) Leave(ctx context.Context) error {
+	return b.shell.call(ctx, time.Minute, "leave", map[string]any{"name": network}, nil)
+}
+
 // listener goes on when its address was gone for a while.
 type listener struct {
 	open func() (net.Listener, error)

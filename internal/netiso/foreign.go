@@ -21,13 +21,16 @@ import (
 // get through all of them. Accepting it in ours does not help when theirs drops
 // it. What guests may do is still decided by our rules alone.
 
+// ours is what tells our rules for iptables from others.
+const ours = "-m comment --comment runherd "
+
 // coexist lets guests through the firewalls that can be told to: iptables, which
 // Docker and ufw use, and firewalld. Both forget it when they are reloaded.
 func coexist(log *slog.Logger) {
 	const (
-		from  = "-i rh+ -m comment --comment runherd -j ACCEPT"
-		to    = "-o rh+ -m comment --comment runherd -j ACCEPT"
-		reply = "-o rh+ -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment runherd -j ACCEPT"
+		from  = "-i rh+ " + ours + "-j ACCEPT"
+		to    = "-o rh+ " + ours + "-j ACCEPT"
+		reply = "-o rh+ -m conntrack --ctstate RELATED,ESTABLISHED " + ours + "-j ACCEPT"
 	)
 	for _, c := range []struct {
 		name  string
@@ -46,7 +49,7 @@ func coexist(log *slog.Logger) {
 		}
 		// Not all versions print a rule in the same way, and a rule that we do not
 		// recognize would be added again and again.
-		if strings.Count(have, "runherd") >= len(c.rules) {
+		if strings.Count(have, ours) >= len(c.rules) {
 			continue
 		}
 		for _, rule := range c.rules {
@@ -61,6 +64,22 @@ func coexist(log *slog.Logger) {
 			log.Error("could not let guests through firewalld", "error", err)
 		}
 	}
+}
+
+// leaveOthers takes back what coexist has added.
+func leaveOthers() (err error) {
+	have, _ := run("", "iptables", "-w", "5", "-S") // fails without iptables
+	for line := range strings.Lines(have) {
+		if rule, ok := strings.CutPrefix(line, "-A "); ok && strings.Contains(rule, ours) {
+			_, e := run("", "iptables", append([]string{"-w", "5", "-D"}, strings.Fields(rule)...)...)
+			err = errors.Join(err, e)
+		}
+	}
+	if table, e := run("", "nft", "list", "table", "inet", "firewalld"); e == nil && strings.Contains(table, `"rh*"`) {
+		_, e := run("", "firewall-cmd", "--zone=trusted", "--remove-interface=rh+")
+		err = errors.Join(err, e)
+	}
+	return err
 }
 
 // Check says what keeps this machine from giving guests a network, one sentence

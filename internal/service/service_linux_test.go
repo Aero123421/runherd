@@ -20,14 +20,18 @@ func TestUnit(t *testing.T) {
 	if _, err := exec.LookPath("systemd-analyze"); err != nil {
 		t.Skip(err)
 	}
+	files := map[string]string{sliceName: slice}
 	for _, r := range Roles {
-		path := filepath.Join(t.TempDir(), r.name()+".service")
-		if err := os.WriteFile(path, []byte(unit("/bin/true", Definition{Role: r, Writable: []string{"/srv/my data"}})), 0o600); err != nil {
+		files[r.name()+".service"] = unit("/bin/true", Definition{Role: r, Writable: []string{"/srv/my data"}})
+	}
+	for name, text := range files {
+		path := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		out, err := exec.Command("systemd-analyze", "verify", "--recursive-errors=no", path).CombinedOutput()
 		if err != nil || strings.Contains(string(out), path) {
-			t.Errorf("%s: %v: %s", r, err, out)
+			t.Errorf("%s: %v: %s", name, err, out)
 		}
 	}
 }

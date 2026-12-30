@@ -227,9 +227,9 @@ peer:                               # other machines copy cached data and images
   url: https://build-01.example.com:7444                # example. Default: this machine's address in the LAN.
 
 network:
-  subnet: 10.213.0.0/16             # for the VMs; change it when your network uses these addresses
+  subnet: 10.213.0.0/16             # for the VMs; change it when your network uses these addresses. Ends running VMs.
   dns: [10.0.0.53]                  # example. Default: the servers this machine uses. On Macs, macOS decides about both.
-  unprotected: false                # run VMs even if they cannot be kept away from the local network
+  unprotected: false                # run VMs even if they cannot be kept away from the local network; Linux always can
 
 nested: false                       # lets jobs run VMs themselves, such as the Android emulator. A hostile job gets
                                     # more to attack.

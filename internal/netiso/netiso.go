@@ -153,13 +153,23 @@ func (n *Network) addHost() error {
 		if a.IP.Equal(n.host.AsSlice()) {
 			return nil
 		}
-		if a.Label == hostLabel { // network.subnet was another one before
-			if err := netlink.AddrDel(lo, &a); err != nil {
-				return err
-			}
-		}
+	}
+	// There is another one if network.subnet has changed.
+	if err := removeHost(); err != nil {
+		return err
 	}
 	return netlink.AddrAdd(lo, &netlink.Addr{IPNet: single(n.host), Label: hostLabel})
+}
+
+// removeHost takes away any address that addHost has added.
+func removeHost() error {
+	have, err := netlink.AddrList(nil, netlink.FAMILY_V4)
+	for _, a := range have {
+		if a.Label == hostLabel {
+			err = errors.Join(err, netlink.AddrDel(nil, &a))
+		}
+	}
+	return err
 }
 
 func single(a netip.Addr) *net.IPNet {
@@ -365,6 +375,16 @@ func (c connectionsOf) MatchConntrackFlow(f *netlink.ConntrackFlow) bool {
 func (n *Network) Dial(ctx context.Context, number, port int) (net.Conn, error) {
 	d := net.Dialer{Timeout: 10 * time.Second}
 	return d.DialContext(ctx, "tcp4", netip.AddrPortFrom(n.address(number), uint16(port)).String())
+}
+
+// Leave takes back what guests have needed on this machine. IP forwarding stays
+// on, since others may rely on it by now.
+func (n *Network) Leave() error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.listing = ""
+	_, err := run(noRules, "nft", "-f", "-")
+	return errors.Join(err, removeHost(), leaveOthers())
 }
 
 // watch calls repair when a rule on this machine has changed, and every minute.

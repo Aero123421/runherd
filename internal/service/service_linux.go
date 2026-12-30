@@ -74,7 +74,8 @@ WantedBy=multi-user.target
 	}
 	// The agent needs root for KVM, network interfaces and the firewall. It
 	// starts VMs as users without any rights. KillMode leaves them alone when the
-	// agent is restarted or updated.
+	// agent is restarted or updated, OOMPolicy when memory runs out and one of them
+	// has to go.
 	return `[Unit]
 Description=Runherd agent
 After=network-online.target nftables.service docker.service
@@ -86,6 +87,8 @@ ExecStart=` + exec + `
 Restart=always
 RestartSec=2
 KillMode=process
+OOMPolicy=continue
+Slice=` + sliceName + `
 StateDirectory=runherd/agent
 StateDirectoryMode=0711
 UMask=0077
@@ -97,6 +100,20 @@ OOMScoreAdjust=-500
 WantedBy=multi-user.target
 `
 }
+
+// slice makes the agent and its VMs step back when others need the CPU or a disk
+// at the same time. That only works against everybody when it is on a level with
+// the system's own slices for services and for people.
+const (
+	sliceName = "runherd.slice"
+	slice     = `[Unit]
+Description=Runherd agent and its virtual machines
+
+[Slice]
+CPUWeight=10
+IOWeight=10
+`
+)
 
 // quote protects an argument from systemd's own substitutions.
 func quote(s string) string {
@@ -145,6 +162,11 @@ func install(ctx context.Context, d Definition) error {
 			return err
 		}
 		if err := letRead(settingsDir, group, d.Files); err != nil {
+			return err
+		}
+	}
+	if d.Role == Agent {
+		if err := os.WriteFile(unitDir+sliceName, []byte(slice), 0o644); err != nil {
 			return err
 		}
 	}
@@ -216,7 +238,13 @@ func Remove(ctx context.Context, r Role) error {
 	if _, err := os.Stat(unitDir + name); errors.Is(err, fs.ErrNotExist) {
 		return ErrNotInstalled
 	}
-	return errors.Join(systemctl(ctx, "disable", "--now", name), os.Remove(unitDir+name), systemctl(ctx, "daemon-reload"))
+	err := errors.Join(systemctl(ctx, "disable", "--now", name), os.Remove(unitDir+name))
+	if r == Agent {
+		if e := os.Remove(unitDir + sliceName); !errors.Is(e, fs.ErrNotExist) {
+			err = errors.Join(err, e)
+		}
+	}
+	return errors.Join(err, systemctl(ctx, "daemon-reload"))
 }
 
 func start(ctx context.Context, r Role) error { return systemctl(ctx, "start", r.name()+".service") }

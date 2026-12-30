@@ -166,6 +166,15 @@ $functions = @{
         @{}
     }
 
+    # Takes back what network and nat have made.
+    leave = {
+        param($a)
+        Get-NetNat | Where-Object { $_.Name -eq $a.name } | Remove-NetNat -Confirm:$false
+        Get-NetFirewallRule -Name "$($a.name)-guests", "$($a.name)-builds" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -Confirm:$false
+        Get-VMSwitch | Where-Object { $_.Name -eq $a.name } | Remove-VMSwitch -Force
+        @{}
+    }
+
     # Creates a VM and starts it, see machine in hyperv.go.
     start = {
         param($a)
