@@ -1,0 +1,33 @@
+# The .deb and .rpm packages, see scripts/release.sh.
+name: runherd
+arch: ${ARCH}
+version: ${NUMBER}
+section: devel
+priority: optional
+maintainer: The Runherd authors
+homepage: https://github.com/runherd/runherd
+license: Apache-2.0
+description: |
+  Runs the jobs of GitHub Actions and GitLab CI on your own machines,
+  each in a virtual machine of its own.
+
+contents:
+  - src: ${PROGRAM}
+    dst: /usr/bin/runherd
+    expand: true
+    file_info: { mode: 0755 }
+  - src: dist/release/LICENSE.txt
+    dst: /usr/share/doc/runherd/LICENSE.txt
+  - src: dist/release/THIRD-PARTY-NOTICES.txt
+    dst: /usr/share/doc/runherd/THIRD-PARTY-NOTICES.txt
+
+scripts:
+  postinstall: packaging/postinstall.sh
+  preremove: packaging/preremove.sh
+
+# What a machine needs to run VMs. A server alone does without.
+overrides:
+  deb:
+    recommends: [qemu-system-x86 | qemu-system-arm, qemu-utils, nftables]
+  rpm:
+    recommends: [qemu-kvm, qemu-img, nftables]

@@ -1,0 +1,154 @@
+# Installation
+
+Runherd consists of one server and any number of machines that run jobs. The server can be one of these machines. A Mac
+mini, a small PC or a VM that is always on makes a good server; it needs little.
+
+## What each system needs
+
+### Linux (x64, arm64)
+
+- Hardware virtualization: `/dev/kvm` must exist. In a VM, turn on nested virtualization for it.
+- QEMU 8.2 or newer and nftables:
+
+  | | |
+  |---|---|
+  | Debian, Ubuntu (x64) | `sudo apt install qemu-system-x86 qemu-utils nftables` |
+  | Debian, Ubuntu (arm64) | `sudo apt install qemu-system-arm qemu-efi-aarch64 qemu-utils nftables` |
+  | Fedora, RHEL | `sudo dnf install qemu-kvm qemu-img nftables` |
+  | Arch | `sudo pacman -S qemu-base nftables` |
+
+- systemd, for `runherd setup` and `runherd join`. Without it, let your service manager run `runherd server` and
+  `runherd agent`.
+
+### macOS (Apple silicon)
+
+- [Tart](https://tart.run) and Softnet: `brew install openai/tools/tart openai/tools/softnet`
+- Softnet keeps VMs away from your network and needs administrator rights for that. `runherd doctor` prints the command.
+- Runherd runs as a program of the signed-in user, because macOS VMs need a user's session. On a Mac without a person in
+  front of it, turn on automatic login in System Settings → Users & Groups.
+- macOS asks once whether Runherd may find devices on the local network. Allow it, otherwise the VMs cannot be reached.
+- Apple allows two macOS VMs at a time per Mac. Linux VMs do not count.
+
+### Windows (x64)
+
+- Windows 11 Pro, Enterprise or Education, or Windows Server 2022 or newer, with Hyper-V. Turn it on in a terminal with
+  administrator rights and restart:
+
+  ```powershell
+  Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V -All
+  ```
+
+- Linux jobs work right away. Windows jobs need an image that you make once, see [images.md](images.md#windows).
+
+## Install the program
+
+Linux and macOS:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/runherd/runherd/main/install.sh | sh
+```
+
+Windows, in a terminal with administrator rights:
+
+```powershell
+irm https://raw.githubusercontent.com/runherd/runherd/main/install.ps1 | iex
+```
+
+Both check the download against the checksums of the release. The [releases](https://github.com/runherd/runherd/releases)
+also contain `.deb` and `.rpm` packages, and every file carries a signed statement about where it was built:
+
+```bash
+gh attestation verify runherd-linux-x64 --repo runherd/runherd
+```
+
+## The first machine
+
+```bash
+sudo runherd setup
+```
+
+On a Mac leave out `sudo`; on Windows use a terminal with administrator rights.
+
+`setup` starts the server, lets the machine run jobs, and connects GitHub in your browser. It can be repeated: what is
+done already is left alone. `--server-only` keeps jobs off this machine, `--no-github` skips GitHub.
+
+If the server has no browser, `setup` prints an address. Forward the port from your computer as it explains, or run
+`runherd github connect` there after `runherd login`.
+
+## More machines
+
+On the server:
+
+```bash
+sudo runherd machine add
+```
+
+It prints the command for the new machine, with a token that works once and for an hour. Options say how much the machine
+gives:
+
+| | |
+|---|---|
+| `--shared` | only take jobs while nobody uses this computer |
+| `--hours "mon-fri 19:00-08:00"` | only at these times |
+| `--cpu 4`, `--memory 8GiB` | no more than this for all VMs together |
+| `--name NAME` | instead of the host name |
+
+They are written to `agent.yaml`, where [more is possible](configuration.md#agent).
+
+When somebody returns to a computer that joined with `--shared`, jobs that run already go on with low priority, and no new
+ones start.
+
+### Ports
+
+| From | To | Port | |
+|---|---|---|---|
+| machines, command line, GitLab plugin | server | 7443/tcp | always needed |
+| machines | machines | 7444/tcp | copies of cached data and images; without it every machine fetches for itself |
+| server and machines | internet | 443/tcp | GitHub or GitLab, images |
+
+`runherd setup` and `join` do not touch the firewall of the machine itself. The web interface only listens on the server's
+own `localhost:7480` until you [change that](enterprise.md#web-interface).
+
+## Update
+
+Run the installer again on every machine, the server first. The parts that run go on with the new version, and jobs do
+not notice. Machines may lag behind the server by a minor version.
+
+## Back up and restore
+
+The server's data directory holds everything: the database, the private CA and the master key.
+
+```bash
+sudo runherd backup /var/backups/runherd.db
+```
+
+copies the database while the server runs. Keep a copy of `master.key` somewhere else: without it the secrets in the
+database cannot be read, and with both, somebody has all of them. With PostgreSQL use `pg_dump`.
+
+To restore, install the program, put the copy back as `runherd.db` together with `master.key` into the data directory,
+and run `runherd setup`. Machines find the server again if it has the same address. Cached data is on the machines and
+needs no backup.
+
+## Remove
+
+```bash
+sudo runherd machine remove NAME     # on the server; the machine's certificate stops working at once
+```
+
+```bash
+sudo runherd service remove agent    # on the machine; "server" for the server
+```
+
+The data stays in the directories named in [configuration.md](configuration.md) until you delete them.
+
+## When something does not work
+
+```bash
+sudo runherd doctor
+```
+
+checks the machine it runs on and says how to fix what it finds. `runherd status` on the server does the same for
+everything else, `runherd job show ID` explains why a job waits, and `runherd service status` shows where the logs are.
+
+A job that stays queued at GitHub without appearing in `runherd job list` never reached Runherd: check that the
+repository is in `runherd target list` and that `runs-on` names one of the sizes shown there.

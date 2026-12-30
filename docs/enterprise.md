@@ -1,0 +1,140 @@
+# Runherd in a company
+
+The [threat model](threat-model.md) says what is protected from whom, and what is not. This page is about the settings.
+
+## Web interface
+
+It listens on the server's own `localhost:7480`, so by default only people on that machine reach it, with a link that
+works once and that `runherd ui` prints. To open it to others, give it an address and a certificate, and connect your
+sign-in service:
+
+```yaml
+# server.yaml
+ui:
+  listen: 10.0.0.5:443
+  url: https://runherd.example.com
+  cert: /etc/runherd/ui.crt        # read again when it changes
+  key: /etc/runherd/ui.key
+auth:
+  oidc:
+    issuer: https://login.microsoftonline.com/TENANT/v2.0
+    client_id: 00000000-0000-0000-0000-000000000000
+    client_secret_file: /etc/runherd/oidc-secret
+  roles:
+    - { role: admin, groups: [platform] }
+    - { role: operator, groups: [developers], targets: [acme] }
+    - { role: viewer, users: [auditor@example.com] }
+```
+
+Register `https://runherd.example.com/auth/callback` as redirect address. Any provider with OpenID Connect works, such as
+Entra ID, Okta, Google Workspace, Keycloak or Authentik. There are no passwords in Runherd.
+
+| Role | May |
+|---|---|
+| viewer | see jobs, machines, images and the cache; never a secret |
+| operator | also stop jobs, pause and resume, drain machines, clear caches |
+| admin | everything: machines, credentials, tokens, images, the audit log |
+
+With `targets`, a role only counts for these accounts or repositories; what concerns everyone, such as machines, needs a
+role without them. Changed roles apply at the next request, and removing somebody from a group ends what they may do as
+soon as their session ends (`auth.session`, 12 hours).
+
+The interface is a listener of its own that has nothing in common with the port for machines. It loads nothing from
+elsewhere, has no function that shows a secret or opens a shell, and answers only to its own name.
+
+A proxy with TLS in front works as well: set `ui.url` to the public address and let `ui.listen` be `127.0.0.1:7480`.
+
+## Command line and automation
+
+People and programs outside of the server use access tokens:
+
+```bash
+sudo runherd token create ci-bot --role operator --target acme --valid 30d
+```
+
+`runherd login` stores one for a person. Programs get it in the variable `RUNHERD_ACCESS`. A token also contains the
+fingerprint of the server's certificate, so nothing else has to be trusted. Tokens live for a year at most.
+
+## Audit log
+
+Every change is recorded before it happens: who, what, when, and the reason they gave. Entries form a chain of hashes.
+
+```bash
+sudo runherd audit list
+```
+
+```bash
+sudo runherd audit verify    # finds entries that were changed or removed
+```
+
+`audit.file` writes a copy of every entry as JSON lines for your log collector. Whoever controls the server and its
+database can also rewrite the chain, so the copy is what counts for an investigation.
+
+## Keys
+
+Secrets in the database are encrypted with the master key. By default it is a file in the data directory. To keep it
+elsewhere, give a command that prints it at start:
+
+```yaml
+master_key:
+  command: [vault, kv, get, -field=key, secret/runherd]
+```
+
+The key of a GitHub App can stay in an HSM or KMS altogether: `sign_command` gets the bytes to sign and returns the
+signature. See [configuration.md](configuration.md#github).
+
+## Standby servers
+
+Several servers with the same PostgreSQL database stand by for each other. One leads, and another takes over within
+seconds when it disappears. Running jobs go on meanwhile.
+
+```yaml
+# server.yaml, the same on all of them
+urls:
+  - https://runherd-1.example.com:7443
+  - https://runherd-2.example.com:7443
+database: postgres://runherd@db.example.com/runherd?sslmode=verify-full
+database_password_file: /etc/runherd/db-password
+master_key:
+  command: [vault, kv, get, -field=key, secret/runherd]
+```
+
+All of them need the same master key. Machines know every address in `urls` and find the one that leads. The database
+itself has to be highly available in the way you do this for your other systems.
+
+In Kubernetes or elsewhere, the server also runs as a container: `ghcr.io/runherd/runherd`. Machines that run VMs do not.
+
+## Networks
+
+- **Jobs** reach the internet and nothing private: not your network, not the machine they run on, not other VMs, no cloud
+  metadata. Allow exceptions, such as a registry or a test database, with `network.allow_private`.
+- **Machines** need the server, and each other on port 7444 for copies of cached data; see the
+  [table of ports](install.md#ports).
+- **Proxies and own CAs**: `proxy` and `ca_file` in `server.yaml`, `proxy` in `agent.yaml`. Jobs do not use the proxy by
+  themselves; give them its address with `network.allow_private` and the usual variables in the image's `provision`
+  script.
+
+## Separate pools
+
+Label the machines and tie Apps or GitLab to them:
+
+```bash
+sudo runherd machine label build-01 zone=trusted
+```
+
+```yaml
+# server.yaml
+github:
+  - name: acme
+    machines: { zone: trusted }
+images:
+  linux-x64:
+    builders: { zone: trusted }     # whoever builds the image decides what is in it
+```
+
+Desktops of employees are fine for tests, less so for releases: whoever controls a machine controls the jobs on it.
+
+## Metrics
+
+`metrics.listen` serves Prometheus: jobs by state, waiting and boot times, machines, cache hits, the age of images. There
+is no sign-in, so bind it to an address that only your monitoring reaches.

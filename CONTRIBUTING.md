@@ -6,14 +6,18 @@ the direction first.
 ## Building and testing
 
 ```bash
-go build ./cmd/...
+make
 ```
+
+builds `bin/runherd` with the helpers for its guests inside. A plain `go build` leaves them out, so that an agent made that
+way cannot start VMs.
 
 ```bash
 go test ./...
 ```
 
-The tests need no network, no virtual machine and no root. Some do more when they can:
+`make check` runs what CI checks besides the tests. The tests need no network, no virtual machine and no root. Some do
+more when they can:
 
 | Variable | Effect |
 |---|---|

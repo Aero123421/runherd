@@ -21,6 +21,9 @@ for target in linux/amd64 linux/arm64 darwin/arm64 windows/amd64; do
 	done
 done
 
+scripts/notices.sh >"$out/THIRD-PARTY-NOTICES.txt"
+cp LICENSE "$out/LICENSE.txt"
+
 # Packages for Linux distributions. Their versions start with a digit.
 number=$(echo "$VERSION" | sed 's/^v//')
 case $number in [0-9]*) ;; *) number=0.0.0-$number ;; esac
@@ -33,7 +36,5 @@ for arch in amd64 arm64; do
 	done
 done
 
-scripts/notices.sh >"$out/THIRD-PARTY-NOTICES.txt"
-cp LICENSE "$out/LICENSE.txt"
 (cd "$out" && sha256sum runherd-* fleeting-plugin-runherd-* ./*.txt | sed 's,\./,,' >SHA256SUMS)
 ls -l "$out"

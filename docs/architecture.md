@@ -77,6 +77,9 @@ replaced, and its machine rests for a while (1, 2, 4 … 15 minutes) so that the
 | `internal/guest` | The guest helper: assignment, hooks, cache forwarder, node launcher, volumes. |
 | `internal/presence`, `internal/hostinfo` | Is the owner using this machine; what is this machine. |
 | `internal/service` | Installs server and agent as services on each OS. |
+| `internal/host` | Puts the agent of a machine together: backend, cache, images, what the machine and its owner are doing. |
+| `internal/guestbin` | The guest helpers that an agent carries with it; `scripts/build.sh` puts them there. |
+| `internal/private`, `internal/logging`, `internal/httpjson` | Files for nobody else, log files that rotate, JSON over HTTP. |
 | `internal/cli`, `internal/client` | The `runherd` command and its client for the admin API. |
 | `internal/ui` | The web interface, a thin layer over the admin API. |
 

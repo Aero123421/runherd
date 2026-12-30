@@ -1,0 +1,98 @@
+# GitHub
+
+## Connect
+
+```bash
+sudo runherd github connect
+```
+
+opens your browser, where GitHub asks you to create a GitHub App and then to install it. For an organization add
+`--org NAME`; you need to be one of its owners. The App belongs to you: nobody else ever gets its key, which the server
+keeps encrypted.
+
+| | Asked for | Why |
+|---|---|---|
+| Organization | self-hosted runners (write) | to register runners for its repositories |
+| Personal account | administration of the chosen repositories (write) | GitHub has no smaller permission for runners of a repository |
+| Both | actions, metadata (read) | to know which jobs wait |
+
+One Runherd can serve many accounts. Connect each of them, or install the same App in several places if you made it
+public. `runherd target list` shows what is connected.
+
+To disconnect, run `runherd github remove ID` and delete the App in its settings at GitHub.
+
+## Use
+
+Write the name of a [size](configuration.md#sizes-images-and-warm-vms) after `runs-on`:
+
+```yaml
+jobs:
+  test:
+    runs-on: runherd-linux
+  app:
+    runs-on: runherd-macos
+  installer:
+    runs-on: runherd-windows
+```
+
+`runherd size list` shows all of them and how many machines can run each. Service containers, job containers and Docker
+work as on GitHub's own machines. If all machines are busy, jobs wait at GitHub, for up to a day.
+
+Jobs start faster with VMs that are booted in advance:
+
+```yaml
+# server.yaml
+warm:
+  runherd-linux: { count: 2, hours: "mon-fri 08:00-20:00" }
+```
+
+## Public repositories and forks
+
+A pull request from a fork contains code from a stranger. Runherd refuses such jobs before any of their code runs, and
+the job's log says so. To allow them for some repositories:
+
+```yaml
+# server.yaml
+github:
+  - name: my-app               # as in `runherd github list`
+    only: [someone/public-project]
+    allow_forks: true
+```
+
+VMs keep such code away from your network and from other jobs, but it can use your CPUs and your internet connection.
+Also let GitHub ask for approval first: *Settings → Actions → General → Approval for running fork pull request workflows*.
+
+## Who may use which machines
+
+- At GitHub, *runner groups* decide which repositories of an organization may use the runners. Name one with
+  `runner_group`.
+- In `server.yaml`, `only` and `except` pick accounts and repositories, `labels` the sizes, `max_jobs` how many jobs run
+  at once, and `machines` the machines:
+
+  ```yaml
+  github:
+    - name: acme
+      machines: { team: web }
+  ```
+
+  Labels of machines are set with `runherd machine label build-01 team=web`.
+
+## GitHub Enterprise Server
+
+```bash
+sudo runherd github connect --org NAME --url https://github.example.com
+```
+
+If its certificate comes from your own CA, name that in [`ca_file`](configuration.md#basics). Runners with JIT
+configuration and scale sets need a version of GitHub Enterprise Server that GitHub still supports.
+
+## An App that you made yourself
+
+Some companies create Apps by hand, or keep the key in an HSM. Give the App the permissions above, no webhook, and add it
+to `server.yaml` with `client_id` and `private_key_file` or `sign_command`; see
+[configuration.md](configuration.md#github).
+
+## Two installations in one organization
+
+Give the sizes different names, because at GitHub a name belongs to one installation. Runherd notices when another one
+has a name already and says so in `runherd status`.

@@ -138,6 +138,21 @@ func Check(ctx context.Context, cfg config.Agent) (api.Facts, error) {
 	return m.describe(found), nil
 }
 
+// Clean destroys the VMs that an agent has left behind. Nobody would end them
+// after the agent is gone for good.
+func Clean(ctx context.Context, cfg config.Agent) error {
+	log := slog.New(slog.DiscardHandler)
+	b, err := openBackend(cfg, image.New(image.Options{Dir: ImageDir(cfg), Log: log}), log)
+	if err != nil {
+		return err
+	}
+	vms, err := b.List(ctx)
+	for _, v := range vms {
+		err = errors.Join(err, b.Destroy(ctx, v.ID))
+	}
+	return err
+}
+
 // outbound is the client for downloads from the internet.
 func outbound(cfg config.Agent) (*http.Client, error) {
 	proxy := http.ProxyFromEnvironment

@@ -124,6 +124,20 @@ func install(ctx context.Context, role service.Role, file string) error {
 	return service.Install(ctx, d)
 }
 
+func remove(ctx context.Context, role service.Role) error {
+	if err := service.Remove(ctx, role); err != nil || role == service.Server {
+		return err
+	}
+	cfg, err := config.LoadAgent(config.DefaultFile(string(role)))
+	if err == nil {
+		err = host.Clean(ctx, cfg)
+	}
+	if err != nil {
+		return fmt.Errorf("the service is gone, but virtual machines may still run: %w", err)
+	}
+	return nil
+}
+
 func (c *cli) serviceCommand() *cobra.Command {
 	role := func(args []string) (service.Role, error) {
 		if r := service.Role(args[0]); r == service.Server || r == service.Agent {
@@ -164,7 +178,7 @@ func (c *cli) serviceCommand() *cobra.Command {
 		return nil
 	})
 	return group("service", "The background services on this machine", status, add,
-		do("remove", "Stop it for good; its data stays", "is removed, its data stays", service.Remove),
+		do("remove", "Stop it for good; its data stays", "is removed, its data stays", remove),
 		do("start", "Start it", "runs", service.Start),
 		do("stop", "Stop it until the next start of the machine", "is stopped", service.Stop),
 		do("restart", "Restart it, for example after a change of its configuration", "runs again", service.Restart))
