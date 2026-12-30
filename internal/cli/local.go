@@ -68,6 +68,10 @@ func (c *cli) agentCommand() *cobra.Command {
 				if err != nil {
 					return err
 				}
+				token, err := c.secret(token)
+				if err != nil {
+					return err
+				}
 				if err := agent.Join(ctx, cfg.DataDir, token, cfg.Name, facts); err != nil {
 					return err
 				}
@@ -76,7 +80,7 @@ func (c *cli) agentCommand() *cobra.Command {
 		})
 	})
 	runFlags(cmd, service.Agent, &file, &managed)
-	cmd.Flags().StringVar(&token, "join", "", "join a server with this token first, unless that has happened already")
+	cmd.Flags().StringVar(&token, "join", "", "join a server with this token first, unless that has happened already; - reads it from the standard input")
 	return cmd
 }
 
@@ -273,14 +277,19 @@ func (c *cli) joinCommand() *cobra.Command {
 		if err != nil {
 			return fmt.Errorf("this machine cannot run virtual machines yet: %w", err)
 		}
-		if err := c.join(ctx, cfg, facts, args[0]); err != nil {
+		token, err := c.secret(args[0])
+		if err != nil {
+			return err
+		}
+		if err := c.join(ctx, cfg, facts, token); err != nil {
 			return err
 		}
 		c.line("Nothing else to do: it takes jobs as soon as it has the images. `runherd status` on the server shows it.")
 		return nil
 	})
 	cmd.Long = "Adds this machine to a server and keeps it running in the background. `runherd machine add` on the\n" +
-		"server prints the whole command."
+		"server prints the whole command. With - instead of the token, it is read from the standard input, where\n" +
+		"other users of this machine cannot see it."
 	s.flags(cmd)
 	return cmd
 }

@@ -267,12 +267,25 @@ func (c *cli) auditCommand() *cobra.Command {
 	return group("audit", "The record of everything people did", list, verify)
 }
 
+// secret returns an argument, or a line of the standard input for "-": arguments
+// can be seen by everybody on the machine while the command runs.
+func (c *cli) secret(arg string) (string, error) {
+	if arg != "-" {
+		return arg, nil
+	}
+	text, err := bufio.NewReader(c.in).ReadString('\n')
+	if text = strings.TrimSpace(text); text == "" {
+		return "", cmp.Or(err, errors.New("nothing was entered"))
+	}
+	return text, nil
+}
+
 func (c *cli) loginCommand() *cobra.Command {
 	return command("login", "Use a server that runs somewhere else", cobra.NoArgs, func(ctx context.Context, _ []string) error {
 		c.line("Paste an access token. `runherd token create` makes one on the server.")
-		text, err := bufio.NewReader(c.in).ReadString('\n')
-		if text = strings.TrimSpace(text); text == "" {
-			return cmp.Or(err, errors.New("nothing was entered"))
+		text, err := c.secret("-")
+		if err != nil {
+			return err
 		}
 		a, err := pki.ParseAccess(text)
 		if err != nil {

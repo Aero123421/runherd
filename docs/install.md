@@ -102,6 +102,10 @@ They are written to `agent.yaml`, where [more is possible](configuration.md#agen
 When somebody returns to a computer that joined with `--shared`, jobs that run already go on with low priority, and no new
 ones start.
 
+For many machines at once, `sudo runherd machine add --uses 50 --valid 7d` makes one token for all of them. Let your
+deployment tool run `runherd join -` and write the token to its standard input: arguments of a command can be seen by
+everybody on the machine while it runs.
+
 ### Ports
 
 | From | To | Port | |

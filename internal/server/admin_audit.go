@@ -15,6 +15,7 @@ import (
 
 	"runherd/internal/api"
 	"runherd/internal/auth"
+	"runherd/internal/pki"
 	"runherd/internal/store"
 )
 
@@ -49,14 +50,11 @@ type adminMark struct {
 
 const adminMarkKey = "audit.mark"
 
-// open makes the first mark. It comes before the first event, so later on a
-// missing mark means that somebody has removed it.
-func (l *adminAudit) open(ctx context.Context, s *Server) error {
+// begin makes the first mark. A new installation gets it before its CA, so where
+// there is a CA and no mark, somebody has removed the mark.
+func (l *adminAudit) begin(ctx context.Context, s *Server) error {
 	l.wake = make(chan struct{}, 1)
-	if _, err := s.db.Get(ctx, adminMarkKey); !errors.Is(err, store.ErrNotFound) {
-		return err
-	}
-	if events, err := s.db.Audit(ctx, -1, 1); err != nil || len(events) > 0 {
+	if old, err := pki.Exists(ctx, s.db); err != nil || old {
 		return err
 	}
 	return l.set(ctx, s, adminMark{})

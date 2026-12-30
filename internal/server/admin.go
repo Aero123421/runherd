@@ -42,7 +42,7 @@ type adminPart struct {
 	faults map[string]adminFault // listeners that do not work
 }
 
-func (p *adminPart) open(ctx context.Context, s *Server) error {
+func (p *adminPart) open(_ context.Context, s *Server) error {
 	p.started = time.Now().UTC()
 	p.faults = map[string]adminFault{}
 	p.watch.failed = map[string]adminFailure{}
@@ -52,7 +52,7 @@ func (p *adminPart) open(ctx context.Context, s *Server) error {
 	p.metrics.open()
 	p.outside.count = func(code string) { p.metrics.github.WithLabelValues(code).Inc() }
 	s.github.Watch = p.outside.watch
-	return p.audit.open(ctx, s)
+	return nil
 }
 
 func (p *adminPart) run(ctx context.Context, s *Server) error {

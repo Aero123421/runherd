@@ -62,6 +62,15 @@ type CA struct {
 	server *tls.Certificate
 }
 
+// Exists reports whether a server has run with this database before.
+func Exists(ctx context.Context, s *store.Store) (bool, error) {
+	_, err := s.Get(ctx, keyCA)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // Open loads the CA from the database, or makes it on first start.
 func Open(ctx context.Context, s *store.Store, box *secrets.Box) (*CA, error) {
 	ca := &CA{}

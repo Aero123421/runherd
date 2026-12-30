@@ -768,6 +768,7 @@ func TestAdminTampering(t *testing.T) {
 		"cut off":     {"DELETE FROM audit WHERE seq > 2", nil, "event 4, and maybe some before it, was removed or replaced"},
 		"all new":     {"DELETE FROM audit", forge, "event 4, and maybe some before it, was removed or replaced"},
 		"no mark":     {"DELETE FROM kv WHERE id = 'audit.mark'", nil, "mark at the end of the audit log was removed"},
+		"nothing":     {"DELETE FROM audit; DELETE FROM kv WHERE id = 'audit.mark'", nil, "mark at the end of the audit log was removed"},
 		"forged mark": {"UPDATE kv SET value = 'x' WHERE id = 'audit.mark'", nil, "mark at the end of the audit log was replaced"},
 	} {
 		t.Run(name, func(t *testing.T) {

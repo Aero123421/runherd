@@ -149,6 +149,9 @@ func (s *Server) Run(ctx context.Context) error {
 
 // open loads everything a leader needs.
 func (s *Server) open(ctx context.Context) (err error) {
+	if err := s.admin.audit.begin(ctx, s); err != nil { // before the CA
+		return err
+	}
 	if s.ca, err = pki.Open(ctx, s.db, s.box); err != nil {
 		return err
 	}
