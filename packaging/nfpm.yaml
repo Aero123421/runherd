@@ -12,8 +12,13 @@ description: |
   each in a virtual machine of its own.
 
 contents:
-  - src: ${PROGRAM}
+  - src: ${PROGRAMS}/runherd
     dst: /usr/bin/runherd
+    expand: true
+    file_info: { mode: 0755 }
+  # For gitlab-runner, which often runs next to the server.
+  - src: ${PROGRAMS}/fleeting-plugin-runherd
+    dst: /usr/bin/fleeting-plugin-runherd
     expand: true
     file_info: { mode: 0755 }
   - src: dist/release/LICENSE.txt
