@@ -86,6 +86,7 @@ func openConsole(out io.Writer) (path string, finish func(), err error) {
 	ours := os.NewFile(uintptr(fd), "/dev/ptmx")
 	var name [128]byte
 	for _, request := range []uintptr{unix.TIOCPTYGRANT, unix.TIOCPTYUNLK, unix.TIOCPTYGNAME} {
+		//lint:ignore SA1019 nothing else takes a buffer
 		if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), request, uintptr(unsafe.Pointer(&name[0]))); errno != 0 {
 			ours.Close()
 			return "", nil, os.NewSyscallError("ioctl /dev/ptmx", errno)

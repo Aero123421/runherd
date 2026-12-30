@@ -1,3 +1,5 @@
+//go:build unix
+
 // Package tart runs macOS and Linux guests on Macs with Apple silicon. It drives
 // Tart, which the owner of the Mac installs, through its command line.
 //
