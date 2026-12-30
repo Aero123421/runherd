@@ -105,6 +105,8 @@ To keep lookups quick, hits and misses appear up to a minute late, and the time 
 - Port 7444 between the machines is closed. The log of the machine that ran the job says so:
   `sudo journalctl -u runherd-agent`.
 - The key contains something that changes with every run.
+- What other repositories share is only found once GitHub has told the server that the job is running. If that takes too
+  long, the server's log says so.
 - The job was started by an event that may not write, such as `workflow_run`. See `write_events` in
   [configuration.md](configuration.md#cache).
 - Nobody used the entry for two weeks (`retention`).

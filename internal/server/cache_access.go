@@ -154,6 +154,8 @@ func (s *Server) cacheConfirm(ctx context.Context, j *cacheJob, limit time.Durat
 		return err
 	}
 	if !ok {
+		s.cacheWarn(j.ID, "GitHub has not said in time that a job is running, so it can save nothing and finds nothing of other repositories",
+			"machine", j.machine, "repository", j.Report.Repository)
 		return httpjson.Errorf(api.CodeForbidden, "GitHub has not confirmed yet that this job is running")
 	}
 	if !strings.EqualFold(job.Repo, j.Report.Repository) || job.Event != j.Report.Event {
