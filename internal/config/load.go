@@ -75,11 +75,15 @@ func oneOf(name, got string, allowed ...string) error {
 	return fmt.Errorf("%s: %q is not one of %v", name, got, allowed)
 }
 
-// DefaultDir is where a component keeps its data when run by a service manager
-// as root, and a per-user directory otherwise.
+// DefaultDir is where a component keeps its data: a directory of the system when
+// it runs as a service or as root, and a personal one otherwise.
 func DefaultDir(component string) string {
 	if runtime.GOOS == "windows" {
 		return filepath.Join(os.Getenv("ProgramData"), "Runherd", component)
+	}
+	// systemd sets this, also for a service without root's rights.
+	if dir := os.Getenv("STATE_DIRECTORY"); filepath.Base(dir) == component {
+		return dir
 	}
 	if os.Geteuid() == 0 {
 		if runtime.GOOS == "darwin" {

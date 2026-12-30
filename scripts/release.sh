@@ -1,0 +1,39 @@
+#!/bin/sh
+# Builds everything that a release consists of into dist/release.
+# VERSION=v1.2.3 names it.
+set -eu
+cd "$(dirname "$0")/.."
+
+VERSION=${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo dev)}
+export VERSION
+out=dist/release
+mkdir -p "$out"
+
+for target in linux/amd64 linux/arm64 darwin/arm64 windows/amd64; do
+	os=${target%/*} arch=${target#*/}
+	name=$(echo "$os-$arch" | sed 's/darwin/macos/; s/amd64/x64/')
+	suffix=
+	[ "$os" != windows ] || suffix=.exe
+	echo "Building $name"
+	scripts/build.sh "$os" "$arch" "dist/build/$os-$arch"
+	for program in runherd fleeting-plugin-runherd; do
+		cp "dist/build/$os-$arch/$program$suffix" "$out/$program-$name$suffix"
+	done
+done
+
+# Packages for Linux distributions. Their versions start with a digit.
+number=$(echo "$VERSION" | sed 's/^v//')
+case $number in [0-9]*) ;; *) number=0.0.0-$number ;; esac
+for arch in amd64 arm64; do
+	name=linux-$(echo $arch | sed 's/amd64/x64/')
+	for kind in deb rpm; do
+		PROGRAM=dist/build/linux-$arch/runherd ARCH=$arch NUMBER=$number \
+			go run github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2 package \
+			--config packaging/nfpm.yaml --packager $kind --target "$out/runherd-$name.$kind"
+	done
+done
+
+scripts/notices.sh >"$out/THIRD-PARTY-NOTICES.txt"
+cp LICENSE "$out/LICENSE.txt"
+(cd "$out" && sha256sum runherd-* fleeting-plugin-runherd-* ./*.txt | sed 's,\./,,' >SHA256SUMS)
+ls -l "$out"

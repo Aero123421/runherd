@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -170,5 +171,18 @@ cache:
 		if _, err := LoadAgent(write(t, yaml)); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%q: error = %v, want it to mention %q", yaml, err, want)
 		}
+	}
+}
+
+func TestDefaultDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("only for systemd")
+	}
+	t.Setenv("STATE_DIRECTORY", "/var/lib/runherd/server")
+	if got := DefaultDir("server"); got != "/var/lib/runherd/server" {
+		t.Errorf("a service keeps its data in %s", got)
+	}
+	if got := DefaultDir("agent"); got == "/var/lib/runherd/server" {
+		t.Error("the agent takes the server's directory")
 	}
 }
