@@ -1,0 +1,44 @@
+package logging
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"runherd/internal/config"
+)
+
+func TestOpen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "logs", "a.log")
+	for range 2 { // a restart goes on in the same file
+		log, err := Open(config.Log{Level: "warn", Format: "json", File: path})
+		if err != nil {
+			t.Fatal(err)
+		}
+		log.Info("hidden")
+		log.Warn("shown", "n", 1)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil || strings.Count(string(b), `"msg":"shown","n":1}`) != 2 || strings.Contains(string(b), "hidden") {
+		t.Errorf("got %s, %v", b, err)
+	}
+}
+
+func TestFileStaysSmall(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.log")
+	f, err := openFile(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 50 {
+		if _, err := f.Write([]byte("nine chars\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, p := range []string{path, path + ".old"} {
+		if st, err := os.Stat(p); err != nil || st.Size() == 0 || st.Size() > 100 {
+			t.Errorf("%s: %v, %v", p, st, err)
+		}
+	}
+}

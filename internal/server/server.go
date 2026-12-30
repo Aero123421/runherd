@@ -25,6 +25,7 @@ import (
 	"runherd/internal/fleet"
 	"runherd/internal/github"
 	"runherd/internal/pki"
+	"runherd/internal/private"
 	"runherd/internal/secrets"
 	"runherd/internal/store"
 )
@@ -54,7 +55,7 @@ type Server struct {
 
 // New prepares a server. It does not lead yet.
 func New(ctx context.Context, cfg config.Server, log *slog.Logger) (*Server, error) {
-	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+	if err := private.Dir(cfg.DataDir); err != nil {
 		return nil, err
 	}
 	dsn, err := databaseURL(cfg)

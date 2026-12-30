@@ -18,6 +18,7 @@ import (
 	"runherd/internal/api"
 	"runherd/internal/httpjson"
 	"runherd/internal/pki"
+	"runherd/internal/private"
 )
 
 // Identity is who this machine is to the server.
@@ -51,24 +52,10 @@ func (id *Identity) save(dir string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := private.Dir(dir); err != nil {
 		return err
 	}
-	return writeFile(filepath.Join(dir, identityFile), b)
-}
-
-// writeFile replaces a file so that a crash leaves either the old or the new one.
-func writeFile(path string, b []byte) error {
-	tmp := path + ".new"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	_, err = f.Write(b)
-	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return private.Write(filepath.Join(dir, identityFile), b)
 }
 
 // Join trades a join token for an identity and stores it in dir.
@@ -83,7 +70,7 @@ func Join(ctx context.Context, dir, joinToken, name string, facts api.Facts) err
 	}
 	req := api.EnrollRequest{Token: api.Secret(j.ID + "." + j.Secret), CSR: csr, Name: name, Facts: facts}
 	client := &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{
-		Proxy: http.ProxyFromEnvironment, TLSClientConfig: pki.PinnedTLS(j.Fingerprint), ForceAttemptHTTP2: true,
+		TLSClientConfig: pki.PinnedTLS(j.Fingerprint), ForceAttemptHTTP2: true,
 	}}
 	var errs []error
 	for _, server := range j.Servers {
@@ -130,8 +117,9 @@ func OpenLink(dir string) (*Link, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The server is in the same network, so a proxy for the internet is not asked.
 	l.http = &http.Client{Transport: &http.Transport{
-		Proxy: http.ProxyFromEnvironment, TLSClientConfig: conf, ForceAttemptHTTP2: true,
+		TLSClientConfig: conf, ForceAttemptHTTP2: true,
 		TLSHandshakeTimeout: 10 * time.Second, IdleConnTimeout: 90 * time.Second, MaxIdleConnsPerHost: 8,
 	}}
 	return l, nil

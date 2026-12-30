@@ -289,7 +289,7 @@ func (f *Fleet) machines() []*scheduler.Machine {
 		m := &scheduler.Machine{
 			ID: a.row.ID, Name: a.row.Name, Labels: a.row.Labels,
 			Accepting: true, RestUntil: a.restUntil,
-			Room: a.row.State.Room, CPURatio: a.row.State.CPURatio,
+			Room: a.row.State.Room, CPURatio: a.row.State.CPURatio, MaxVMs: a.row.State.MaxVMs,
 		}
 		switch {
 		case !a.online(now):

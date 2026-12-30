@@ -11,6 +11,7 @@ import (
 
 	"runherd/internal/api"
 	"runherd/internal/id"
+	"runherd/internal/private"
 	"runherd/internal/secrets"
 	"runherd/internal/vm"
 )
@@ -78,7 +79,7 @@ func (a *Agent) newInstance(r record) *instance {
 	i.save = func(r record) {
 		b, err := json.Marshal(r)
 		if err == nil {
-			err = writeFile(a.recordPath(r.Spec.ID), b)
+			err = private.Write(a.recordPath(r.Spec.ID), b)
 		}
 		if err != nil {
 			a.Log.Error("could not save the state of a VM", "instance", r.Spec.ID, "error", err)
@@ -89,7 +90,7 @@ func (a *Agent) newInstance(r record) *instance {
 
 // adopt picks up VMs that outlived the previous agent process.
 func (a *Agent) adopt(ctx context.Context) error {
-	if err := os.MkdirAll(a.VMDir, 0o700); err != nil {
+	if err := private.Dir(a.VMDir); err != nil {
 		return err
 	}
 	vms, err := a.Backend.List(ctx)

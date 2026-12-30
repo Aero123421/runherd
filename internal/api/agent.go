@@ -69,9 +69,11 @@ type AgentState struct {
 	// Room is the most that guests may use on this machine in total.
 	Room Resources `json:"room"`
 	// CPURatio is how many guest CPUs may share one CPU of Room.
-	CPURatio float64      `json:"cpu_ratio"`
-	Images   []ImageState `json:"images,omitempty"`
-	Tiers    []TierState  `json:"tiers,omitempty"`
+	CPURatio float64 `json:"cpu_ratio"`
+	// MaxVMs bounds the number of VMs. Zero means that only Room does.
+	MaxVMs int          `json:"max_vms,omitempty"`
+	Images []ImageState `json:"images,omitempty"`
+	Tiers  []TierState  `json:"tiers,omitempty"`
 }
 
 // ImageState says how far an image is on this machine.

@@ -35,8 +35,9 @@ type Agent struct {
 	Peer    Peer         `yaml:"peer,omitempty"`
 	Network AgentNetwork `yaml:"network,omitempty"`
 	Shared  Shared       `yaml:"shared,omitempty"`
-	Proxy   string       `yaml:"proxy,omitempty"`
-	Log     Log          `yaml:"log,omitempty"`
+	// Proxy is for downloads from the internet. Default: as in the environment.
+	Proxy string `yaml:"proxy,omitempty"`
+	Log   Log    `yaml:"log,omitempty"`
 }
 
 // Limits bound the resources guests may use.

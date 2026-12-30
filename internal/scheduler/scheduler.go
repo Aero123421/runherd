@@ -26,6 +26,7 @@ type Machine struct {
 	Guests    []Guest
 	Room      api.Resources // all that guests may use together
 	CPURatio  float64
+	MaxVMs    int            // 0: no limit
 	Used      api.Resources  // by VMs that are there or on their way
 	Count     map[api.OS]int // VMs by OS
 	Images    []string       // images that are ready
@@ -85,12 +86,21 @@ func judge(now time.Time, m *Machine, r Request) (Verdict, bool) {
 		return no(false, "rests after a failed start")
 	case m.Guests[i].Max > 0 && m.Count[r.Platform.OS] >= m.Guests[i].Max:
 		return no(false, "already runs %d %s VMs", m.Count[r.Platform.OS], r.Platform.OS)
+	case m.MaxVMs > 0 && m.vms() >= m.MaxVMs:
+		return no(false, "already runs %d VMs", m.vms())
 	case m.Used.CPU+r.Resources.CPU > cpus, m.Used.MemoryMiB+r.Resources.MemoryMiB > m.Room.MemoryMiB, m.Used.DiskGiB+r.Resources.DiskGiB > m.Room.DiskGiB:
 		return no(false, "is full")
 	case r.Image != "" && !slices.Contains(m.Images, r.Image):
 		return no(false, "does not have the image %s yet", r.Image)
 	}
 	return Verdict{}, true
+}
+
+func (m *Machine) vms() (n int) {
+	for _, c := range m.Count {
+		n += c
+	}
+	return n
 }
 
 func gib(mib int64) string {

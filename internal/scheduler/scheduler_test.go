@@ -50,6 +50,7 @@ func TestPick(t *testing.T) {
 		{"owner is busy", []*Machine{machine("a", 8, 64, func(m *Machine) { m.Accepting = false })}, vm(4, 8), nil, ""},
 		{"resting", []*Machine{machine("a", 8, 64, func(m *Machine) { m.RestUntil = now.Add(time.Second) })}, vm(4, 8), nil, ""},
 		{"image is missing", []*Machine{machine("a", 8, 64, func(m *Machine) { m.Images = nil })}, vm(4, 8), nil, ""},
+		{"one VM only", []*Machine{machine("a", 8, 64, func(m *Machine) { m.MaxVMs, m.Count = 1, map[api.OS]int{api.MacOS: 1} })}, vm(4, 8), nil, ""},
 		{"none", nil, vm(4, 8), nil, ""},
 	}
 	for _, tt := range tests {

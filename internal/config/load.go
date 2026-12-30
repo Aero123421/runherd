@@ -21,6 +21,9 @@ import (
 type Log struct {
 	Level  string `yaml:"level,omitempty"`  // debug, info, warn, error
 	Format string `yaml:"format,omitempty"` // text, json
+	// File gets the log instead of standard error. It is replaced when it has
+	// 20 MiB; the old one stays next to it with the ending .old.
+	File string `yaml:"file,omitempty"`
 }
 
 func (l *Log) setDefaults() {

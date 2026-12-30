@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"runherd/internal/config"
+	"runherd/internal/private"
 )
 
 const (
@@ -63,7 +64,7 @@ func parse(data []byte) (*Box, error) {
 func generate(path string) (*Box, error) {
 	key := make([]byte, keySize)
 	_, _ = rand.Read(key) // never fails
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := private.Dir(filepath.Dir(path)); err != nil {
 		return nil, err
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
