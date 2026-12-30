@@ -42,6 +42,7 @@ type Network struct {
 	mu      sync.Mutex
 	guests  map[int]bool   // numbers that may send
 	allowed []netip.Prefix // private networks that guests may reach
+	near    []netip.Prefix // networks that this machine is in
 	ports   ports
 	// listing is how nft prints our rules when they are as they should be. It is
 	// empty when they are not in place as far as we know.
@@ -119,10 +120,19 @@ func (n *Network) Listen(ctx context.Context, port int) (net.Listener, error) {
 // up puts everything in place that does not belong to one guest, as far as it is
 // missing. The rules come first, so that nothing is open without them.
 func (n *Network) up() error {
+	near, err := neighbours()
+	if err != nil {
+		return fmt.Errorf("cannot find out which networks this machine is in: %w", err)
+	}
+	moved := !slices.Equal(near, n.near)
+	n.near = near
 	if n.listing == "" {
-		if err := n.load(); err != nil {
-			return err
-		}
+		err = n.load()
+	} else if moved {
+		err = n.change("flush set inet runherd private\n" + addTo("private", slices.Concat(private, near)))
+	}
+	if err != nil {
+		return err
 	}
 	if sysctl("ip_forward") != "1" {
 		if err := os.WriteFile(sysctls+"ip_forward", []byte("1"), 0); err != nil {
@@ -133,6 +143,24 @@ func (n *Network) up() error {
 		return fmt.Errorf("cannot give this machine the address %s for guests: %w", n.host, err)
 	}
 	return nil
+}
+
+// neighbours returns the networks that this machine is in. Universities and older
+// companies have public addresses even for those, so they need not be in private.
+func neighbours() ([]netip.Prefix, error) {
+	addresses, err := netlink.AddrList(nil, netlink.FAMILY_V4)
+	var out []netip.Prefix
+	for _, a := range addresses {
+		network := a.IPNet
+		if a.Peer != nil { // the other end of a point-to-point link
+			network = a.Peer
+		}
+		ip, _ := netip.AddrFromSlice(network.IP.To4())
+		bits, _ := network.Mask.Size()
+		out = append(out, netip.PrefixFrom(ip, bits).Masked())
+	}
+	slices.SortFunc(out, netip.Prefix.Compare)
+	return slices.Compact(out), err
 }
 
 // hostLabel is how ip(8) shows which address is ours.
@@ -200,7 +228,7 @@ func (n *Network) Allow(networks []string) error {
 	if n.listing == "" {
 		return n.up()
 	}
-	return n.change("flush set inet runherd allowed\n" + addAllowed(allowed))
+	return n.change("flush set inet runherd allowed\n" + addTo("allowed", allowed))
 }
 
 // parseAllowed reads addresses and networks. Guests have no IPv6, so there is
@@ -387,13 +415,16 @@ func (n *Network) Leave() error {
 	return errors.Join(err, removeHost(), leaveOthers())
 }
 
-// watch calls repair when a rule on this machine has changed, and every minute.
+// watch calls repair when a rule or an address of this machine has changed, and
+// every minute.
 func (n *Network) watch(ctx context.Context) {
 	changed := make(chan struct{}, 1)
-	events, err := nl.Subscribe(unix.NETLINK_NETFILTER, unix.NFNLGRP_NFTABLES)
-	if err != nil {
-		n.log.Warn("cannot watch the firewall rules, checking them every minute", "error", err)
-	} else {
+	for protocol, group := range map[int]uint{unix.NETLINK_NETFILTER: unix.NFNLGRP_NFTABLES, unix.NETLINK_ROUTE: unix.RTNLGRP_IPV4_IFADDR} {
+		events, err := nl.Subscribe(protocol, group)
+		if err != nil {
+			n.log.Warn("cannot watch the network settings of this machine, checking them every minute", "error", err)
+			continue
+		}
 		defer events.Close()
 		go func() {
 			for ctx.Err() == nil {

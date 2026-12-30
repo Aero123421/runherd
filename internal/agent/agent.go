@@ -28,6 +28,8 @@ type Options struct {
 	State func() api.AgentState
 	// Wake is signalled when State has changed. It may be nil.
 	Wake <-chan struct{}
+	// DiskFull reports whether the VMs have to give disk space back. It may be nil.
+	DiskFull func() bool
 	// Cache serves guests below /guest/v1/cache/ and volumes. It may be nil.
 	Cache Cache
 	Log   *slog.Logger

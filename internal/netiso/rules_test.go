@@ -47,6 +47,7 @@ func plain(t *testing.T, subnet, file string) (*Network, *logs) {
 func TestScript(t *testing.T) {
 	n, _ := plain(t, "10.213.0.0/16", filepath.Join(t.TempDir(), "none"))
 	n.guests[5] = true
+	n.near = []netip.Prefix{netip.MustParsePrefix("130.92.10.0/24")}
 	n.allowed = []netip.Prefix{netip.MustParsePrefix("10.1.0.0/16"), netip.MustParsePrefix("192.168.1.5/32")}
 	open := []string{
 		"iifname \"rh*\" ip daddr 10.213.0.1 udp dport 53 dnat ip to 10.213.0.1:1053\n",
@@ -69,7 +70,7 @@ func TestScript(t *testing.T) {
 	}
 	for _, s := range []string{
 		"\ndelete table inet runherd\n", "\ndelete table arp runherd\n",
-		"elements = { 0.0.0.0/8, 10.0.0.0/8, ", ", 240.0.0.0/4 }\n",
+		"add element inet runherd private { 0.0.0.0/8, 10.0.0.0/8, ", ", 240.0.0.0/4, 130.92.10.0/24 }\n",
 		"ip saddr 10.213.0.0/16 drop\n", "ip daddr 10.213.0.0/16 drop\n",
 		"add element inet runherd allowed { 10.1.0.0/16, 192.168.1.5/32 }\n",
 		"add element inet runherd guests { \"rh5\" . 02:72:68:d5:00:06 . 10.213.0.6 }\n",

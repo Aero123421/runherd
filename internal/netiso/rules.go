@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os/exec"
+	"slices"
 	"strings"
 	"text/template"
 	"time"
@@ -57,7 +58,7 @@ table inet runherd {
 	set private {
 		type ipv4_addr
 		flags interval
-		elements = { {{.Private}} }
+		auto-merge
 	}
 	set allowed {
 		type ipv4_addr
@@ -159,9 +160,10 @@ table arp runherd {
 func (n *Network) script() (string, error) {
 	var s strings.Builder
 	err := rules.Execute(&s, map[string]any{
-		"Private": joinPrefixes(private, ", "), "Subnet": n.subnet, "Host": n.host, "Ports": n.ports,
+		"Subnet": n.subnet, "Host": n.host, "Ports": n.ports,
 	})
-	s.WriteString(addAllowed(n.allowed))
+	s.WriteString(addTo("private", slices.Concat(private, n.near)))
+	s.WriteString(addTo("allowed", n.allowed))
 	for number := range n.guests {
 		s.WriteString(n.element("add", number))
 	}
@@ -193,11 +195,11 @@ func (n *Network) change(script string) error {
 	return n.load()
 }
 
-func addAllowed(allowed []netip.Prefix) string {
-	if len(allowed) == 0 {
+func addTo(set string, networks []netip.Prefix) string {
+	if len(networks) == 0 {
 		return ""
 	}
-	return "add element inet runherd allowed { " + joinPrefixes(allowed, ", ") + " }\n"
+	return "add element inet runherd " + set + " { " + joinPrefixes(networks, ", ") + " }\n"
 }
 
 // element adds or deletes what a guest may send as.

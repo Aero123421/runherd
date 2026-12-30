@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sys/unix"
 
 	"runherd/internal/api"
 	"runherd/internal/config"
@@ -228,7 +229,12 @@ func (b *Backend) List(context.Context) ([]vm.State, error) {
 	defer b.mu.Unlock()
 	var out []vm.State
 	for id, g := range b.guests {
-		out = append(out, vm.State{ID: id, Running: b.running(g)})
+		s := vm.State{ID: id, Running: b.running(g)}
+		var disk unix.Stat_t
+		if unix.Stat(g.file("disk.qcow2"), &disk) == nil {
+			s.Written = disk.Blocks * 512 // without the holes that the guest left when it deleted files
+		}
+		out = append(out, s)
 	}
 	return out, nil
 }

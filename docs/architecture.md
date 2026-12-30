@@ -46,9 +46,14 @@ crosses a package boundary. [threat-model.md](threat-model.md) covers what is pr
 5. Only now the worker registers a runner (JIT configuration) and hands it to the VM as an assignment. GitHub gives a job
    to *any* idle runner of the scale set, so which job runs where is only known once it starts.
 6. GitHub's runner calls the job-started hook before any code from the repository. The hook reports repository, event and
-   fork; the agent refuses forks unless `allow_forks` is set and prints the banner into the job's log.
+   fork; the agent refuses forks unless `allow_forks` is set and prints the banner into the job's log. When a job is
+   refused, the hook tells the runner to stop: the error alone would not keep steps with the condition `always()` from
+   running.
 7. The runner exits, the guest reports it, the agent reports it, the server drops the VM from the desired state, the agent
    destroys it. GitHub's *job completed* message settles the books.
+
+The agent destroys a VM that is over by itself if the server says nothing for two seconds. That goes for a job that has
+used up its time as well, and for the VM that has written the most when the machine's disk is almost full.
 
 Instance states: `pending → booting → ready → assigned → running → ending → gone`. A VM that fails before a job started is
 replaced, and its machine rests for a while (1, 2, 4 … 15 minutes) so that the replacement goes elsewhere.

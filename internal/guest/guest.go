@@ -267,6 +267,7 @@ func (h *Helper) runGitHub(ctx context.Context, config api.Secret) int {
 	cmd.Dir = h.RunnerDir
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	cmd.Env = os.Environ()
+	ownConsole(cmd)
 	if h.account != nil {
 		h.account.use(cmd)
 	}

@@ -39,6 +39,13 @@ func (b *slowBackend) List(context.Context) (out []vm.State, err error) {
 	return out, nil
 }
 
+func (b *slowBackend) Destroy(_ context.Context, id string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.vms, id)
+	return nil
+}
+
 // TestStartWhileListing starts a VM while a list is made that does not have it yet.
 func TestStartWhileListing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

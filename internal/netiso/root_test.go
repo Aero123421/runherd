@@ -539,6 +539,42 @@ func TestAllowPrivate(t *testing.T) {
 	}
 }
 
+// TestNeighbours is a machine that comes into a network whose addresses are public.
+func TestNeighbours(t *testing.T) {
+	l := newLab(t, config.AgentNetwork{})
+	l.listen(l.net)
+	g := l.guest(5)
+	reach := func(address string) bool {
+		_, err := g.ask("tcp4", address)
+		return err == nil
+	}
+	if !reach("130.92.10.20:80") {
+		t.Error("a guest cannot reach an address on the internet")
+	}
+	eth0, err := netlink.LinkByName("eth0")
+	must(t, err)
+	addAddress(t, eth0, "130.92.10.5/24")
+	l.world.Do(t, func() error {
+		w0, err := netlink.LinkByName("w0")
+		if err == nil {
+			addAddress(t, w0, "130.92.10.1/24")
+		}
+		return err
+	})
+	for deadline := time.Now().Add(10 * time.Second); reach("130.92.10.20:80"); time.Sleep(100 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("a guest reaches the neighbours of its machine")
+		}
+	}
+	if reach("130.92.10.1:80") || !reach("130.92.11.20:80") {
+		t.Error("a guest reaches the router, or not what is behind it")
+	}
+	must(t, l.net.Allow([]string{"130.92.10.20"}))
+	if !reach("130.92.10.20:80") || reach("130.92.10.21:80") {
+		t.Error("a guest cannot reach the neighbour that it may reach, or others too")
+	}
+}
+
 func TestDamageIsRepaired(t *testing.T) {
 	l := newLab(t, config.AgentNetwork{})
 	l.listen(l.net)

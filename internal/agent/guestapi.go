@@ -162,9 +162,13 @@ func (a *Agent) handOut(r *http.Request, i *instance) (any, error) {
 func (a *Agent) authorized(r *http.Request, i *instance) (any, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	i.Status.GitLabAuthorized = true
-	i.store()
-	a.poke()
+	// A job may say it again and again. Every poke makes the agent start over with
+	// its question to the server, so it would never get an answer.
+	if i.GitLab && !i.Status.GitLabAuthorized {
+		i.Status.GitLabAuthorized = true
+		i.store()
+		a.poke()
+	}
 	return nil, nil
 }
 
@@ -177,9 +181,15 @@ func (a *Agent) jobStarted(r *http.Request, i *instance) (any, error) {
 	if err := httpjson.Read(r, &in); err != nil {
 		return nil, err
 	}
+	// Go can read times that it cannot write, and one of those would keep this
+	// machine from reporting anything to the server.
+	in.StartedAt = in.StartedAt.UTC()
+	if _, err := in.StartedAt.MarshalJSON(); err != nil {
+		return nil, httpjson.Errorf(api.CodeBadRequest, "started_at is not a time")
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if i.HandedAt.IsZero() {
+	if i.HandedAt.IsZero() || i.GitLab {
 		return nil, httpjson.Errorf(api.CodeConflict, "no job was assigned")
 	}
 	if was := i.Status.Job; was != nil {
@@ -191,6 +201,7 @@ func (a *Agent) jobStarted(r *http.Request, i *instance) (any, error) {
 	in.Refused = ""
 	if in.Fork() && !i.AllowForks {
 		in.Refused = "This pull request comes from a fork. Runherd does not run code from forks unless allow_forks is set for this GitHub App, because anyone could send some."
+		i.RefusedAt = time.Now()
 	}
 	i.Status.Job = &in
 	i.store()

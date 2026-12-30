@@ -19,16 +19,17 @@ is enforced, and what is *not* protected.
 
 | Attempt | What stops it |
 |---|---|
-| Reach machines in the LAN, the host, or other VMs | Each VM has a point-to-point link to its host. The host's firewall drops private, link-local and CGNAT ranges, IPv6, and forged addresses. Guests reach the internet and three ports of the host: DNS and the agent's guest port. On Windows, all guests are on one internal switch, and rules on each port do the same. Exceptions need `network.allow_private`. |
+| Reach machines in the LAN, the host, or other VMs | Each VM has a point-to-point link to its host. The host's firewall drops private, link-local and CGNAT ranges, the networks that the host is in, IPv6, and forged addresses. Guests reach the internet and three ports of the host: DNS and the agent's guest port. On Windows, all guests are on one internal switch, and rules on each port do the same. Exceptions need `network.allow_private`. |
 | Leave something for the next job | VMs are destroyed, never reused. |
 | Break out of the VM | Hardware virtualization; QEMU runs unprivileged with few devices. A hypervisor escape is not covered further. |
 | Get a second assignment or another VM's | Assignments are bound to a per-VM token and end with the first job report. |
 | Lie about its repository | The hook reports before any code of the repository runs, and only the first report counts. Cache access also needs GitHub's signed token. |
+| Run although it is refused | An error of the hook would not stop steps with the condition `always()`. So the hook stops GitHub's runner altogether, and the agent destroys the VM after a minute whatever happens in it. |
 | Poison the cache of a trusted branch | Pull requests write to a scope that no branch reads. Writes to a branch's scope need an allowlisted event. `pull_request_target`, `issue_comment` and `workflow_run` are not on the list. |
 | Read another repository's cache | Entries are looked up by the repository's ID in GitHub's signed token. Sharing is off unless configured, and never extends to forks. |
-| Fill the disk | Entry, repository and tier limits; the disk of a VM is bounded. |
+| Fill the disk | Entry, repository and tier limits; the disk of a VM is bounded. VMs may be promised more than there is, so when the host runs short of space all the same, its agent ends the VM that has written the most. |
 | Attack the host through a cache volume | The host never mounts or parses volumes; it only moves bytes. |
-| Mine coins forever | `jobs.max_duration`, enforced by agent and server. |
+| Mine coins forever | `jobs.max_duration`, enforced by the server, and by the agent when it cannot reach the server. |
 
 ## What someone in the LAN could try
 

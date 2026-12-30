@@ -29,6 +29,7 @@ type Spec struct {
 type State struct {
 	ID      string
 	Running bool
+	Written int64 // how much of the machine's disk it has taken since it started
 }
 
 // Disk is a raw file to attach read-only.
