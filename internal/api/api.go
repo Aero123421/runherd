@@ -112,4 +112,7 @@ const (
 	ForwarderPort = 7471
 	// CacheHost resolves to the agent inside every guest.
 	CacheHost = "cache.runherd.internal"
+	// TunnelProtocol is what a connection is upgraded to when it carries raw
+	// bytes to or from a guest.
+	TunnelProtocol = "runherd-tunnel"
 )

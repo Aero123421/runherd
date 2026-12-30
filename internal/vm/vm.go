@@ -1,0 +1,80 @@
+// Package vm defines what a hypervisor backend does for the agent. The backends
+// live in the packages below it.
+package vm
+
+import (
+	"context"
+	"errors"
+	"net"
+
+	"runherd/internal/api"
+)
+
+// Spec is a VM to start.
+type Spec struct {
+	ID        string
+	Platform  api.Platform
+	Resources api.Resources
+	Image     string // name, as in api.ImageSpec
+	// Bootstrap goes into the VM. The backend fills in Network when its guests
+	// need static addresses.
+	Bootstrap api.Bootstrap
+}
+
+// State is what a backend knows about one VM.
+type State struct {
+	ID      string
+	Running bool
+}
+
+// Disk is a raw file to attach read-only.
+type Disk struct {
+	Serial string // up to 20 letters and digits; how the guest finds the disk
+	Path   string
+}
+
+// ErrUnsupported means the backend or the guest cannot do this.
+var ErrUnsupported = errors.New("not supported here")
+
+// Backend drives one hypervisor on this machine.
+//
+// VMs outlive the agent: a restarted agent finds them through List and goes on.
+// Methods may be called at the same time for different VMs, never for the same.
+type Backend interface {
+	Name() string
+	// Probe reports what the machine can run. The error is for people and says
+	// what to install or enable.
+	Probe(ctx context.Context) (api.BackendFacts, error)
+	// Listen opens a port that only guests can reach, and returns the address
+	// guests should use, such as http://10.213.0.1:7470.
+	Listen(ctx context.Context, port int) (net.Listener, string, error)
+	// Configure sets which private networks guests may reach. It applies to
+	// running VMs as well.
+	Configure(ctx context.Context, allowPrivate []string) error
+	// Start creates and boots a VM from a ready image. It returns once the VM
+	// runs, not when its guest is up. On failure nothing is left behind.
+	Start(ctx context.Context, s Spec) error
+	// List returns all VMs of this agent, including ones that stopped.
+	List(ctx context.Context) ([]State, error)
+	// Destroy stops a VM without asking its guest and deletes everything about
+	// it. It succeeds when there is no such VM.
+	Destroy(ctx context.Context, id string) error
+	// Attach adds a disk to a running VM, see api.BackendFacts.AttachDisk.
+	Attach(ctx context.Context, id string, d Disk) error
+	// Dial connects to a TCP port of a guest.
+	Dial(ctx context.Context, id string, port int) (net.Conn, error)
+	// Yield lowers the priority of all VMs while the owner uses the machine.
+	Yield(ctx context.Context, yield bool) error
+	// Images prepares what VMs boot from.
+	Images() Images
+}
+
+// Images keeps the images of one backend. All methods return at once; the work
+// happens in the background.
+type Images interface {
+	// Want says which images this machine should have. Others may be deleted once
+	// no VM uses them.
+	Want(specs []api.ImageSpec)
+	// States reports how far each wanted image is.
+	States() []api.ImageState
+}

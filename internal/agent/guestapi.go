@@ -1,0 +1,266 @@
+package agent
+
+import (
+	"context"
+	"crypto/subtle"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	"runherd/internal/api"
+	"runherd/internal/httpjson"
+	"runherd/internal/secrets"
+	"runherd/internal/vm"
+)
+
+// serveGuests answers the VMs on this machine.
+func (a *Agent) serveGuests(ctx context.Context, l net.Listener) error {
+	mux := http.NewServeMux()
+	handle := func(pattern string, fn func(r *http.Request, i *instance) (any, error)) {
+		mux.Handle(pattern, httpjson.Handle(a.Log, func(r *http.Request) (any, error) {
+			i, err := a.caller(r)
+			if err != nil {
+				return nil, err
+			}
+			return fn(r, i)
+		}))
+	}
+	handle("POST /guest/v1/hello", a.hello)
+	handle("GET /guest/v1/assignment", a.handOut)
+	handle("POST /guest/v1/authorized", a.authorized)
+	handle("POST /guest/v1/job-started", a.jobStarted)
+	handle("POST /guest/v1/job-completed", a.jobCompleted)
+	handle("POST /guest/v1/exited", a.exited)
+	handle("POST /guest/v1/attach", a.attach)
+	mux.HandleFunc("/guest/v1/cache/", func(w http.ResponseWriter, r *http.Request) {
+		i, err := a.caller(r)
+		if err == nil && a.Cache == nil {
+			err = httpjson.Errorf(api.CodeNotFound, "this machine has no cache")
+		}
+		if err != nil {
+			httpjson.WriteError(a.Log, w, r, err)
+			return
+		}
+		r.Header.Del("X-Runherd-Token")
+		a.Cache.ServeGuest(w, r, i.Spec.ID)
+	})
+	s := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
+	go func() {
+		<-ctx.Done()
+		stop, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = s.Shutdown(stop)
+		_ = s.Close()
+	}()
+	if err := s.Serve(l); !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
+
+// caller finds out which VM sent a request. Cache clients need the Authorization
+// header for themselves, so the token may come in one of its own.
+func (a *Agent) caller(r *http.Request) (*instance, error) {
+	token := r.Header.Get("X-Runherd-Token")
+	if token == "" {
+		token, _ = strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	}
+	hash := []byte(secrets.Hash(token))
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, i := range a.instances {
+		if subtle.ConstantTimeCompare(hash, []byte(i.TokenHash)) == 1 {
+			return i, nil
+		}
+	}
+	return nil, httpjson.Errorf(api.CodeUnauthorized, "unknown VM")
+}
+
+// hello marks the guest as up.
+func (a *Agent) hello(r *http.Request, i *instance) (any, error) {
+	var in api.HelloRequest
+	if err := httpjson.Read(r, &in); err != nil {
+		return nil, err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if i.Status.Phase == api.PhaseBooting {
+		i.Status.ReadyAt, i.Status.Runner = time.Now().UTC(), in.RunnerVersion
+		i.set(api.PhaseReady, "")
+		a.poke()
+	}
+	return nil, nil
+}
+
+// handOut gives the guest its assignment. It may ask again until the job starts,
+// in case the answer got lost.
+func (a *Agent) handOut(r *http.Request, i *instance) (any, error) {
+	select {
+	case <-i.assigned:
+	case <-time.After(api.MaxPoll):
+		return nil, nil
+	case <-r.Context().Done():
+		return nil, r.Context().Err()
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if i.Status.Job != nil || i.Status.Phase.Ended() {
+		return nil, httpjson.Errorf(api.CodeConflict, "the assignment is used up")
+	}
+	if i.HandedAt.IsZero() {
+		i.HandedAt = time.Now().UTC()
+		i.set(api.PhaseRunning, "")
+		a.poke()
+	}
+	return api.GuestAssignment{Assignment: *i.assignment}, nil
+}
+
+// authorized is called once the guest accepts GitLab's SSH key.
+func (a *Agent) authorized(r *http.Request, i *instance) (any, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	i.Status.GitLabAuthorized = true
+	i.store()
+	a.poke()
+	return nil, nil
+}
+
+// jobStarted decides whether the job may run. The hook calls it before anything
+// from the repository runs, so the first report is true; later ones may come
+// from the job itself and change nothing.
+func (a *Agent) jobStarted(r *http.Request, i *instance) (any, error) {
+	var in api.JobReport
+	if err := httpjson.Read(r, &in); err != nil {
+		return nil, err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if i.HandedAt.IsZero() {
+		return nil, httpjson.Errorf(api.CodeConflict, "no job was assigned")
+	}
+	if i.Status.Job != nil {
+		return nil, httpjson.Errorf(api.CodeConflict, "a job has started already")
+	}
+	in.Refused = ""
+	if in.Fork() && !i.AllowForks {
+		in.Refused = "This pull request comes from a fork. Runherd does not run code from forks unless allow_forks is set for this GitHub App, because anyone could send some."
+	}
+	i.Status.Job = &in
+	i.store()
+	a.poke()
+	return api.JobStartedResponse{Allow: in.Refused == "", Message: in.Refused, Lines: a.banner(i)}, nil
+}
+
+// banner is what people see in the job's log.
+func (a *Agent) banner(i *instance) []string {
+	res := i.Spec.Resources
+	line := fmt.Sprintf("Runherd: %s with %d CPUs and %d GiB of memory, started for this job only", i.Spec.Size, res.CPU, res.MemoryMiB/1024)
+	if i.Waited > 0 {
+		line += fmt.Sprintf(", after waiting %v", time.Duration(i.Waited)*time.Second)
+	}
+	return []string{line + "."}
+}
+
+func (a *Agent) jobCompleted(r *http.Request, i *instance) (any, error) {
+	var in api.JobCompletedRequest
+	if err := httpjson.Read(r, &in); err != nil {
+		return nil, err
+	}
+	var resp api.JobCompletedResponse
+	if in.PeakMemoryMiB > 0 {
+		resp.Lines = append(resp.Lines, fmt.Sprintf("Runherd: the job used up to %.1f of %d GiB of memory.",
+			float64(in.PeakMemoryMiB)/1024, i.Spec.Resources.MemoryMiB/1024))
+	}
+	if a.Cache != nil {
+		resp.Lines = append(resp.Lines, a.Cache.Lines(i.Spec.ID)...)
+	}
+	return resp, nil
+}
+
+func (a *Agent) exited(r *http.Request, i *instance) (any, error) {
+	var in api.RunnerExitedRequest
+	if err := httpjson.Read(r, &in); err != nil {
+		return nil, err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if i.Status.Phase.Ended() {
+		return nil, nil
+	}
+	i.Status.Result = &api.RunResult{ExitCode: in.ExitCode, EndedAt: time.Now().UTC(), PeakMemoryMiB: in.PeakMemoryMiB}
+	i.set(api.PhaseExited, "")
+	a.poke()
+	return nil, nil
+}
+
+// attach plugs a cached volume into the VM.
+func (a *Agent) attach(r *http.Request, i *instance) (any, error) {
+	var in api.AttachRequest
+	if err := httpjson.Read(r, &in); err != nil {
+		return nil, err
+	}
+	if a.Cache == nil {
+		return api.AttachResponse{}, nil
+	}
+	resp, path, err := a.Cache.Volume(r.Context(), i.Spec.ID, in)
+	if err != nil || !resp.Hit {
+		return api.AttachResponse{}, err
+	}
+	a.mu.Lock()
+	known, ok := i.attached[resp.Serial]
+	tooMany := len(i.attached) >= 16
+	a.mu.Unlock()
+	if ok {
+		return known, nil
+	}
+	if tooMany {
+		return nil, httpjson.Errorf(api.CodeConflict, "this VM has too many volumes")
+	}
+	if err := a.Backend.Attach(r.Context(), i.Spec.ID, vm.Disk{Serial: resp.Serial, Path: path}); err != nil {
+		if errors.Is(err, vm.ErrUnsupported) {
+			return api.AttachResponse{}, nil
+		}
+		return nil, err
+	}
+	a.mu.Lock()
+	i.attached[resp.Serial] = resp
+	a.mu.Unlock()
+	return resp, nil
+}
+
+// openTunnel joins a guest's port to a request of the server.
+func (a *Agent) openTunnel(ctx context.Context, t api.TunnelOffer) {
+	defer func() {
+		a.mu.Lock()
+		delete(a.tunnels, t.ID)
+		a.mu.Unlock()
+	}()
+	guest, err := a.Backend.Dial(ctx, t.Instance, t.Port)
+	if err != nil {
+		a.Log.Warn("could not connect to a guest", "instance", t.Instance, "port", t.Port, "error", err)
+		return
+	}
+	defer guest.Close()
+	server, err := a.link.dialTunnel(ctx, t.ID)
+	if err != nil {
+		a.Log.Warn("could not open a tunnel", "instance", t.Instance, "error", err)
+		return
+	}
+	defer server.Close()
+	splice(ctx, guest, server)
+}
+
+// splice copies both ways until either side ends.
+func splice(ctx context.Context, x, y io.ReadWriteCloser) {
+	done := make(chan struct{}, 2)
+	go func() { _, _ = io.Copy(x, y); done <- struct{}{} }()
+	go func() { _, _ = io.Copy(y, x); done <- struct{}{} }()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+}

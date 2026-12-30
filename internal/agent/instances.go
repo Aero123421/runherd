@@ -1,0 +1,247 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"runherd/internal/api"
+	"runherd/internal/id"
+	"runherd/internal/secrets"
+	"runherd/internal/vm"
+)
+
+// instance is one VM on this machine. Agent.mu guards it.
+type instance struct {
+	record
+	assignment *api.Assignment
+	// assigned is closed once assignment is set.
+	assigned  chan struct{}
+	attached  map[string]api.AttachResponse // by serial
+	busy      bool                          // a goroutine starts or destroys the VM
+	destroyed bool
+	save      func(record) // nil in tests
+}
+
+// record is what survives a restart of the agent. It holds no secrets.
+type record struct {
+	Spec      api.InstanceSpec   `json:"spec"` // without the assignment
+	TokenHash string             `json:"token_hash"`
+	Status    api.InstanceStatus `json:"status"`
+	// HandedAt is when the guest first received its assignment.
+	HandedAt   time.Time `json:"handed_at,omitzero"`
+	MaxSeconds int64     `json:"max_seconds,omitempty"`
+	// AllowForks is the policy for the job that is about to start.
+	AllowForks bool  `json:"allow_forks,omitempty"`
+	Waited     int64 `json:"waited,omitempty"`
+}
+
+func (i *instance) status() api.InstanceStatus { return i.Status }
+
+// set changes the phase. Ended is final.
+func (i *instance) set(phase api.InstancePhase, message string) bool {
+	if i.Status.Phase.Ended() || i.Status.Phase == phase {
+		return false
+	}
+	i.Status.Phase, i.Status.Message = phase, message
+	i.store()
+	return true
+}
+
+func (i *instance) store() {
+	if i.save != nil && !i.destroyed {
+		i.save(i.record)
+	}
+}
+
+func (i *instance) assign(a *api.Assignment) {
+	if a == nil || i.assignment != nil {
+		return
+	}
+	i.assignment = a
+	i.MaxSeconds = a.MaxSeconds
+	if a.GitHub != nil {
+		i.AllowForks, i.Waited = a.GitHub.AllowForks, a.GitHub.WaitedSeconds
+	}
+	i.store()
+	close(i.assigned)
+}
+
+func (a *Agent) recordPath(id string) string { return filepath.Join(a.VMDir, id+".json") }
+
+func (a *Agent) newInstance(r record) *instance {
+	i := &instance{record: r, assigned: make(chan struct{}), attached: map[string]api.AttachResponse{}}
+	i.save = func(r record) {
+		b, err := json.Marshal(r)
+		if err == nil {
+			err = writeFile(a.recordPath(r.Spec.ID), b)
+		}
+		if err != nil {
+			a.Log.Error("could not save the state of a VM", "instance", r.Spec.ID, "error", err)
+		}
+	}
+	return i
+}
+
+// adopt picks up VMs that outlived the previous agent process.
+func (a *Agent) adopt(ctx context.Context) error {
+	if err := os.MkdirAll(a.VMDir, 0o700); err != nil {
+		return err
+	}
+	vms, err := a.Backend.List(ctx)
+	if err != nil {
+		return err
+	}
+	running := map[string]bool{}
+	for _, v := range vms {
+		running[v.ID] = v.Running
+	}
+	files, err := filepath.Glob(filepath.Join(a.VMDir, "*.json"))
+	if err != nil {
+		return err
+	}
+	for _, f := range files {
+		var r record
+		b, err := os.ReadFile(f)
+		if err == nil {
+			err = json.Unmarshal(b, &r)
+		}
+		if err != nil || r.Spec.ID != strings.TrimSuffix(filepath.Base(f), ".json") {
+			a.Log.Warn("ignoring an unreadable VM record", "file", f, "error", err)
+			_ = os.Remove(f)
+			continue
+		}
+		i := a.newInstance(r)
+		if !running[r.Spec.ID] {
+			i.set(api.PhaseFailed, "the VM was gone when the agent started")
+		}
+		a.instances[r.Spec.ID] = i
+	}
+	// A VM without a record belongs to nobody.
+	for id := range running {
+		if a.instances[id] == nil {
+			a.Log.Warn("destroying a VM without a record", "instance", id)
+			if err := a.Backend.Destroy(ctx, id); err != nil {
+				a.Log.Error("could not destroy a VM", "instance", id, "error", err)
+			}
+		}
+	}
+	return nil
+}
+
+// create starts a VM in the background. The caller holds the lock.
+func (a *Agent) create(ctx context.Context, spec api.InstanceSpec) *instance {
+	token := id.Secret()
+	spec.Assignment = nil
+	i := a.newInstance(record{
+		Spec: spec, TokenHash: secrets.Hash(token),
+		Status: api.InstanceStatus{ID: spec.ID, Phase: api.PhaseBooting},
+	})
+	a.instances[spec.ID] = i
+	i.store()
+	i.busy = true
+	boot := api.Bootstrap{Version: 1, Instance: spec.ID, AgentURL: a.guestURL, Token: api.Secret(token)}
+	go func() {
+		// Starting must not stop halfway when the agent does; the next process
+		// adopts the VM.
+		err := a.Backend.Start(context.WithoutCancel(ctx), vm.Spec{
+			ID: spec.ID, Platform: spec.Platform, Resources: spec.Resources, Image: spec.Image, Bootstrap: boot,
+		})
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		i.busy = false
+		if err != nil {
+			a.Log.Error("could not start a VM", "instance", spec.ID, "error", err)
+			i.set(api.PhaseFailed, "the VM did not start: "+err.Error())
+			a.poke()
+		}
+		a.sweep(ctx) // it may be unwanted by now
+	}()
+	return i
+}
+
+// sweep destroys the VMs the server does not want. The caller holds the lock.
+func (a *Agent) sweep(ctx context.Context) {
+	if a.wanted == nil {
+		return // the server has not spoken yet
+	}
+	for id, i := range a.instances {
+		if !a.wanted[id] && !i.busy {
+			a.destroy(ctx, i)
+		}
+	}
+}
+
+// destroy removes a VM in the background. The caller holds the lock. When it
+// fails, the next sweep tries again.
+func (a *Agent) destroy(ctx context.Context, i *instance) {
+	i.busy = true
+	id := i.Spec.ID
+	go func() {
+		err := a.Backend.Destroy(context.WithoutCancel(ctx), id)
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		i.busy = false
+		if err != nil {
+			a.Log.Error("could not destroy a VM, trying again", "instance", id, "error", err)
+			return
+		}
+		i.destroyed = true
+		if err := os.Remove(a.recordPath(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			a.Log.Error("could not remove a VM record", "instance", id, "error", err)
+		}
+		delete(a.instances, id)
+		if a.Cache != nil {
+			go a.Cache.Ended(id)
+		}
+		a.poke()
+	}()
+}
+
+// watch notices what nobody reports: VMs that stopped, starts that hang, jobs
+// that never end.
+func (a *Agent) watch(ctx context.Context) {
+	const every = 2 * time.Second
+	for t := time.NewTicker(every); ; {
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
+		}
+		vms, err := a.Backend.List(ctx)
+		if err != nil {
+			if ctx.Err() == nil {
+				a.Log.Warn("could not list VMs", "error", err)
+			}
+			continue
+		}
+		running := map[string]bool{}
+		for _, v := range vms {
+			running[v.ID] = v.Running
+		}
+		a.mu.Lock()
+		changed := false
+		now := time.Now()
+		for id, i := range a.instances {
+			switch {
+			case i.busy || i.Status.Phase.Ended():
+			case !running[id]:
+				changed = i.set(api.PhaseFailed, "the VM stopped by itself") || changed
+			case i.Status.Phase == api.PhaseBooting && now.After(i.Spec.BootBefore):
+				changed = i.set(api.PhaseFailed, "the guest did not report in time") || changed
+			case !i.HandedAt.IsZero() && i.MaxSeconds > 0 && now.Sub(i.HandedAt) > time.Duration(i.MaxSeconds)*time.Second:
+				changed = i.set(api.PhaseFailed, "the job ran for longer than allowed") || changed
+			}
+		}
+		a.sweep(ctx)
+		a.mu.Unlock()
+		if changed {
+			a.poke()
+		}
+	}
+}

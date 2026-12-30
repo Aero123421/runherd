@@ -120,6 +120,9 @@ type Instance struct {
 	// that a crash in between cannot hide it. RunnerID follows.
 	Runner   string
 	RunnerID int64
+	// RunnerDone is set once GitHub has nothing left of the runner: its job is
+	// finished, or it was removed.
+	RunnerDone bool
 	// Assignment is sealed; it is dropped once the agent has it.
 	Assignment []byte
 	JobID      string
@@ -136,6 +139,15 @@ type Instance struct {
 	FinishedAt time.Time
 	GoneAt     time.Time
 }
+
+// Leftover reports whether the VM has ended while GitHub may still know its
+// runner.
+func (i *Instance) Leftover() bool {
+	return i.Runner != "" && !i.RunnerDone && (i.State == api.InstanceEnding || i.State == api.InstanceGone)
+}
+
+// HadJob reports whether a job started in the VM.
+func (i *Instance) HadJob() bool { return !i.StartedAt.IsZero() || i.Report != nil || i.JobID != "" }
 
 // Token is an API token.
 type Token struct {
@@ -181,8 +193,14 @@ var (
 			return []any{v.ScaleSetID, v.RequestID, string(v.State), v.Repo, v.InstanceID, ms(v.QueuedAt), ms(v.FinishedAt)}
 		}}
 	instances = table[Instance]{"instances", func(v *Instance) string { return v.ID },
-		[]string{"state", "agent_id", "scale_set_id", "created_at"},
-		func(v *Instance) []any { return []any{string(v.State), v.AgentID, v.ScaleSetID, ms(v.CreatedAt)} }}
+		[]string{"state", "agent_id", "scale_set_id", "runner", "leftover", "created_at"},
+		func(v *Instance) []any {
+			leftover := 0
+			if v.Leftover() {
+				leftover = 1
+			}
+			return []any{string(v.State), v.AgentID, v.ScaleSetID, v.Runner, leftover, ms(v.CreatedAt)}
+		}}
 	tokens   = table[Token]{"tokens", func(v *Token) string { return v.ID }, []string{"hash"}, func(v *Token) []any { return []any{v.Hash} }}
 	sessions = table[Session]{"sessions", func(v *Session) string { return v.ID }, []string{"expires_at"}, func(v *Session) []any { return []any{ms(v.ExpiresAt)} }}
 	images   = table[Image]{"images", func(v *Image) string { return v.ID }, []string{"name", "created_at"}, func(v *Image) []any { return []any{v.Name, ms(v.CreatedAt)} }}
@@ -375,6 +393,19 @@ func (s *Store) Instance(ctx context.Context, id string) (*Instance, error) {
 }
 func (s *Store) PutInstance(ctx context.Context, i *Instance) error {
 	return instances.put(ctx, s, s.db, i)
+}
+func (s *Store) UpdateInstance(ctx context.Context, id string, fn func(*Instance) error) (*Instance, error) {
+	return instances.update(ctx, s, id, fn)
+}
+
+// InstanceByRunner finds the VM behind a runner's name.
+func (s *Store) InstanceByRunner(ctx context.Context, runner string) (*Instance, error) {
+	return instances.get(ctx, s, s.db, "runner = ?", runner)
+}
+
+// Leftovers returns ended VMs whose runners GitHub may still know.
+func (s *Store) Leftovers(ctx context.Context, scaleSetID string) ([]*Instance, error) {
+	return instances.list(ctx, s, s.db, "WHERE leftover = 1 AND scale_set_id = ? ORDER BY created_at, id", scaleSetID)
 }
 
 // Prune drops finished jobs and instances older than before.

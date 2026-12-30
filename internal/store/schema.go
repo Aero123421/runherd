@@ -33,9 +33,12 @@ CREATE INDEX jobs_instance ON jobs (instance_id);
 CREATE TABLE instances (
 	id TEXT PRIMARY KEY, doc TEXT NOT NULL,
 	state TEXT NOT NULL, agent_id TEXT NOT NULL, scale_set_id TEXT NOT NULL,
+	runner TEXT NOT NULL, leftover INTEGER NOT NULL,
 	created_at BIGINT NOT NULL
 );
 CREATE INDEX instances_state ON instances (state);
+CREATE INDEX instances_runner ON instances (runner);
+CREATE INDEX instances_leftover ON instances (leftover, scale_set_id);
 CREATE INDEX instances_created ON instances (created_at);
 
 CREATE TABLE tokens      (id TEXT PRIMARY KEY, doc TEXT NOT NULL, hash TEXT NOT NULL UNIQUE);

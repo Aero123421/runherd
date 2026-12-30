@@ -1,0 +1,197 @@
+// Package vmtest is a backend without a hypervisor: a "VM" is a runherd-guest
+// process with GitHub's runner replaced by a fake. It exists for tests and gives
+// no isolation whatsoever.
+package vmtest
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"runherd/internal/api"
+	"runherd/internal/vm"
+)
+
+// Backend runs guests as processes.
+type Backend struct {
+	Dir    string // one directory per VM
+	Guest  string // the runherd-guest binary
+	Runner string // directory with a run.sh
+	// StartDelay and StartError make starts slow or fail.
+	StartDelay time.Duration
+	StartError func(vm.Spec) error
+	Platforms  []api.Platform // default: Linux on x64
+
+	mu    sync.Mutex
+	procs map[string]*proc
+	Specs []vm.Spec // everything that was started, for assertions
+	Disks map[string][]vm.Disk
+	want  []api.ImageSpec
+	Slow  bool // what Yield was last told
+}
+
+type proc struct {
+	cmd  *exec.Cmd
+	done chan struct{}
+}
+
+func (b *Backend) Name() string { return "test" }
+
+func (b *Backend) Probe(context.Context) (api.BackendFacts, error) {
+	p := b.Platforms
+	if p == nil {
+		p = []api.Platform{{OS: api.Linux, Arch: api.X64}}
+	}
+	return api.BackendFacts{Name: b.Name(), Guests: p, AttachDisk: true}, nil
+}
+
+func (b *Backend) Listen(ctx context.Context, _ int) (net.Listener, string, error) {
+	l, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, "", err
+	}
+	return l, "http://" + l.Addr().String(), nil
+}
+
+func (b *Backend) Configure(context.Context, []string) error { return nil }
+
+func (b *Backend) Start(ctx context.Context, s vm.Spec) error {
+	if b.StartDelay > 0 {
+		time.Sleep(b.StartDelay)
+	}
+	if b.StartError != nil {
+		if err := b.StartError(s); err != nil {
+			return err
+		}
+	}
+	dir := filepath.Join(b.Dir, s.ID)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	boot, err := json.Marshal(s.Bootstrap)
+	if err != nil {
+		return err
+	}
+	file := filepath.Join(dir, "bootstrap.json")
+	if err := os.WriteFile(file, boot, 0o600); err != nil {
+		return err
+	}
+	log, err := os.Create(filepath.Join(dir, "console.log"))
+	if err != nil {
+		return err
+	}
+	defer log.Close()
+	cmd := exec.Command(b.Guest, "run", "--bootstrap", file, "--runner", b.Runner, "--state", filepath.Join(dir, "state"))
+	cmd.Dir, cmd.Stdout, cmd.Stderr = dir, log, log
+	ownGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	p := &proc{cmd: cmd, done: make(chan struct{})}
+	go func() { _ = cmd.Wait(); close(p.done) }()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.procs == nil {
+		b.procs = map[string]*proc{}
+	}
+	b.procs[s.ID] = p
+	b.Specs = append(b.Specs, s)
+	return nil
+}
+
+func (b *Backend) List(context.Context) ([]vm.State, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []vm.State
+	for id, p := range b.procs {
+		running := true
+		select {
+		case <-p.done:
+			running = false
+		default:
+		}
+		out = append(out, vm.State{ID: id, Running: running})
+	}
+	return out, nil
+}
+
+// Kill ends a VM as if it had crashed.
+func (b *Backend) Kill(id string) {
+	b.mu.Lock()
+	p := b.procs[id]
+	b.mu.Unlock()
+	if p != nil {
+		killGroup(p.cmd)
+		<-p.done
+	}
+}
+
+func (b *Backend) Destroy(_ context.Context, id string) error {
+	b.Kill(id)
+	b.mu.Lock()
+	delete(b.procs, id)
+	b.mu.Unlock()
+	return os.RemoveAll(filepath.Join(b.Dir, id))
+}
+
+// Count returns how many VMs exist.
+func (b *Backend) Count() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.procs)
+}
+
+func (b *Backend) Attach(_ context.Context, id string, d vm.Disk) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.procs[id] == nil {
+		return fmt.Errorf("there is no VM %s", id)
+	}
+	if b.Disks == nil {
+		b.Disks = map[string][]vm.Disk{}
+	}
+	b.Disks[id] = append(b.Disks[id], d)
+	return nil
+}
+
+func (b *Backend) Dial(ctx context.Context, id string, port int) (net.Conn, error) {
+	if b.Count() == 0 {
+		return nil, errors.New("there is no VM")
+	}
+	return (&net.Dialer{}).DialContext(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", port))
+}
+
+func (b *Backend) Yield(_ context.Context, yield bool) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.Slow = yield
+	return nil
+}
+
+func (b *Backend) Images() vm.Images { return images{b} }
+
+// images are ready the moment someone wants them.
+type images struct{ b *Backend }
+
+func (i images) Want(specs []api.ImageSpec) {
+	i.b.mu.Lock()
+	defer i.b.mu.Unlock()
+	i.b.want = specs
+}
+
+func (i images) States() []api.ImageState {
+	i.b.mu.Lock()
+	defer i.b.mu.Unlock()
+	var out []api.ImageState
+	for _, s := range i.b.want {
+		out = append(out, api.ImageState{Name: s.Name, Digest: s.Digest, Phase: "ready"})
+	}
+	return out
+}

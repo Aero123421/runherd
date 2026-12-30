@@ -1,0 +1,192 @@
+package server
+
+import (
+	"context"
+	"crypto/subtle"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"runherd/internal/api"
+	"runherd/internal/fleet"
+	"runherd/internal/httpjson"
+	"runherd/internal/id"
+	"runherd/internal/pki"
+	"runherd/internal/secrets"
+	"runherd/internal/store"
+)
+
+func (s *Server) agentRoutes(mux *http.ServeMux) {
+	mux.Handle("POST /agent/v1/enroll", httpjson.Handle(s.log, s.enroll))
+	mux.Handle("POST /agent/v1/renew", s.forAgents(s.renew))
+	mux.Handle("POST /agent/v1/sync", s.forAgents(s.sync))
+	mux.HandleFunc("GET /agent/v1/tunnels/{id}", s.tunnel)
+}
+
+// forAgents lets only enrolled machines through.
+func (s *Server) forAgents(fn func(r *http.Request, a *store.Agent) (any, error)) http.Handler {
+	return httpjson.Handle(s.log, func(r *http.Request) (any, error) {
+		a, err := s.agent(r)
+		if err != nil {
+			return nil, err
+		}
+		return fn(r, a)
+	})
+}
+
+// agent returns the machine behind a request. Certificates that were replaced or
+// belong to a removed machine do not count.
+func (s *Server) agent(r *http.Request) (*store.Agent, error) {
+	agentID, serial := pki.AgentID(r.TLS)
+	if agentID == "" {
+		return nil, httpjson.Errorf(api.CodeUnauthorized, "this needs a machine's certificate")
+	}
+	a := s.fleet.Agent(agentID)
+	if a == nil || (serial != a.CertSerial && serial != a.PrevSerial) {
+		return nil, httpjson.Errorf(api.CodeUnauthorized, "this machine is not enrolled")
+	}
+	if serial == a.CertSerial && a.PrevSerial != "" {
+		// The new certificate is in use, so the old one has served.
+		if _, err := s.fleet.UpdateAgent(r.Context(), agentID, func(a *store.Agent) error { a.PrevSerial = ""; return nil }); err != nil {
+			return nil, err
+		}
+	}
+	return a, nil
+}
+
+// JoinToken makes a token that lets machines enroll.
+func (s *Server) JoinToken(ctx context.Context, by string, req api.CreateJoinRequest) (api.CreateJoinResponse, error) {
+	ttl := time.Duration(req.TTLSeconds) * time.Second
+	if ttl <= 0 {
+		ttl = time.Hour
+	}
+	if ttl > 30*24*time.Hour || req.Uses < 0 || req.Uses > 10000 {
+		return api.CreateJoinResponse{}, httpjson.Errorf(api.CodeBadRequest, "a join token may live for up to 30 days and serve up to 10000 machines")
+	}
+	secret := id.Secret()
+	t := &store.JoinToken{
+		ID: id.New("jt"), Hash: secrets.Hash(secret), Labels: req.Labels, Uses: max(req.Uses, 1),
+		CreatedBy: by, CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(ttl).UTC(),
+	}
+	if err := s.db.PutJoinToken(ctx, t); err != nil {
+		return api.CreateJoinResponse{}, err
+	}
+	j := pki.Join{Servers: s.urls(), Fingerprint: s.ca.Fingerprint(), ID: t.ID, Secret: secret}
+	return api.CreateJoinResponse{Join: api.Secret(j.String()), ExpiresAt: t.ExpiresAt}, nil
+}
+
+func (s *Server) enroll(r *http.Request) (any, error) {
+	var in api.EnrollRequest
+	if err := httpjson.Read(r, &in); err != nil {
+		return nil, err
+	}
+	in.Name = strings.TrimSpace(in.Name)
+	if in.Name == "" || len(in.Name) > 63 {
+		return nil, httpjson.Errorf(api.CodeBadRequest, "a machine needs a name of up to 63 characters")
+	}
+	tokenID, secret, _ := strings.Cut(in.Token.Reveal(), ".")
+	refused := httpjson.Errorf(api.CodeUnauthorized, "the join token is wrong, used up or expired")
+	t, err := s.db.UseJoinToken(r.Context(), tokenID, func(t *store.JoinToken) error {
+		if subtle.ConstantTimeCompare([]byte(t.Hash), []byte(secrets.Hash(secret))) != 1 {
+			return refused
+		}
+		return nil
+	})
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, refused
+	}
+	if err != nil {
+		return nil, err
+	}
+	a := &store.Agent{ID: id.New("agt"), Name: in.Name, Labels: t.Labels, Facts: in.Facts, CreatedAt: time.Now().UTC(), LastSeen: time.Now().UTC()}
+	cert, serial, err := s.ca.IssueAgent(in.CSR, a.ID)
+	if err != nil {
+		return nil, httpjson.Errorf(api.CodeBadRequest, "the certificate request is not valid: %v", err)
+	}
+	a.CertSerial = serial
+	if err := s.fleet.AddAgent(r.Context(), a); errors.Is(err, store.ErrExists) {
+		return nil, httpjson.Errorf(api.CodeConflict, "there is already a machine named %s; remove it first or choose another name", a.Name)
+	} else if err != nil {
+		return nil, err
+	}
+	s.log.Info("machine joined", "machine", a.Name, "id", a.ID)
+	s.github.Refresh() // it may bring a platform nobody offered so far
+	return api.EnrollResponse{AgentID: a.ID, Certificate: cert, CA: s.ca.PEM(), Servers: s.urls()}, nil
+}
+
+func (s *Server) urls() []string { return s.cfg.URLs }
+
+func (s *Server) renew(r *http.Request, a *store.Agent) (any, error) {
+	var in api.RenewRequest
+	if err := httpjson.Read(r, &in); err != nil {
+		return nil, err
+	}
+	cert, serial, err := s.ca.IssueAgent(in.CSR, a.ID)
+	if err != nil {
+		return nil, httpjson.Errorf(api.CodeBadRequest, "the certificate request is not valid: %v", err)
+	}
+	_, used := pki.AgentID(r.TLS)
+	if _, err := s.fleet.UpdateAgent(r.Context(), a.ID, func(a *store.Agent) error {
+		a.PrevSerial, a.CertSerial = used, serial
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return api.RenewResponse{Certificate: cert, CA: s.ca.PEM()}, nil
+}
+
+func (s *Server) sync(r *http.Request, a *store.Agent) (any, error) {
+	var in api.SyncRequest
+	if err := httpjson.Read(r, &in); err != nil {
+		return nil, err
+	}
+	resp, err := s.fleet.Sync(r.Context(), a.ID, in)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return nil, httpjson.Errorf(api.CodeUnauthorized, "this machine is not enrolled")
+	case errors.Is(err, fleet.ErrStale):
+		return nil, httpjson.Errorf(api.CodeConflict, "%v", err)
+	}
+	return resp, err
+}
+
+// tunnel takes over the connection and hands it to whoever wants to talk to the
+// guest.
+func (s *Server) tunnel(w http.ResponseWriter, r *http.Request) {
+	a, err := s.agent(r)
+	if err != nil {
+		httpjson.WriteError(s.log, w, r, err)
+		return
+	}
+	conn, err := hijack(w, r)
+	if err != nil {
+		httpjson.WriteError(s.log, w, r, err)
+		return
+	}
+	if err := s.fleet.Accept(a.ID, r.PathValue("id"), conn); err != nil {
+		conn.Close()
+	}
+}
+
+// hijack switches an HTTP/1.1 connection to raw bytes.
+func hijack(w http.ResponseWriter, r *http.Request) (io.ReadWriteCloser, error) {
+	if r.Header.Get("Upgrade") != api.TunnelProtocol {
+		return nil, httpjson.Errorf(api.CodeBadRequest, "this address needs an upgrade to %s", api.TunnelProtocol)
+	}
+	c, rw, err := http.NewResponseController(w).Hijack()
+	if err != nil {
+		return nil, httpjson.Errorf(api.CodeBadRequest, "tunnels need HTTP/1.1")
+	}
+	_ = c.SetDeadline(time.Time{})
+	if _, err := io.WriteString(c, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: "+api.TunnelProtocol+"\r\n\r\n"); err != nil {
+		c.Close()
+		return nil, err
+	}
+	return struct {
+		io.Reader
+		io.Writer
+		io.Closer
+	}{rw.Reader, c, c}, nil
+}

@@ -1,0 +1,228 @@
+// Package agent runs on every machine that lends its power. It keeps one request
+// open to the server, runs the VMs the server asks for, and serves its guests.
+package agent
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"runherd/internal/api"
+	"runherd/internal/httpjson"
+	"runherd/internal/pki"
+)
+
+// Identity is who this machine is to the server.
+type Identity struct {
+	AgentID     string   `json:"agent_id"`
+	Key         string   `json:"key"`         // PEM
+	Certificate string   `json:"certificate"` // PEM
+	CA          string   `json:"ca"`          // PEM
+	Servers     []string `json:"servers"`
+}
+
+const identityFile = "identity.json"
+
+// ErrNotJoined means the machine has never been added to a server.
+var ErrNotJoined = errors.New("this machine has not joined a server yet, run `runherd machine add` on the server and follow what it prints")
+
+func loadIdentity(dir string) (*Identity, error) {
+	b, err := os.ReadFile(filepath.Join(dir, identityFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, ErrNotJoined
+	}
+	if err != nil {
+		return nil, err
+	}
+	id := &Identity{}
+	return id, json.Unmarshal(b, id)
+}
+
+func (id *Identity) save(dir string) error {
+	b, err := json.Marshal(id)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	return writeFile(filepath.Join(dir, identityFile), b)
+}
+
+// writeFile replaces a file so that a crash leaves either the old or the new one.
+func writeFile(path string, b []byte) error {
+	tmp := path + ".new"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// Join trades a join token for an identity and stores it in dir.
+func Join(ctx context.Context, dir, joinToken, name string, facts api.Facts) error {
+	j, err := pki.ParseJoin(joinToken)
+	if err != nil {
+		return err
+	}
+	key, csr, err := pki.NewKey()
+	if err != nil {
+		return err
+	}
+	req := api.EnrollRequest{Token: api.Secret(j.ID + "." + j.Secret), CSR: csr, Name: name, Facts: facts}
+	client := &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{
+		Proxy: http.ProxyFromEnvironment, TLSClientConfig: pki.PinnedTLS(j.Fingerprint), ForceAttemptHTTP2: true,
+	}}
+	var errs []error
+	for _, server := range j.Servers {
+		var resp api.EnrollResponse
+		c := httpjson.Client{HTTP: client, Base: server}
+		if _, err := c.Do(ctx, http.MethodPost, "/agent/v1/enroll", req, &resp); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", server, err))
+			continue
+		}
+		servers := resp.Servers
+		if len(servers) == 0 {
+			servers = j.Servers
+		}
+		id := &Identity{AgentID: resp.AgentID, Key: key, Certificate: resp.Certificate, CA: resp.CA, Servers: servers}
+		return id.save(dir)
+	}
+	return errors.Join(errs...)
+}
+
+// link is the authenticated way to the server. It renews its certificate and
+// moves on to another server when one does not answer.
+type link struct {
+	dir  string
+	http *http.Client
+
+	mu   sync.Mutex
+	id   *Identity
+	cert *tls.Certificate
+	next int // index of the server that worked last
+}
+
+func newLink(dir string) (*link, error) {
+	id, err := loadIdentity(dir)
+	if err != nil {
+		return nil, err
+	}
+	l := &link{dir: dir, id: id}
+	if err := l.use(id); err != nil {
+		return nil, err
+	}
+	conf, err := pki.ClientTLS(id.CA, l.certificate)
+	if err != nil {
+		return nil, err
+	}
+	l.http = &http.Client{Transport: &http.Transport{
+		Proxy: http.ProxyFromEnvironment, TLSClientConfig: conf, ForceAttemptHTTP2: true,
+		TLSHandshakeTimeout: 10 * time.Second, IdleConnTimeout: 90 * time.Second, MaxIdleConnsPerHost: 8,
+	}}
+	return l, nil
+}
+
+func (l *link) use(id *Identity) error {
+	pair, err := tls.X509KeyPair([]byte(id.Certificate), []byte(id.Key))
+	if err != nil {
+		return err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.id, l.cert = id, &pair
+	return nil
+}
+
+func (l *link) certificate() (*tls.Certificate, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.cert, nil
+}
+
+func (l *link) servers() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := len(l.id.Servers)
+	out := make([]string, 0, n)
+	for i := range n {
+		out = append(out, l.id.Servers[(l.next+i)%n])
+	}
+	return out
+}
+
+func (l *link) prefer(server string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i, s := range l.id.Servers {
+		if s == server {
+			l.next = i
+		}
+	}
+}
+
+// Do calls the server that leads. Every server is tried once.
+func (l *link) Do(ctx context.Context, method, path string, in, out any) (bool, error) {
+	var errs []error
+	for _, server := range l.servers() {
+		c := httpjson.Client{HTTP: l.http, Base: server}
+		got, err := c.Do(ctx, method, path, in, out)
+		if err == nil {
+			l.prefer(server)
+			return got, nil
+		}
+		var e *api.Error
+		if errors.As(err, &e) && e.Code != api.CodeNotLeader && e.Code != api.CodeUnavailable {
+			l.prefer(server)
+			return false, err
+		}
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		errs = append(errs, fmt.Errorf("%s: %w", server, err))
+	}
+	return false, errors.Join(errs...)
+}
+
+// renew gets a new certificate when a third of the current one's life is over.
+func (l *link) renew(ctx context.Context) error {
+	cert, _ := l.certificate()
+	life := cert.Leaf.NotAfter.Sub(cert.Leaf.NotBefore)
+	if time.Until(cert.Leaf.NotAfter) > life*2/3 {
+		return nil
+	}
+	key, csr, err := pki.NewKey()
+	if err != nil {
+		return err
+	}
+	var resp api.RenewResponse
+	if _, err := l.Do(ctx, http.MethodPost, "/agent/v1/renew", api.RenewRequest{CSR: csr}, &resp); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	id := *l.id
+	l.mu.Unlock()
+	id.Key, id.Certificate, id.CA = key, resp.Certificate, resp.CA
+	// Store first: the server only accepts the old certificate until the new one
+	// is used.
+	if err := id.save(l.dir); err != nil {
+		return err
+	}
+	if err := l.use(&id); err != nil {
+		return err
+	}
+	l.http.CloseIdleConnections()
+	return nil
+}

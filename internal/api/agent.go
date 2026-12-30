@@ -91,10 +91,15 @@ type TierState struct {
 	Blobs    int    `json:"blobs"`
 }
 
-// SyncRequest is an agent's complete state.
+// SyncRequest is an agent's complete state. Instances holds a status for every
+// instance the agent has, and for every spec of the last response it received,
+// even if it only just started to work on it. The server relies on this: what is
+// missing here does not exist on the machine.
 type SyncRequest struct {
-	// Session is new each time the agent process starts.
+	// Session is new each time the agent process starts. Seq counts up within
+	// it, so that a request that was overtaken by a later one can be ignored.
 	Session   string           `json:"session"`
+	Seq       uint64           `json:"seq"`
 	Facts     Facts            `json:"facts"`
 	State     AgentState       `json:"state"`
 	Instances []InstanceStatus `json:"instances"`
