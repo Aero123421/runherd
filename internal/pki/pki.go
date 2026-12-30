@@ -1,0 +1,382 @@
+// Package pki is the server's private certificate authority. It signs one kind
+// of certificate for the server and one for agents, and nothing else trusts it.
+package pki
+
+import (
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"math/big"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"runherd/internal/secrets"
+	"runherd/internal/store"
+)
+
+const (
+	// ServerName is in the server's certificate whatever its address is, so
+	// moving it to another host or address breaks nothing.
+	ServerName = "server.runherd.internal"
+
+	agentHost   = ".agent.runherd.internal"
+	agentScheme = "runherd-agent"
+
+	caLife     = 10 * 365 * 24 * time.Hour
+	serverLife = 30 * 24 * time.Hour
+	// AgentLife is short, so that a stolen disk image is soon worthless.
+	AgentLife = 48 * time.Hour
+	// backdate forgives clocks that run behind.
+	backdate = 5 * time.Minute
+
+	keyCA      = "pki.ca"
+	keySigning = "pki.signing"
+)
+
+// CA signs certificates and image manifests.
+type CA struct {
+	cert    *x509.Certificate
+	key     crypto.Signer
+	signing ed25519.PrivateKey
+
+	mu     sync.Mutex
+	server *tls.Certificate
+}
+
+// Open loads the CA from the database, or makes it on first start.
+func Open(ctx context.Context, s *store.Store, box *secrets.Box) (*CA, error) {
+	ca := &CA{}
+	der, err := loadOrMake(ctx, s, box, keyCA, func() ([]byte, error) {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			return nil, err
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber:          serial(),
+			Subject:               pkix.Name{CommonName: "Runherd CA"},
+			NotBefore:             time.Now().Add(-backdate),
+			NotAfter:              time.Now().Add(caLife),
+			KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+			BasicConstraintsValid: true,
+			IsCA:                  true,
+			MaxPathLenZero:        true,
+		}
+		cert, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
+		if err != nil {
+			return nil, err
+		}
+		pkcs8, err := x509.MarshalPKCS8PrivateKey(key)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal([2][]byte{cert, pkcs8})
+	})
+	if err != nil {
+		return nil, err
+	}
+	var parts [2][]byte
+	if err := json.Unmarshal(der, &parts); err != nil {
+		return nil, err
+	}
+	if ca.cert, err = x509.ParseCertificate(parts[0]); err != nil {
+		return nil, err
+	}
+	key, err := x509.ParsePKCS8PrivateKey(parts[1])
+	if err != nil {
+		return nil, err
+	}
+	ca.key = key.(crypto.Signer)
+
+	seed, err := loadOrMake(ctx, s, box, keySigning, func() ([]byte, error) {
+		_, key, err := ed25519.GenerateKey(rand.Reader)
+		return key.Seed(), err
+	})
+	if err != nil {
+		return nil, err
+	}
+	ca.signing = ed25519.NewKeyFromSeed(seed)
+	return ca, nil
+}
+
+func loadOrMake(ctx context.Context, s *store.Store, box *secrets.Box, name string, create func() ([]byte, error)) ([]byte, error) {
+	sealed, err := s.Get(ctx, name)
+	if err == nil {
+		return box.Open(name, sealed)
+	}
+	if !errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
+	plain, err := create()
+	if err != nil {
+		return nil, err
+	}
+	if sealed, err = box.Seal(name, plain); err != nil {
+		return nil, err
+	}
+	return plain, s.Set(ctx, name, sealed)
+}
+
+func serial() *big.Int {
+	n, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 120))
+	if err != nil {
+		panic(err)
+	}
+	return n.Add(n, big.NewInt(1))
+}
+
+// PEM is the CA's certificate, which is public.
+func (ca *CA) PEM() string { return encode("CERTIFICATE", ca.cert.Raw) }
+
+// Fingerprint identifies the CA in join tokens and client configurations.
+func (ca *CA) Fingerprint() string { return fingerprint(ca.cert) }
+
+func fingerprint(c *x509.Certificate) string {
+	h := sha256.Sum256(c.Raw)
+	return base64.RawURLEncoding.EncodeToString(h[:])
+}
+
+// IssueAgent signs a certificate for an agent. Only the public key is taken from
+// the request; the agent does not get to choose its name.
+func (ca *CA) IssueAgent(csrPEM, agentID string) (certPEM, serialNumber string, err error) {
+	block, _ := pem.Decode([]byte(csrPEM))
+	if block == nil || block.Type != "CERTIFICATE REQUEST" {
+		return "", "", errors.New("not a certificate request")
+	}
+	csr, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil {
+		return "", "", err
+	}
+	if err := csr.CheckSignature(); err != nil {
+		return "", "", err
+	}
+	if k, ok := csr.PublicKey.(*ecdsa.PublicKey); !ok || k.Curve != elliptic.P256() {
+		return "", "", errors.New("only P-256 keys are accepted")
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: serial(),
+		Subject:      pkix.Name{CommonName: agentID},
+		NotBefore:    time.Now().Add(-backdate),
+		NotAfter:     time.Now().Add(AgentLife),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{agentID + agentHost},
+		URIs:         []*url.URL{{Scheme: agentScheme, Opaque: agentID}},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, csr.PublicKey, ca.key)
+	if err != nil {
+		return "", "", err
+	}
+	return encode("CERTIFICATE", der), tmpl.SerialNumber.Text(16), nil
+}
+
+// ServerTLS is the configuration of the server's listener. Clients may present
+// an agent certificate; handlers decide whether they need one.
+func (ca *CA) ServerTLS() *tls.Config {
+	pool := x509.NewCertPool()
+	pool.AddCert(ca.cert)
+	return &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		ClientAuth: tls.VerifyClientCertIfGiven,
+		ClientCAs:  pool,
+		NextProtos: []string{"h2", "http/1.1"},
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			return ca.serverCert()
+		},
+	}
+}
+
+func (ca *CA) serverCert() (*tls.Certificate, error) {
+	ca.mu.Lock()
+	defer ca.mu.Unlock()
+	if ca.server != nil && time.Until(ca.server.Leaf.NotAfter) > serverLife/3 {
+		return ca.server, nil
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: serial(),
+		Subject:      pkix.Name{CommonName: "Runherd server"},
+		NotBefore:    time.Now().Add(-backdate),
+		NotAfter:     time.Now().Add(serverLife),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{ServerName},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, key.Public(), ca.key)
+	if err != nil {
+		return nil, err
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, err
+	}
+	// The CA comes along so that a machine that only knows its fingerprint can
+	// check the chain while it enrolls.
+	ca.server = &tls.Certificate{Certificate: [][]byte{der, ca.cert.Raw}, PrivateKey: key, Leaf: leaf}
+	return ca.server, nil
+}
+
+// Sign signs an image manifest.
+func (ca *CA) Sign(message []byte) string {
+	return base64.StdEncoding.EncodeToString(ed25519.Sign(ca.signing, message))
+}
+
+// SigningKey is the public key for Sign.
+func (ca *CA) SigningKey() string {
+	return base64.StdEncoding.EncodeToString(ca.signing.Public().(ed25519.PublicKey))
+}
+
+// Verify checks a signature made by Sign.
+func Verify(publicKey string, message []byte, signature string) error {
+	key, err1 := base64.StdEncoding.DecodeString(publicKey)
+	sig, err2 := base64.StdEncoding.DecodeString(signature)
+	if err1 != nil || err2 != nil || len(key) != ed25519.PublicKeySize || !ed25519.Verify(key, message, sig) {
+		return errors.New("the signature is not valid")
+	}
+	return nil
+}
+
+// AgentID returns which agent a verified connection belongs to, or "".
+func AgentID(state *tls.ConnectionState) (agentID, serialNumber string) {
+	if state == nil || len(state.VerifiedChains) == 0 {
+		return "", ""
+	}
+	leaf := state.VerifiedChains[0][0]
+	for _, u := range leaf.URIs {
+		if u.Scheme == agentScheme && u.Opaque != "" {
+			return u.Opaque, leaf.SerialNumber.Text(16)
+		}
+	}
+	return "", ""
+}
+
+// NewKey makes an agent's key and the request to have it certified.
+func NewKey() (keyPEM, csrPEM string, err error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return "", "", err
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return "", "", err
+	}
+	csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{}, key)
+	if err != nil {
+		return "", "", err
+	}
+	return encode("PRIVATE KEY", der), encode("CERTIFICATE REQUEST", csr), nil
+}
+
+// ClientTLS connects to the server. getCert may be nil for clients that sign in
+// with a token.
+func ClientTLS(caPEM string, getCert func() (*tls.Certificate, error)) (*tls.Config, error) {
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM([]byte(caPEM)) {
+		return nil, errors.New("no CA certificate")
+	}
+	c := &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: pool, ServerName: ServerName}
+	if getCert != nil {
+		c.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return getCert() }
+	}
+	return c, nil
+}
+
+// PinnedTLS connects to a server of which only the CA's fingerprint is known.
+func PinnedTLS(caFingerprint string) *tls.Config {
+	return &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		ServerName: ServerName,
+		// Verification happens below, against the fingerprint.
+		InsecureSkipVerify: true,
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			for _, c := range cs.PeerCertificates[1:] {
+				if subtle.ConstantTimeCompare([]byte(fingerprint(c)), []byte(caFingerprint)) != 1 {
+					continue
+				}
+				pool := x509.NewCertPool()
+				pool.AddCert(c)
+				_, err := cs.PeerCertificates[0].Verify(x509.VerifyOptions{Roots: pool, DNSName: ServerName})
+				return err
+			}
+			return errors.New("this is not the server the token was made for")
+		},
+	}
+}
+
+// PeerTLS lets agents talk to each other. Each side checks that the other is an
+// agent of the same server.
+func PeerTLS(caPEM string, getCert func() (*tls.Certificate, error)) (*tls.Config, error) {
+	c, err := ClientTLS(caPEM, getCert)
+	if err != nil {
+		return nil, err
+	}
+	pool := c.RootCAs
+	c.ClientCAs, c.ClientAuth = pool, tls.RequireAndVerifyClientCert
+	c.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return getCert() }
+	// Peers are addressed by whatever address they reported, so the name is not
+	// compared; what counts is that an agent certificate is presented.
+	c.ServerName = ""
+	c.InsecureSkipVerify = true
+	c.VerifyConnection = func(cs tls.ConnectionState) error {
+		if len(cs.PeerCertificates) == 0 {
+			return errors.New("the peer has no certificate")
+		}
+		leaf := cs.PeerCertificates[0]
+		if _, err := leaf.Verify(x509.VerifyOptions{Roots: pool, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
+			return err
+		}
+		if len(leaf.URIs) == 0 || leaf.URIs[0].Scheme != agentScheme {
+			return errors.New("the peer is not an agent")
+		}
+		return nil
+	}
+	return c, nil
+}
+
+func encode(kind string, der []byte) string {
+	return string(pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: der}))
+}
+
+// Join is what a join token contains.
+type Join struct {
+	Servers     []string `json:"u"`
+	Fingerprint string   `json:"f"`
+	ID          string   `json:"i,omitempty"`
+	Secret      string   `json:"s"`
+}
+
+const joinPrefix = "rhj1."
+
+// String is the form people copy and paste.
+func (j Join) String() string {
+	b, _ := json.Marshal(j)
+	return joinPrefix + base64.RawURLEncoding.EncodeToString(b)
+}
+
+// ParseJoin reads a join token.
+func ParseJoin(s string) (Join, error) {
+	var j Join
+	body, ok := strings.CutPrefix(strings.TrimSpace(s), joinPrefix)
+	b, err := base64.RawURLEncoding.DecodeString(body)
+	if !ok || err != nil || json.Unmarshal(b, &j) != nil || len(j.Servers) == 0 || j.Fingerprint == "" || j.Secret == "" {
+		return j, fmt.Errorf("this is not a join token, make one with `runherd machine add` on the server")
+	}
+	return j, nil
+}

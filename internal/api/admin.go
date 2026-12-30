@@ -1,0 +1,256 @@
+package api
+
+import "time"
+
+// The admin API serves the CLI, the web interface and the GitLab plugin.
+
+// Role is what a user or token may do. Each role includes the ones before it.
+type Role string
+
+const (
+	RoleViewer   Role = "viewer"   // see everything except secrets
+	RoleOperator Role = "operator" // stop, reduce and resume work
+	RoleAdmin    Role = "admin"    // add machines, credentials, users; change settings
+	// RoleGitLab may only manage GitLab instances. It includes nothing else.
+	RoleGitLab Role = "gitlab"
+)
+
+var roleRank = map[Role]int{RoleViewer: 1, RoleOperator: 2, RoleAdmin: 3}
+
+// Allows reports whether a holder of r may do what needs want.
+func (r Role) Allows(want Role) bool {
+	if r == want {
+		return true
+	}
+	return roleRank[r] > 0 && roleRank[want] > 0 && roleRank[r] >= roleRank[want]
+}
+
+// Valid reports whether r is a known role.
+func (r Role) Valid() bool { return roleRank[r] > 0 || r == RoleGitLab }
+
+// Overview is the state of the whole installation.
+type Overview struct {
+	Version  string       `json:"version"`
+	Paused   *Pause       `json:"paused,omitempty"`
+	Machines []Machine    `json:"machines"`
+	Targets  []Target     `json:"targets"`
+	Queued   int          `json:"queued"`
+	Running  int          `json:"running"`
+	Problems []Problem    `json:"problems,omitempty"`
+	Cache    CacheSummary `json:"cache"`
+}
+
+// Pause stops new work everywhere. Running jobs go on.
+type Pause struct {
+	By     string    `json:"by"`
+	Reason string    `json:"reason,omitempty"`
+	At     time.Time `json:"at"`
+}
+
+// Problem is something a person should look at, with what to do about it.
+type Problem struct {
+	Subject string    `json:"subject"` // machine, target or job it is about
+	Message string    `json:"message"`
+	Fix     string    `json:"fix,omitempty"`
+	Since   time.Time `json:"since"`
+}
+
+// Machine is an enrolled agent.
+type Machine struct {
+	ID           string            `json:"id"`
+	Name         string            `json:"name"`
+	Labels       map[string]string `json:"labels,omitempty"`
+	Online       bool              `json:"online"`
+	LastSeen     time.Time         `json:"last_seen"`
+	Drained      bool              `json:"drained"`
+	DrainReason  string            `json:"drain_reason,omitempty"`
+	RestingUntil time.Time         `json:"resting_until,omitzero"`
+	Facts        Facts             `json:"facts"`
+	State        AgentState        `json:"state"`
+	Used         Resources         `json:"used"`
+	Instances    int               `json:"instances"`
+}
+
+// Target is a GitHub repository, organization or enterprise that sends jobs here,
+// or the GitLab connection.
+type Target struct {
+	ID      string    `json:"id"`
+	Kind    string    `json:"kind"` // github, gitlab
+	Name    string    `json:"name"`
+	URL     string    `json:"url"`
+	Paused  bool      `json:"paused"`
+	Labels  []string  `json:"labels"` // what to write after runs-on
+	Queued  int       `json:"queued"`
+	Running int       `json:"running"`
+	Error   string    `json:"error,omitempty"`
+	ErrorAt time.Time `json:"error_at,omitzero"`
+}
+
+// JobState is where a job is.
+type JobState string
+
+const (
+	JobQueued    JobState = "queued"    // offered by GitHub, no room yet
+	JobAssigned  JobState = "assigned"  // ours, waiting for its VM
+	JobRunning   JobState = "running"   //
+	JobCompleted JobState = "completed" // see Result
+)
+
+// Job is one CI job.
+type Job struct {
+	ID         string    `json:"id"`
+	Target     string    `json:"target"`
+	Repo       string    `json:"repo"`
+	Name       string    `json:"name"`
+	Workflow   string    `json:"workflow,omitempty"`
+	Event      string    `json:"event,omitempty"`
+	URL        string    `json:"url,omitempty"`
+	Label      string    `json:"label"`
+	State      JobState  `json:"state"`
+	Result     string    `json:"result,omitempty"`
+	Instance   string    `json:"instance,omitempty"`
+	Machine    string    `json:"machine,omitempty"`
+	QueuedAt   time.Time `json:"queued_at"`
+	AssignedAt time.Time `json:"assigned_at,omitzero"`
+	StartedAt  time.Time `json:"started_at,omitzero"`
+	FinishedAt time.Time `json:"finished_at,omitzero"`
+}
+
+// InstanceState is where a VM is in its life, seen from the server.
+type InstanceState string
+
+const (
+	InstancePending  InstanceState = "pending"  // no machine yet
+	InstanceBooting  InstanceState = "booting"  // placed on a machine
+	InstanceReady    InstanceState = "ready"    // guest waits
+	InstanceAssigned InstanceState = "assigned" // runner starting, no job seen yet
+	InstanceRunning  InstanceState = "running"  // job started
+	InstanceEnding   InstanceState = "ending"   // to be destroyed by its agent
+	InstanceGone     InstanceState = "gone"     // destroyed
+)
+
+// Live reports whether the instance takes up room on a machine, or will.
+func (s InstanceState) Live() bool { return s != InstanceGone }
+
+// Instance is one VM.
+type Instance struct {
+	ID         string        `json:"id"`
+	Purpose    Purpose       `json:"purpose"`
+	Size       string        `json:"size"`
+	Platform   Platform      `json:"platform"`
+	Resources  Resources     `json:"resources"`
+	Machine    string        `json:"machine,omitempty"` // name
+	State      InstanceState `json:"state"`
+	Reason     string        `json:"reason,omitempty"`
+	Job        string        `json:"job,omitempty"`
+	CreatedAt  time.Time     `json:"created_at"`
+	ReadyAt    time.Time     `json:"ready_at,omitzero"`
+	StartedAt  time.Time     `json:"started_at,omitzero"`
+	FinishedAt time.Time     `json:"finished_at,omitzero"`
+}
+
+// CacheSummary is how much the cache holds.
+type CacheSummary struct {
+	Entries int         `json:"entries"`
+	Bytes   int64       `json:"bytes"`
+	Hits    int64       `json:"hits"`
+	Misses  int64       `json:"misses"`
+	Repos   []CacheRepo `json:"repos,omitempty"`
+}
+
+// CacheRepo is the cache of one repository.
+type CacheRepo struct {
+	Repo    string    `json:"repo"`
+	Entries int       `json:"entries"`
+	Bytes   int64     `json:"bytes"`
+	UsedAt  time.Time `json:"used_at"`
+}
+
+// Token is an API token without its secret.
+type Token struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	Role      Role      `json:"role"`
+	Targets   []string  `json:"targets,omitempty"` // empty: all
+	CreatedBy string    `json:"created_by"`
+	CreatedAt time.Time `json:"created_at"`
+	ExpiresAt time.Time `json:"expires_at,omitzero"`
+	UsedAt    time.Time `json:"used_at,omitzero"`
+}
+
+// CreateTokenRequest makes an API token.
+type CreateTokenRequest struct {
+	Name       string   `json:"name"`
+	Role       Role     `json:"role"`
+	Targets    []string `json:"targets,omitempty"`
+	TTLSeconds int64    `json:"ttl_seconds,omitempty"`
+}
+
+// CreateTokenResponse shows the secret once.
+type CreateTokenResponse struct {
+	Token  Token  `json:"token"`
+	Secret Secret `json:"secret"`
+}
+
+// CreateJoinRequest makes a token that lets machines enroll.
+type CreateJoinRequest struct {
+	Labels     map[string]string `json:"labels,omitempty"`
+	TTLSeconds int64             `json:"ttl_seconds,omitempty"`
+	Uses       int               `json:"uses,omitempty"`
+}
+
+// CreateJoinResponse is pasted into `runherd agent --join`.
+type CreateJoinResponse struct {
+	Join      Secret    `json:"join"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// ReasonRequest goes with operations worth explaining in the audit log.
+type ReasonRequest struct {
+	Reason string `json:"reason,omitempty"`
+}
+
+// AuditEvent is one line of the audit log. Each line's hash covers the previous
+// one, so a removed or changed line shows.
+type AuditEvent struct {
+	Seq    int64          `json:"seq"`
+	At     time.Time      `json:"at"`
+	Actor  string         `json:"actor"`
+	Action string         `json:"action"`
+	Object string         `json:"object,omitempty"`
+	Detail map[string]any `json:"detail,omitempty"`
+	Prev   string         `json:"prev"`
+	Hash   string         `json:"hash"`
+}
+
+// LoginLinkResponse opens the web interface once.
+type LoginLinkResponse struct {
+	URL       Secret    `json:"url"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// ConnectGitHubRequest stores a GitHub App made by `runherd github connect`.
+type ConnectGitHubRequest struct {
+	Name       string `json:"name"`
+	URL        string `json:"url"` // https://github.com or a GHES address
+	ClientID   string `json:"client_id"`
+	AppID      int64  `json:"app_id"`
+	Slug       string `json:"slug,omitempty"`
+	PrivateKey Secret `json:"private_key"`
+}
+
+// GitLabInstancesRequest asks for more VMs for gitlab-runner.
+type GitLabInstancesRequest struct {
+	Group         string `json:"group"` // name of the runner's autoscaler, separates fleets
+	Size          string `json:"size"`
+	Count         int    `json:"count"`
+	AuthorizedKey string `json:"authorized_key"`
+}
+
+// GitLabInstance is a VM as the GitLab plugin sees it.
+type GitLabInstance struct {
+	ID       string        `json:"id"`
+	State    InstanceState `json:"state"`
+	Platform Platform      `json:"platform"`
+	Usable   bool          `json:"usable"` // SSH key accepted
+}

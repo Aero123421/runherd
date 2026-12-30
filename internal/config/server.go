@@ -1,0 +1,529 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"net/url"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+
+	"runherd/internal/api"
+)
+
+// Server is server.yaml.
+type Server struct {
+	DataDir string `yaml:"data_dir,omitempty"`
+	// Listen serves machines, the CLI and the GitLab plugin, always over TLS.
+	Listen string `yaml:"listen,omitempty"`
+	// URLs are how machines reach this server, best first. With several servers
+	// on one PostgreSQL database, list all of them.
+	URLs []string `yaml:"urls,omitempty"`
+	// Database is empty for SQLite in DataDir, or a postgres:// address.
+	Database string `yaml:"database,omitempty"`
+	// DatabasePasswordFile keeps the password out of Database.
+	DatabasePasswordFile string `yaml:"database_password_file,omitempty"`
+	// MasterKey encrypts the secrets in the database. Default: a file in
+	// DataDir, made on first start.
+	MasterKey KeySource `yaml:"master_key,omitempty"`
+
+	UI      UI               `yaml:"ui,omitempty"`
+	GitHub  []GitHub         `yaml:"github,omitempty"`
+	GitLab  GitLab           `yaml:"gitlab,omitempty"`
+	Sizes   map[string]Size  `yaml:"sizes,omitempty"`
+	Warm    map[string]Warm  `yaml:"warm,omitempty"`
+	Images  map[string]Image `yaml:"images,omitempty"`
+	Jobs    Jobs             `yaml:"jobs,omitempty"`
+	Network ServerNetwork    `yaml:"network,omitempty"`
+	Cache   Cache            `yaml:"cache,omitempty"`
+	Auth    Auth             `yaml:"auth,omitempty"`
+	Audit   Audit            `yaml:"audit,omitempty"`
+	Metrics Metrics          `yaml:"metrics,omitempty"`
+	// Proxy and CAFile apply to every connection the server opens to the outside.
+	Proxy  string `yaml:"proxy,omitempty"`
+	CAFile string `yaml:"ca_file,omitempty"`
+	Log    Log    `yaml:"log,omitempty"`
+}
+
+// KeySource is a file, or a command that prints the key.
+type KeySource struct {
+	File    string   `yaml:"file,omitempty"`
+	Command []string `yaml:"command,omitempty"`
+}
+
+// UI is the web interface. It has its own listener, so that it can stay on this
+// machine while the rest is reachable.
+type UI struct {
+	Listen string `yaml:"listen,omitempty"` // "off" disables it
+	URL    string `yaml:"url,omitempty"`    // how browsers reach it
+	Cert   string `yaml:"cert,omitempty"`
+	Key    string `yaml:"key,omitempty"`
+}
+
+// GitHub is one GitHub App. Every account it is installed on becomes a target.
+type GitHub struct {
+	Name           string `yaml:"name"`
+	URL            string `yaml:"url,omitempty"` // https://github.com or a GHES address
+	ClientID       string `yaml:"client_id"`
+	PrivateKeyFile string `yaml:"private_key_file,omitempty"`
+	// SignCommand signs instead of a key file, for keys in a KMS or HSM. It gets
+	// the bytes to sign on standard input and prints the RS256 signature in
+	// base64.
+	SignCommand []string `yaml:"sign_command,omitempty"`
+	Policy      `yaml:",inline"`
+}
+
+// Policy narrows what a GitHub App may do here.
+type Policy struct {
+	// Only and Except pick accounts (my-org) or repositories (me/site).
+	Only   []string `yaml:"only,omitempty"`
+	Except []string `yaml:"except,omitempty"`
+	// Labels limits which sizes are offered. Default: every size that at least
+	// one machine can run.
+	Labels []string `yaml:"labels,omitempty"`
+	// RunnerGroup restricts which repositories of an organization may use these
+	// runners, on GitHub's side.
+	RunnerGroup string `yaml:"runner_group,omitempty"`
+	// MaxJobs bounds how many jobs run at once.
+	MaxJobs int `yaml:"max_jobs,omitempty"`
+	// Machines keeps the jobs on machines that have all these labels.
+	Machines map[string]string `yaml:"machines,omitempty"`
+	// AllowForks lets pull requests from forks run.
+	AllowForks bool `yaml:"allow_forks,omitempty"`
+}
+
+// GitLab bounds what gitlab-runner may use.
+type GitLab struct {
+	MaxVMs   int               `yaml:"max_vms,omitempty"`
+	Machines map[string]string `yaml:"machines,omitempty"`
+}
+
+// Size is a VM shape. Its name is what people write after runs-on.
+type Size struct {
+	OS     api.OS   `yaml:"os,omitempty"`
+	Arch   api.Arch `yaml:"arch,omitempty"`
+	CPU    int      `yaml:"cpu,omitempty"`
+	Memory Bytes    `yaml:"memory,omitempty"`
+	Disk   Bytes    `yaml:"disk,omitempty"`
+	Image  string   `yaml:"image,omitempty"`
+}
+
+// Platform is what the size runs.
+func (s Size) Platform() api.Platform { return api.Platform{OS: s.OS, Arch: s.Arch} }
+
+// Resources is what a VM of the size gets.
+func (s Size) Resources() api.Resources {
+	return api.Resources{CPU: s.CPU, MemoryMiB: s.Memory.MiB(), DiskGiB: s.Disk.GiB()}
+}
+
+// Warm keeps booted VMs waiting, so that jobs start at once.
+type Warm struct {
+	Count int   `yaml:"count"`
+	Hours Hours `yaml:"hours,omitempty"`
+}
+
+// Image is what a VM boots.
+type Image struct {
+	OS   api.OS   `yaml:"os,omitempty"`
+	Arch api.Arch `yaml:"arch,omitempty"`
+	// Source is the cloud image to build from (Linux) or a registry reference
+	// (macOS). Windows images have no source: import one with
+	// `runherd image import`.
+	Source string `yaml:"source,omitempty"`
+	// Provision is a script that runs as root at the end of a build.
+	Provision string `yaml:"provision,omitempty"`
+	// Rebuild is how old an image may get. GitHub refuses runners that lag too
+	// far behind, so keep this well under a month.
+	Rebuild Duration `yaml:"rebuild,omitempty"`
+}
+
+// Jobs bounds every job.
+type Jobs struct {
+	MaxDuration Duration `yaml:"max_duration,omitempty"`
+	BootTimeout Duration `yaml:"boot_timeout,omitempty"`
+}
+
+// ServerNetwork is what guests may reach apart from the internet.
+type ServerNetwork struct {
+	AllowPrivate []string `yaml:"allow_private,omitempty"`
+}
+
+// Cache is the policy for cached data. Repositories cannot change it.
+type Cache struct {
+	Disabled bool `yaml:"disabled,omitempty"`
+	// Scope is how far a cache can be read: repository, group or organization.
+	// Whatever the scope, a job only ever writes to its own repository's cache,
+	// and others only read what the default branch wrote.
+	Scope  string              `yaml:"scope,omitempty"`
+	Groups map[string][]string `yaml:"groups,omitempty"`
+	// Retention drops entries nobody used for this long.
+	Retention      Duration `yaml:"retention,omitempty"`
+	MaxSizePerRepo Bytes    `yaml:"max_size_per_repo,omitempty"`
+	MaxEntrySize   Bytes    `yaml:"max_entry_size,omitempty"`
+	// WriteEvents are the events whose jobs may write to a branch's cache. Pull
+	// requests always write to a cache of their own that no branch reads.
+	WriteEvents []string `yaml:"write_events,omitempty"`
+}
+
+// Auth decides who may use the web interface and the API.
+type Auth struct {
+	OIDC    *OIDC      `yaml:"oidc,omitempty"`
+	Roles   []RoleRule `yaml:"roles,omitempty"`
+	Session Duration   `yaml:"session,omitempty"`
+}
+
+// OIDC is the company's sign-in service.
+type OIDC struct {
+	Issuer           string   `yaml:"issuer"`
+	ClientID         string   `yaml:"client_id"`
+	ClientSecretFile string   `yaml:"client_secret_file,omitempty"`
+	GroupsClaim      string   `yaml:"groups_claim,omitempty"`
+	Scopes           []string `yaml:"scopes,omitempty"`
+}
+
+// RoleRule gives a role to users or groups. The highest matching role wins.
+type RoleRule struct {
+	Role    api.Role `yaml:"role"`
+	Users   []string `yaml:"users,omitempty"`  // e-mail addresses
+	Groups  []string `yaml:"groups,omitempty"` // as in the groups claim
+	Targets []string `yaml:"targets,omitempty"`
+}
+
+// Audit keeps a record of everything people do.
+type Audit struct {
+	Retention Duration `yaml:"retention,omitempty"`
+	// File gets a copy of every event as JSON lines, for a log collector.
+	File string `yaml:"file,omitempty"`
+}
+
+// Metrics serves Prometheus.
+type Metrics struct {
+	Listen string `yaml:"listen,omitempty"` // default: off
+}
+
+// DefaultSizes are offered when the file does not say otherwise.
+func DefaultSizes() map[string]Size {
+	linux := func(cpu int, mem Bytes) Size {
+		return Size{OS: api.Linux, Arch: api.X64, CPU: cpu, Memory: mem, Disk: 64 * GiB}
+	}
+	arm := linux(4, 8*GiB)
+	arm.Arch = api.ARM64
+	return map[string]Size{
+		"runherd-linux":        linux(4, 8*GiB),
+		"runherd-linux-small":  linux(2, 8*GiB),
+		"runherd-linux-medium": linux(4, 16*GiB),
+		"runherd-linux-large":  linux(8, 32*GiB),
+		"runherd-linux-arm64":  arm,
+		"runherd-macos":        {OS: api.MacOS, Arch: api.ARM64, CPU: 4, Memory: 8 * GiB, Disk: 100 * GiB},
+		"runherd-windows":      {OS: api.Windows, Arch: api.X64, CPU: 4, Memory: 8 * GiB, Disk: 100 * GiB},
+	}
+}
+
+// DefaultImages are the images the default sizes use.
+func DefaultImages() map[string]Image {
+	const ubuntu = "https://cloud-images.ubuntu.com/minimal/releases/noble/release/ubuntu-24.04-minimal-cloudimg-"
+	return map[string]Image{
+		"linux-x64":   {OS: api.Linux, Arch: api.X64, Source: ubuntu + "amd64.img"},
+		"linux-arm64": {OS: api.Linux, Arch: api.ARM64, Source: ubuntu + "arm64.img"},
+		"macos-arm64": {OS: api.MacOS, Arch: api.ARM64, Source: "ghcr.io/cirruslabs/macos-tahoe-base:latest"},
+		"windows-x64": {OS: api.Windows, Arch: api.X64},
+	}
+}
+
+// DefaultWriteEvents are events that only people with write access can cause,
+// and that run code from the branch itself. pull_request_target, issue_comment
+// and workflow_run are left out on purpose: they run in the default branch's
+// name but often handle a stranger's code.
+var DefaultWriteEvents = []string{"push", "schedule", "workflow_dispatch", "repository_dispatch", "release", "merge_group", "delete", "create"}
+
+// LoadServer reads path.
+func LoadServer(path string) (Server, error) {
+	var c Server
+	if err := load(path, &c); err != nil {
+		return c, err
+	}
+	if err := c.Finish(); err != nil {
+		return c, fmt.Errorf("%s: %w", path, err)
+	}
+	return c, nil
+}
+
+// Finish fills in defaults and checks the result.
+func (c *Server) Finish() error {
+	if c.DataDir == "" {
+		c.DataDir = DefaultDir("server")
+	}
+	if c.Listen == "" {
+		c.Listen = ":7443"
+	}
+	if c.MasterKey.File == "" && len(c.MasterKey.Command) == 0 {
+		c.MasterKey.File = filepath.Join(c.DataDir, "master.key")
+	}
+	if c.UI.Listen == "" {
+		c.UI.Listen = "127.0.0.1:7480"
+	}
+	if c.UI.URL == "" {
+		_, port, _ := net.SplitHostPort(c.UI.Listen)
+		c.UI.URL = "http://localhost:" + port
+	}
+	for i := range c.GitHub {
+		g := &c.GitHub[i]
+		if g.URL == "" {
+			g.URL = "https://github.com"
+		}
+		g.URL = strings.TrimRight(g.URL, "/")
+		if g.RunnerGroup == "" {
+			g.RunnerGroup = "default"
+		}
+	}
+	if c.Sizes == nil {
+		c.Sizes = DefaultSizes()
+	}
+	for name, s := range c.Sizes {
+		c.Sizes[name] = s.withDefaults()
+	}
+	images := DefaultImages()
+	for name, img := range c.Images {
+		if base, ok := images[name]; ok {
+			img = img.over(base)
+		}
+		images[name] = img
+	}
+	for name, img := range images {
+		if img.Rebuild == 0 {
+			img.Rebuild = Duration(7 * Day)
+		}
+		images[name] = img
+	}
+	c.Images = images
+	if c.Jobs.MaxDuration == 0 {
+		c.Jobs.MaxDuration = Duration(6 * 3600 * 1e9)
+	}
+	if c.Jobs.BootTimeout == 0 {
+		c.Jobs.BootTimeout = Duration(5 * 60 * 1e9)
+	}
+	if c.Cache.Scope == "" {
+		c.Cache.Scope = "repository"
+	}
+	if c.Cache.Retention == 0 {
+		c.Cache.Retention = Duration(14 * Day)
+	}
+	if c.Cache.MaxSizePerRepo == 0 {
+		c.Cache.MaxSizePerRepo = 50 * GiB
+	}
+	if c.Cache.MaxEntrySize == 0 {
+		c.Cache.MaxEntrySize = min(20*GiB, c.Cache.MaxSizePerRepo)
+	}
+	if c.Cache.WriteEvents == nil {
+		c.Cache.WriteEvents = slices.Clone(DefaultWriteEvents)
+	}
+	if c.Auth.Session == 0 {
+		c.Auth.Session = Duration(12 * 3600 * 1e9)
+	}
+	if o := c.Auth.OIDC; o != nil {
+		if o.GroupsClaim == "" {
+			o.GroupsClaim = "groups"
+		}
+		if o.Scopes == nil {
+			o.Scopes = []string{"openid", "email", "profile"}
+		}
+	}
+	if c.Audit.Retention == 0 {
+		c.Audit.Retention = Duration(400 * Day)
+	}
+	c.Log.setDefaults()
+	return c.validate()
+}
+
+func (s Size) withDefaults() Size {
+	if s.OS == "" {
+		s.OS = api.Linux
+	}
+	if s.Arch == "" {
+		s.Arch = api.X64
+		if s.OS == api.MacOS {
+			s.Arch = api.ARM64
+		}
+	}
+	if s.CPU == 0 {
+		s.CPU = 4
+	}
+	if s.Memory == 0 {
+		s.Memory = 8 * GiB
+	}
+	if s.Disk == 0 {
+		s.Disk = 64 * GiB
+		if s.OS != api.Linux {
+			s.Disk = 100 * GiB
+		}
+	}
+	if s.Image == "" {
+		s.Image = string(s.OS) + "-" + string(s.Arch)
+	}
+	return s
+}
+
+func (i Image) over(base Image) Image {
+	if i.OS != "" {
+		base.OS = i.OS
+	}
+	if i.Arch != "" {
+		base.Arch = i.Arch
+	}
+	if i.Source != "" {
+		base.Source = i.Source
+	}
+	if i.Provision != "" {
+		base.Provision = i.Provision
+	}
+	if i.Rebuild != 0 {
+		base.Rebuild = i.Rebuild
+	}
+	return base
+}
+
+// GitHub accepts a scale set name of up to 45 characters or so and shows it as
+// the label; stay well inside and avoid characters that need quoting in YAML.
+var labelPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9._-]{0,38}[a-z0-9])?$`)
+
+// reservedLabels would capture jobs meant for GitHub's own runners.
+var reservedLabels = regexp.MustCompile(`^(ubuntu|windows|macos)-|^(self-hosted|linux|windows|macos|x64|arm64)$`)
+
+func (c *Server) validate() error {
+	var errs []error
+	bad := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
+
+	errs = append(errs, c.Log.validate(), oneOf("cache.scope", c.Cache.Scope, "repository", "group", "organization"))
+	for i, u := range c.URLs {
+		if p, err := url.Parse(u); err != nil || p.Scheme != "https" || p.Host == "" || strings.Trim(p.Path, "/") != "" {
+			bad("urls[%d]: %q must look like https://runherd.example.com:7443", i, u)
+		}
+	}
+	if c.Database != "" && !strings.HasPrefix(c.Database, "postgres://") && !strings.HasPrefix(c.Database, "postgresql://") {
+		bad("database: must be empty or start with postgres://")
+	}
+	if c.MasterKey.File != "" && len(c.MasterKey.Command) > 0 {
+		bad("master_key: set file or command, not both")
+	}
+	if c.UI.Listen != "off" {
+		u, err := url.Parse(c.UI.URL)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			bad("ui.url: %q is not an address", c.UI.URL)
+		} else if u.Scheme == "http" && !isLoopbackName(u.Hostname()) {
+			bad("ui.url: use https for anything but localhost, sign-in cookies would travel in the clear")
+		}
+		if (c.UI.Cert == "") != (c.UI.Key == "") {
+			bad("ui: set both cert and key, or neither")
+		}
+		if host, _, err := net.SplitHostPort(c.UI.Listen); err != nil {
+			bad("ui.listen: %w", err)
+		} else if !isLoopbackName(host) && c.UI.Cert == "" && u != nil && u.Scheme != "https" {
+			bad("ui.listen: %s is reachable from other machines, set cert and key, or put a TLS proxy in front and set ui.url", c.UI.Listen)
+		}
+	}
+	names := map[string]bool{}
+	for i, g := range c.GitHub {
+		where := fmt.Sprintf("github[%d]", i)
+		if g.Name == "" || names[g.Name] {
+			bad("%s.name: every entry needs its own name", where)
+		}
+		names[g.Name] = true
+		if u, err := url.Parse(g.URL); err != nil || u.Scheme != "https" || u.Host == "" || strings.Trim(u.Path, "/") != "" {
+			bad("%s.url: %q must be https://github.com or the address of your GitHub Enterprise Server; accounts go into `only`", where, g.URL)
+		}
+		if g.ClientID == "" {
+			bad("%s.client_id: missing", where)
+		}
+		if (g.PrivateKeyFile == "") == (len(g.SignCommand) == 0) {
+			bad("%s: set private_key_file or sign_command", where)
+		}
+		if g.MaxJobs < 0 {
+			bad("%s.max_jobs: must not be negative", where)
+		}
+		for _, l := range g.Labels {
+			if _, ok := c.Sizes[l]; !ok {
+				bad("%s.labels: there is no size %q", where, l)
+			}
+		}
+	}
+	for name, s := range c.Sizes {
+		errs = append(errs, c.validateSize(name, s))
+	}
+	for name, w := range c.Warm {
+		if _, ok := c.Sizes[name]; !ok {
+			bad("warm: there is no size %q", name)
+		}
+		if w.Count < 0 || w.Count > 100 {
+			bad("warm.%s.count: must be between 0 and 100", name)
+		}
+	}
+	for i, p := range c.Network.AllowPrivate {
+		if _, err := netip.ParsePrefix(p); err != nil {
+			if _, err := netip.ParseAddr(p); err != nil {
+				bad("network.allow_private[%d]: %q is not an address or network", i, p)
+			}
+		}
+	}
+	if c.Cache.Scope == "group" && len(c.Cache.Groups) == 0 {
+		bad("cache.groups: scope group needs at least one group")
+	}
+	if c.Cache.MaxEntrySize > c.Cache.MaxSizePerRepo {
+		bad("cache.max_entry_size: must not exceed max_size_per_repo")
+	}
+	for i, r := range c.Auth.Roles {
+		if !r.Role.Valid() || r.Role == api.RoleGitLab {
+			bad("auth.roles[%d].role: must be viewer, operator or admin", i)
+		}
+		if len(r.Users)+len(r.Groups) == 0 {
+			bad("auth.roles[%d]: name at least one user or group", i)
+		}
+	}
+	if o := c.Auth.OIDC; o != nil {
+		if o.Issuer == "" || o.ClientID == "" {
+			bad("auth.oidc: issuer and client_id are required")
+		}
+		if len(c.Auth.Roles) == 0 {
+			bad("auth.roles: without a rule, nobody who signs in may do anything")
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (c *Server) validateSize(name string, s Size) error {
+	var errs []error
+	bad := func(format string, args ...any) {
+		errs = append(errs, fmt.Errorf("sizes.%s"+format, append([]any{name}, args...)...))
+	}
+	if !labelPattern.MatchString(name) {
+		bad(": a size name may have up to 40 lower case letters, digits, dots, dashes and underscores")
+	}
+	if reservedLabels.MatchString(name) {
+		bad(": this name belongs to GitHub's own runners")
+	}
+	errs = append(errs,
+		oneOf("sizes."+name+".os", string(s.OS), string(api.Linux), string(api.MacOS), string(api.Windows)),
+		oneOf("sizes."+name+".arch", string(s.Arch), string(api.X64), string(api.ARM64)))
+	if s.CPU < 1 || s.CPU > 512 {
+		bad(".cpu: must be between 1 and 512")
+	}
+	if s.Memory < GiB || s.Disk < 10*GiB {
+		bad(": needs at least 1GiB of memory and 10GiB of disk")
+	}
+	if img, ok := c.Images[s.Image]; !ok {
+		bad(".image: there is no image %q", s.Image)
+	} else if img.OS != s.OS || img.Arch != s.Arch {
+		bad(".image: %s is for %s/%s", s.Image, img.OS, img.Arch)
+	}
+	return errors.Join(errs...)
+}
+
+func isLoopbackName(host string) bool {
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	a, err := netip.ParseAddr(host)
+	return err == nil && a.IsLoopback()
+}

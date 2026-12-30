@@ -1,0 +1,196 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// Agent is agent.yaml.
+type Agent struct {
+	// Name is shown to people. Default: the host name.
+	Name    string `yaml:"name,omitempty"`
+	DataDir string `yaml:"data_dir,omitempty"`
+	// Mode is dedicated (always work), shared (step aside while the owner uses
+	// the machine) or schedule (work only during Hours).
+	Mode  string `yaml:"mode,omitempty"`
+	Hours Hours  `yaml:"hours,omitempty"`
+	// Limits bound what all guests together may use. Zero means: everything
+	// except a reserve for the machine itself.
+	Limits Limits `yaml:"limits,omitempty"`
+	// CPURatio is how many guest CPUs may share one real one. Most jobs wait
+	// for disk and network much of the time.
+	CPURatio float64 `yaml:"cpu_ratio,omitempty"`
+	// VMDir holds the disks of running VMs. It must be on an SSD.
+	VMDir string `yaml:"vm_dir,omitempty"`
+	// Backend picks how VMs run: auto, qemu, tart or hyperv.
+	Backend string       `yaml:"backend,omitempty"`
+	Cache   AgentCache   `yaml:"cache,omitempty"`
+	Peer    Peer         `yaml:"peer,omitempty"`
+	Network AgentNetwork `yaml:"network,omitempty"`
+	Shared  Shared       `yaml:"shared,omitempty"`
+	Proxy   string       `yaml:"proxy,omitempty"`
+	Log     Log          `yaml:"log,omitempty"`
+}
+
+// Limits bound the resources guests may use.
+type Limits struct {
+	CPU    int   `yaml:"cpu,omitempty"`
+	Memory Bytes `yaml:"memory,omitempty"`
+	Disk   Bytes `yaml:"disk,omitempty"`
+	VMs    int   `yaml:"vms,omitempty"`
+}
+
+// AgentCache is where cached data lives on this machine.
+type AgentCache struct {
+	// Tiers default to one directory in DataDir. Data lands on the first SSD
+	// tier and moves to an HDD tier when it is not used for a while.
+	Tiers []Tier `yaml:"tiers,omitempty"`
+	// DemoteAfter is how long unused data stays on the SSD while an HDD tier
+	// has room.
+	DemoteAfter Duration `yaml:"demote_after,omitempty"`
+}
+
+// Tier is one directory for cached data.
+type Tier struct {
+	Path string `yaml:"path"`
+	Kind string `yaml:"kind,omitempty"` // auto, ssd, hdd
+	Max  Bytes  `yaml:"max,omitempty"`  // default: 40% of an SSD, 90% of an HDD
+}
+
+// Peer serves cached blobs to the other machines.
+type Peer struct {
+	Listen string `yaml:"listen,omitempty"` // "off" disables it
+	URL    string `yaml:"url,omitempty"`    // when others reach it by another address
+}
+
+// AgentNetwork is the guests' private network.
+type AgentNetwork struct {
+	// Subnet is cut into one small network per guest. It must not overlap with
+	// a network the machine is in.
+	Subnet string `yaml:"subnet,omitempty"`
+	// DNS servers to ask on behalf of guests. Default: the machine's own.
+	DNS []string `yaml:"dns,omitempty"`
+	// Unprotected runs guests even when this machine cannot keep them away from
+	// the local network. Only for isolated machines and trusted jobs.
+	Unprotected bool `yaml:"unprotected,omitempty"`
+}
+
+// Shared tunes mode: shared.
+type Shared struct {
+	// IdleAfter is how long the owner must be away before the machine takes jobs.
+	IdleAfter Duration `yaml:"idle_after,omitempty"`
+	// OnBattery allows work on battery power.
+	OnBattery bool `yaml:"on_battery,omitempty"`
+}
+
+// LoadAgent reads path. A missing file is fine when it is the default one:
+// everything has a default.
+func LoadAgent(path string) (Agent, error) {
+	var c Agent
+	err := load(path, &c)
+	if errors.Is(err, os.ErrNotExist) && path == DefaultFile("agent") {
+		err = nil
+	}
+	if err != nil {
+		return c, err
+	}
+	if err := c.Finish(); err != nil {
+		return c, fmt.Errorf("%s: %w", path, err)
+	}
+	return c, nil
+}
+
+// Finish fills in defaults and checks the result. Call it after changing fields
+// from command line flags.
+func (c *Agent) Finish() error {
+	if c.Name == "" {
+		c.Name, _ = os.Hostname()
+		c.Name, _, _ = strings.Cut(c.Name, ".")
+	}
+	if c.DataDir == "" {
+		c.DataDir = DefaultDir("agent")
+	}
+	if c.Mode == "" {
+		c.Mode = "dedicated"
+		if !c.Hours.Always() {
+			c.Mode = "schedule"
+		}
+	}
+	if c.CPURatio == 0 {
+		c.CPURatio = 2
+	}
+	if c.VMDir == "" {
+		c.VMDir = filepath.Join(c.DataDir, "vms")
+	}
+	if c.Backend == "" {
+		c.Backend = "auto"
+	}
+	if len(c.Cache.Tiers) == 0 {
+		c.Cache.Tiers = []Tier{{Path: filepath.Join(c.DataDir, "cache")}}
+	}
+	for i := range c.Cache.Tiers {
+		if c.Cache.Tiers[i].Kind == "" {
+			c.Cache.Tiers[i].Kind = "auto"
+		}
+	}
+	if c.Cache.DemoteAfter == 0 {
+		c.Cache.DemoteAfter = Duration(3 * Day)
+	}
+	if c.Peer.Listen == "" {
+		c.Peer.Listen = ":7444"
+	}
+	if c.Network.Subnet == "" {
+		c.Network.Subnet = "10.213.0.0/16"
+	}
+	if c.Shared.IdleAfter == 0 {
+		c.Shared.IdleAfter = Duration(5 * 60 * 1e9)
+	}
+	c.Log.setDefaults()
+	return c.validate()
+}
+
+func (c *Agent) validate() error {
+	var errs []error
+	bad := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
+
+	errs = append(errs, c.Log.validate(),
+		oneOf("mode", c.Mode, "dedicated", "shared", "schedule"),
+		oneOf("backend", c.Backend, "auto", "qemu", "tart", "hyperv"))
+	if c.Name == "" {
+		bad("name: this machine has no host name, set one")
+	}
+	if c.Mode == "schedule" && c.Hours.Always() {
+		bad("hours: mode schedule needs a schedule, such as \"mon-fri 19:00-08:00\"")
+	}
+	if c.CPURatio < 1 || c.CPURatio > 16 {
+		bad("cpu_ratio: must be between 1 and 16")
+	}
+	if c.Limits.CPU < 0 || c.Limits.VMs < 0 {
+		bad("limits: must not be negative")
+	}
+	seen := map[string]bool{}
+	for i, t := range c.Cache.Tiers {
+		errs = append(errs, oneOf(fmt.Sprintf("cache.tiers[%d].kind", i), t.Kind, "auto", "ssd", "hdd"))
+		if !filepath.IsAbs(t.Path) {
+			bad("cache.tiers[%d].path: must be an absolute path", i)
+		}
+		if p := filepath.Clean(t.Path); seen[p] {
+			bad("cache.tiers[%d].path: %s is listed twice", i, p)
+		} else {
+			seen[p] = true
+		}
+	}
+	if p, err := netip.ParsePrefix(c.Network.Subnet); err != nil || !p.Addr().Is4() || !p.Addr().IsPrivate() || p.Bits() > 24 || p != p.Masked() {
+		bad("network.subnet: %q must be a private IPv4 network of at least /24, such as 10.213.0.0/16", c.Network.Subnet)
+	}
+	for i, d := range c.Network.DNS {
+		if _, err := netip.ParseAddr(d); err != nil {
+			bad("network.dns[%d]: %q is not an IP address", i, d)
+		}
+	}
+	return errors.Join(errs...)
+}

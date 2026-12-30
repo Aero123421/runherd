@@ -1,0 +1,115 @@
+// Package api defines everything that crosses a process boundary: the messages
+// between the server, agents, guests and admin clients. It has no behaviour
+// beyond small helpers, and it depends on nothing else in this module.
+package api
+
+import (
+	"log/slog"
+	"runtime"
+	"time"
+)
+
+// Secret is a string that is never printed. JSON carries the real value, so
+// only put it into messages that travel over an authenticated channel.
+type Secret string
+
+const redacted = "[redacted]"
+
+func (s Secret) String() string               { return redacted }
+func (s Secret) GoString() string             { return redacted }
+func (s Secret) LogValue() slog.Value         { return slog.StringValue(redacted) }
+func (s Secret) Reveal() string               { return string(s) }
+func (s Secret) MarshalText() ([]byte, error) { return []byte(s), nil }
+
+// OS is an operating system, named as users write it.
+type OS string
+
+const (
+	Linux   OS = "linux"
+	MacOS   OS = "macos"
+	Windows OS = "windows"
+)
+
+// Arch is a CPU architecture, named as GitHub names it.
+type Arch string
+
+const (
+	X64   Arch = "x64"
+	ARM64 Arch = "arm64"
+)
+
+// Platform is what a guest runs.
+type Platform struct {
+	OS   OS   `json:"os"`
+	Arch Arch `json:"arch"`
+}
+
+func (p Platform) String() string { return string(p.OS) + "/" + string(p.Arch) }
+
+// HostPlatform is the platform this process runs on.
+func HostPlatform() Platform {
+	p := Platform{OS: OS(runtime.GOOS), Arch: X64}
+	if runtime.GOOS == "darwin" {
+		p.OS = MacOS
+	}
+	if runtime.GOARCH == "arm64" {
+		p.Arch = ARM64
+	}
+	return p
+}
+
+// Resources is the shape of a VM, or room on a machine.
+type Resources struct {
+	CPU       int   `json:"cpu"`
+	MemoryMiB int64 `json:"memory_mib"`
+	DiskGiB   int64 `json:"disk_gib"`
+}
+
+// Add returns r + o.
+func (r Resources) Add(o Resources) Resources {
+	return Resources{r.CPU + o.CPU, r.MemoryMiB + o.MemoryMiB, r.DiskGiB + o.DiskGiB}
+}
+
+// Error is the body of every failed request.
+type Error struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+	// RetryAfterSeconds is set when trying again later can help.
+	RetryAfterSeconds int `json:"retry_after_seconds,omitempty"`
+}
+
+func (e *Error) Error() string { return e.Code + ": " + e.Message }
+
+// Error codes shared by all endpoints.
+const (
+	CodeBadRequest   = "bad_request"
+	CodeUnauthorized = "unauthorized"
+	CodeForbidden    = "forbidden"
+	CodeNotFound     = "not_found"
+	CodeConflict     = "conflict"
+	CodeNotLeader    = "not_leader"
+	CodeUnavailable  = "unavailable"
+	CodeInternal     = "internal"
+)
+
+// Purpose says who an instance works for.
+type Purpose string
+
+const (
+	PurposeWarm   Purpose = "warm" // booted ahead of time, not yet assigned
+	PurposeGitHub Purpose = "github"
+	PurposeGitLab Purpose = "gitlab"
+)
+
+// Timing bounds that both sides of a protocol must agree on.
+const (
+	// MaxPoll bounds every long poll.
+	MaxPoll = 25 * time.Second
+	// GuestPort is where an agent serves its guests, on the host-only address.
+	GuestPort = 7470
+	// ForwarderPort is where the guest helper serves the job's cache client,
+	// on the guest's own address so that job containers can reach it.
+	ForwarderPort = 7471
+	// CacheHost resolves to the agent inside every guest.
+	CacheHost = "cache.runherd.internal"
+)

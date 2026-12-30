@@ -1,0 +1,239 @@
+package api
+
+import "time"
+
+// Agents dial the server; the server never dials an agent. After enrolling, an
+// agent keeps one request open: Sync. It sends everything it observes and gets
+// back everything it should be doing. Both directions are complete states, not
+// events, so a lost message or a restart on either side changes nothing.
+
+// EnrollRequest trades a join token for a client certificate.
+type EnrollRequest struct {
+	Token Secret `json:"token"`
+	CSR   string `json:"csr"` // PEM
+	Name  string `json:"name"`
+	Facts Facts  `json:"facts"`
+}
+
+// EnrollResponse carries the agent's identity.
+type EnrollResponse struct {
+	AgentID     string   `json:"agent_id"`
+	Certificate string   `json:"certificate"` // PEM, client certificate
+	CA          string   `json:"ca"`          // PEM, trust anchor for the server and other agents
+	Servers     []string `json:"servers"`
+}
+
+// RenewRequest asks for a new certificate before the current one runs out.
+type RenewRequest struct {
+	CSR string `json:"csr"`
+}
+
+// RenewResponse carries the new certificate.
+type RenewResponse struct {
+	Certificate string `json:"certificate"`
+	CA          string `json:"ca"`
+}
+
+// Facts describe a machine. They change rarely.
+type Facts struct {
+	Hostname     string         `json:"hostname"`
+	Platform     Platform       `json:"platform"`
+	OSVersion    string         `json:"os_version,omitempty"`
+	AgentVersion string         `json:"agent_version"`
+	CPUs         int            `json:"cpus"`
+	MemoryMiB    int64          `json:"memory_mib"`
+	Backends     []BackendFacts `json:"backends,omitempty"`
+	// PeerURL is where other agents can fetch cached blobs from this one. Empty
+	// when the agent does not listen; peers then treat its blobs as a miss.
+	PeerURL string `json:"peer_url,omitempty"`
+}
+
+// BackendFacts describe one way this machine can run VMs.
+type BackendFacts struct {
+	Name   string     `json:"name"`
+	Guests []Platform `json:"guests"`
+	// MaxPerOS bounds how many guests of an OS may run at once, such as the two
+	// macOS guests Apple allows per Mac. No entry means no bound.
+	MaxPerOS map[OS]int `json:"max_per_os,omitempty"`
+	// AttachDisk says whether disks can be added to a running guest.
+	AttachDisk bool `json:"attach_disk"`
+}
+
+// AgentState is what an agent observes about itself right now.
+type AgentState struct {
+	Mode string `json:"mode"` // dedicated, shared, schedule
+	// Accepting is false while the machine wants no new work, such as while its
+	// owner uses it. Reason says why, for people.
+	Accepting bool   `json:"accepting"`
+	Reason    string `json:"reason,omitempty"`
+	// Room is the most that guests may use on this machine in total.
+	Room Resources `json:"room"`
+	// CPURatio is how many guest CPUs may share one CPU of Room.
+	CPURatio float64      `json:"cpu_ratio"`
+	Images   []ImageState `json:"images,omitempty"`
+	Tiers    []TierState  `json:"tiers,omitempty"`
+}
+
+// ImageState says how far an image is on this machine.
+type ImageState struct {
+	Name    string `json:"name"`
+	Digest  string `json:"digest,omitempty"`
+	Phase   string `json:"phase"` // missing, fetching, building, ready, failed
+	Message string `json:"message,omitempty"`
+}
+
+// TierState is the fill level of one cache tier.
+type TierState struct {
+	Kind     string `json:"kind"` // ssd, hdd
+	Path     string `json:"path"`
+	Capacity int64  `json:"capacity"` // bytes the cache may use
+	Used     int64  `json:"used"`
+	Blobs    int    `json:"blobs"`
+}
+
+// SyncRequest is an agent's complete state.
+type SyncRequest struct {
+	// Session is new each time the agent process starts.
+	Session   string           `json:"session"`
+	Facts     Facts            `json:"facts"`
+	State     AgentState       `json:"state"`
+	Instances []InstanceStatus `json:"instances"`
+	// Revision is the desired state the agent already has. The server answers at
+	// once when its own differs, and otherwise holds the request.
+	Revision    string `json:"revision,omitempty"`
+	WaitSeconds int    `json:"wait_seconds"`
+}
+
+// SyncResponse is the complete state the server wants.
+type SyncResponse struct {
+	Revision  string         `json:"revision"`
+	Settings  AgentSettings  `json:"settings"`
+	Instances []InstanceSpec `json:"instances"`
+	Tunnels   []TunnelOffer  `json:"tunnels,omitempty"`
+}
+
+// AgentSettings apply to the whole machine.
+type AgentSettings struct {
+	// AllowPrivate lists private networks guests may reach. Everything else that
+	// is not public stays blocked.
+	AllowPrivate []string    `json:"allow_private,omitempty"`
+	Images       []ImageSpec `json:"images,omitempty"`
+}
+
+// ImageSpec is an image the machine should have ready.
+type ImageSpec struct {
+	Name     string   `json:"name"`
+	Platform Platform `json:"platform"`
+	// Digest is empty when the machine builds or pulls the image by itself.
+	Digest string `json:"digest,omitempty"`
+	Size   int64  `json:"size,omitempty"`
+	// Source is backend specific, such as a registry reference for macOS.
+	Source string `json:"source,omitempty"`
+	// Signature is the server's signature over the manifest.
+	Manifest  string   `json:"manifest,omitempty"`
+	Signature string   `json:"signature,omitempty"`
+	Peers     []string `json:"peers,omitempty"`
+}
+
+// InstancePhase is what an agent observes about a VM.
+type InstancePhase string
+
+const (
+	PhaseBooting InstancePhase = "booting" // VM created, guest not heard from
+	PhaseReady   InstancePhase = "ready"   // guest waits for an assignment
+	PhaseRunning InstancePhase = "running" // assignment handed over
+	PhaseExited  InstancePhase = "exited"  // the runner ended; the VM may be removed
+	PhaseFailed  InstancePhase = "failed"  // the VM is unusable
+)
+
+// Ended reports whether nothing more will happen in the VM.
+func (p InstancePhase) Ended() bool { return p == PhaseExited || p == PhaseFailed }
+
+// InstanceSpec is a VM the agent should have. An instance the agent has and the
+// server does not list must be destroyed.
+type InstanceSpec struct {
+	ID        string    `json:"id"`
+	Purpose   Purpose   `json:"purpose"`
+	Size      string    `json:"size"`
+	Platform  Platform  `json:"platform"`
+	Resources Resources `json:"resources"`
+	Image     string    `json:"image"`
+	// BootBefore is when a guest that has not reported counts as failed.
+	BootBefore time.Time `json:"boot_before"`
+	// Assignment is nil until the server knows that the guest is ready.
+	Assignment *Assignment `json:"assignment,omitempty"`
+}
+
+// Assignment turns a ready VM into a runner for exactly one job.
+type Assignment struct {
+	GitHub *GitHubAssignment `json:"github,omitempty"`
+	GitLab *GitLabAssignment `json:"gitlab,omitempty"`
+	// MaxSeconds is the longest the VM may live after it got the assignment.
+	MaxSeconds int64 `json:"max_seconds"`
+}
+
+// GitHubAssignment starts GitHub's runner.
+type GitHubAssignment struct {
+	JITConfig Secret `json:"jit_config"`
+	ServerURL string `json:"server_url"` // https://github.com or a GHES address
+	// AllowForks lets pull requests from other repositories run.
+	AllowForks bool `json:"allow_forks"`
+	// WaitedSeconds is how long the job had waited when it got this VM.
+	WaitedSeconds int64 `json:"waited_seconds"`
+}
+
+// GitLabAssignment lets gitlab-runner in over SSH.
+type GitLabAssignment struct {
+	AuthorizedKey string `json:"authorized_key"`
+}
+
+// InstanceStatus is what the agent observes about one VM.
+type InstanceStatus struct {
+	ID      string        `json:"id"`
+	Phase   InstancePhase `json:"phase"`
+	Message string        `json:"message,omitempty"`
+	ReadyAt time.Time     `json:"ready_at,omitzero"`
+	Runner  string        `json:"runner_version,omitempty"`
+	Job     *JobReport    `json:"job,omitempty"`
+	Result  *RunResult    `json:"result,omitempty"`
+	// GitLabAuthorized is set once the guest accepts the assignment's SSH key.
+	GitLabAuthorized bool `json:"gitlab_authorized,omitempty"`
+}
+
+// JobReport is what the job-started hook saw. The hook runs before any code
+// from the repository, so the first report can be believed.
+type JobReport struct {
+	Repository     string    `json:"repository"`
+	RepositoryID   string    `json:"repository_id,omitempty"`
+	HeadRepository string    `json:"head_repository,omitempty"` // of a pull request
+	Event          string    `json:"event"`
+	Ref            string    `json:"ref,omitempty"`
+	RunID          string    `json:"run_id,omitempty"`
+	RunAttempt     string    `json:"run_attempt,omitempty"`
+	Job            string    `json:"job,omitempty"`
+	Workflow       string    `json:"workflow,omitempty"`
+	StartedAt      time.Time `json:"started_at"`
+	Refused        string    `json:"refused,omitempty"` // why the job was not allowed
+}
+
+// Fork reports whether the job runs code from another repository.
+func (j JobReport) Fork() bool {
+	return j.HeadRepository != "" && j.HeadRepository != j.Repository
+}
+
+// RunResult is what is known once a runner ended.
+type RunResult struct {
+	ExitCode      int       `json:"exit_code"`
+	EndedAt       time.Time `json:"ended_at"`
+	PeakMemoryMiB int64     `json:"peak_memory_mib,omitempty"`
+	CacheHits     int       `json:"cache_hits,omitempty"`
+	CacheMisses   int       `json:"cache_misses,omitempty"`
+}
+
+// TunnelOffer asks the agent to open /agent/v1/tunnels/{id} and join it to a
+// port of one of its guests.
+type TunnelOffer struct {
+	ID       string `json:"id"`
+	Instance string `json:"instance"`
+	Port     int    `json:"port"`
+}
