@@ -15,7 +15,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
+	"syscall"
 	"time"
 
 	"runherd/internal/api"
@@ -237,6 +239,9 @@ func (l *Link) Do(ctx context.Context, method, path string, in, out any) (bool, 
 		}
 		if ctx.Err() != nil {
 			return false, ctx.Err()
+		}
+		if runtime.GOOS == "darwin" && errors.Is(err, syscall.EHOSTUNREACH) {
+			err = fmt.Errorf("%w; if it stays like this, allow Runherd to use the local network in System Settings > Privacy & Security > Local Network", err)
 		}
 		errs = append(errs, fmt.Errorf("%s: %w", server, err))
 	}

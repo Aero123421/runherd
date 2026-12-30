@@ -62,8 +62,8 @@ for part in server agent; do
 			[ "$(id -u)" = 0 ] || sudo=sudo
 			$sudo "$dir/runherd" service restart $part
 		fi
-	elif launchctl print "gui/$(id -u)/dev.runherd.$part" >/dev/null 2>&1; then
-		"$dir/runherd" service restart $part
+	elif launchctl print "gui/${SUDO_UID:-$(id -u)}/dev.runherd.$part" >/dev/null 2>&1; then
+		${SUDO_UID:+sudo -H -u "#$SUDO_UID"} "$dir/runherd" service restart $part
 	fi
 done
 

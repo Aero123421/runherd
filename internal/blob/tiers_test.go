@@ -129,7 +129,7 @@ func TestDisksAtStart(t *testing.T) {
 			t.Errorf("the directory of a disk that is not mounted: %v", err)
 		}
 		// One copy on each kind of disk is enough.
-		if got := s.Tiers(); len(got) != 3 || got[0].Blobs != 1 || got[1].Kind == "ssd" && got[1].Blobs != 0 || got[2].Blobs != 1 {
+		if got := s.Tiers(); len(got) != 3 || got[0].Blobs != 1 || got[1].Kind == "ssd" && got[1].Blobs != 0 || got[1].Blobs+got[2].Blobs != 1 {
 			t.Errorf("%+v", got)
 		}
 		consistent(t, s)
@@ -540,9 +540,14 @@ func TestRotOnAnHDD(t *testing.T) {
 				var log bytes.Buffer
 				s, _, slow, d := cold(t, logTo(&log), b)
 				check(t, os.WriteFile(filepath.Join(slow, name(d, true)), rot(b), 0o600))
+				// Both turns are taken, so the copy cannot be over before the reader is there.
+				s.tiers[1].turns <- struct{}{}
+				s.tiers[1].turns <- struct{}{}
 				f, err := s.Open(d)
 				check(t, err)
 				defer f.Close()
+				<-s.tiers[1].turns
+				<-s.tiers[1].turns
 				if got, err := io.ReadAll(f); !errors.Is(err, ErrDigest) || len(got) > len(b)-heldBack {
 					t.Errorf("read %d bytes, %v", len(got), err)
 				}

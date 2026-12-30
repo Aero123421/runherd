@@ -84,7 +84,7 @@ func TestCommands(t *testing.T) {
 	}
 
 	run(`(?s)1 of 1 machine online, 1 job running.*acme .*runherd-linux`, "status")
-	run(`one +ready +linux/x64`, "machine", "list")
+	run("one +ready +"+api.HostPlatform().String(), "machine", "list")
 	run(`(?s)one: ready.*room=3.*linux-x64 +ready`, "machine", "show", "one")
 	run(`one `, "machine", "label", "one", "team=web", "room-")
 	run(`team=web`, "machine", "show", "one")

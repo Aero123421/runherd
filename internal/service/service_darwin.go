@@ -34,11 +34,35 @@ func where(r Role) (location, error) {
 	return location{"gui/" + u.Uid, filepath.Join(u.HomeDir, "Library/LaunchAgents", r.label()+".plist"), filepath.Join(u.HomeDir, "Library/Logs/Runherd")}, nil
 }
 
+// installed is where, or ErrNotInstalled.
+func installed(r Role) (location, error) {
+	p, err := where(r)
+	if err != nil {
+		return p, err
+	}
+	if _, err := os.Stat(p.plist); errors.Is(err, fs.ErrNotExist) {
+		return p, ErrNotInstalled
+	}
+	return p, nil
+}
+
 // Allowed reports whether this person can install services, and what to do if
 // not.
 func Allowed() error {
-	_, err := where(Agent)
-	return err
+	p, err := where(Agent)
+	if err != nil {
+		return err
+	}
+	return p.session(context.Background())
+}
+
+// session reports whether the person is logged in at the screen. launchd has a place
+// for their programs only then; a login over SSH is not enough.
+func (p location) session(ctx context.Context) error {
+	if launchctl(ctx, "print", p.domain) != nil {
+		return errors.New("Runherd only runs while you are logged in at the screen of this Mac: log in there, or with Screen Sharing from another computer, best with automatic login (System Settings > Users & Groups), and try again")
+	}
+	return nil
 }
 
 // plist is the text of the launchd job.
@@ -53,8 +77,9 @@ func plist(program string, d Definition, logs string) string {
 		args += "\n\t\t" + text(a)
 	}
 	log := text(filepath.Join(logs, string(d.Role)+".out")) // what is said before LogFile is open, and crashes
-	// AbandonProcessGroup leaves VMs alone when the agent is restarted. Homebrew's
-	// directories are not in the path of launchd jobs.
+	// AbandonProcessGroup leaves VMs alone when the agent is restarted. ExitTimeOut
+	// gives it the time to end the one that prepares an image. Homebrew's directories
+	// are not in the path of launchd jobs.
 	return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -78,6 +103,8 @@ func plist(program string, d Definition, logs string) string {
 	<integer>5</integer>
 	<key>AbandonProcessGroup</key>
 	<true/>
+	<key>ExitTimeOut</key>
+	<integer>45</integer>
 	<key>ProcessType</key>
 	<string>Interactive</string>
 	<key>StandardOutPath</key>
@@ -90,7 +117,7 @@ func plist(program string, d Definition, logs string) string {
 }
 
 func launchctl(ctx context.Context, args ...string) error {
-	_, err := output(ctx, "/bin/launchctl", args...)
+	_, err := output(ctx, "launchctl", args...)
 	return err
 }
 
@@ -120,10 +147,30 @@ func install(ctx context.Context, d Definition) error {
 	if err := bootout(ctx, p, d.Role); err != nil { // an older one
 		return err
 	}
-	if err := launchctl(ctx, "bootstrap", p.domain, p.plist); err != nil {
+	return load(ctx, p, d.Role)
+}
+
+// load starts a service now and at every login.
+func load(ctx context.Context, p location, r Role) error {
+	target := p.domain + "/" + r.label()
+	// launchd refuses what somebody has switched off, until it is switched on again.
+	if err := launchctl(ctx, "enable", target); err != nil {
 		return err
 	}
-	return launchctl(ctx, "enable", p.domain+"/"+d.Role.label())
+	for try := 0; ; try++ {
+		if launchctl(ctx, "print", target) == nil {
+			return nil // it is there already
+		}
+		err := launchctl(ctx, "bootstrap", p.domain, p.plist)
+		if err == nil {
+			return nil
+		}
+		// After a bootout, launchd may refuse a moment longer than it shows the service.
+		if try == 20 || ctx.Err() != nil {
+			return fmt.Errorf("macOS does not start it, look whether runherd is switched on in System Settings > General > Login Items & Extensions: %w", err)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 }
 
 // bootout stops a service if it runs and waits until launchd has let go of it.
@@ -135,7 +182,7 @@ func bootout(ctx context.Context, p location, r Role) error {
 		return nil
 	}
 	err := launchctl(ctx, "bootout", target)
-	for deadline := time.Now().Add(20 * time.Second); loaded(); time.Sleep(200 * time.Millisecond) {
+	for deadline := time.Now().Add(time.Minute); loaded(); time.Sleep(200 * time.Millisecond) {
 		if time.Now().After(deadline) || ctx.Err() != nil {
 			return errors.Join(fmt.Errorf("%s does not stop", r.label()), err)
 		}
@@ -145,27 +192,27 @@ func bootout(ctx context.Context, p location, r Role) error {
 
 // Remove stops the service and forgets it. Data stays.
 func Remove(ctx context.Context, r Role) error {
-	p, err := where(r)
+	p, err := installed(r)
 	if err != nil {
 		return err
-	}
-	if _, err := os.Stat(p.plist); errors.Is(err, fs.ErrNotExist) {
-		return ErrNotInstalled
 	}
 	return errors.Join(bootout(ctx, p, r), os.Remove(p.plist))
 }
 
 func start(ctx context.Context, r Role) error {
-	p, err := where(r)
+	p, err := installed(r)
 	if err != nil {
 		return err
 	}
-	return launchctl(ctx, "bootstrap", p.domain, p.plist)
+	if err := p.session(ctx); err != nil {
+		return err
+	}
+	return load(ctx, p, r)
 }
 
 // Stop stops the service until the next boot or login.
 func Stop(ctx context.Context, r Role) error {
-	p, err := where(r)
+	p, err := installed(r)
 	if err != nil {
 		return err
 	}
@@ -174,18 +221,21 @@ func Stop(ctx context.Context, r Role) error {
 
 // Status asks the system about the service.
 func Status(ctx context.Context, r Role) (State, error) {
-	p, err := where(r)
+	p, err := installed(r)
+	if errors.Is(err, ErrNotInstalled) {
+		return State{Detail: "not installed"}, nil
+	}
 	if err != nil {
 		return State{}, err
 	}
-	if _, err := os.Stat(p.plist); errors.Is(err, fs.ErrNotExist) {
-		return State{Detail: "not installed"}, nil
+	out, err := output(ctx, "launchctl", "print", p.domain+"/"+r.label())
+	switch {
+	case err == nil:
+		return parsePrint(out), nil
+	case p.session(ctx) != nil:
+		return State{Installed: true, Detail: "starts when you log in at the screen of this Mac"}, nil
 	}
-	out, err := output(ctx, "/bin/launchctl", "print", p.domain+"/"+r.label())
-	if err != nil {
-		return State{Installed: true, Detail: "not loaded"}, nil
-	}
-	return parsePrint(out), nil
+	return State{Installed: true, Detail: "stopped"}, nil
 }
 
 func parsePrint(out string) State {

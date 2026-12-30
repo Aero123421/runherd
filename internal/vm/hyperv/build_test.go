@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -39,8 +40,8 @@ func TestBuild(t *testing.T) {
 	go func() { done <- b.Build(t.Context(), v) }()
 	select {
 	case err := <-done:
-		if errors.Is(err, os.ErrPermission) {
-			t.Skip(err) // the port for DHCP
+		if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EADDRNOTAVAIL) {
+			t.Skip(err) // the port for DHCP, and only Linux has all of 127.0.0.0/8
 		}
 		t.Fatal(err)
 	case <-time.After(100 * time.Millisecond):
@@ -103,8 +104,8 @@ func TestBuildIsCancelled(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer cancel()
-	if err := b.Build(ctx, v); errors.Is(err, os.ErrPermission) {
-		t.Skip(err) // the port for DHCP
+	if err := b.Build(ctx, v); errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EADDRNOTAVAIL) {
+		t.Skip(err) // the port for DHCP, and only Linux has all of 127.0.0.0/8
 	} else if !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("error is %v", err)
 	}

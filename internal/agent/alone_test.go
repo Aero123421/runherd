@@ -226,8 +226,8 @@ func TestWhatJobsSay(t *testing.T) {
 	for _, c := range []struct {
 		i    *instance
 		news int
-	}{{github, 0}, {gitlab, 1}, {gitlab, 0}} {
-		if _, err := a.authorized(nil, c.i); err != nil {
+	}{{github, 1}, {github, 0}, {gitlab, 1}, {gitlab, 0}} {
+		if _, err := a.listening(nil, c.i); err != nil {
 			t.Error(err)
 		}
 		if len(a.wake) != c.news {

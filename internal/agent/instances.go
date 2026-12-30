@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -245,7 +246,10 @@ const refusedFor = time.Minute
 // that never end or fill the disk.
 func (a *Agent) watch(ctx context.Context) {
 	const every = 2 * time.Second
-	problem := ""
+	problem, silent := "", "the guest did not report in time"
+	if runtime.GOOS == "darwin" {
+		silent += "; if the firewall of this Mac is on, allow connections to runherd in System Settings > Network > Firewall > Options"
+	}
 	var made time.Time // when makeRoom last saw a VM go
 	for t := time.NewTicker(every); ; {
 		select {
@@ -281,7 +285,7 @@ func (a *Agent) watch(ctx context.Context) {
 			case !running[id]:
 				changed = i.set(api.PhaseFailed, "the VM stopped by itself") || changed
 			case i.Status.Phase == api.PhaseBooting && now.Sub(i.CreatedAt) > time.Duration(i.Spec.BootSeconds)*time.Second:
-				changed = i.set(api.PhaseFailed, "the guest did not report in time") || changed
+				changed = i.set(api.PhaseFailed, silent) || changed
 			case !i.HandedAt.IsZero() && i.MaxSeconds > 0 && now.Sub(i.HandedAt) > time.Duration(i.MaxSeconds)*time.Second:
 				changed = i.set(api.PhaseFailed, "the job ran for longer than allowed") || changed
 			case !i.RefusedAt.IsZero() && now.Sub(i.RefusedAt) > refusedFor:

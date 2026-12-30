@@ -26,6 +26,9 @@ func TestDocumentation(t *testing.T) {
 	}
 	// The defaults that are documented are those of a service on Linux.
 	server, agent := Server{DataDir: "/var/lib/runherd/server"}, Agent{DataDir: "/var/lib/runherd/agent"}
+	if runtime.GOOS == "darwin" {
+		agent.Network.Subnet = "10.213.0.0/16" // Macs have no default
+	}
 	for name, c := range map[string]struct {
 		documented, defaults interface{ Finish() error }
 	}{

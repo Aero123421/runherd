@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"runtime"
 	"time"
 
 	"runherd/internal/api"
@@ -52,9 +51,6 @@ func (f facts) problem() error {
 // for a minute.
 func (b *Backend) Probe(ctx context.Context) (api.BackendFacts, error) {
 	none := api.BackendFacts{Name: b.Name()}
-	if runtime.GOARCH != "amd64" {
-		return none, errors.New("Windows on ARM is not supported yet")
-	}
 	b.probing.Lock()
 	defer b.probing.Unlock()
 	if b.probed.IsZero() || time.Since(b.probed) > time.Minute {

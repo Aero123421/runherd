@@ -63,14 +63,17 @@ func (v *vm) path(path string) string {
 
 func newVM(t *testing.T) *vm {
 	v := &vm{t: t, agent: newFakeAgent(t), github: newGitHub(t)}
-	dir := t.TempDir()
+	dir, err := filepath.EvalSymlinks(t.TempDir()) // GitHub's client compares paths, and a Mac has a link there
+	if err != nil {
+		t.Fatal(err)
+	}
 	newRunner(t, dir)
 	v.node = filepath.Join(dir, "externals", "node24", "bin", "node")
 	v.Helper = &Helper{
 		Boot:      api.Bootstrap{Version: 1, Instance: "i", AgentURL: v.agent.URL, Token: vmToken},
 		RunnerDir: dir, StateDir: filepath.Join(dir, "state"), Log: slog.New(slog.NewTextHandler(t.Output(), nil)),
 	}
-	err := errors.Join(os.MkdirAll(v.workspace(), 0o755), os.Mkdir(filepath.Join(dir, "_work", "_temp"), 0o755))
+	err = errors.Join(os.MkdirAll(v.workspace(), 0o755), os.Mkdir(filepath.Join(dir, "_work", "_temp"), 0o755))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,11 +111,12 @@ func newRunner(t *testing.T, dir string) {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"node24", "node24_alpine"} {
-		bin := filepath.Join(dir, "externals", name, "bin")
-		if err := os.MkdirAll(bin, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(node, filepath.Join(bin, "node")); err != nil {
+		externals := filepath.Join(dir, "externals", name)
+		if err := errors.Join(
+			os.MkdirAll(filepath.Join(externals, "bin"), 0o755),
+			os.Symlink(node, filepath.Join(externals, "bin", "node")),
+			os.Symlink(filepath.Join(node, "../../lib"), filepath.Join(externals, "lib")), // Homebrew's node looks here for its library
+		); err != nil {
 			t.Fatal(err)
 		}
 	}
