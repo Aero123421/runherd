@@ -1,0 +1,26 @@
+//go:build !linux
+
+package guest
+
+import (
+	"context"
+	"log/slog"
+	"runtime"
+
+	"runherd/internal/api"
+	"runherd/internal/httpjson"
+)
+
+type volumes struct{ unusable error }
+
+func newVolumes(string, api.Secret, *slog.Logger) *volumes {
+	return &volumes{unusable: httpjson.Errorf(codeUnsupported, "volumes only work on Linux, not on %s", runtime.GOOS)}
+}
+
+func (v *volumes) restore(context.Context, api.Secret, VolumeRequest) (RestoreResponse, error) {
+	return RestoreResponse{}, v.unusable
+}
+
+func (v *volumes) save(context.Context, api.Secret, VolumeRequest) (SaveResponse, error) {
+	return SaveResponse{}, v.unusable
+}

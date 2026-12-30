@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"runtime"
 	"syscall"
 
 	"runherd/internal/guest"
@@ -15,6 +17,15 @@ import (
 )
 
 func main() {
+	// Installed in place of the node that GitHub's runner uses, this program has one
+	// job, and little time for it.
+	if self, err := os.Executable(); err == nil && guest.IsLauncher(self) {
+		code, err := guest.Launch(self, os.Args[1:])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "runherd-guest:", err)
+		}
+		os.Exit(code)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx, os.Args[1:]); err != nil {
@@ -31,8 +42,10 @@ func run(ctx context.Context, args []string) error {
 	switch args[0] {
 	case "run":
 		bootstrap := fs.String("bootstrap", "", "path of bootstrap.json")
-		runner := fs.String("runner", "/opt/runherd/runner", "directory of GitHub's runner")
-		state := fs.String("state", "/run/runherd", "directory for state")
+		runnerDir, stateDir := defaults()
+		runner := fs.String("runner", runnerDir, "directory of GitHub's runner")
+		state := fs.String("state", stateDir, "directory for state")
+		user := fs.String("user", "", "user who runs jobs, if the helper runs as root (Linux)")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
@@ -40,7 +53,7 @@ func run(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		h := &guest.Helper{Boot: b, RunnerDir: *runner, StateDir: *state, Log: slog.Default()}
+		h := &guest.Helper{Boot: b, RunnerDir: *runner, StateDir: *state, User: *user, Log: slog.Default()}
 		return h.Run(ctx)
 	case "hook":
 		state := fs.String("state", "", "path of the state file")
@@ -56,4 +69,20 @@ func run(ctx context.Context, args []string) error {
 		return nil
 	}
 	return fmt.Errorf("unknown command %q", args[0])
+}
+
+// defaults returns the directories of GitHub's runner and of the helper's state,
+// as images have them.
+func defaults() (runner, state string) {
+	switch runtime.GOOS {
+	case "linux":
+		return "/opt/runherd/runner", "/run/runherd"
+	case "windows":
+		runner = `C:\runherd\runner`
+	default:
+		runner = "/opt/runherd/runner"
+	}
+	// Not among temporary files: some jobs delete those to get space, and the runner
+	// needs its hooks until the end.
+	return runner, filepath.Join(runner, "runherd")
 }

@@ -1,0 +1,194 @@
+package guest
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"runherd/internal/api"
+	"runherd/internal/httpjson"
+)
+
+// GitHub's runner starts JavaScript actions with a node of its own and tells
+// them where GitHub's cache is. There is no setting for another cache, so this
+// program takes the place of that node: it changes the two addresses and then
+// becomes the real one.
+
+// nodeName is what the real node is called next to the launcher.
+const nodeName = "node-original"
+
+// forwarding tells launchers where the forwarder is. The file lies among the
+// runner's own programs, because those are all a job container sees of the VM.
+type forwarding struct {
+	URL string `json:"url"`
+	// Key proves that a caller belongs to the job. Without protection by the
+	// host, other machines can reach the forwarder too.
+	Key api.Secret `json:"key"`
+	// Direct lists hosts that must not be reached through a proxy.
+	Direct []string `json:"direct"`
+}
+
+const forwardingFile = "runherd.json"
+
+func exe(name string) string {
+	if runtime.GOOS == "windows" {
+		return name + ".exe"
+	}
+	return name
+}
+
+// IsLauncher reports whether the program at path was started in place of node.
+func IsLauncher(path string) bool { return strings.EqualFold(filepath.Base(path), exe("node")) }
+
+// Launch runs the real node next to self with args and returns its exit code.
+// On Unix it only returns when that fails.
+func Launch(self string, args []string) (int, error) {
+	dir := filepath.Dir(self)
+	if os.Getenv("ACTIONS_RESULTS_URL")+os.Getenv("ACTIONS_CACHE_URL") != "" {
+		if err := redirect(filepath.Join(dir, "..", "..", forwardingFile)); err != nil {
+			fmt.Fprintln(os.Stderr, "Runherd's cache is not available, GitHub's own is used instead:", err)
+		}
+	}
+	return become(filepath.Join(dir, exe(nodeName)), args)
+}
+
+// redirect points this process and what it starts at the forwarder. It changes
+// nothing if anything goes wrong.
+func redirect(file string) error {
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return err
+	}
+	var f forwarding
+	if err := json.Unmarshal(b, &f); err != nil {
+		return fmt.Errorf("%s: %w", file, err)
+	}
+	if os.Getenv("RUNHERD_URL") == f.URL {
+		return nil // started by an action, which has been through this
+	}
+	results := os.Getenv("ACTIONS_RESULTS_URL")
+	up := Upstream{ResultsURL: results}
+	if results != "" {
+		r, err := http.NewRequest(http.MethodGet, results, nil)
+		if err != nil {
+			return err
+		}
+		proxy, err := http.ProxyFromEnvironment(r)
+		if err != nil { // the error would show a password
+			return errors.New("the proxy in the environment is not a web address")
+		}
+		if proxy != nil {
+			up.Proxy = api.Secret(proxy.String())
+		}
+	}
+	// This also shows whether the forwarder can be reached from here.
+	forwarder := &httpjson.Client{
+		HTTP: &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil}},
+		Base: f.URL, Token: f.Key,
+	}
+	if _, err := forwarder.Do(context.Background(), http.MethodPost, "/_runherd/upstream", up, nil); err != nil {
+		return err
+	}
+
+	os.Setenv("RUNHERD_URL", f.URL)
+	os.Setenv("ACTIONS_CACHE_URL", f.URL+"/")
+	if results != "" {
+		os.Setenv("ACTIONS_RESULTS_URL", f.URL+"/")
+	}
+	if cmp.Or(os.Getenv("http_proxy"), os.Getenv("HTTP_PROXY"), os.Getenv("all_proxy"), os.Getenv("ALL_PROXY")) != "" {
+		direct := strings.Join(f.Direct, ",")
+		if old := cmp.Or(os.Getenv("no_proxy"), os.Getenv("NO_PROXY")); old != "" {
+			direct = old + "," + direct
+		}
+		os.Setenv("no_proxy", direct)
+		os.Setenv("NO_PROXY", direct)
+	}
+	return nil
+}
+
+// installLauncher puts this program in the place of every node that GitHub's
+// runner brings along, and returns the path of the copy it made for that. It
+// may be repeated, and whenever it is interrupted, node works.
+func (h *Helper) installLauncher(f forwarding) (string, error) {
+	externals := filepath.Join(h.RunnerDir, "externals")
+	nodes, err := filepath.Glob(filepath.Join(externals, "node*", "bin", exe("node")))
+	if err != nil || len(nodes) == 0 {
+		return "", err
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	b, err := json.Marshal(f)
+	if err != nil {
+		return "", err
+	}
+	if err := replaceFile(filepath.Join(externals, forwardingFile), b, 0o644); err != nil {
+		return "", err
+	}
+	// Every launcher is a link to this one copy.
+	program := filepath.Join(externals, exe("runherd-guest"))
+	if err := copyProgram(self, program); err != nil {
+		return "", err
+	}
+	for _, node := range nodes {
+		original := filepath.Join(filepath.Dir(node), exe(nodeName))
+		if _, err := os.Lstat(original); errors.Is(err, fs.ErrNotExist) {
+			if err := os.Link(node, original); err != nil {
+				return "", err
+			}
+		}
+		link := node + ".new"
+		_ = os.Remove(link)
+		if err := os.Link(program, link); err != nil {
+			return "", err
+		}
+		if err := os.Rename(link, node); err != nil {
+			return "", err
+		}
+	}
+	return program, nil
+}
+
+// replaceFile writes a file in such a way that nobody ever sees half of it.
+func replaceFile(path string, data []byte, mode fs.FileMode) error {
+	tmp := path + ".new"
+	_ = os.Remove(tmp)
+	if err := os.WriteFile(tmp, data, mode); err != nil {
+		return err
+	}
+	// Not left to the umask: other users have to read these files.
+	if err := os.Chmod(tmp, mode); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func copyProgram(from, to string) error {
+	in, err := os.Open(from)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp := to + ".new"
+	_ = os.Remove(tmp)
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o755)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(out, in)
+	if err := errors.Join(err, out.Chmod(0o755), out.Close()); err != nil {
+		return err
+	}
+	return os.Rename(tmp, to)
+}

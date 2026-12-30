@@ -1,0 +1,627 @@
+package guest
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"runherd/internal/api"
+)
+
+// The test program doubles as the launcher, as the real one does.
+func TestMain(m *testing.M) {
+	if self, err := os.Executable(); err == nil && IsLauncher(self) {
+		code, err := Launch(self, os.Args[1:])
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(code)
+	}
+	os.Exit(m.Run())
+}
+
+// vm is a helper with a forwarder and a directory like that of GitHub's runner,
+// in which the launcher stands in for the real node of this machine.
+type vm struct {
+	*Helper
+	t         *testing.T
+	agent     *fakeAgent
+	github    *httptest.Server // everything of GitHub that is not the cache
+	forwarder *forwarder
+	node      string
+	container int // a process of the job container that actions run in, if any
+}
+
+func (v *vm) workspace() string { return filepath.Join(v.RunnerDir, "_work", "repo", "repo") }
+
+// path returns how actions see a path.
+func (v *vm) path(path string) string {
+	if v.container != 0 {
+		path = strings.Replace(path, filepath.Join(v.RunnerDir, "_work"), "/__w", 1)
+		path = strings.Replace(path, filepath.Join(v.RunnerDir, "externals"), "/__e", 1)
+	}
+	return path
+}
+
+func newVM(t *testing.T) *vm {
+	v := &vm{t: t, agent: newFakeAgent(t), github: newGitHub(t)}
+	dir := t.TempDir()
+	newRunner(t, dir)
+	v.node = filepath.Join(dir, "externals", "node24", "bin", "node")
+	v.Helper = &Helper{
+		Boot:      api.Bootstrap{Version: 1, Instance: "i", AgentURL: v.agent.URL, Token: vmToken},
+		RunnerDir: dir, StateDir: filepath.Join(dir, "state"), Log: slog.New(slog.NewTextHandler(t.Output(), nil)),
+	}
+	err := errors.Join(os.MkdirAll(v.workspace(), 0o755), os.Mkdir(filepath.Join(dir, "_work", "_temp"), 0o755))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.forwarder, err = v.startForwarder(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.installLauncher(v.forwarder.forwarding); err != nil {
+		t.Fatal(err)
+	}
+	// This may be somebody's machine. Only tests that made provisions may mount anything.
+	v.forwarder.volumes.unusable = errors.New("this is a test")
+	return v
+}
+
+func newGitHub(t *testing.T) *httptest.Server {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		fmt.Fprintf(w, "GitHub got %s %s from %q: %s", r.Method, r.RequestURI, r.Header.Get("User-Agent"), body)
+	}))
+	t.Cleanup(s.Close)
+	return s
+}
+
+// newRunner fills dir with the parts of GitHub's runner that matter here.
+func newRunner(t *testing.T, dir string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("needs symbolic links, which Windows reserves for administrators")
+	}
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not installed")
+	}
+	if node, err = filepath.EvalSymlinks(node); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"node24", "node24_alpine"} {
+		bin := filepath.Join(dir, "externals", name, "bin")
+		if err := os.MkdirAll(bin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(node, filepath.Join(bin, "node")); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// action returns a command as GitHub's runner starts JavaScript actions.
+func (v *vm) action(args ...string) *exec.Cmd {
+	cmd := exec.Command(v.path(v.node), args...)
+	cmd.Dir = v.workspace()
+	if v.container != 0 {
+		cmd = exec.Command("nsenter", append([]string{"--target", strconv.Itoa(v.container), "--mount", "--wdns=" + v.path(v.workspace())}, cmd.Args...)...)
+	}
+	temp := filepath.Join(v.RunnerDir, "_work", "_temp")
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"), "HOME=" + v.path(temp), "RUNNER_TEMP=" + v.path(temp),
+		"GITHUB_WORKSPACE=" + v.path(v.workspace()), "GITHUB_REF=refs/heads/main", "GITHUB_SERVER_URL=https://github.com",
+		"ACTIONS_CACHE_SERVICE_V2=True", "ACTIONS_RUNTIME_TOKEN=" + jobToken,
+		"ACTIONS_RESULTS_URL=" + v.github.URL + "/", "ACTIONS_CACHE_URL=" + v.github.URL + "/cache/",
+	}
+	return cmd
+}
+
+// run runs a command and returns what it says.
+func run(t *testing.T, cmd *exec.Cmd) string {
+	t.Helper()
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	return string(out)
+}
+
+func TestLauncherRedirectsActions(t *testing.T) {
+	v := newVM(t)
+	const script = `
+		const e = process.env
+		console.log(JSON.stringify([e.ACTIONS_RESULTS_URL, e.ACTIONS_CACHE_URL, e.RUNHERD_URL, e.no_proxy ?? null, process.argv.slice(1)]))
+		fetch(e.ACTIONS_RESULTS_URL + 'twirp/github.actions.results.api.v1.ArtifactService/X?a=b;c', {method: 'POST', body: 'hello'})
+			.then(r => r.text()).then(console.log)`
+	f := v.forwarder.URL
+	want := fmt.Sprintf(`["%s/","%s/","%s",null,["a b","--c"]]`, f, f, f) + "\n" +
+		`GitHub got POST /twirp/github.actions.results.api.v1.ArtifactService/X?a=b;c from "node": hello` + "\n"
+	if got := run(t, v.action("--no-maglev", "-e", script, "--", "a b", "--c")); got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+
+	// Behind a proxy, neither the forwarder nor the agent may be asked for through it.
+	cmd := v.action("-p", "process.env.no_proxy === process.env.NO_PROXY && process.env.no_proxy")
+	cmd.Env = append(cmd.Env, "http_proxy=http://127.0.0.1:1", "no_proxy=a.example", "NO_PROXY=b.example")
+	if got, want := run(t, cmd), "a.example,127.0.0.1,127.0.0.1,cache.runherd.internal\n"; got != want {
+		t.Errorf("no_proxy is %q, want %q", got, want)
+	}
+}
+
+func TestLauncherLeavesTheRestAlone(t *testing.T) {
+	v := newVM(t)
+	const script = `console.log(process.env.ACTIONS_RESULTS_URL, process.env.RUNHERD_URL)`
+
+	// The runner uses its node for other things too.
+	cmd := exec.Command(v.node, "-e", script)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+	if got := run(t, cmd); got != "undefined undefined\n" {
+		t.Errorf("without the variables: %q", got)
+	}
+
+	// Whatever is wrong, the action has to run as it would without us.
+	file := filepath.Join(v.RunnerDir, "externals", forwardingFile)
+	good, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for what, content := range map[string]string{
+		"nobody answers": strings.Replace(string(good), v.forwarder.URL, "http://127.0.0.1:1", 1),
+		"wrong key":      strings.Replace(string(good), v.forwarder.Key.Reveal(), "x", 1),
+		"damaged file":   "{",
+	} {
+		if err := os.WriteFile(file, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		got := run(t, v.action("-e", script))
+		if !strings.HasSuffix(got, "\n"+v.github.URL+"/ undefined\n") || !strings.HasPrefix(got, "Runherd's cache is not available") {
+			t.Errorf("%s: %q", what, got)
+		}
+	}
+}
+
+func TestLauncherIsTransparent(t *testing.T) {
+	v := newVM(t)
+	// Installing it again, as after a restart of the helper, must not lose the real node.
+	if _, err := v.installLauncher(v.forwarder.forwarding); err != nil {
+		t.Fatal(err)
+	}
+	cmd := v.action("-e", `
+		process.stdin.on('data', d => process.stdout.write(process.pid + ' ' + d))
+		process.on('SIGINT', () => process.exit(42))`)
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	fmt.Fprintln(in, "ping")
+	if got, _ := bufio.NewReader(out).ReadString('\n'); got != fmt.Sprintf("%d ping\n", cmd.Process.Pid) {
+		t.Errorf("the action says %q, want its input and the number of the process that the runner started", got)
+	}
+	if err := cmd.Process.Signal(syscall.SIGINT); err != nil {
+		t.Fatal(err)
+	}
+	if _ = cmd.Wait(); cmd.ProcessState.ExitCode() != 42 {
+		t.Errorf("%v, want exit code 42 after an interrupt", cmd.ProcessState)
+	}
+}
+
+// cacheAction runs a step of our own action, which brings GitHub's cache client
+// along, and returns its log. What it writes for the runner stays until the next
+// restore step.
+func (v *vm) cacheAction(step string, inputs map[string]string, env ...string) string {
+	v.t.Helper()
+	script, err := filepath.Abs("../../actions/cache/dist/" + step + ".js")
+	if err != nil {
+		v.t.Fatal(err)
+	}
+	cmd := v.action(script)
+	for _, name := range []string{"output", "state"} {
+		file := filepath.Join(v.RunnerDir, "_work", "_temp", name)
+		if step == "restore" {
+			if err := os.WriteFile(file, nil, 0o666); err != nil {
+				v.t.Fatal(err)
+			}
+		}
+		cmd.Env = append(cmd.Env, "GITHUB_"+strings.ToUpper(name)+"="+v.path(file))
+	}
+	for name, value := range inputs {
+		cmd.Env = append(cmd.Env, "INPUT_"+strings.ToUpper(name)+"="+value)
+	}
+	if step == "save" {
+		cmd.Env = append(cmd.Env, "STATE_found="+v.written("state")["found"])
+	}
+	cmd.Env = append(cmd.Env, env...)
+	log := run(v.t, cmd)
+	v.t.Logf("%s:\n%s", step, log)
+	return log
+}
+
+// written returns what the last action wrote into one of the runner's files.
+func (v *vm) written(file string) map[string]string {
+	b, err := os.ReadFile(filepath.Join(v.RunnerDir, "_work", "_temp", file))
+	if err != nil {
+		v.t.Fatal(err)
+	}
+	values := map[string]string{}
+	lines := strings.Split(string(b), "\n")
+	for i := 0; i+2 < len(lines); i += 3 { // name<<end, value, end
+		name, _, _ := strings.Cut(lines[i], "<<")
+		values[name] = lines[i+1]
+	}
+	return values
+}
+
+// TestCacheClient runs GitHub's own client against the forwarder, in both versions
+// of the protocol and with files that need more than one block.
+func TestCacheClient(t *testing.T) {
+	for name, env := range map[string][]string{
+		"v2": nil,
+		"v1": {"GITHUB_SERVER_URL=https://ghes.example"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			v := newVM(t)
+			big := make([]byte, 5<<20)
+			_, _ = rand.Read(big)
+			file := filepath.Join(v.workspace(), "data", "file")
+			if err := errors.Join(os.Mkdir(filepath.Dir(file), 0o755), os.WriteFile(file, big, 0o600)); err != nil {
+				t.Fatal(err)
+			}
+			// A pattern is nothing for volumes, so this goes through GitHub's client.
+			in := map[string]string{"path": "dat?", "key": "k-1", "restore-keys": "k-"}
+			if log := v.cacheAction("restore", in, env...); !strings.Contains(log, "Cache not found for input keys: k-1, k-") || v.written("output")["cache-hit"] != "" {
+				t.Fatal("there was a hit in an empty cache")
+			}
+			if log := v.cacheAction("save", in, env...); !strings.Contains(log, "Cache saved with key: k-1") {
+				t.Fatal("not saved")
+			}
+
+			for key, hit := range map[string]string{"k-1": "true", "k-2": "false"} {
+				if err := os.RemoveAll(filepath.Dir(file)); err != nil {
+					t.Fatal(err)
+				}
+				in["key"] = key
+				v.cacheAction("restore", in, env...)
+				if got := v.written("output")["cache-hit"]; got != hit {
+					t.Errorf("cache-hit is %q for the key %s, want %q", got, key, hit)
+				}
+				if got, err := os.ReadFile(file); err != nil || !bytes.Equal(got, big) {
+					t.Errorf("what came back is not what was stored (%v)", err)
+				}
+			}
+			for _, call := range v.agent.calls {
+				if strings.Contains(call, "cache/volume") || strings.HasSuffix(call, "attach") {
+					t.Errorf("a pattern was tried as a volume: %s", call)
+				}
+			}
+		})
+	}
+}
+
+// On other runners there is a cache like GitHub's, but nothing of ours. There the
+// action uses that one, for directories too.
+func TestActionElsewhere(t *testing.T) {
+	v := newVM(t)
+	cache := "ACTIONS_RESULTS_URL=" + v.forwarder.URL + "/"
+	v.node = filepath.Join(filepath.Dir(v.node), nodeName) // without the launcher
+	file := filepath.Join(v.workspace(), "node_modules", "file")
+	if err := errors.Join(os.Mkdir(filepath.Dir(file), 0o755), os.WriteFile(file, []byte("x"), 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	in := map[string]string{"path": "node_modules\nmissing", "key": "k"}
+	if log := v.cacheAction("restore", in, cache); !strings.Contains(log, "Cache not found for input keys: k") {
+		t.Error("there was a hit in an empty cache")
+	}
+	if log := v.cacheAction("save", in, cache); !strings.Contains(log, "Cache saved with key: k") {
+		t.Error("not saved")
+	}
+	if err := os.RemoveAll(filepath.Dir(file)); err != nil {
+		t.Fatal(err)
+	}
+	v.cacheAction("restore", in, cache)
+	if b, err := os.ReadFile(file); string(b) != "x" || v.written("output")["cache-hit"] != "true" {
+		t.Errorf("the second job got %q, %v", b, err)
+	}
+	if log := v.cacheAction("save", in, cache); !strings.Contains(log, "Cache hit occurred on the primary key k") {
+		t.Error("saved again")
+	}
+	if calls := strings.Join(v.agent.calls, " "); strings.Contains(calls, "volume") || strings.Contains(calls, "attach") {
+		t.Errorf("the action tried volumes: %s", calls)
+	}
+}
+
+// Without an agent, jobs go on without a cache, and without waiting for it.
+func TestCacheClientWithoutAgent(t *testing.T) {
+	for name, env := range map[string][]string{
+		"v2": nil,
+		"v1": {"GITHUB_SERVER_URL=https://ghes.example"},
+	} {
+		for how, answer := range map[string]http.HandlerFunc{
+			"gone":   nil,
+			"broken": func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(503) },
+			"dying": func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Length", "100")
+				_, _ = io.WriteString(w, `{"ok":`)
+				panic(http.ErrAbortHandler)
+			},
+		} {
+			t.Run(name+" "+how, func(t *testing.T) {
+				v := newVM(t)
+				if answer == nil {
+					v.agent.Close()
+				}
+				v.agent.Config.Handler = answer
+				if err := os.Mkdir(filepath.Join(v.workspace(), "data"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				start := time.Now()
+				in := map[string]string{"path": "dat?", "key": "k"}
+				if log := v.cacheAction("restore", in, env...); !strings.Contains(log, "Cache not found") || strings.Contains(log, "::warning") {
+					t.Error("not a normal miss")
+				}
+				if log := v.cacheAction("save", in, env...); !strings.Contains(log, "Failed to save: Unable to reserve cache") || strings.Contains(log, "::error") {
+					t.Error("saving did not fail quietly")
+				}
+				if took := time.Since(start); took > 4*time.Second {
+					t.Errorf("this took %s", took)
+				}
+			})
+		}
+	}
+}
+
+// Other clients, such as sccache, speak Protobuf.
+func TestMissInProtobuf(t *testing.T) {
+	v := newVM(t)
+	v.agent.Close()
+	resp, err := http.Post(v.forwarder.URL+"/"+cacheV2+"GetCacheEntryDownloadURL", "application/protobuf", strings.NewReader("x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "application/protobuf" || len(body) > 0 {
+		t.Errorf("got %s %v %q", resp.Status, resp.Header, body)
+	}
+}
+
+func TestUpstreamNeedsTheKey(t *testing.T) {
+	v := newVM(t)
+	for body, want := range map[string]int{
+		`{"results_url":"https://results.example/"}`: 204,
+		`{}`:                            204,
+		`{"results_url":"nonsense"}`:    400,
+		`{"results_url":"file:///etc"}`: 400,
+		`{"results_url":"` + v.forwarder.URL + `/"}`: 400,
+	} {
+		for key, status := range map[api.Secret]int{v.forwarder.Key: want, "": 401, "wrong": 401} {
+			r, _ := http.NewRequest("POST", v.forwarder.URL+"/_runherd/upstream", strings.NewReader(body))
+			r.Header.Set("Authorization", "Bearer "+key.Reveal())
+			resp, err := http.DefaultClient.Do(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != status {
+				t.Errorf("%s with key %q: %s, want %d", body, key.Reveal(), resp.Status, status)
+			}
+		}
+	}
+}
+
+// Requests that are not for the cache pass in both directions as they come, even
+// after they were turned into something other than HTTP, and through a proxy.
+func TestForwarderStreams(t *testing.T) {
+	github := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c := http.NewResponseController(w)
+		if r.Header.Get("Upgrade") == "echo" {
+			w.Header().Set("Connection", "Upgrade")
+			w.Header().Set("Upgrade", "echo")
+			w.WriteHeader(http.StatusSwitchingProtocols)
+			conn, rw, err := c.Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer conn.Close()
+			_, _ = io.Copy(conn, rw)
+			return
+		}
+		_ = c.EnableFullDuplex()
+		if r.URL.RawPath != "/a%2Fb//c" || r.URL.RawQuery != "x=1;y=%zz" || r.Header.Get("X-Forwarded-For") != "" {
+			t.Errorf("GitHub was asked for %s with %v", r.RequestURI, r.Header)
+		}
+		buf := make([]byte, 100)
+		for {
+			n, err := r.Body.Read(buf)
+			_, _ = w.Write(buf[:n])
+			_ = c.Flush()
+			if err != nil {
+				return
+			}
+		}
+	}))
+	github.EnableHTTP2 = true
+	github.StartTLS()
+	defer github.Close()
+
+	proxied := 0
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect || r.Header.Get("Proxy-Authorization") == "" {
+			t.Errorf("the proxy got %s %s", r.Method, r.URL)
+			return
+		}
+		proxied++
+		to, err := net.Dial("tcp", r.Host)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		from, _, _ := http.NewResponseController(w).Hijack()
+		_, _ = io.WriteString(from, "HTTP/1.1 200 OK\r\n\r\n")
+		go func() { _, _ = io.Copy(to, from); to.Close() }()
+		_, _ = io.Copy(from, to)
+		from.Close()
+	}))
+	defer proxy.Close()
+
+	for _, via := range []string{"", strings.Replace(proxy.URL, "http://", "http://user:secret@", 1)} {
+		f := newForwarder(&url.URL{Scheme: "http", Host: "127.0.0.1:1"}, vmToken, forwarding{URL: "http://self", Key: "key"}, slog.New(slog.DiscardHandler))
+		f.toGitHub.Transport.(*http.Transport).TLSClientConfig = github.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+		front := httptest.NewServer(f)
+		defer front.Close()
+		r, _ := http.NewRequest("POST", front.URL+"/_runherd/upstream", strings.NewReader(`{"results_url":"`+github.URL+`/","proxy":"`+via+`"}`))
+		r.Header.Set("Authorization", "Bearer key")
+		if resp, err := http.DefaultClient.Do(r); err != nil || resp.StatusCode != 204 {
+			t.Fatal(resp, err)
+		}
+
+		body, send := io.Pipe()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		r, _ = http.NewRequestWithContext(ctx, "POST", front.URL, body)
+		r.URL.Opaque = "/a%2Fb//c?x=1;y=%zz"
+		go fmt.Fprint(send, "one")
+		resp, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, next := range []string{"two", "three", ""} {
+			buf := make([]byte, 100)
+			n, _ := resp.Body.Read(buf)
+			if n == 0 {
+				t.Fatal("no answer while the request is still being sent")
+			}
+			if next == "" {
+				send.Close()
+			} else {
+				fmt.Fprint(send, next)
+			}
+		}
+		resp.Body.Close()
+
+		conn, err := net.Dial("tcp", strings.TrimPrefix(front.URL, "http://"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		fmt.Fprint(conn, "GET /socket HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n")
+		in := bufio.NewReader(conn)
+		if resp, err := http.ReadResponse(in, nil); err != nil || resp.StatusCode != 101 {
+			t.Fatal(resp, err)
+		}
+		fmt.Fprintln(conn, "echo")
+		if got, err := in.ReadString('\n'); got != "echo\n" {
+			t.Errorf("after the upgrade: %q, %v", got, err)
+		}
+		conn.Close()
+	}
+	if proxied == 0 {
+		t.Error("the proxy was not used")
+	}
+}
+
+func TestHostsFile(t *testing.T) {
+	old := "127.0.0.1 localhost\r\n10.0.0.9 cache.runherd.internal\n::1 localhost"
+	want := "127.0.0.1 localhost\n::1 localhost\n10.213.0.1 cache.runherd.internal\n"
+	if got := string(hostsFile([]byte(old), "10.213.0.1")); got != want {
+		t.Errorf("got %q", got)
+	}
+}
+
+// TestHooks calls both hooks as GitHub's runner does, and with what the helper has
+// left for them.
+func TestHooks(t *testing.T) {
+	v := newVM(t)
+	allow := true
+	var peak api.JobCompletedRequest
+	v.agent.mux.HandleFunc("POST /guest/v1/job-started", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(api.JobStartedResponse{Allow: allow, Message: "Not here.", Lines: []string{"Welcome."}})
+	})
+	v.agent.mux.HandleFunc("POST /guest/v1/job-completed", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&peak)
+		_ = json.NewEncoder(w).Encode(api.JobCompletedResponse{Lines: []string{"Goodbye."}})
+	})
+	v.problem("use the whole disk", errors.New("it is strange"))
+	if err := v.saveState(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.writeHooks(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(v.StateDir, peakFile), []byte("1234"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	hook := func(event string) (string, error) {
+		var out bytes.Buffer
+		err := Hook(t.Context(), event, v.statePath(), &out)
+		return out.String(), err
+	}
+	if got, err := hook("started"); got != "Runherd could not use the whole disk: it is strange\nWelcome.\n" || err != nil {
+		t.Errorf("a job starts with %q, %v", got, err)
+	}
+	if got, err := hook("completed"); got != "Goodbye.\n" || err != nil || peak.PeakMemoryMiB != 1234 {
+		t.Errorf("a job ends with %q, %v, and reports %+v", got, err, peak)
+	}
+	allow = false
+	if _, err := hook("started"); err == nil || err.Error() != "Not here." {
+		t.Errorf("a job that must not run gets the error %v", err)
+	}
+	// Without an agent nobody can say whether a job may run, but one that has run is over.
+	v.agent.Close()
+	if _, err := hook("started"); err == nil {
+		t.Error("a job may start without an agent")
+	}
+	if _, err := hook("completed"); err != nil {
+		t.Errorf("a finished job fails: %v", err)
+	}
+}
+
+func TestWaitForSSH(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		for _, says := range []string{"", "Not allowed at this time\r\n", "SSH-2.0-OpenSSH_9.6\r\n"} { // as while it starts
+			if c, err := l.Accept(); err == nil {
+				_, _ = io.WriteString(c, says)
+				c.Close()
+			}
+		}
+	}()
+	if err := waitForSSH(t.Context(), l.Addr().String()); err != nil {
+		t.Error(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := waitForSSH(ctx, "127.0.0.1:1"); err == nil {
+		t.Error("nobody listens, and yet there is a server")
+	}
+}

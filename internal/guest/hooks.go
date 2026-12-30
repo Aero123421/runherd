@@ -9,9 +9,17 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"runherd/internal/api"
+)
+
+// Files next to the state file, by which the helper talks to its hooks.
+const (
+	peakFile     = "peak-memory-mib"
+	problemsFile = "problems"
 )
 
 type hookPaths struct{ started, completed string }
@@ -19,8 +27,10 @@ type hookPaths struct{ started, completed string }
 // writeHooks writes the scripts GitHub's runner calls around the job. The runner
 // only accepts scripts, so they just call this program.
 func (h *Helper) writeHooks() (hookPaths, error) {
-	self, err := os.Executable()
-	if err != nil {
+	h.mu.Lock()
+	problems := strings.Join(h.problems, "\n")
+	h.mu.Unlock()
+	if err := replaceFile(filepath.Join(h.StateDir, problemsFile), []byte(problems), 0o644); err != nil {
 		return hookPaths{}, err
 	}
 	name, body := "%s.sh", "#!/bin/sh\nexec '%s' hook %s --state '%s'\n"
@@ -29,9 +39,10 @@ func (h *Helper) writeHooks() (hookPaths, error) {
 	}
 	write := func(event string) (string, error) {
 		path := filepath.Join(h.StateDir, fmt.Sprintf(name, event))
-		return path, os.WriteFile(path, fmt.Appendf(nil, body, self, event, h.statePath()), 0o755)
+		return path, replaceFile(path, fmt.Appendf(nil, body, h.program, event, h.statePath()), 0o755)
 	}
 	var p hookPaths
+	var err error
 	p.started, err = write("started")
 	if err == nil {
 		p.completed, err = write("completed")
@@ -50,6 +61,9 @@ func Hook(ctx context.Context, event, statePath string, out io.Writer) error {
 	defer cancel()
 	switch event {
 	case "started":
+		if problems, _ := os.ReadFile(filepath.Join(filepath.Dir(statePath), problemsFile)); len(problems) > 0 {
+			fmt.Fprintln(out, string(problems))
+		}
 		var resp api.JobStartedResponse
 		if _, err := agent.Do(ctx, http.MethodPost, "/guest/v1/job-started", jobReport(), &resp); err != nil {
 			return fmt.Errorf("Runherd could not check whether this job may run: %w", err)
@@ -61,8 +75,10 @@ func Hook(ctx context.Context, event, statePath string, out io.Writer) error {
 			return errors.New(resp.Message)
 		}
 	case "completed":
+		peak, _ := os.ReadFile(filepath.Join(filepath.Dir(statePath), peakFile))
+		mib, _ := strconv.ParseInt(string(peak), 10, 64) // 0 means unknown
 		var resp api.JobCompletedResponse
-		if _, err := agent.Do(ctx, http.MethodPost, "/guest/v1/job-completed", api.JobCompletedRequest{}, &resp); err != nil {
+		if _, err := agent.Do(ctx, http.MethodPost, "/guest/v1/job-completed", api.JobCompletedRequest{PeakMemoryMiB: mib}, &resp); err != nil {
 			return nil // nothing here is worth failing a finished job
 		}
 		for _, l := range resp.Lines {
