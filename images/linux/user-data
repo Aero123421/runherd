@@ -1,0 +1,11 @@
+#cloud-config
+# Read by cloud-init when the image is made. provision.sh does the rest. It gets a
+# unit of its own because it removes cloud-init, and when it cannot even start, the
+# VM is switched off so that nobody waits for it.
+users: []
+runcmd:
+  - >-
+    mount --mkdir -o ro LABEL=cidata /run/runherd-seed &&
+    systemd-run --no-block --unit=runherd-provision --property=After=cloud-final.service
+    bash /run/runherd-seed/provision.sh ||
+    poweroff
