@@ -127,8 +127,8 @@ copies the database while the server runs. Keep a copy of `master.key` somewhere
 database cannot be read, and with both, somebody has all of them. With PostgreSQL use `pg_dump`.
 
 To restore, install the program, put the copy back as `runherd.db` together with `master.key` into the data directory,
-and run `runherd setup`. Machines find the server again if it has the same address. Cached data is on the machines and
-needs no backup.
+and run `runherd setup`. Machines find the server again if it has the same address. Tokens and machines that you removed
+after the copy was made are back, so remove them again. Cached data is on the machines and needs no backup.
 
 ## Remove
 
