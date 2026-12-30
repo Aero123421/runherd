@@ -33,8 +33,8 @@ directory into the VM as a disk.
 ```
 
 Jobs can change the directory as usual. It is saved again when the key is new. On Macs, on Windows and on GitHub's own
-runners the action does the same as `actions/cache`, so the workflow runs everywhere. Its [README](../actions/cache/README.md)
-has the details.
+runners the action does the same as `actions/cache`, so the workflow runs everywhere. Its
+[README](../actions/cache/README.md) has the details.
 
 ## Who can read what
 
@@ -68,9 +68,10 @@ cache:
 Create the directory on a further disk yourself. Runherd does not: when it is missing, the disk is not mounted, and the
 data would land on the wrong one. The machine then works without that disk.
 
-New data goes to the SSD. What nobody used for three days (`demote_after`) moves to the hard disk, and back when somebody
-needs it. Only what is smaller than 1 MiB stays. When a disk is full, what was not used for the longest time goes first.
-Runherd finds out by itself which kind of disk it is; set `kind` if it is wrong, for example behind a RAID controller.
+New data goes to the SSD. What nobody used for three days (`demote_after`) moves to the hard disk, and back when
+somebody needs it. Only what is smaller than 1 MiB stays. When a disk is full, what was not used for the longest time
+goes first. Runherd finds out by itself which kind of disk it is; set `kind` if it is wrong, for example behind a RAID
+controller.
 
 The cache may share its disk with the VMs and everything else. It leaves a tenth of the disk free, at most 40 GiB, and
 gives way as soon as something else needs the space, so a full cache keeps no job from running.

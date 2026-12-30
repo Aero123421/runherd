@@ -13,10 +13,11 @@ The data is in `/var/lib/runherd/server` and `/var/lib/runherd/agent` on Linux, 
 directories `server` and `agent`, on macOS and Windows.
 
 `runherd config check server` finds mistakes, and `runherd config show server` prints every option with the value in
-effect. The same works for `agent`. Changes apply after `runherd service restart server` (or `agent`); running jobs go on.
+effect. The same works for `agent`. Changes apply after `runherd service restart server` (or `agent`); running jobs go
+on.
 
-Below, a value is the default unless its comment says *example*. Sizes are written like `64GiB`, times like `90s`, `6h` or
-`14d`.
+Below, a value is the default unless its comment says *example*. Sizes are written like `64GiB`, times like `90s`, `6h`
+or `14d`.
 
 ## Server
 
@@ -114,8 +115,8 @@ images:                             # example. See images.md. Entries change the
 
 ### GitHub
 
-`runherd github connect` stores the credentials of a GitHub App in the database, so nothing is needed here. An entry with
-the App's name sets rules for it. An entry with a `client_id` brings an App that you made yourself.
+`runherd github connect` stores the credentials of a GitHub App in the database, so nothing is needed here. An entry
+with the App's name sets rules for it. An entry with a `client_id` brings an App that you made yourself.
 
 ```yaml server.yaml
 github:                             # example

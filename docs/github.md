@@ -88,7 +88,8 @@ To run it on GitHub's machines instead, write in the workflow:
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'runherd-linux' }}
 ```
 
-Also let GitHub ask for approval first: *Settings → Actions → General → Approval for running fork pull request workflows*.
+Also let GitHub ask for approval first: *Settings → Actions → General → Approval for running fork pull request
+workflows*.
 
 ## Who may use which machines
 
@@ -119,8 +120,8 @@ Server that GitHub still supports.
 
 ## An App that you made yourself
 
-Some companies create Apps by hand, or keep the key in an HSM. Give the App the permissions above, no webhook, and add it
-to `server.yaml` with `client_id` and `private_key_file` or `sign_command`; see
+Some companies create Apps by hand, or keep the key in an HSM. Give the App the permissions above, no webhook, and add
+it to `server.yaml` with `client_id` and `private_key_file` or `sign_command`; see
 [configuration.md](configuration.md#github).
 
 ## Two installations in one organization

@@ -77,8 +77,8 @@ reads the part about VMs only when it starts.
 
 ## How many VMs
 
-- `max_instances` in `config.toml` is the most that one section uses. `concurrent`, at the top of the file, counts for all
-  sections together.
+- `max_instances` in `config.toml` is the most that one section uses. `concurrent`, at the top of the file, counts for
+  all sections together.
 - `gitlab.max_vms` in `server.yaml` is the most that all of GitLab gets, so that something is left for GitHub.
 - `[[runners.autoscaler.policy]]` says how many VMs wait for jobs, and when. `warm` in `server.yaml` is only for GitHub.
 
@@ -88,8 +88,8 @@ which is 45 minutes unless you change it. Then the job fails. GitLab can
 
 ## Faster jobs
 
-A fresh VM has no container images, so every job would load its `image:` from the internet, and GitLab's own helper image
-as well. Put the ones you use often into [an image of your own](images.md):
+A fresh VM has no container images, so every job would load its `image:` from the internet, and GitLab's own helper
+image as well. Put the ones you use often into [an image of your own](images.md):
 
 ```yaml
 # server.yaml

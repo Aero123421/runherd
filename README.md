@@ -16,8 +16,8 @@ jobs:
 - **A clean VM for every job.** Nothing is left for the next one. Jobs reach the internet, but nothing in your network.
 - **The cache is next door.** `actions/cache` and everything built on it work unchanged. SSDs hold what is in use, hard
   disks the rest, and machines copy from each other. Each repository has a cache of its own unless you decide otherwise.
-- **Everyday computers are welcome.** They can take jobs only while nobody uses them, or only at night, with as many CPUs
-  and as much memory as you like to give.
+- **Everyday computers are welcome.** They can take jobs only while nobody uses them, or only at night, with as many
+  CPUs and as much memory as you like to give.
 - **Personal accounts and organizations** on GitHub, GitHub Enterprise Server, and GitLab, from the same pool.
 - **What companies need:** single sign-on, roles, an audit log that shows tampering, keys in a KMS or HSM, standby
   servers with PostgreSQL, Prometheus metrics.

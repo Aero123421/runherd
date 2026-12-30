@@ -1,7 +1,7 @@
 # Threat model
 
-CI runs code that somebody else wrote, on machines inside your network. This page says who is trusted with what, how that
-is enforced, and what is *not* protected.
+CI runs code that somebody else wrote, on machines inside your network. This page says who is trusted with what, how
+that is enforced, and what is *not* protected.
 
 ## Who is trusted
 
@@ -46,20 +46,20 @@ is enforced, and what is *not* protected.
 ## A compromised agent
 
 It can see and change the jobs that run on it, including their secrets, and read or corrupt cache data it holds. Other
-agents check every copied blob against its digest, and only data that the server's index refers to is ever used. It cannot
-act as another machine, add machines, or read credentials. Remove it with `runherd machine remove`; its certificate stops
-working immediately. Consider everything built on it since suspect.
+agents check every copied blob against its digest, and only data that the server's index refers to is ever used. It
+cannot act as another machine, add machines, or read credentials. Remove it with `runherd machine remove`; its
+certificate stops working immediately. Consider everything built on it since suspect.
 
-One machine can do more: the one that builds the Linux images decides what is in them. When the pool contains machines you
-trust less, such as desktops, name the builders with `images.<name>.builders`. Imported images need an administrator's
-approval.
+One machine can do more: the one that builds the Linux images decides what is in them. When the pool contains machines
+you trust less, such as desktops, name the builders with `images.<name>.builders`. Imported images need an
+administrator's approval.
 
 ## A stolen database
 
-Secrets in it are sealed with the master key, which is kept in a separate file or a KMS. Tokens are stored as hashes. The
-audit log is a hash chain whose ends are sealed with the master key, so changing entries or removing some shows. Putting back
-an older copy of the whole database does not, nor does what somebody does who controls the server itself. Against both, send
-the entries elsewhere with `audit.file`.
+Secrets in it are sealed with the master key, which is kept in a separate file or a KMS. Tokens are stored as hashes.
+The audit log is a hash chain whose ends are sealed with the master key, so changing entries or removing some shows.
+Putting back an older copy of the whole database does not, nor does what somebody does who controls the server itself.
+Against both, send the entries elsewhere with `audit.file`.
 
 ## Not protected
 
@@ -73,5 +73,5 @@ the entries elsewhere with `audit.file`.
 - On macOS and Windows, isolation depends on Tart's Softnet and on Hyper-V's port ACLs. The agent refuses to start VMs
   without them unless `network.unprotected` is set.
 - On a Mac, VMs that run while the agent restarts keep the rules of that time until their job ends. If
-  `network.allow_private` covers the addresses that macOS gives to VMs, jobs also reach programs on the Mac that listen on
-  all addresses.
+  `network.allow_private` covers the addresses that macOS gives to VMs, jobs also reach programs on the Mac that listen
+  on all addresses.

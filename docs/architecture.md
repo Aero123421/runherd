@@ -26,8 +26,8 @@ crosses a package boundary. [threat-model.md](threat-model.md) covers what is pr
 1. **States, not events.** Agents report everything they have, the server answers with everything they should have.
    GitHub's counters say how many VMs are needed. After a crash or a lost message the next exchange repairs things;
    there is no recovery code.
-2. **Persist before acting on it.** A runner's name is stored before GitHub learns it, a message from GitHub before it is
-   acknowledged, a VM's record before the VM starts.
+2. **Persist before acting on it.** A runner's name is stored before GitHub learns it, a message from GitHub before it
+   is acknowledged, a VM's record before the VM starts.
 3. **One VM, one job.** VMs are never reused. A job that started is never started again by Runherd.
 4. **The cache never fails a job.** An error or timeout anywhere on the cache path is a miss.
 5. **Credentials stay on the server.** Agents and guests only get what one job needs.
@@ -41,19 +41,19 @@ crosses a package boundary. [threat-model.md](threat-model.md) covers what is pr
 2. A worker long-polls each scale set and stores every message before it acknowledges it. `reconcile` takes the offered
    jobs, compares GitHub's number of assigned jobs with the VMs there are, and starts or ends VMs. It runs again on
    every change and every ten seconds.
-3. The fleet (`internal/fleet`) places VMs with `internal/scheduler`, taking a warm one if there is one. Everyone waiting
-   gets a turn before anyone gets a second. `max_jobs` and `gitlab.max_vms` only count VMs that have a machine. More of
-   them wait.
-4. The agent learns about the VM in the answer to its open `POST /agent/v1/sync`, starts it, and reports it ready when the
-   guest says hello.
-5. Only now the worker registers a runner (JIT configuration) and hands it to the VM as an assignment. GitHub gives a job
-   to *any* idle runner of the scale set, so which job runs where is only known once it starts.
-6. GitHub's runner calls the job-started hook before any code from the repository. The hook reports repository, event and
-   fork; the agent refuses forks unless `allow_forks` is set and prints the banner into the job's log. When a job is
+3. The fleet (`internal/fleet`) places VMs with `internal/scheduler`, taking a warm one if there is one. Everyone
+   waiting gets a turn before anyone gets a second. `max_jobs` and `gitlab.max_vms` only count VMs that have a machine.
+   More of them wait.
+4. The agent learns about the VM in the answer to its open `POST /agent/v1/sync`, starts it, and reports it ready when
+   the guest says hello.
+5. Only now the worker registers a runner (JIT configuration) and hands it to the VM as an assignment. GitHub gives a
+   job to *any* idle runner of the scale set, so which job runs where is only known once it starts.
+6. GitHub's runner calls the job-started hook before any code from the repository. The hook reports repository, event
+   and fork; the agent refuses forks unless `allow_forks` is set and prints the banner into the job's log. When a job is
    refused, the hook tells the runner to stop: the error alone would not keep steps with the condition `always()` from
    running.
-7. The runner exits, the guest reports it, the agent reports it, the server drops the VM from the desired state, the agent
-   destroys it. GitHub's *job completed* message settles the books.
+7. The runner exits, the guest reports it, the agent reports it, the server drops the VM from the desired state, the
+   agent destroys it. GitHub's *job completed* message settles the books.
 
 The agent destroys a VM that is over by itself if the server says nothing for two seconds. That goes for a job that has
 used up its time as well, and for the VM that has written the most when the machine's disk is almost full.
@@ -102,9 +102,9 @@ Instance states: `pending → booting → ready → assigned → running → end
 
 ## Agent and server
 
-All endpoints are on the server's `listen` address, TLS 1.3, certificate from the server's private CA. Agents authenticate
-with a client certificate that lives for 48 hours and renews itself. Bodies are JSON (`internal/httpjson`); errors are
-`api.Error`.
+All endpoints are on the server's `listen` address, TLS 1.3, certificate from the server's private CA. Agents
+authenticate with a client certificate that lives for 48 hours and renews itself. Bodies are JSON (`internal/httpjson`);
+errors are `api.Error`.
 
 | Endpoint | Purpose |
 |---|---|
@@ -145,32 +145,32 @@ and images need no rebuild when Runherd is updated.
 ## Cache
 
 Bytes live on the agents, content-addressed (`sha256:…`), each machine with one or more *tiers*. New data lands on the
-first SSD tier. What nobody used for a while moves to an HDD tier, where large files are read sequentially by few readers
-at a time; a hit moves it back. The server knows which entry (`repository, scope, key, version`) has which digest and
-which machines hold it.
+first SSD tier. What nobody used for a while moves to an HDD tier, where large files are read sequentially by few
+readers at a time; a hit moves it back. The server knows which entry (`repository, scope, key, version`) has which
+digest and which machines hold it.
 
 A lookup goes guest → agent → server. The server checks the job's own proof and answers with a digest. If the agent does
-not have the bytes, it copies them from another agent (`GET /peer/v1/blobs/{digest}` on port 7444, mTLS) and streams them
-to the guest while they arrive. The peer port is optional: an unreachable peer is a miss.
+not have the bytes, it copies them from another agent (`GET /peer/v1/blobs/{digest}` on port 7444, mTLS) and streams
+them to the guest while they arrive. The peer port is optional: an unreachable peer is a miss.
 
 **Who may read and write.** For GitHub, two things must agree: GitHub's signed runtime token of the job
 (`ACTIONS_RUNTIME_TOKEN`, checked against GitHub's keys), which lists the scopes the job may use, and the repository the
 job-started hook reported. A job writes only for the branch or tag that it runs on, and only after an event from
-`cache.write_events` and GitHub's own *job started* message. With `cache.scope: group` or `organization`, jobs can also read what the default branch of other
-repositories wrote. Nothing makes a job write into another repository's cache. Entries belong to the repository's ID on
-its GitHub server, not to its name, so a new repository with an old name starts empty. Shared entries never cross GitHub
-servers, and forks never read them. An entry that no online machine can deliver does not count: a lookup goes on to the
-next best one, and the key may be saved again. Unused bytes, and entries whose bytes are lost, are removed one to two
-hours after that is noticed.
+`cache.write_events` and GitHub's own *job started* message. With `cache.scope: group` or `organization`, jobs can also
+read what the default branch of other repositories wrote. Nothing makes a job write into another repository's cache.
+Entries belong to the repository's ID on its GitHub server, not to its name, so a new repository with an old name starts
+empty. Shared entries never cross GitHub servers, and forks never read them. An entry that no online machine can deliver
+does not count: a lookup goes on to the next best one, and the key may be saved again. Unused bytes, and entries whose
+bytes are lost, are removed one to two hours after that is noticed.
 
 **Protocols.**
 - GitHub's cache service v2 (Twirp plus Azure block blobs) and v1 for GitHub Enterprise Server. Nothing changes in the
   workflow: the guest helper replaces `externals/node*/bin/node` with a launcher that points `ACTIONS_RESULTS_URL` and
-  `ACTIONS_CACHE_URL` at a forwarder in the VM. The forwarder sends cache calls to the agent and everything else, such as
-  artifacts, straight to GitHub. BuildKit fails the build when it cannot save something, so the agent, and the forwarder
-  when no agent answers, throw away what cannot be saved and tell BuildKit that all is well.
-- Volumes, through the action in `actions/cache`: the saved directory is an EROFS image that the agent plugs into the VM as
-  a read-only disk and the guest mounts with an overlay. Nothing is unpacked, so the size of the directory hardly
+  `ACTIONS_CACHE_URL` at a forwarder in the VM. The forwarder sends cache calls to the agent and everything else, such
+  as artifacts, straight to GitHub. BuildKit fails the build when it cannot save something, so the agent, and the
+  forwarder when no agent answers, throw away what cannot be saved and tell BuildKit that all is well.
+- Volumes, through the action in `actions/cache`: the saved directory is an EROFS image that the agent plugs into the VM
+  as a read-only disk and the guest mounts with an overlay. Nothing is unpacked, so the size of the directory hardly
   matters. Where this is not possible the action falls back to the normal cache.
 - S3 with presigned addresses for `gitlab-runner`. The signature is checked by the server, which is the only one to know
   the key.
@@ -185,8 +185,8 @@ Every machine runs Linux VMs. Macs also run macOS VMs and Windows machines Windo
 | Windows | VHDX blob | A person makes it with the [script in `images/windows`](../images/windows/README.md), because Windows cannot be redistributed, and imports it on one machine. |
 | macOS | Tart VM | Each Mac derives it from a Tart registry image with a provisioning script. |
 
-Blobs are copied from machine to machine. The server signs a manifest with the digest, and every agent checks both before
-it uses an image. Backends that cannot boot QCOW2 convert the file once (`internal/disk`).
+Blobs are copied from machine to machine. The server signs a manifest with the digest, and every agent checks both
+before it uses an image. Backends that cannot boot QCOW2 convert the file once (`internal/disk`).
 
 GitHub gives no jobs to a runner when a newer version has been out for 63 days, or 30 with GitHub Enterprise Server, so
 images are rebuilt every week. The build before the one in use stays on the machine that made it, for a rollback, until
@@ -198,25 +198,27 @@ none in its place.
 
 Runherd builds Linux and macOS images itself. An image made by hand has to offer the same:
 
-- Something that finds the medium labelled `RUNHERD` and runs `runherd-guest run --bootstrap <medium>/bootstrap.json` from
-  it. Nothing else about Runherd is in the image.
+- Something that finds the medium labelled `RUNHERD` and runs `runherd-guest run --bootstrap <medium>/bootstrap.json`
+  from it. Nothing else about Runherd is in the image.
   - Linux: a service that runs as root at boot, with `--user runner`. The medium is a CD or a disk with the file system
     of one, so look for the label.
-  - Windows: a task that runs with the highest privileges when the user `runner` is logged on automatically, so that jobs
-    can open windows. The medium is a CD.
+  - Windows: a task that runs with the highest privileges when the user `runner` is logged on automatically, so that
+    jobs can open windows. The medium is a CD.
   - macOS: a launch agent of the user that is logged in automatically, so that simulators and interface tests work. The
-    medium is the shared folder `/Volumes/My Shared Files/runherd`. macOS keeps such programs away from private addresses,
-    the agent's included, until the image allows them (`com.apple.network.local-network`, see `images/macos/provision.sh`).
+    medium is the shared folder `/Volumes/My Shared Files/runherd`. macOS keeps such programs away from private
+    addresses, the agent's included, until the image allows them (`com.apple.network.local-network`, see
+    `images/macos/provision.sh`).
 - No network configuration except DHCP. The guest helper sets addresses and DNS when the bootstrap file has them, and
   keeps systemd-networkd away with a file of its own. The image's file for DHCP must have a name that sorts after
   `00-runherd.network`.
-- GitHub's runner, unpacked and writable for the user, with its version in a file `runherd-version` next to it. Linux and
-  macOS: `/opt/runherd/runner`; Windows: `C:\runherd\runner`.
-- The right to become root without a password (`sudo` on Linux and macOS) or a local administrator (Windows) for the user
-  that runs jobs, as on GitHub's own machines.
-- An SSH server that is installed but not started, without password logins, and `gitlab-runner` in the path for caches and
-  artifacts. Only GitLab jobs use them.
-- On Linux, `/etc/environment` holds what jobs find in their environment. The helper adds the proxy there, if there is one.
+- GitHub's runner, unpacked and writable for the user, with its version in a file `runherd-version` next to it. Linux
+  and macOS: `/opt/runherd/runner`; Windows: `C:\runherd\runner`.
+- The right to become root without a password (`sudo` on Linux and macOS) or a local administrator (Windows) for the
+  user that runs jobs, as on GitHub's own machines.
+- An SSH server that is installed but not started, without password logins, and `gitlab-runner` in the path for caches
+  and artifacts. Only GitLab jobs use them.
+- On Linux, `/etc/environment` holds what jobs find in their environment. The helper adds the proxy there, if there is
+  one.
 - For volumes on Linux: `mkfs.erofs`, and EROFS and overlayfs in the kernel.
 - A Linux disk with an ext4 root file system on its last partition, whatever the partition's number. The helper grows it
   when a size asks for more.
@@ -224,8 +226,8 @@ Runherd builds Linux and macOS images itself. An image made by hand has to offer
 ## Inside a guest
 
 The helper serves port 7471, on Linux on all addresses of the VM, so that job containers reach it as well, and elsewhere
-only on 127.0.0.1. The node launcher takes the place of `node` in the runner's `externals`, with the real one next to it as
-`node-original`.
+only on 127.0.0.1. The node launcher takes the place of `node` in the runner's `externals`, with the real one next to it
+as `node-original`.
 
 | Path | Purpose |
 |---|---|
@@ -248,9 +250,9 @@ in the data directory is an administrator without a token; while the server stan
 do more than the API allows. It can do less: it refuses `POST tokens`, `POST join`, `POST login-link` and everything
 below `gitlab/`, so that nobody gets a secret or a shell out of a browser.
 
-The web interface also has the pages for signing in: `GET /auth/login`, `/auth/start`, `/auth/callback` and `/auth/link`,
-`POST /auth/link` and `/auth/logout`. Without a session, the API answers 401 there. Requests that a page sends by itself
-have the header `X-Runherd-Background`; they do not keep a session alive.
+The web interface also has the pages for signing in: `GET /auth/login`, `/auth/start`, `/auth/callback` and
+`/auth/link`, `POST /auth/link` and `/auth/logout`. Without a session, the API answers 401 there. Requests that a page
+sends by itself have the header `X-Runherd-Background`; they do not keep a session alive.
 
 | Endpoint | Role | Body → answer (`internal/api`) |
 |---|---|---|
@@ -284,9 +286,9 @@ have the header `X-Runherd-Background`; they do not keep a session alive.
 | `DELETE gitlab/instances/{id}` | gitlab | |
 | `GET gitlab/instances/{id}/ssh` | gitlab | upgrade to raw bytes, as for tunnels |
 
-Every change is written to the audit log before it happens. Jobs and their VMs are daily work, not changes: they are kept
-for 30 days after their end. Images are served by `images.go`, apps by `apps.go`, `gitlab/instances` by `gitlab.go`,
-`gitlab/cache` by `cache.go`, everything else by `admin.go`.
+Every change is written to the audit log before it happens. Jobs and their VMs are daily work, not changes: they are
+kept for 30 days after their end. Images are served by `images.go`, apps by `apps.go`, `gitlab/instances` by
+`gitlab.go`, `gitlab/cache` by `cache.go`, everything else by `admin.go`.
 
 ## Things that were left out on purpose
 

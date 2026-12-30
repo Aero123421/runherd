@@ -34,8 +34,8 @@ one or only in part, and empty if nothing was found.
 ## Good to know
 
 - Use the action after `actions/checkout`, which would otherwise try to remove the directory again.
-- Whatever is in the directory can be changed, renamed and deleted. The directory itself is a mount point: `rm -rf` empties
-  it, but then says that it is busy.
+- Whatever is in the directory can be changed, renamed and deleted. The directory itself is a mount point: `rm -rf`
+  empties it, but then says that it is busy.
 - Directories that are not empty before they are restored, that have patterns in their paths or that only exist inside a
   job container use the normal cache. The log says so. A job container shares the workspace and the home directory with
   its machine, so mounting works there.

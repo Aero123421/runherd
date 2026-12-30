@@ -48,8 +48,8 @@ end with the sizes that fit on the machine, and say what is in the way of the ot
   sudo chmod u+s "$(brew --prefix)/bin/softnet"
   ```
 
-- Runherd runs as a program of the signed-in user, because macOS VMs need a user's session and an unlocked keychain. On a
-  Mac without a person in front of it, turn on automatic login in System Settings → Users & Groups.
+- Runherd runs as a program of the signed-in user, because macOS VMs need a user's session and an unlocked keychain. On
+  a Mac without a person in front of it, turn on automatic login in System Settings → Users & Groups.
 - macOS asks whether Runherd may find devices on the local network, and does so [again after every update](#update).
   Allow it, otherwise this Mac reaches no server on another machine, and jobs of GitLab do not start on it. If the
   firewall of macOS is on, let it accept connections for `runherd`.
@@ -114,8 +114,9 @@ Windows, in a terminal with administrator rights:
 irm https://raw.githubusercontent.com/runherd/runherd/main/install.ps1 | iex
 ```
 
-Both check the download against the checksums of the release. The [releases](https://github.com/runherd/runherd/releases)
-also contain `.deb` and `.rpm` packages, and every file carries a signed statement about where it was built:
+Both check the download against the checksums of the release. The
+[releases](https://github.com/runherd/runherd/releases) also contain `.deb` and `.rpm` packages, and every file carries
+a signed statement about where it was built:
 
 ```bash
 gh attestation verify runherd-linux-x64 --repo runherd/runherd

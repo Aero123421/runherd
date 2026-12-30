@@ -1,7 +1,7 @@
 # Images
 
-An image is what a VM boots from. Runherd takes care of the ones for Linux and macOS. An image for Windows has to be made
-by you, because nobody may hand out copies of Windows.
+An image is what a VM boots from. Runherd takes care of the ones for Linux and macOS. An image for Windows has to be
+made by you, because nobody may hand out copies of Windows.
 
 ```bash
 sudo runherd image list
@@ -89,8 +89,8 @@ You can also bring a complete image: a QCOW2 file with
 
 ## macOS
 
-Every Mac prepares the image for itself, from the images that Cirrus Labs publishes for Tart. The first download has more
-than 25 GB. The default one contains macOS and Homebrew. For apps take one with Xcode:
+Every Mac prepares the image for itself, from the images that Cirrus Labs publishes for Tart. The first download has
+more than 25 GB. The default one contains macOS and Homebrew. For apps take one with Xcode:
 
 ```yaml
 # server.yaml

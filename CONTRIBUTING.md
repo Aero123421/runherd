@@ -1,7 +1,7 @@
 # Contributing
 
-Bug reports and small fixes are welcome as they are. Please open an issue before a larger change, so that we can agree on
-the direction first.
+Bug reports and small fixes are welcome as they are. Please open an issue before a larger change, so that we can agree
+on the direction first.
 
 ## Building and testing
 
@@ -9,8 +9,8 @@ the direction first.
 make
 ```
 
-builds `bin/runherd` with the helpers for its guests inside. A plain `go build` leaves them out, so that an agent made that
-way cannot start VMs.
+builds `bin/runherd` with the helpers for its guests inside. A plain `go build` leaves them out, so that an agent made
+that way cannot start VMs.
 
 ```bash
 go test ./...
@@ -34,7 +34,8 @@ when you change how things fit together.
 ## Style
 
 - Read [docs/architecture.md](docs/architecture.md) first. Its rules matter more than anything below.
-- Plain Go: standard library first, `log/slog`, `context` as the first parameter, errors wrapped with what was attempted.
+- Plain Go: standard library first, `log/slog`, `context` as the first parameter, errors wrapped with what was
+  attempted.
 - Comments say why, or what a caller may rely on. They do not repeat the code.
 - Messages that people see say what is wrong and what to do about it, in simple words.
 - No option without someone who needs it. A good default is better.

@@ -26,8 +26,9 @@ auth:
     - { role: viewer, users: [auditor@example.com] }
 ```
 
-Register `https://runherd.example.com/auth/callback` as redirect address. Any provider with OpenID Connect works, such as
-Entra ID, Okta, Google Workspace, Keycloak or Authentik. There are no passwords in Runherd. What providers tell differs:
+Register `https://runherd.example.com/auth/callback` as redirect address. Any provider with OpenID Connect works, such
+as Entra ID, Okta, Google Workspace, Keycloak or Authentik. There are no passwords in Runherd. What providers tell
+differs:
 
 - `users` are e-mail addresses that the provider calls verified (`email_verified`). Entra ID never does, so use groups.
 - `groups` are taken from the claim `groups`, or another one with `groups_claim`. Entra ID sends it only after you have
@@ -130,7 +131,8 @@ way you do this for your other systems.
 
 The server also runs as a container, in Kubernetes for example: `ghcr.io/runherd/runherd`. Its data is in the volume
 `/var/lib/runherd/server`, and `/etc/runherd/server.yaml` has to give the address at which machines reach it as `urls`.
-Commands run inside of it, such as `docker exec runherd runherd status`. Machines that run VMs do not work in containers.
+Commands run inside of it, such as `docker exec runherd runherd status`. Machines that run VMs do not work in
+containers.
 
 ## Networks
 
@@ -177,8 +179,8 @@ Desktops of employees are fine for tests, less so for releases: whoever controls
 
 ## Metrics
 
-`metrics.listen` serves Prometheus at `/metrics`. There is no sign-in, and the numbers name your accounts and machines, so
-bind it to an address that only your monitoring reaches.
+`metrics.listen` serves Prometheus at `/metrics`. There is no sign-in, and the numbers name your accounts and machines,
+so bind it to an address that only your monitoring reaches.
 
 | Metric | |
 |---|---|
