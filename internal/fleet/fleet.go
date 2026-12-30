@@ -325,14 +325,31 @@ func (f *Fleet) claim(ctx context.Context, warm, pending *store.Instance) error 
 }
 
 // full reports whether as many VMs have a machine as the limit for i allows.
-func (f *Fleet) full(i *store.Instance) bool {
-	n := 0
+func (f *Fleet) full(i *store.Instance) bool { return f.placed().full(i) }
+
+// share counts the VMs that have a machine, for limits on their number.
+type share map[[2]string]int
+
+func (f *Fleet) placed() share {
+	s := share{}
 	for _, v := range f.live {
-		if v.Placed() && v.Purpose == i.Purpose && v.App == i.App {
-			n++
+		if v.Placed() {
+			s.add(v)
 		}
 	}
-	return i.Max > 0 && n >= i.Max
+	return s
+}
+
+func (s share) add(i *store.Instance) { s[[2]string{string(i.Purpose), i.App}]++ }
+
+func (s share) full(i *store.Instance) bool {
+	return i.Max > 0 && s[[2]string{string(i.Purpose), i.App}] >= i.Max
+}
+
+// alike reports whether two VMs need the same of a machine.
+func alike(a, b *store.Instance) bool {
+	return a.Purpose == b.Purpose && a.Size == b.Size && a.Platform == b.Platform && a.Resources == b.Resources &&
+		a.Image == b.Image && maps.Equal(a.Machines, b.Machines)
 }
 
 func hasLabels(have, want map[string]string) bool {
@@ -433,8 +450,10 @@ func (f *Fleet) place(ctx context.Context, prefer ...string) error {
 	now, machines := f.now(), f.machines()
 	helped := map[api.Platform]bool{}
 	wanted := map[string]bool{} // machines that a job waits for
+	has := f.placed()
+	var nowhere []*store.Instance // one of each kind that fits nowhere, for then no other does
 	for _, i := range f.queue(pending) {
-		if f.full(i) {
+		if has.full(i) || slices.ContainsFunc(nowhere, func(v *store.Instance) bool { return alike(v, i) }) {
 			continue
 		}
 		// It had to wait for its turn, so there may be a warm one by now.
@@ -446,6 +465,7 @@ func (f *Fleet) place(ctx context.Context, prefer ...string) error {
 			if err := f.end(ctx, i, "a VM that was ready took its place"); err != nil {
 				return err
 			}
+			has.add(w)
 			continue
 		}
 		r, from := request(i), machines
@@ -468,6 +488,7 @@ func (f *Fleet) place(ctx context.Context, prefer ...string) error {
 			}
 		}
 		if m == nil {
+			nowhere = append(nowhere, i)
 			continue
 		}
 		m.Reserve(r)
@@ -476,6 +497,7 @@ func (f *Fleet) place(ctx context.Context, prefer ...string) error {
 		}); err != nil {
 			return err
 		}
+		has.add(i)
 		f.log.Info("placed VM", "instance", i.ID, "size", i.Size, "machine", m.Name)
 	}
 	return nil
@@ -486,19 +508,21 @@ func (f *Fleet) place(ctx context.Context, prefer ...string) error {
 // for it after a while. Otherwise smaller jobs could go on filling every gap.
 func (f *Fleet) makeRoom(ctx context.Context, machines []*scheduler.Machine, i *store.Instance) error {
 	now, r := f.now(), request(i)
+	ending, idle := map[string][]*store.Instance{}, map[string][]*store.Instance{} // by machine
+	for _, v := range f.live {
+		switch {
+		case v.State == api.InstanceEnding:
+			ending[v.AgentID] = append(ending[v.AgentID], v)
+		case v.Purpose == api.PurposeWarm:
+			idle[v.AgentID] = append(idle[v.AgentID], v)
+		}
+	}
 	var hold *scheduler.Machine
 	var give []*store.Instance // the fewest that are enough
 	for _, m := range machines {
-		plan := m.Clone()
-		var warm []*store.Instance
-		for _, v := range f.live {
-			switch {
-			case v.AgentID != m.ID:
-			case v.State == api.InstanceEnding:
-				plan.Release(request(v))
-			case v.Purpose == api.PurposeWarm:
-				warm = append(warm, v)
-			}
+		plan, warm := m.Clone(), idle[m.ID]
+		for _, v := range ending[m.ID] {
+			plan.Release(request(v))
 		}
 		n := 0
 		for ; !plan.Fits(now, r) && n < len(warm); n++ {

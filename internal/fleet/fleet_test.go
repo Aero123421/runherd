@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"cmp"
+	"fmt"
 	"log/slog"
 	"path/filepath"
 	"slices"
@@ -17,7 +18,7 @@ import (
 
 // pool is a fleet with a clock and machines that do at once what they are told.
 type pool struct {
-	*testing.T
+	testing.TB
 	*Fleet
 	clock   time.Time
 	seq     uint64
@@ -26,7 +27,7 @@ type pool struct {
 	restart func(cfg Config) // of the server
 }
 
-func newPool(t *testing.T, cfg Config) *pool {
+func newPool(t testing.TB, cfg Config) *pool {
 	box, err := secrets.Open(t.Context(), config.KeySource{File: filepath.Join(t.TempDir(), "key")}, true)
 	if err != nil {
 		t.Fatal(err)
@@ -38,7 +39,7 @@ func newPool(t *testing.T, cfg Config) *pool {
 		}
 	}
 	db := storetest.Open(t)
-	p := &pool{T: t, clock: time.Now(), vms: map[string]map[string]api.InstanceStatus{}, state: map[string]*api.AgentState{}}
+	p := &pool{TB: t, clock: time.Now(), vms: map[string]map[string]api.InstanceStatus{}, state: map[string]*api.AgentState{}}
 	p.restart = func(cfg Config) {
 		cfg.Jobs.MaxDuration = config.Duration(6 * time.Hour)
 		cfg.Jobs.BootTimeout = cmp.Or(cfg.Jobs.BootTimeout, config.Duration(5*time.Minute))
@@ -644,5 +645,20 @@ func TestBackAgain(t *testing.T) {
 				t.Errorf("%+v", i)
 			}
 		})
+	}
+}
+
+// BenchmarkLaunch asks for one more VM while many wait for busy machines.
+func BenchmarkLaunch(b *testing.B) {
+	p := newPool(b, Config{})
+	for i := range 100 {
+		p.add(fmt.Sprint("m", i), 8, 16)
+	}
+	p.step(0)
+	for range 100*4 + 1000 {
+		p.launch("small", "x")
+	}
+	for b.Loop() {
+		p.end(p.launch("small", "x"))
 	}
 }
