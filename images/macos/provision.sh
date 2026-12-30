@@ -1,0 +1,148 @@
+#!/bin/sh
+# Turns a macOS image for Tart into one that runs jobs. The agent runs this as root
+# in a VM, once per image; README.md says what the image has to bring along.
+set -eu
+export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+
+step() { echo "==> $*"; }
+
+fail() {
+	echo "$*" >&2
+	exit 1
+}
+
+# tune COMMAND... changes something that most jobs can do without.
+tune() {
+	"$@" || echo "this did not work: $*" >&2
+}
+
+# fetch FILE URL
+fetch() {
+	curl --fail --silent --show-error --location --connect-timeout 20 --max-time 1800 \
+		--retry 5 --retry-all-errors --output "$1" "$2"
+}
+
+# verify FILE SHA256
+verify() {
+	[ "$(shasum -a 256 "$1" | cut -d ' ' -f 1)" = "$2" ] || fail "$1 does not have the published checksum"
+}
+
+[ "$(id -u)" = 0 ] || fail "this has to run as root"
+user=$(defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser) ||
+	fail "no user logs in automatically in this image, so nothing would start jobs"
+command -v jq >/dev/null || fail "this image has no jq; the ones based on ghcr.io/cirruslabs/macos-*-base do"
+
+root=/opt/runherd
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+step "GitHub's runner"
+fetch "$tmp/release.json" https://api.github.com/repos/actions/runner/releases/latest
+version=$(jq -r '.tag_name | ltrimstr("v")' "$tmp/release.json")
+file=actions-runner-osx-arm64-$version.tar.gz
+asset() { jq -r --arg file "$file" ".assets[] | select(.name == \$file) | .$1" "$tmp/release.json"; }
+fetch "$tmp/runner.tar.gz" "$(asset browser_download_url)"
+sum=$(asset digest)
+verify "$tmp/runner.tar.gz" "${sum#sha256:}"
+rm -rf "$root"
+mkdir -p "$root/runner" "$root/state"
+tar -xzf "$tmp/runner.tar.gz" -C "$root/runner"
+echo "$version" >"$root/runner/runherd-version"
+
+if ! command -v gitlab-runner >/dev/null; then
+	step "GitLab's runner"
+	site=https://gitlab-runner-downloads.s3.amazonaws.com/latest
+	file=binaries/gitlab-runner-darwin-arm64
+	fetch "$tmp/gitlab-runner" "$site/$file"
+	fetch "$tmp/release.sha256" "$site/release.sha256"
+	verify "$tmp/gitlab-runner" "$(awk -v file="$file" '$2 == file { print $1 }' "$tmp/release.sha256")"
+	mkdir -p /usr/local/bin
+	install -m 755 "$tmp/gitlab-runner" /usr/local/bin/gitlab-runner
+fi
+
+step "Start of jobs"
+# The agent shares this folder with every VM. It has the program that runs the job
+# and what that needs to know.
+medium="/Volumes/My Shared Files/runherd"
+cat >"$root/start" <<END
+until [ -f "$medium/bootstrap.json" ]; do sleep 0.1; done
+exec "$medium/runherd-guest" run --bootstrap "$medium/bootstrap.json" --runner $root/runner --state $root/state
+END
+# Jobs see what ~/.zprofile sets, as in a terminal, because this is a login shell.
+cat >/Library/LaunchAgents/dev.runherd.guest.plist <<END
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>dev.runherd.guest</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/zsh</string>
+		<string>-l</string>
+		<string>$root/start</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>StandardOutPath</key>
+	<string>$root/state/guest.log</string>
+	<key>StandardErrorPath</key>
+	<string>$root/state/guest.log</string>
+</dict>
+</plist>
+END
+chown -R "$user" "$root"
+# Fails here and not in the first job if the runner lacks anything.
+[ "$(sudo -H -u "$user" "$root/runner/bin/Runner.Listener" --version)" = "$version" ] || fail "GitHub's runner does not start"
+
+step "Permissions"
+# Jobs may become root, as on GitHub's own machines.
+echo "$user ALL=(ALL) NOPASSWD: ALL" >"$tmp/sudoers"
+visudo -cf "$tmp/sudoers" >/dev/null || fail "sudo does not take a rule for the user $user"
+mkdir -p /etc/sudoers.d
+install -m 440 "$tmp/sudoers" /etc/sudoers.d/runherd
+# Nobody is there to click on "Allow". Without this, macOS would keep all that a
+# launch agent starts from connecting to private addresses, such as the one of the
+# agent outside. It takes effect at the next start.
+defaults write com.apple.network.local-network AllowedEthernetLocalNetworkAddresses \
+	-array 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
+# These are the programs that macOS holds responsible for what jobs do. It guards this
+# list itself, unless system integrity protection is off as in the usual images.
+rights=
+for program in /bin/zsh "$medium/runherd-guest" /usr/libexec/sshd-keygen-wrapper; do
+	for right in Accessibility ListenEvent PostEvent ScreenCapture SystemPolicyAllFiles; do
+		rights="$rights${rights:+, }('kTCCService$right', 1, '$program', 2, 0, 1, 'UNUSED')"
+	done
+done
+tune sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" "INSERT OR REPLACE INTO access
+	(service, client_type, client, auth_value, auth_reason, auth_version, indirect_object_identifier) VALUES $rights"
+
+step "SSH"
+# Jobs of GitLab come over SSH, and the server is started only for them. Everybody
+# knows the password of the user and the host keys of a public image. Commands get no
+# login shell from SSH, and would miss what ~/.zprofile sets.
+cat >/etc/ssh/sshd_config.d/000-runherd.conf <<'END'
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+ForceCommand exec /bin/zsh -l -c "$SSH_ORIGINAL_COMMAND"
+END
+for service in com.openssh.sshd com.apple.screensharing; do
+	launchctl disable "system/$service"
+	launchctl bootout "system/$service" 2>/dev/null || true # it may not run
+done
+rm -f /etc/ssh/ssh_host_*
+
+step "Settings"
+# Nothing may lock the screen, which tests of user interfaces need, or take time
+# away from jobs.
+tune pmset -a sleep 0 displaysleep 0 disksleep 0
+tune sudo -H -u "$user" defaults -currentHost write com.apple.screensaver idleTime -int 0
+tune softwareupdate --schedule off
+for key in AutomaticCheckEnabled AutomaticDownload AutomaticallyInstallMacOSUpdates ConfigDataInstall CriticalUpdateInstall; do
+	tune defaults write /Library/Preferences/com.apple.SoftwareUpdate "$key" -bool false
+done
+tune defaults write /Library/Preferences/com.apple.commerce AutoUpdate -bool false
+tune mdutil -a -i off

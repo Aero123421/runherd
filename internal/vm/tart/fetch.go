@@ -1,0 +1,197 @@
+package tart
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"runherd/internal/private"
+)
+
+// What `tart pull` prints, one line each.
+var (
+	pullSize = regexp.MustCompile(`^pulling disk \(([0-9.,]+)[\s\p{Z}]*([KMGT]?B) compressed\)`)
+	percent  = regexp.MustCompile(`^[0-9]{1,3}%$`)
+)
+
+// fetch makes sure that Tart has the current version of a registry image.
+//
+// Most commands of Tart begin with deleting the unfinished downloads in its home.
+// Downloads go on where they stopped only because they have a home of their own. It
+// shares the finished images with the other one and has links to the VMs there, as
+// Tart deletes the parts of images that no VM in its home is made of.
+func (i *images) fetch(ctx context.Context, build, source string) error {
+	b := i.b
+	if have := b.sources(); !slices.Contains(have, source) {
+		if err := b.writeSources(append(have, source)); err != nil {
+			return err
+		}
+	}
+	if err := b.linkVMs(); err != nil {
+		return err
+	}
+	ctx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	cmd := b.command(ctx, b.pullHome(), "pull", source)
+	// After an interrupt, Tart would throw away what it has.
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	lines := make(chan string)
+	cmd.Stdout = &lineWriter{to: lines}
+	cmd.Stderr = cmd.Stdout
+	i.report(build, "fetching", "asking for "+source)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+
+	tick := time.NewTicker(10 * time.Second)
+	defer tick.Stop()
+	heard := time.Now()
+	var output tail
+	var size string
+	for {
+		select {
+		case line := <-lines:
+			heard = time.Now()
+			if percent.MatchString(line) {
+				i.report(build, "fetching", fmt.Sprintf("downloading %s: %s%s", source, line, size))
+				continue
+			}
+			fmt.Fprintln(&output, line)
+			if m := pullSize.FindStringSubmatch(line); m != nil {
+				size = " of " + m[1] + " " + m[2]
+				i.report(build, "fetching", fmt.Sprintf("downloading %s:%s", source, strings.TrimPrefix(size, " of")))
+				// The disk in it is about twice as large. Part of it may be here.
+				need := 2*size64(m[1], m[2]) - usedSpace(filepath.Join(b.pullHome(), "tmp"))
+				if err := b.space(max(need, 0) + workSpace); err != nil {
+					stop(err)
+				}
+			}
+		case <-tick.C:
+			if err := b.space(0); err != nil {
+				stop(err)
+			}
+			if time.Since(heard) > 2*time.Hour {
+				stop(errors.New("nothing has arrived for two hours"))
+			}
+		case err := <-done:
+			if cause := context.Cause(ctx); cause != nil {
+				return cause
+			}
+			if err != nil && len(output.b) > 0 {
+				err = explain(string(output.b))
+			}
+			return err
+		}
+	}
+}
+
+// linkVMs shows the VMs of today in the home for downloads.
+func (b *Backend) linkVMs() error {
+	links := filepath.Join(b.pullHome(), "vms")
+	all, err := b.vms("")
+	err = errors.Join(err, os.RemoveAll(links), os.Mkdir(links, 0o700))
+	for _, name := range all {
+		err = errors.Join(err, os.Symlink(filepath.Join("..", "..", "tart", "vms", name), filepath.Join(links, name)))
+	}
+	return err
+}
+
+// usedSpace is what the files in a directory take up on the disk.
+func usedSpace(dir string) int64 {
+	var sum int64
+	_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		if err == nil && d.Type().IsRegular() {
+			if info, err := d.Info(); err == nil {
+				sum += allocated(info)
+			}
+		}
+		return nil // what cannot be read does not count
+	})
+	return sum
+}
+
+// size64 reads sizes such as 24.9 GB. Some languages write a comma.
+func size64(number, unit string) int64 {
+	n, _ := strconv.ParseFloat(strings.Replace(number, ",", ".", 1), 64)
+	for _, u := range []string{"KB", "MB", "GB", "TB"} {
+		n *= 1000
+		if u == unit {
+			return int64(n)
+		}
+	}
+	return 0
+}
+
+// lineWriter sends every line that is written to it.
+type lineWriter struct {
+	to   chan<- string
+	rest []byte
+}
+
+func (w *lineWriter) Write(p []byte) (int, error) {
+	w.rest = append(w.rest, p...)
+	for {
+		line, rest, found := bytes.Cut(w.rest, []byte("\n"))
+		if !found {
+			break
+		}
+		w.rest = rest
+		w.to <- strings.TrimSpace(string(line))
+	}
+	if len(w.rest) > 4096 {
+		w.rest = nil // not something we wait for
+	}
+	return len(p), nil
+}
+
+// reference completes the name of a registry image the way Tart does.
+func reference(source string) string {
+	if strings.ContainsAny(source[strings.LastIndex(source, "/")+1:], ":@") {
+		return source
+	}
+	return source + ":latest"
+}
+
+// sources lists the registry images that Tart has, or has begun to download.
+func (b *Backend) sources() []string {
+	data, _ := os.ReadFile(b.path("sources"))
+	return strings.Fields(string(data))
+}
+
+func (b *Backend) writeSources(s []string) error {
+	return private.Write(b.path("sources"), []byte(strings.Join(s, "\n")+"\n"))
+}
+
+// dropSources deletes the registry images that no image is made from any more.
+func (b *Backend) dropSources(ctx context.Context, wanted map[string]bool) error {
+	have := b.sources()
+	keep := slices.DeleteFunc(slices.Clone(have), func(s string) bool { return !wanted[s] })
+	if len(keep) == len(have) {
+		return nil
+	}
+	for _, s := range have {
+		if wanted[s] {
+			continue
+		}
+		if _, err := b.tart(ctx, "delete", s); err != nil && !strings.Contains(err.Error(), "does not exist") {
+			return err
+		}
+	}
+	// Nothing tells which image an unfinished download belongs to.
+	if err := os.RemoveAll(filepath.Join(b.pullHome(), "tmp")); err != nil {
+		return err
+	}
+	return b.writeSources(keep)
+}

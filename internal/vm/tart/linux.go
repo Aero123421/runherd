@@ -1,0 +1,114 @@
+package tart
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"runherd/internal/api"
+	"runherd/internal/disk"
+	"runherd/internal/vm"
+)
+
+// linuxImage returns the VM to clone for a guest with a Linux image. Tart cannot
+// read QCOW2 files, so each one is converted once, before its first guest.
+func (b *Backend) linuxImage(ctx context.Context, image string) (string, error) {
+	path, release, err := b.o.Images.File(image)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	name := linuxName(image, path)
+	b.convert.Lock()
+	defer b.convert.Unlock()
+	if b.exists(name) {
+		return name, nil
+	}
+	b.tidy(ctx)
+	const work = workPrefix + "linux"
+	if err = b.createLinux(ctx, work, path); err == nil {
+		_, err = b.tart(ctx, "rename", work, name)
+	}
+	if err != nil {
+		return "", errors.Join(fmt.Errorf("could not convert the image %s: %w", image, err), b.remove(context.WithoutCancel(ctx), work))
+	}
+	return name, nil
+}
+
+// linuxName is the name of the VM for a file. Files of images never change; a new
+// version is another file.
+func linuxName(image, path string) string {
+	return imageName(linuxPrefix, image, fmt.Sprintf("%x", sha256.Sum256([]byte(path)))[:16])
+}
+
+// createLinux makes a VM with the content of a QCOW2 file as its disk.
+func (b *Backend) createLinux(ctx context.Context, name, file string) error {
+	if _, err := b.tart(ctx, "create", "--linux", "--disk-size=1", name); err != nil {
+		return err
+	}
+	raw := filepath.Join(b.vmDir(name), "disk.img")
+	if err := os.Remove(raw); err != nil {
+		return err
+	}
+	return disk.Convert(ctx, raw, disk.Raw, file)
+}
+
+// Build implements vm.Builder. The disk keeps its size, and the guest has the same
+// network as one that runs a job.
+func (b *Backend) Build(ctx context.Context, job vm.Build) (err error) {
+	if job.Platform != (api.Platform{OS: api.Linux, Arch: api.ARM64}) {
+		return vm.ErrUnsupported
+	}
+	b.tidy(ctx)
+	name := workPrefix + "build-" + job.ID
+	defer func() { err = errors.Join(err, b.remove(context.WithoutCancel(ctx), name)) }()
+	if err := b.createLinux(ctx, name, job.Disk); err != nil {
+		return err
+	}
+	if err := b.configure(ctx, name, api.Resources{CPU: job.Resources.CPU, MemoryMiB: job.Resources.MemoryMiB}); err != nil {
+		return err
+	}
+	if err := b.runBuild(ctx, name, job); err != nil {
+		return err
+	}
+	// Next to the old disk, which may be on another file system than the VM.
+	result := job.Disk + ".new"
+	if err := os.RemoveAll(result); err != nil {
+		return err
+	}
+	if err := disk.Convert(ctx, result, disk.QCOW2, filepath.Join(b.vmDir(name), "disk.img")); err != nil {
+		return err
+	}
+	return os.Rename(result, job.Disk)
+}
+
+// runBuild runs the VM until its guest switches it off.
+func (b *Backend) runBuild(ctx context.Context, name string, job vm.Build) error {
+	out, err := os.Create(job.Console)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	serial, finish, err := b.console(&capped{w: out, left: 64 << 20})
+	if err != nil {
+		return err
+	}
+	defer finish() // returns when everything is in the file
+	m, err := b.boot(ctx, name, "--serial-path="+serial, "--disk="+job.Seed+":ro")
+	if err != nil {
+		return err
+	}
+	select {
+	case <-m.done:
+		if m.err != nil {
+			return m.failure()
+		}
+		return nil
+	case <-ctx.Done():
+		// The console ends with the VM.
+		return errors.Join(ctx.Err(), b.stop(context.WithoutCancel(ctx), name))
+	}
+}
