@@ -1,6 +1,6 @@
 // Package guestbin carries the runherd-guest programs that an agent puts into its
-// VMs. `make` builds them and places them in bin before it builds runherd, for
-// the platforms that a machine of the target platform can run as guests.
+// VMs. scripts/build.sh builds them and shows them to the compiler as if they
+// were in bin, for the platforms that the target system can run as guests.
 package guestbin
 
 import (

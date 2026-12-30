@@ -1,0 +1,238 @@
+# Configuration
+
+Runherd works without a configuration file. Write one when you want something other than the defaults, and put only that
+into it.
+
+| System | Server | Agent |
+|---|---|---|
+| Linux | `/etc/runherd/server.yaml` | `/etc/runherd/agent.yaml` |
+| macOS | `~/Library/Application Support/Runherd/server.yaml` | `~/Library/Application Support/Runherd/agent.yaml` |
+| Windows | `C:\ProgramData\Runherd\server.yaml` | `C:\ProgramData\Runherd\agent.yaml` |
+
+`runherd config check server` finds mistakes, and `runherd config show server` prints every option with the value in
+effect. The same works for `agent`. Changes apply after `runherd service restart server` (or `agent`); running jobs go on.
+
+Below, a value is the default unless its comment says *example*. Sizes are written like `64GiB`, times like `90s`, `6h` or
+`14d`.
+
+## Server
+
+### Basics
+
+```yaml server.yaml
+data_dir: /var/lib/runherd/server   # the database, the private CA and the master key
+
+listen: ":7443"                     # machines, the command line and the GitLab plugin; always TLS
+
+urls:                               # example. How machines reach this server, best first.
+  - https://ci.example.com:7443     # Default: all its addresses in the LAN and its host name.
+
+# With PostgreSQL, several servers can stand by for each other; see enterprise.md. Default: SQLite in data_dir.
+database: postgres://runherd@db.example.com/runherd     # example
+database_password_file: /etc/runherd/db-password        # example
+
+master_key:                         # encrypts the secrets in the database
+  file: /var/lib/runherd/server/master.key              # made on the first start
+  # command: [vault, kv, get, -field=key, secret/runherd]   prints the key instead
+
+proxy: http://proxy.example.com:3128                    # example. For everything outside. Default: as in the environment.
+ca_file: /etc/ssl/company-ca.pem                        # example. More certificates to trust, such as your GitHub server's.
+
+log:
+  level: info                       # debug, info, warn, error
+  format: text                      # text, json
+  file: /var/log/runherd/server.log # example. Default: the system's log, or on macOS and Windows a file in the data directory.
+```
+
+### Sizes, images and warm VMs
+
+A size is the shape of a VM. Its name is what people write after `runs-on`. If you list sizes, your list replaces the
+default one:
+
+| Size | System | CPUs | Memory | Disk |
+|---|---|---|---|---|
+| `runherd-linux` | Linux x64 | 4 | 8 GiB | 64 GiB |
+| `runherd-linux-small` | Linux x64 | 2 | 8 GiB | 64 GiB |
+| `runherd-linux-medium` | Linux x64 | 4 | 16 GiB | 64 GiB |
+| `runherd-linux-large` | Linux x64 | 8 | 32 GiB | 64 GiB |
+| `runherd-linux-arm64` | Linux arm64 | 4 | 8 GiB | 64 GiB |
+| `runherd-macos` | macOS arm64 | 4 | 8 GiB | 100 GiB |
+| `runherd-windows` | Windows x64 | 4 | 8 GiB | 100 GiB |
+
+```yaml server.yaml
+sizes:                              # example
+  runherd-linux: {}                 # everything has a default: linux, x64, 4 CPUs, 8GiB, 64GiB
+  build-server:
+    os: linux                       # linux, macos, windows
+    arch: x64                       # x64, arm64
+    cpu: 32
+    memory: 64GiB
+    disk: 200GiB
+    image: linux-x64                # an entry of images
+
+warm:                               # example. VMs that are booted already, so that jobs start at once. Default: none.
+  runherd-linux:
+    count: 2
+    hours: mon-fri 08:00-20:00      # only then; default: always
+
+images:                             # example. See images.md. Entries change the built-in ones or add new ones.
+  linux-x64:
+    os: linux
+    arch: x64
+    source: https://cloud-images.ubuntu.com/minimal/releases/noble/release/ubuntu-24.04-minimal-cloudimg-amd64.img
+    provision: |                    # runs as root at the end of the build, for tools that all jobs need
+      apt-get install -y postgresql-client
+    rebuild: 7d                     # how old an image may get; GitHub refuses runners older than about a month
+    builders: { trusted: "yes" }    # only machines with these labels build it. Default: any machine.
+```
+
+### GitHub
+
+`runherd github connect` stores the credentials of a GitHub App in the database, so nothing is needed here. An entry with
+the App's name sets rules for it. An entry with a `client_id` brings an App that you made yourself.
+
+```yaml server.yaml
+github:                             # example
+  - name: acme                      # as in `runherd github list`
+    only: [acme, someone/dotfiles]  # accounts or repositories. Default: every one that the App is installed on.
+    except: [acme/secret-project]
+    labels: [runherd-linux]         # sizes to offer. Default: all that a machine can run.
+    runner_group: default           # which repositories of an organization may use these runners, set at GitHub
+    max_jobs: 20                    # at the same time. Default: as many as fit.
+    machines: { team: web }         # only machines with these labels
+    allow_forks: false              # let pull requests from forks run
+
+  - name: internal
+    url: https://github.example.com # GitHub Enterprise Server. Default: https://github.com
+    client_id: Iv23liExample
+    private_key_file: /etc/runherd/github.pem
+
+  - name: with-a-hardware-key
+    client_id: Iv23liExample2
+    sign_command: [/usr/local/bin/sign-with-hsm]        # gets the bytes on standard input, prints the RS256 signature in base64
+```
+
+### Jobs and network
+
+```yaml server.yaml
+jobs:
+  max_duration: 6h                  # a VM is destroyed after this time, whatever it does
+  boot_timeout: 5m                  # a VM that is not ready by then is replaced
+
+network:
+  allow_private:                    # example. Jobs reach the internet but nothing in your network, except for this.
+    - 10.0.5.20                     # Default: nothing.
+    - 10.0.8.0/24
+```
+
+### Cache
+
+```yaml server.yaml
+cache:
+  disabled: false
+  scope: repository                 # who may read what a default branch wrote: repository, group, organization
+  groups:                           # example. For scope group.
+    frontend: [acme/website, acme/shop]
+  retention: 14d                    # entries that nobody used for this long are dropped
+  max_size_per_repo: 50GiB          # beyond this, the ones not used for the longest time go
+  max_entry_size: 20GiB
+  write_events: [push, schedule, workflow_dispatch, repository_dispatch, release, merge_group, delete, create]
+```
+
+`write_events` are the events whose jobs may write to the cache of a branch. Pull requests always write to a cache of
+their own. Be careful with `pull_request_target`, `issue_comment` and `workflow_run`: they often handle a stranger's
+code in the name of the default branch.
+
+### GitLab
+
+```yaml server.yaml
+gitlab:
+  max_vms: 10                       # example. Default: as many as fit.
+  machines: { team: web }           # example. Only machines with these labels.
+```
+
+### People
+
+Without any of this, whoever can become an administrator on the server's machine is an administrator of Runherd, and the
+web interface opens with `runherd ui`. [enterprise.md](enterprise.md) shows how to connect single sign-on.
+
+```yaml server.yaml
+ui:
+  listen: 127.0.0.1:7480            # "off" turns it off
+  url: http://localhost:7480        # how browsers reach it
+  cert: /etc/runherd/ui.crt         # example. Needed for any address other than localhost,
+  key: /etc/runherd/ui.key          # example. unless a proxy with TLS is in front.
+
+auth:
+  session: 12h                      # then people sign in again
+  oidc:                             # example
+    issuer: https://login.example.com
+    client_id: runherd
+    client_secret_file: /etc/runherd/oidc-secret
+    groups_claim: groups
+    scopes: [openid, email, profile]
+  roles:                            # example. The highest role that matches counts; nobody else gets in.
+    - role: admin                   # viewer, operator, admin
+      groups: [platform]
+    - role: operator
+      users: [aiko@example.com]
+      targets: [acme]               # only for these accounts or repositories
+
+audit:
+  retention: 400d
+  file: /var/log/runherd/audit.jsonl                    # example. A copy of every event for your log collector.
+
+metrics:
+  listen: 127.0.0.1:9464            # example. Prometheus, without sign-in. Default: off.
+```
+
+## Agent
+
+```yaml agent.yaml
+name: build-01                      # example. Default: the host name.
+data_dir: /var/lib/runherd/agent
+vm_dir: /var/lib/runherd/agent/vms  # the disks of running VMs; must be on an SSD
+
+mode: dedicated                     # dedicated: always work
+                                    # shared: only while nobody uses this computer
+                                    # schedule: only during hours
+hours: mon-fri 19:00-08:00, sat-sun 00:00-24:00         # example. Default: always.
+shared:
+  idle_after: 5m                    # how long its owner must be away
+  on_battery: false                 # also work on battery power
+
+limits:                             # what all VMs together may use
+  cpu: 8                            # example. Default: all.
+  memory: 16GiB                     # example. Default: all but a reserve for the system.
+  disk: 200GiB                      # example. Default: all but a reserve.
+  vms: 4                            # example. Default: as many as fit.
+cpu_ratio: 2                        # how many CPUs of VMs share a real one; jobs often wait for disk and network
+
+cache:
+  tiers:                            # example. Default: one directory in data_dir.
+    - path: /var/lib/runherd/agent/cache
+      kind: auto                    # auto, ssd, hdd
+      max: 400GiB                   # Default: 40% of an SSD, 90% of an HDD; in mode shared 10%, at most 50GiB.
+    - path: /mnt/hdd/runherd        # what nobody used for a while moves here
+      kind: hdd
+  demote_after: 3d                  # "a while"
+
+peer:                               # other machines copy cached data and images from here
+  listen: ":7444"                   # "off" turns it off
+  url: https://build-01.example.com:7444                # example. Default: this machine's address in the LAN.
+
+network:
+  subnet: 10.213.0.0/16             # for the VMs; change it when your network uses these addresses
+  dns: [10.0.0.53]                  # example. Default: the servers this machine uses.
+  unprotected: false                # run VMs even if they cannot be kept away from the local network
+
+nested: false                       # lets jobs run VMs themselves, such as the Android emulator. A hostile job gets
+                                    # more to attack.
+
+proxy: http://proxy.example.com:3128                    # example. For downloads. Default: as in the environment.
+
+log:
+  level: info
+  format: text
+  file: /var/log/runherd/agent.log  # example
+```

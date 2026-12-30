@@ -77,9 +77,10 @@ func (c *cli) machines(list []api.Machine) {
 	rows := make([][]string, 0, len(list))
 	for _, m := range list {
 		room := m.State.Room
+		cpus := int64(float64(room.CPU) * max(m.State.CPURatio, 1))
 		rows = append(rows, []string{
 			m.Name, machineStatus(m), m.Facts.Platform.String(), count(m.Instances, "VM", "VMs"),
-			ratio(int64(m.Used.CPU), int64(room.CPU)) + " CPUs",
+			ratio(int64(m.Used.CPU), cpus) + " CPUs",
 			ratio(m.Used.MemoryMiB>>10, room.MemoryMiB>>10) + " GiB", labels(m.Labels),
 		})
 	}

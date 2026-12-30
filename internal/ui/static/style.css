@@ -34,8 +34,8 @@ nav a[aria-current] { background: var(--back); color: var(--text); }
 
 main { max-width: 1240px; margin: 0 auto; padding: 24px; outline: none; }
 h1 { margin: 0 0 20px; font-size: 1.35rem; font-weight: 600; text-wrap: balance; }
-h2 { margin: 32px 0 8px; font-size: 1rem; font-weight: 600; }
-section > :first-child { margin-top: 0; }
+h2 { margin: 0 0 8px; font-size: 1rem; font-weight: 600; }
+section { margin-top: 28px; }
 .soft { color: var(--soft); }
 .empty { color: var(--soft); margin: 0; }
 
@@ -57,11 +57,11 @@ td.actions { text-align: right; }
 .use i { display: block; height: 3px; margin-top: 3px; border-radius: 2px; background: var(--line); overflow: hidden; }
 .use i b { display: block; height: 100%; background: var(--busy); }
 
-.problems { margin: 0; padding: 0; list-style: none; background: var(--panel); border: 1px solid var(--line); border-left: 3px solid var(--warn); border-radius: 8px; }
+.problems { margin: 0; padding: 0; list-style: none; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
 .problems li { padding: 10px 14px; }
 .problems li + li { border-top: 1px solid var(--line); }
 .problems strong { font-weight: 600; }
-.problems p { margin: 2px 0 0; color: var(--soft); }
+.problems p { margin: 2px 0 0 16px; color: var(--soft); }
 
 dl { display: grid; grid-template-columns: max-content 1fr; gap: 6px 24px; margin: 0; padding: 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
 dt { color: var(--soft); }
