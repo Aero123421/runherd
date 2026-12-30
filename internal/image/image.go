@@ -1,0 +1,601 @@
+// Package image keeps the images that VMs start from on this machine: it copies
+// what other machines have built, builds new ones, and takes in what people import.
+package image
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"maps"
+	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"sync"
+	"time"
+
+	"runherd/internal/api"
+	"runherd/internal/blob"
+	"runherd/internal/httpjson"
+	"runherd/internal/pki"
+	"runherd/internal/vm"
+)
+
+// Options are the parts a Manager is made of.
+type Options struct {
+	Dir   string // work files; Dir/import is where people put images
+	Blobs *blob.Store
+	// Bring makes a blob local, from one of the sources.
+	Bring  func(ctx context.Context, digest string, size int64, sources []api.BlobSource) error
+	Server interface { // *agent.Link
+		Do(ctx context.Context, method, path string, in, out any) (bool, error)
+	}
+	HTTP *http.Client // for downloads from the internet
+	Log  *slog.Logger
+}
+
+// Manager implements vm.ImageFiles.
+//
+// One loop compares what the server wants with what is there and starts what is
+// missing: at most one copy per image, one build, one import and one report at a
+// time. Everything that has to survive a restart is in one small file.
+type Manager struct {
+	o       Options
+	builder vm.Builder
+	wake    chan struct{} // capacity 1
+	changed chan struct{} // capacity 1
+	work    sync.WaitGroup
+
+	mu     sync.Mutex
+	kept   record
+	heard  bool // the server has spoken since this process started
+	images map[string]*image
+
+	building  string // ID of the build that runs
+	stopBuild context.CancelFunc
+	built     string               // ID of the last build that ended
+	importing bool                 // a file from Dir/import is being taken in
+	imported  map[string]time.Time // files that were dealt with, by name and age
+	reporting bool
+	unheard   int       // reports that failed in a row
+	report    time.Time // when to try the next
+}
+
+// record is what a restarted agent goes on with, also when it cannot reach the
+// server.
+type record struct {
+	Wanted     []api.ImageSpec          `json:"wanted"` // what the server said last
+	SigningKey string                   `json:"signing_key"`
+	Ready      map[string]api.ImageSpec `json:"ready"` // checked, and used by VMs
+	Results    []*result                `json:"results"`
+}
+
+// result is an image that was built or imported here, or a build that failed.
+type result struct {
+	Name   string                `json:"name"`
+	Report api.ImageBuiltRequest `json:"report"`
+	// ID is what the server calls the image, once it has the report. The image is
+	// kept beyond that: it may be the only copy until somebody activates it. Instead
+	// is what the server wanted at that moment; once it wants something else, the
+	// wait is over.
+	ID      string `json:"id,omitempty"`
+	Instead string `json:"instead,omitempty"`
+
+	release func() // of the blob, if there is one
+}
+
+func (r *result) digest() string {
+	if r.Report.Manifest == nil {
+		return ""
+	}
+	return r.Report.Manifest.Digest
+}
+
+// image is the state of one wanted image.
+type image struct {
+	ready *local // what new VMs start from
+	// phase and message say what goes on, or what went wrong.
+	phase, message string
+
+	stop  context.CancelFunc // of the copy that runs
+	fails int
+	retry time.Time
+}
+
+// local is a build that stays on this machine's SSD while somebody uses it.
+type local struct {
+	digest, path string
+	users        int // VMs, and one while it is what new VMs start from
+	release      func()
+}
+
+func (l *local) done() {
+	if l.users--; l.users == 0 {
+		l.release()
+	}
+}
+
+// New prepares a manager. It goes on with what an earlier process knew.
+func New(o Options) *Manager {
+	m := &Manager{
+		o: o, wake: make(chan struct{}, 1), changed: make(chan struct{}, 1),
+		images: map[string]*image{}, imported: map[string]time.Time{}, stopBuild: func() {},
+	}
+	kept, err := load(o.Dir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		o.Log.Warn("cannot read which images this machine has, asking the server again", "error", err)
+	}
+	m.kept = kept
+	if m.kept.Ready == nil {
+		m.kept.Ready = map[string]api.ImageSpec{}
+	}
+	return m
+}
+
+const (
+	recordFile = "images.json"
+	workDir    = "work"
+	importDir  = "import"
+)
+
+func load(dir string) (record, error) {
+	var r record
+	b, err := os.ReadFile(filepath.Join(dir, recordFile))
+	if err != nil {
+		return r, err
+	}
+	if err := json.Unmarshal(b, &r); err != nil {
+		return record{}, fmt.Errorf("%s: %w", recordFile, err)
+	}
+	return r, nil
+}
+
+// save writes the record so that a crash leaves either the old or the new one.
+func (m *Manager) save() {
+	err := func() error {
+		b, err := json.Marshal(m.kept)
+		if err != nil {
+			return err
+		}
+		tmp := filepath.Join(m.o.Dir, recordFile+".new")
+		f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+		if err != nil {
+			return err
+		}
+		_, err = f.Write(b)
+		if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
+			return err
+		}
+		return os.Rename(tmp, filepath.Join(m.o.Dir, recordFile))
+	}()
+	if err != nil {
+		m.o.Log.Warn("cannot write down which images this machine has; after a restart it asks the server again", "error", err)
+	}
+}
+
+// SetBuilder says who can run the VM that prepares an image. Call it before Run;
+// without it this machine cannot build.
+func (m *Manager) SetBuilder(b vm.Builder) { m.builder = b }
+
+// Changed is signalled when States has changed.
+func (m *Manager) Changed() <-chan struct{} { return m.changed }
+
+func poke(c chan struct{}) {
+	select {
+	case c <- struct{}{}:
+	default:
+	}
+}
+
+// state returns the state of an image, which may be new.
+func (m *Manager) state(name string) *image {
+	if m.images[name] == nil {
+		m.images[name] = &image{}
+	}
+	return m.images[name]
+}
+
+// wanted returns what the server wants of an image, or nil.
+func (m *Manager) wanted(name string) *api.ImageSpec {
+	if i := slices.IndexFunc(m.kept.Wanted, func(s api.ImageSpec) bool { return s.Name == name }); i >= 0 {
+		return &m.kept.Wanted[i]
+	}
+	return nil
+}
+
+// Want implements vm.Images.
+func (m *Manager) Want(s api.AgentSettings) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.heard = true
+	defer poke(m.wake)
+	if s.SigningKey == m.kept.SigningKey && reflect.DeepEqual(s.Images, m.kept.Wanted) {
+		return
+	}
+	defer poke(m.changed)
+	old := m.kept
+	m.kept.Wanted, m.kept.SigningKey = slices.Clone(s.Images), s.SigningKey
+	for name := range m.kept.Ready {
+		m.state(name) // Run may not have got to it yet
+	}
+	moved := s.SigningKey != old.SigningKey // to another server
+	for name, i := range m.images {
+		spec, before := m.wanted(name), api.ImageSpec{}
+		if n := slices.IndexFunc(old.Wanted, func(s api.ImageSpec) bool { return s.Name == name }); n >= 0 {
+			before = old.Wanted[n]
+		}
+		// The build that is ready stays in use until there is a newer one, but not
+		// if the server has none at all.
+		if spec == nil || spec.Digest == "" || moved {
+			m.use(name, nil, api.ImageSpec{})
+		}
+		if i.stop != nil && (spec == nil || spec.Digest != before.Digest || moved) {
+			i.stop()
+		}
+		if spec == nil {
+			delete(m.images, name)
+		} else if spec.Digest != before.Digest || spec.Signature != before.Signature || !reflect.DeepEqual(spec.Sources, before.Sources) {
+			i.fails, i.retry = 0, time.Time{} // what failed may work now
+			if i.phase != "building" {
+				i.phase, i.message = "", ""
+			}
+		}
+	}
+	if !slices.ContainsFunc(m.kept.Wanted, func(s api.ImageSpec) bool { return s.Build != nil && s.Build.ID == m.building }) {
+		m.stopBuild() // somebody else does it, or nobody wants it
+	}
+	m.tidy()
+	m.save()
+}
+
+// tidy lets go of images that were made here once they are in use or out of date.
+func (m *Manager) tidy() {
+	m.forget(func(r *result) bool {
+		spec, i := m.wanted(r.Name), m.images[r.Name]
+		return r.ID != "" && (spec == nil || spec.Digest != r.Instead && spec.Digest != r.digest() ||
+			i != nil && i.ready != nil && i.ready.digest == r.digest())
+	})
+}
+
+// forget drops the results that match.
+func (m *Manager) forget(match func(*result) bool) {
+	m.kept.Results = slices.DeleteFunc(m.kept.Results, func(r *result) bool {
+		if !match(r) {
+			return false
+		}
+		if r.release != nil {
+			r.release()
+		}
+		return true
+	})
+}
+
+// use makes l the build that new VMs start from. It takes over the reference.
+func (m *Manager) use(name string, l *local, spec api.ImageSpec) {
+	i := m.state(name)
+	if i.ready != nil {
+		i.ready.done()
+	}
+	i.ready = l
+	delete(m.kept.Ready, name)
+	if l != nil {
+		m.kept.Ready[name] = spec
+	}
+}
+
+// States implements vm.Images. An image counts as ready while there is a build
+// that VMs can start from, even when a newer one is on its way; Digest says which.
+func (m *Manager) States() []api.ImageState {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]api.ImageState, 0, len(m.kept.Wanted))
+	for _, spec := range m.kept.Wanted {
+		s := api.ImageState{Name: spec.Name, Phase: "missing"}
+		if i := m.images[spec.Name]; i != nil {
+			s.Message = i.message
+			if i.phase != "" {
+				s.Phase = i.phase
+			}
+			if i.ready != nil {
+				s.Phase, s.Digest = "ready", i.ready.digest
+			}
+		}
+		if s.Phase == "missing" && s.Message == "" {
+			s.Message = m.hint(spec)
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+// hint says what has to happen for an image that is not here.
+func (m *Manager) hint(spec api.ImageSpec) string {
+	for _, r := range m.kept.Results {
+		if r.Name == spec.Name && r.ID != "" && r.Report.Build == "" {
+			return fmt.Sprintf("The image that was imported here waits for an administrator: `runherd image activate %s`", r.ID)
+		}
+	}
+	switch {
+	case spec.Digest != "" || spec.Build != nil:
+		return "" // it is about to begin
+	case spec.Platform.OS == api.Windows:
+		return fmt.Sprintf("Nobody has made this image yet. Make it with images/windows/build.ps1, then run `runherd image import %s <file>` here.", spec.Name)
+	}
+	return "There is no build yet. One machine makes it, and the others copy it."
+}
+
+// say records what goes on with an image.
+func (m *Manager) say(name, phase, message string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sayLocked(name, phase, message)
+}
+
+func (m *Manager) sayLocked(name, phase, message string) {
+	if i := m.state(name); i.phase != phase || i.message != message {
+		i.phase, i.message = phase, message
+		poke(m.changed)
+	}
+}
+
+// File implements vm.ImageFiles.
+func (m *Manager) File(name string) (path string, release func(), err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	i := m.images[name]
+	if i == nil || i.ready == nil {
+		return "", nil, fmt.Errorf("the image %s is not ready on this machine", name)
+	}
+	l := i.ready
+	l.users++
+	return l.path, sync.OnceFunc(func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		l.done()
+	}), nil
+}
+
+// Run works until ctx ends.
+func (m *Manager) Run(ctx context.Context) error {
+	if err := os.RemoveAll(filepath.Join(m.o.Dir, workDir)); err != nil { // what was interrupted starts anew
+		return err
+	}
+	for _, d := range []string{workDir, importDir} {
+		if err := os.MkdirAll(filepath.Join(m.o.Dir, d), 0o700); err != nil {
+			return err
+		}
+	}
+	m.restore(ctx)
+	t := time.NewTicker(2 * time.Second)
+	defer t.Stop()
+	for {
+		m.look(ctx)
+		select {
+		case <-ctx.Done():
+			m.work.Wait()
+			return nil
+		case <-m.wake:
+		case <-t.C: // for imports and for what waits for its next attempt
+		}
+	}
+}
+
+// restore takes up what an earlier process had ready.
+func (m *Manager) restore(ctx context.Context) {
+	m.mu.Lock()
+	ready, results := maps.Clone(m.kept.Ready), slices.Clone(m.kept.Results)
+	m.mu.Unlock()
+	for name, spec := range ready {
+		path, release, err := m.o.Blobs.Pin(ctx, spec.Digest) // may take long, so not with the lock
+		m.mu.Lock()
+		switch {
+		case err != nil:
+			m.o.Log.Warn("an image is gone, getting it again", "image", name, "error", err)
+			delete(m.kept.Ready, name)
+		case m.kept.Ready[name].Digest != spec.Digest: // the server has changed its mind
+			release()
+		default:
+			m.state(name).ready = &local{digest: spec.Digest, path: path, users: 1, release: release}
+		}
+		m.mu.Unlock()
+	}
+	for _, r := range results {
+		if r.digest() == "" {
+			continue
+		}
+		_, release, err := m.o.Blobs.Pin(ctx, r.digest())
+		m.mu.Lock()
+		switch {
+		case errors.Is(err, blob.ErrNotFound):
+			m.o.Log.Warn("an image that was made here is gone", "image", r.Name)
+			m.forget(func(x *result) bool { return x == r })
+		case err != nil:
+			m.o.Log.Warn("cannot keep an image that was made here", "image", r.Name, "error", err)
+		case slices.Contains(m.kept.Results, r):
+			r.release = release
+		default: // the server wants something else by now
+			release()
+		}
+		m.mu.Unlock()
+	}
+	poke(m.changed)
+}
+
+// look starts whatever has to be done and does not run yet.
+func (m *Manager) look(ctx context.Context) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	start := func(fn func()) {
+		m.work.Go(func() { fn(); poke(m.wake) })
+	}
+	for _, spec := range m.kept.Wanted {
+		i := m.state(spec.Name)
+		if spec.Digest != "" && (i.ready == nil || i.ready.digest != spec.Digest) && i.stop == nil && !now.Before(i.retry) {
+			ctx, stop := context.WithCancel(ctx)
+			i.stop = stop
+			key := m.kept.SigningKey
+			start(func() { defer stop(); m.fetch(ctx, i, spec, key) })
+		}
+		// An order from an earlier process may be old, so it takes the server to
+		// repeat it.
+		if b := spec.Build; m.heard && b != nil && m.building == "" && m.built != b.ID &&
+			!slices.ContainsFunc(m.kept.Results, func(r *result) bool { return r.Report.Build == b.ID }) {
+			ctx, stop := context.WithCancel(ctx)
+			m.building, m.stopBuild = b.ID, stop
+			start(func() { defer stop(); m.build(ctx, spec) })
+		}
+	}
+	if !m.importing {
+		if name := m.nextImport(now); name != "" {
+			m.importing = true
+			start(func() { m.take(ctx, name) })
+		}
+	}
+	if i := slices.IndexFunc(m.kept.Results, func(r *result) bool { return r.ID == "" }); i >= 0 && !m.reporting && !now.Before(m.report) {
+		m.reporting = true
+		r := m.kept.Results[i]
+		start(func() { m.tell(ctx, r) })
+	}
+}
+
+// pause grows with each failure in a row.
+func pause(fails int, most time.Duration) time.Duration {
+	return min(5*time.Second<<min(fails-1, 20), most)
+}
+
+// fetch gets a build that the server wants and makes it the one in use.
+func (m *Manager) fetch(ctx context.Context, i *image, spec api.ImageSpec, key string) {
+	l, err := m.bring(ctx, spec, key)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	i.stop = nil
+	if ctx.Err() != nil { // the server wants something else by now, or we stop
+		if l != nil {
+			l.done()
+		}
+		if i.phase == "fetching" {
+			i.phase, i.message = "", ""
+			poke(m.changed)
+		}
+		return
+	}
+	if err != nil {
+		i.fails++
+		i.retry = time.Now().Add(pause(i.fails, 10*time.Minute))
+		if errors.Is(err, errNobody) {
+			m.sayLocked(spec.Name, "missing", "No machine that has this build is online. It is copied once there is one.")
+			return
+		}
+		m.o.Log.Warn("cannot get an image", "image", spec.Name, "error", err, "retry_at", i.retry)
+		m.sayLocked(spec.Name, "failed", err.Error())
+		return
+	}
+	i.fails = 0
+	m.use(spec.Name, l, spec)
+	m.tidy()
+	m.save()
+	i.phase, i.message = "", ""
+	poke(m.changed)
+	m.o.Log.Info("image is ready", "image", spec.Name, "digest", spec.Digest)
+}
+
+var errNobody = errors.New("no machine has the image")
+
+// bring checks a build and brings it onto the SSD.
+func (m *Manager) bring(ctx context.Context, spec api.ImageSpec, key string) (*local, error) {
+	if err := check(spec, key); err != nil {
+		return nil, err
+	}
+	path, release, err := m.o.Blobs.Pin(ctx, spec.Digest)
+	if errors.Is(err, blob.ErrNotFound) {
+		if len(spec.Sources) == 0 {
+			return nil, errNobody
+		}
+		m.say(spec.Name, "fetching", "Copying a build from another machine.")
+		if err = m.o.Bring(ctx, spec.Digest, spec.Size, spec.Sources); err == nil {
+			path, release, err = m.o.Blobs.Pin(ctx, spec.Digest)
+		}
+	}
+	if err != nil {
+		return nil, explain(err, spec.Size)
+	}
+	return &local{digest: spec.Digest, path: path, users: 1, release: release}, nil
+}
+
+// explain adds what to do to an error of the blob store.
+func explain(err error, size int64) error {
+	if errors.Is(err, blob.ErrFull) {
+		return fmt.Errorf("there is no room for the image (%.1f GB); free some space, or let the cache use more with cache.tiers in agent.yaml", float64(size)/1e9)
+	}
+	return err
+}
+
+// check makes sure that the server vouches for exactly this build.
+func check(spec api.ImageSpec, key string) error {
+	if err := pki.Verify(key, []byte(spec.Manifest), spec.Signature); err != nil {
+		return fmt.Errorf("the image is not used, because its signature is wrong (%w); build a new one with `runherd image build %s`", err, spec.Name)
+	}
+	var man api.ImageManifest
+	if err := json.Unmarshal([]byte(spec.Manifest), &man); err != nil {
+		return fmt.Errorf("the image is not used, because its manifest cannot be read: %w", err)
+	}
+	if man.Name != spec.Name || man.Platform != spec.Platform || man.Digest != spec.Digest || man.Size != spec.Size {
+		return errors.New("the image is not used, because its signed manifest describes another one")
+	}
+	return nil
+}
+
+// finish keeps a result until the server has it.
+func (m *Manager) finish(r *result) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.kept.Results = append(m.kept.Results, r)
+	m.report = time.Time{}
+	m.sayLocked(r.Name, "", "")
+	m.save()
+}
+
+// tell reports a result to the server.
+func (m *Manager) tell(ctx context.Context, r *result) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var got api.Image
+	_, err := m.o.Server.Do(ctx, http.MethodPost, "/agent/v1/images/built", r.Report, &got)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.reporting = false
+	refused := slices.ContainsFunc([]string{api.CodeBadRequest, api.CodeForbidden, api.CodeNotFound, api.CodeConflict}, func(code string) bool {
+		return httpjson.IsCode(err, code)
+	})
+	if err != nil && !refused {
+		m.unheard++
+		m.report = time.Now().Add(pause(m.unheard, time.Minute))
+		return // the agent says often enough that the server is away
+	}
+	m.unheard = 0
+	if refused || r.Report.Error != "" {
+		if refused { // for good, so asking again changes nothing
+			m.o.Log.Warn("the server does not take an image from here", "image", r.Name, "error", err)
+			if r.Report.Build == "" {
+				m.sayLocked(r.Name, "failed", "The import failed: "+err.Error())
+			}
+		}
+		m.forget(func(x *result) bool { return x == r })
+	} else {
+		// Of several that wait for their activation only the last is worth its space.
+		m.forget(func(x *result) bool { return x != r && x.ID != "" && x.Name == r.Name })
+		r.ID = got.ID
+		if spec := m.wanted(r.Name); spec != nil {
+			r.Instead = spec.Digest
+		}
+		m.o.Log.Info("the server has the new image", "image", r.Name, "id", r.ID, "active", got.Active)
+		m.tidy()
+		poke(m.changed)
+	}
+	m.save()
+}

@@ -20,8 +20,10 @@ type Image struct {
 	Size      int64
 	Manifest  string
 	Signature string
-	Active    bool // new VMs use it
-	BuiltOn   string
+	Recipe    string    // a hash of what it was made from; empty when a person imported it
+	Active    bool      // new VMs use it
+	RetiredAt time.Time // when another build took its place
+	BuiltOn   string    // name of the machine
 	CreatedAt time.Time
 }
 
@@ -53,7 +55,10 @@ func (s *Store) ActivateImage(ctx context.Context, id string) (*Image, error) {
 		}
 		for _, i := range all {
 			if want := i.ID == id; i.Active != want {
-				i.Active = want
+				i.Active, i.RetiredAt = want, time.Time{}
+				if !want {
+					i.RetiredAt = s.now()
+				}
 				if err := images.put(ctx, s, q, i); err != nil {
 					return err
 				}
