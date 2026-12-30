@@ -91,7 +91,8 @@ type ImageFiles interface {
 	Images
 	// File returns the file behind an image, QCOW2 for Linux and VHDX for Windows,
 	// and keeps it in place until release is called. VMs use it, or what a backend
-	// converts it to, as the read-only base of their own disk.
+	// converts it to, as the read-only base of their own disk. A file with other
+	// content has another name.
 	File(name string) (path string, release func(), err error)
 }
 

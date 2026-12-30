@@ -19,7 +19,7 @@ is enforced, and what is *not* protected.
 
 | Attempt | What stops it |
 |---|---|
-| Reach machines in the LAN, the host, or other VMs | Each VM has a point-to-point link to its host. The host's firewall drops private, link-local and CGNAT ranges, IPv6, and forged addresses. Guests reach the internet and three ports of the host: DNS and the agent's guest port. Exceptions need `network.allow_private`. |
+| Reach machines in the LAN, the host, or other VMs | Each VM has a point-to-point link to its host. The host's firewall drops private, link-local and CGNAT ranges, IPv6, and forged addresses. Guests reach the internet and three ports of the host: DNS and the agent's guest port. On Windows, all guests are on one internal switch, and rules on each port do the same. Exceptions need `network.allow_private`. |
 | Leave something for the next job | VMs are destroyed, never reused. |
 | Break out of the VM | Hardware virtualization; QEMU runs unprivileged with few devices. A hypervisor escape is not covered further. |
 | Get a second assignment or another VM's | Assignments are bound to a per-VM token and end with the first job report. |

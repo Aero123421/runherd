@@ -613,7 +613,8 @@ try {
     Move-Item -LiteralPath $vhd -Destination $Output
     Remove-Item -LiteralPath $work -Recurse -Force
     Write-Step ('Done: {0} ({1:n1} GB)' -f $Output, ((Get-Item -LiteralPath $Output).Length / 1GB))
-    Write-Host "`nNext:`n  runherd image import windows-x64 `"$Output`"`n  runherd image activate"
+    Write-Host "`nNext, on a machine of your Runherd server:`n  runherd image import windows-x64 `"$Output`""
+    Write-Host "Then, on the server itself:`n  runherd image list`n  runherd image activate ID"
 } catch {
     if ($vm) { Write-Warning "The VM stays as it is until the next run, so that you can have a look: vmconnect.exe localhost `"$($vm.Name)`" (user runner, password $password)" }
     throw

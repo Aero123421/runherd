@@ -73,8 +73,9 @@ type Peer struct {
 
 // AgentNetwork is the guests' private network.
 type AgentNetwork struct {
-	// Subnet is cut into one small network per guest. It must not overlap with
-	// a network the machine is in.
+	// Subnet is the network of the guests. Linux cuts it into one small network
+	// per guest, Windows uses it as a whole. It must not overlap with a network the
+	// machine is in.
 	Subnet string `yaml:"subnet,omitempty"`
 	// DNS servers to ask on behalf of guests. Default: the machine's own.
 	DNS []string `yaml:"dns,omitempty"`

@@ -33,11 +33,21 @@ once, with `New-VMSwitch -Name external -NetAdapterName Ethernet` and the name o
 
 Expect it to take an hour or more, most of it for the Visual Studio Build Tools. Nobody has to watch.
 
-Then give the image to your server, and make it the one that new VMs use:
+Then give the image to Runherd, in the same PowerShell. If the image was made elsewhere, copy the file to a machine that
+has joined your server first:
+
+```powershell
+runherd image import windows-x64 D:\windows.vhdx
+```
+
+New VMs use it after an administrator has agreed. On the server:
 
 ```bash
-runherd image import windows-x64 D:\windows.vhdx
-runherd image activate
+sudo runherd image list
+```
+
+```bash
+sudo runherd image activate ID
 ```
 
 | Option | Effect |
