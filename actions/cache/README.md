@@ -8,7 +8,7 @@ same workflow runs on all runners.
 ```yaml
 steps:
   - uses: actions/checkout@v7
-  - uses: runherd/runherd/actions/cache@v1
+  - uses: runherd/runherd/actions/cache@v0
     id: cache
     with:
       path: node_modules
