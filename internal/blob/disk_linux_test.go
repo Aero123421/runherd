@@ -9,10 +9,6 @@ import (
 
 func TestPreallocate(t *testing.T) {
 	dir := t.TempDir()
-	total, free, err := space(dir)
-	if err != nil || free <= 0 || free > total {
-		t.Errorf("%d of %d bytes are free, %v", free, total, err)
-	}
 	f, err := os.Create(filepath.Join(dir, "file"))
 	check(t, err)
 	defer f.Close()

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"runherd/internal/config"
+	"runherd/internal/hostinfo"
 )
 
 // tier is a directory on one disk.
@@ -27,7 +28,9 @@ type tier struct {
 	hdd    bool
 	unlock func()
 	turns  chan struct{} // see turn
-	old    []leftover    // for verify
+
+	old     []leftover    // for verify
+	checked chan struct{} // closed when verify is done with them
 
 	mu     sync.Mutex  // held while files change their names and while room is given out
 	failed atomic.Bool // set under Store.mu, when all blobs leave the tier
@@ -70,7 +73,7 @@ func (s *Store) disks(hdd bool) (all []*tier) {
 }
 
 func (s *Store) openTier(ctx context.Context, c config.Tier) (_ *tier, err error) {
-	t := &tier{path: c.Path, turns: make(chan struct{}, 2)}
+	t := &tier{path: c.Path, turns: make(chan struct{}, 2), checked: make(chan struct{})}
 	defer func() {
 		if err != nil {
 			s.mu.Lock()
@@ -109,7 +112,7 @@ func (s *Store) openTier(ctx context.Context, c config.Tier) (_ *tier, err error
 			s.log.Info("cannot tell whether this is an SSD or an HDD, taking it for an SSD; set the kind if that is wrong", "path", t.path, "reason", err)
 		}
 	}
-	total, _, err := s.space(t.path)
+	disk, err := s.o.Space(t.path)
 	if err != nil {
 		return nil, err
 	}
@@ -117,9 +120,9 @@ func (s *Store) openTier(ctx context.Context, c config.Tier) (_ *tier, err error
 	case c.Max > 0:
 		t.max = int64(c.Max)
 	case t.hdd:
-		t.max = total / 10 * 9
+		t.max = disk.Total / 10 * 9
 	default:
-		t.max = total / 10 * 4
+		t.max = disk.Total / 10 * 4
 	}
 	if err := s.load(t); err != nil {
 		return nil, err
@@ -171,9 +174,15 @@ func (s *Store) load(t *tier) error {
 		}
 		s.mu.Lock()
 		if unsynced {
-			t.old = append(t.old, leftover{digest, info.Size(), used})
-			t.held += info.Size()
+			twice := s.blobs[digest].on(t) != nil // the final name came first
+			if !twice {
+				t.old = append(t.old, leftover{digest, info.Size(), used})
+				t.held += info.Size()
+			}
 			s.mu.Unlock()
+			if twice {
+				_ = t.root.Remove(file) // unless a VM still uses it, on Windows
+			}
 			return nil
 		}
 		p := s.put(t, digest, info.Size(), used, true)
@@ -188,9 +197,26 @@ func (s *Store) load(t *tier) error {
 	})
 }
 
+// leftover returns what ends once it is known whether this machine has a blob that
+// was not synced before the last stop, or nil if there is nothing to wait for.
+func (s *Store) leftover(digest string) <-chan struct{} {
+	for _, t := range s.tiers {
+		select {
+		case <-t.checked:
+			continue
+		default:
+		}
+		if slices.ContainsFunc(t.old, func(l leftover) bool { return l.digest == digest }) {
+			return t.checked
+		}
+	}
+	return nil
+}
+
 // verify offers the blobs that were not synced before the last stop once their
 // content has proved to be right.
 func (s *Store) verify(t *tier) {
+	defer close(t.checked)
 	for _, l := range t.old {
 		file := name(l.digest, false)
 		digest, err := s.hashFile(t, file, l.size)
@@ -236,37 +262,54 @@ func (s *Store) hashFile(t *tier, file string, size int64) (digest string, err e
 	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// settle makes a blob survive a power failure and gives it its final name.
+// settle makes a blob survive a power failure and gives it its final name. One
+// that is pinned also keeps the first name until it is released.
 func (s *Store) settle(p *place) {
-	t, unsynced, synced := p.t, name(p.b.digest, false), name(p.b.digest, true)
-	f, err := t.root.OpenFile(unsynced, os.O_RDWR, 0)
-	if err != nil {
-		_ = s.check(t, err)
-		return // gone, or it is checked at the next start
+	t, first, final := p.t, name(p.b.digest, false), name(p.b.digest, true)
+	s.mu.Lock()
+	synced := p.synced
+	s.mu.Unlock()
+	var err error
+	if !synced {
+		f, openErr := t.root.OpenFile(first, os.O_RDWR, 0)
+		if openErr != nil {
+			_ = s.check(t, openErr)
+			return // gone, or it is checked at the next start
+		}
+		err = f.Sync()
+		f.Close()
 	}
-	err = f.Sync()
-	f.Close()
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	s.mu.Lock()
-	ours := p.b.on(t) == p && !p.synced && p.b.pins == 0 // a pinned blob keeps its name
-	if ours && err != nil {
+	ours, pinned := p.b.on(t) == p, p.b.pins > 0
+	drop := ours && !pinned && err != nil
+	if drop {
 		s.take(p)
 	}
 	s.mu.Unlock()
-	if !ours {
+	switch {
+	case !ours, synced && pinned:
 		return
+	case drop:
+		s.remove(t, first)
+	case err != nil:
+	case pinned:
+		err = t.root.Link(first, final)
+	case synced:
+		s.remove(t, first)
+	default:
+		err = t.root.Rename(first, final)
 	}
-	if err != nil {
-		s.remove(t, unsynced)
-	} else if err = t.root.Rename(unsynced, synced); err == nil {
+	if err == nil {
 		s.mu.Lock()
-		p.synced = true
+		p.synced, p.twice = true, pinned
 		s.mu.Unlock()
 		return
 	}
-	if err = s.check(t, err); !t.failed.Load() {
+	// Some file systems have no links. The blob gets its name later then.
+	if err = s.check(t, err); !t.failed.Load() && !pinned {
 		s.log.Warn("could not make a blob permanent", "digest", p.b.digest, "error", err)
 	}
 }
@@ -275,7 +318,7 @@ func (s *Store) settle(p *place) {
 // the other. mu is held.
 func (s *Store) settleLater(p *place) {
 	t := p.t
-	if p.synced || s.stopped {
+	if p.synced && !p.twice || s.stopped {
 		return
 	}
 	t.unsynced = append(t.unsynced, p)
@@ -298,32 +341,36 @@ func (s *Store) settleAll(t *tier) {
 	t.settling = false
 }
 
-// remove deletes a file. t.mu is held.
-func (s *Store) remove(t *tier, file string) {
-	err := t.root.Remove(file)
-	if err == nil || errors.Is(err, fs.ErrNotExist) {
-		return
-	}
-	if err = s.check(t, err); !t.failed.Load() {
-		s.log.Warn("could not delete a file", "error", err)
+// remove deletes files. t.mu is held.
+func (s *Store) remove(t *tier, files ...string) {
+	for _, file := range files {
+		err := t.root.Remove(file)
+		if err == nil || errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err = s.check(t, err); !t.failed.Load() {
+			s.log.Warn("could not delete a file", "error", err)
+		}
 	}
 }
 
 // measure asks the disk how much it can take. t.mu is held.
 func (s *Store) measure(t *tier) error {
-	total, free, err := s.space(t.path)
+	d, err := s.o.Space(t.path)
 	if err != nil {
 		return s.check(t, err)
 	}
-	// The disks of VMs may be on the same file system, so some of it stays free.
-	spare := min(total/20, 20*int64(config.GiB))
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !t.failed.Load() {
-		t.limit = max(0, min(t.max, t.used+t.held-t.unseen+free-spare))
+		t.limit = max(0, min(t.max, t.used+t.held-t.unseen+d.Free-spare(d.Total)))
 	}
 	return nil
 }
+
+// spare is what blobs leave free on a disk: besides the reserve as much again for
+// the disks of VMs and whatever else is there, until yield has made room for them.
+func spare(total int64) int64 { return 2 * hostinfo.DiskReserve(total) }
 
 // hold reserves room for n more bytes of w. With evict it drops the blobs that
 // were not used for the longest time, unless even that is not enough.
@@ -338,13 +385,9 @@ func (s *Store) hold(w *Writer, n int64, evict bool) error {
 	room := t.limit - t.used - t.held
 	var out []*place
 	if room < n && evict {
-		for _, p := range s.unused(t) {
-			if room >= n {
-				break
-			}
-			room += p.b.size
-			out = append(out, p)
-		}
+		var size int64
+		out, size = s.oldest(t, n-room)
+		room += size
 	}
 	if room < n || t.failed.Load() || w.released {
 		s.mu.Unlock()
@@ -355,7 +398,7 @@ func (s *Store) hold(w *Writer, n int64, evict bool) error {
 	}
 	var files []string
 	for _, p := range out {
-		files = append(files, name(p.b.digest, p.synced))
+		files = append(files, p.names()...)
 		s.take(p)
 	}
 	w.reserved += n
@@ -366,9 +409,7 @@ func (s *Store) hold(w *Writer, n int64, evict bool) error {
 		s.tidySoon()
 	}
 	s.mu.Unlock()
-	for _, file := range files {
-		s.remove(t, file)
-	}
+	s.remove(t, files...)
 	if n == 0 {
 		return nil
 	}
@@ -380,6 +421,41 @@ func (s *Store) hold(w *Writer, n int64, evict bool) error {
 		s.mu.Unlock()
 	}
 	return s.check(t, err)
+}
+
+// yield drops blobs from a disk that something else has filled. Moving them to an
+// HDD would take too long.
+func (s *Store) yield(t *tier) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if s.measure(t) != nil {
+		return
+	}
+	var files []string
+	s.mu.Lock()
+	out, _ := s.oldest(t, t.used+t.held-t.limit)
+	for _, p := range out {
+		files = append(files, p.names()...)
+		s.take(p)
+	}
+	s.mu.Unlock()
+	s.remove(t, files...)
+}
+
+// oldest returns the blobs that have to leave a tier to make room for n bytes, or
+// all that may leave it, and their size. mu is held.
+func (s *Store) oldest(t *tier, n int64) (out []*place, size int64) {
+	if n <= 0 {
+		return nil, 0
+	}
+	for _, p := range s.unused(t) {
+		if size >= n {
+			break
+		}
+		size += p.b.size
+		out = append(out, p)
+	}
+	return out, size
 }
 
 // unused returns the blobs that may leave a tier, the least recently used first.

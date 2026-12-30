@@ -26,6 +26,7 @@ import (
 	"runherd/internal/api"
 	"runherd/internal/blob"
 	"runherd/internal/config"
+	"runherd/internal/hostinfo"
 	"runherd/internal/httpjson"
 )
 
@@ -171,7 +172,10 @@ const guestVM = "vm-1"
 func newMachine(t testing.TB, s *fakeServer, peer *tls.Config) *machine {
 	t.Helper()
 	log := slog.New(slog.NewTextHandler(t.Output(), nil))
-	blobs, err := blob.Open(t.Context(), blob.Options{Tiers: []config.Tier{{Path: t.TempDir(), Kind: "ssd"}}, Log: log})
+	blobs, err := blob.Open(t.Context(), blob.Options{
+		Tiers: []config.Tier{{Path: t.TempDir(), Kind: "ssd"}}, Log: log,
+		Space: func(string) (hostinfo.Disk, error) { return hostinfo.Disk{Total: 1 << 40, Free: 1 << 40}, nil },
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

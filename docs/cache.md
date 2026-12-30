@@ -71,6 +71,9 @@ New data goes to the SSD. What nobody used for three days (`demote_after`) moves
 needs it. When a disk is full, what was not used for the longest time goes first. Runherd finds out by itself which kind
 of disk it is; set `kind` if it is wrong, for example behind a RAID controller.
 
+The cache may share its disk with the VMs and everything else. It leaves a tenth of the disk free, at most 40 GiB, and
+gives way as soon as something else needs the space, so a full cache keeps no job from running.
+
 Memory needs no setting. The system keeps what was read lately in free memory, so a server with a lot of it answers from
 there.
 
@@ -89,6 +92,8 @@ sudo runherd cache list acme/website
 ```bash
 sudo runherd cache clear acme/website --prefix modules-
 ```
+
+Jobs stop finding it at once. The space on the disks is free again after one to three hours.
 
 ## Misses that surprise
 

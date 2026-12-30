@@ -32,17 +32,19 @@ func consistent(t *testing.T, s *Store) {
 	for _, tier := range s.tiers {
 		var want []string
 		var used int64
-		for d, b := range s.blobs {
+		var blobs int
+		for _, b := range s.blobs {
 			if p := b.on(tier); p != nil {
-				want = append(want, name(d, p.synced))
+				want = append(want, p.names()...)
 				used += b.size
+				blobs++
 			}
 		}
 		if d := cmp.Diff(want, files(t, tier.path), cmpopts.SortSlices(strings.Compare), cmpopts.EquateEmpty()); d != "" {
 			t.Errorf("the index and the %s differ: %s", tier.kind(), d)
 		}
-		if tier.used != used || tier.blobs != len(want) || tier.held != 0 || tier.unseen != 0 {
-			t.Errorf("%s: %d blobs with %d bytes, held %d, unseen %d; but there are %d with %d bytes", tier.kind(), tier.blobs, tier.used, tier.held, tier.unseen, len(want), used)
+		if tier.used != used || tier.blobs != blobs || tier.held != 0 || tier.unseen != 0 {
+			t.Errorf("%s: %d blobs with %d bytes, held %d, unseen %d; but there are %d with %d bytes", tier.kind(), tier.blobs, tier.used, tier.held, tier.unseen, blobs, used)
 		}
 	}
 	if len(s.transfers) > 0 {

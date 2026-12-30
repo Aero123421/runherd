@@ -15,14 +15,6 @@ var (
 	diskBroken = []error{unix.EIO, unix.EROFS, unix.ENODEV, unix.ENXIO, unix.ESTALE, unix.EDEVERR, unix.EPWROFF}
 )
 
-func space(dir string) (total, free int64, err error) {
-	var st unix.Statfs_t
-	if err := unix.Statfs(dir, &st); err != nil {
-		return 0, 0, &os.PathError{Op: "statfs", Path: dir, Err: err}
-	}
-	return int64(st.Blocks) * int64(st.Bsize), int64(st.Bavail) * int64(st.Bsize), nil
-}
-
 // preallocate gives a file the room between two sizes, if the file system can do
 // that.
 func preallocate(f *os.File, from, to int64) (done bool, err error) {

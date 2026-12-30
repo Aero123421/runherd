@@ -24,6 +24,7 @@ import (
 
 	"runherd/internal/api"
 	"runherd/internal/config"
+	"runherd/internal/hostinfo"
 )
 
 func check(t testing.TB, err error) {
@@ -58,10 +59,15 @@ func logTo(b *bytes.Buffer) func(*Store) {
 	return func(s *Store) { s.log = slog.New(slog.NewTextHandler(b, nil)) }
 }
 
+// plenty is a disk that is empty, whatever this machine has.
+func plenty(string) (hostinfo.Disk, error) {
+	return hostinfo.Disk{Total: 1 << 40, Free: 1 << 40}, nil
+}
+
 // open starts a store that ends with the test, or earlier with stop.
 func open(t testing.TB, tune func(*Store), tiers ...config.Tier) (s *Store, stop func()) {
 	t.Helper()
-	s = newStore(Options{Tiers: tiers, Log: slog.New(slog.NewTextHandler(calm{t}, nil))})
+	s = newStore(Options{Tiers: tiers, Log: slog.New(slog.NewTextHandler(calm{t}, nil)), Space: plenty})
 	if tune != nil {
 		tune(s)
 	}
@@ -578,7 +584,7 @@ func TestCrash(t *testing.T) {
 		}
 
 		// Before its content was checked, nobody gets a blob that was not synced.
-		early := newStore(Options{Log: slog.New(slog.DiscardHandler)})
+		early := newStore(Options{Log: slog.New(slog.DiscardHandler), Space: plenty})
 		early.ctx = t.Context()
 		tier, err := early.openTier(t.Context(), ssd(dir, 1<<30))
 		check(t, err)
@@ -609,6 +615,75 @@ func TestCrash(t *testing.T) {
 	})
 }
 
+// TestPinnedAtTheEnd has VMs that use a blob while the agent restarts.
+func TestPinnedAtTheEnd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir, b := t.TempDir(), content(1, 3*mib)
+		s, stop := open(t, nil, ssd(dir, 100*mib))
+		s.tiers[0].settling = true // or so it seems, and nobody does it
+		d := add(t, s, b)
+		path, _, err := s.Pin(t.Context(), d)
+		check(t, err)
+		s.settleAll(s.tiers[0])
+		vm, err := os.Open(path)
+		check(t, err)
+		defer vm.Close()
+		stop()
+
+		// There is nothing to check before it can be used again.
+		s, stop = open(t, nil, ssd(dir, 100*mib))
+		if where(s)[d] == "" || len(s.tiers[0].old) > 0 {
+			t.Errorf("after the start there are %v, to check: %v", where(s), s.tiers[0].old)
+		}
+		if got := files(t, dir); !slices.Equal(got, []string{name(d, true)}) {
+			t.Errorf("after the start: %v", got)
+		}
+		if got, err := io.ReadAll(vm); err != nil || !bytes.Equal(got, b) {
+			t.Errorf("a VM reads %d bytes, %v", len(got), err)
+		}
+		// A blob that is pinned and deleted leaves none of its names behind.
+		s.tiers[0].settling = true
+		d = add(t, s, content(2, mib))
+		_, release, err := s.Pin(t.Context(), d)
+		check(t, err)
+		s.settleAll(s.tiers[0])
+		s.Delete(d)
+		release()
+		synctest.Wait()
+		if got := files(t, dir); len(got) != 1 {
+			t.Errorf("after deleting one: %v", got)
+		}
+		stop()
+
+		// After a crash its content is checked first. Whoever needs it waits for that.
+		good, bad := digestOf(b), digestOf(content(3, mib))
+		check(t, os.Rename(filepath.Join(dir, name(good, true)), filepath.Join(dir, name(good, false))))
+		check(t, os.MkdirAll(filepath.Join(dir, filepath.Dir(name(bad, false))), 0o700))
+		check(t, os.WriteFile(filepath.Join(dir, name(bad, false)), make([]byte, mib), 0o600))
+		s = newStore(Options{Log: slog.New(slog.DiscardHandler), Space: plenty})
+		s.ctx = t.Context()
+		one, err := s.openTier(t.Context(), ssd(dir, 100*mib))
+		check(t, err)
+		defer one.letGo()
+		s.tiers = append(s.tiers, one)
+		short, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		if _, _, err := s.Pin(short, good); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("before it was checked: %v", err)
+		}
+		if _, _, err := s.Pin(t.Context(), d); !errors.Is(err, ErrNotFound) {
+			t.Errorf("a blob that nobody has: %v", err)
+		}
+		go s.verify(one)
+		if _, _, err := s.Pin(t.Context(), good); err != nil {
+			t.Errorf("after it was checked: %v", err)
+		}
+		if _, _, err := s.Pin(t.Context(), bad); !errors.Is(err, ErrNotFound) {
+			t.Errorf("one whose content is wrong: %v", err)
+		}
+	})
+}
+
 func TestLeftoverThatComesAgain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		dir, b := t.TempDir(), content(1, 3000)
@@ -616,7 +691,7 @@ func TestLeftoverThatComesAgain(t *testing.T) {
 		check(t, os.MkdirAll(filepath.Dir(file), 0o700))
 		check(t, os.WriteFile(file, make([]byte, 3000), 0o600))
 		var log bytes.Buffer
-		s := newStore(Options{Tiers: []config.Tier{hdd(dir, 1<<30)}})
+		s := newStore(Options{Tiers: []config.Tier{hdd(dir, 1<<30)}, Space: plenty})
 		logTo(&log)(s)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer func() { cancel(); <-s.closed }()

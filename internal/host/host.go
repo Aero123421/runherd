@@ -77,7 +77,14 @@ func Run(parent context.Context, cfg config.Agent, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	m := &machine{cfg: cfg, info: info, backend: b, link: link, log: log, wake: make(chan struct{}, 1), owner: &presence.Watcher{}}
+	m := &machine{
+		cfg: cfg, info: info, backend: b, link: link, log: log, wake: make(chan struct{}, 1), owner: &presence.Watcher{},
+		space: func() (hostinfo.Disk, error) {
+			d, err := hostinfo.Space(cfg.VMDir)
+			d.Free += blobs.Idle(cfg.VMDir) // they make room when VMs need it
+			return d, err
+		},
+	}
 	if cfg.Mode == "shared" {
 		m.owner = presence.Watch(ctx, log)
 	}
@@ -226,9 +233,11 @@ type machine struct {
 	peers   bool // other machines can copy blobs from this one
 	log     *slog.Logger
 	wake    chan struct{}
+	space   func() (hostinfo.Disk, error) // for the disks of VMs
 
 	battery bool      // as of powerAt
-	powerAt time.Time // only look uses both
+	powerAt time.Time // only look uses these
+	free    peak
 
 	mu      sync.Mutex
 	facts   api.Facts
@@ -351,6 +360,21 @@ func (m *machine) peerURL() string {
 	return "https://" + net.JoinHostPort(host, port)
 }
 
+// peak is the most free space of the last half to one hour. What VMs have written
+// is free again when they end, so the machine still has that room, only not now.
+type peak struct {
+	since    time.Time
+	now, old int64
+}
+
+func (p *peak) add(t time.Time, free int64) int64 {
+	if t.Sub(p.since) > 30*time.Minute {
+		p.since, p.old, p.now = t, p.now, 0
+	}
+	p.now = max(p.now, free)
+	return max(p.now, p.old)
+}
+
 // look brings the state up to date.
 func (m *machine) look() {
 	s := api.AgentState{Mode: m.cfg.Mode, CPURatio: m.cfg.CPURatio, MaxVMs: m.cfg.Limits.VMs}
@@ -358,12 +382,13 @@ func (m *machine) look() {
 		m.battery, m.powerAt = presence.OnBattery(), time.Now()
 	}
 	s.Accepting, s.Reason = presence.Judge(&m.cfg, time.Now(), m.owner.Idle(), m.battery)
-	disk, err := hostinfo.Space(m.cfg.VMDir)
+	disk, err := m.space()
 	if err != nil {
 		s.Accepting, s.Reason = false, "its disk cannot be read: "+err.Error()
 	} else if hostinfo.LowDisk(disk) {
 		s.Accepting, s.Reason = false, fmt.Sprintf("its disk is almost full, %s are left", config.Bytes(disk.Free))
 	}
+	disk.Free = m.free.add(time.Now(), disk.Free)
 	s.Room = room(m.cfg, m.info, disk)
 	m.mu.Lock()
 	defer m.mu.Unlock()

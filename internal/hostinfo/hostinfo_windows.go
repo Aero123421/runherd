@@ -41,14 +41,14 @@ func osVersion() string {
 	return fmt.Sprintf("%s (%d)", name, v.BuildNumber)
 }
 
-func diskSpace(dir string) (total, free int64, err error) {
+func space(dir string) (Disk, error) {
 	p, err := windows.UTF16PtrFromString(dir)
 	if err != nil {
-		return 0, 0, err
+		return Disk{}, err
 	}
 	var available, all uint64
 	if err := windows.GetDiskFreeSpaceEx(p, &available, &all, nil); err != nil {
-		return 0, 0, &os.PathError{Op: "GetDiskFreeSpaceEx", Path: dir, Err: err}
+		return Disk{}, &os.PathError{Op: "GetDiskFreeSpaceEx", Path: dir, Err: err}
 	}
-	return int64(all), int64(available), nil
+	return Disk{Total: int64(all), Free: int64(available)}, nil
 }

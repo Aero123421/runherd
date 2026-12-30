@@ -26,6 +26,7 @@ import (
 	"runherd/internal/blob"
 	"runherd/internal/config"
 	"runherd/internal/disk"
+	"runherd/internal/hostinfo"
 	"runherd/internal/httpjson"
 	"runherd/internal/vm"
 )
@@ -60,7 +61,10 @@ func newMachine(t *testing.T) *machine {
 	if _, x.key, err = ed25519.GenerateKey(nil); err != nil {
 		t.Fatal(err)
 	}
-	x.blobs, err = blob.Open(t.Context(), blob.Options{Tiers: []config.Tier{{Path: t.TempDir()}}, Log: slog.New(slog.DiscardHandler)})
+	x.blobs, err = blob.Open(t.Context(), blob.Options{
+		Tiers: []config.Tier{{Path: t.TempDir()}}, Log: slog.New(slog.DiscardHandler),
+		Space: func(string) (hostinfo.Disk, error) { return hostinfo.Disk{Total: 1 << 40, Free: 1 << 40}, nil },
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

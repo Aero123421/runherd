@@ -7,7 +7,7 @@
 // what is still being written lies in tmp/. After a power failure a file can have
 // the right name and size and still the wrong content. That is why a blob's name
 // ends in .new until its content has safely reached the disk, and why a blob that
-// has such a name when the store opens is only offered after its hash was checked.
+// only has such a name when the store opens is offered after its hash was checked.
 package blob
 
 import (
@@ -17,12 +17,14 @@ import (
 	"io/fs"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"runherd/internal/api"
 	"runherd/internal/config"
+	"runherd/internal/hostinfo"
 )
 
 var (
@@ -39,6 +41,8 @@ type Options struct {
 	Tiers       []config.Tier
 	DemoteAfter time.Duration
 	Log         *slog.Logger
+	// Space says how full the disk of a directory is. By default it asks the system.
+	Space func(dir string) (hostinfo.Disk, error)
 }
 
 // Store is safe for concurrent use.
@@ -46,7 +50,6 @@ type Store struct {
 	o     Options
 	log   *slog.Logger
 	now   func() time.Time
-	space func(dir string) (total, free int64, err error)
 	stall time.Duration // a source that is silent for longer has failed
 
 	ctx    context.Context // ends all work in the background
@@ -81,7 +84,19 @@ type place struct {
 	b      *blob
 	t      *tier
 	synced bool      // it survives a power failure and has its final name
+	twice  bool      // it has its first name as well, which somebody may have pinned
 	saved  time.Time // the last use as the file itself remembers it, if it does
+}
+
+// name is the one to use. Either mu or the tier's own mutex is held.
+func (p *place) name() string { return name(p.b.digest, p.synced) }
+
+// names returns all of them, to delete. mu is held.
+func (p *place) names() []string {
+	if p.twice {
+		return []string{name(p.b.digest, true), name(p.b.digest, false)}
+	}
+	return []string{p.name()}
 }
 
 func (b *blob) slot(t *tier) **place {
@@ -137,8 +152,11 @@ func newStore(o Options) *Store {
 	if o.DemoteAfter == 0 {
 		o.DemoteAfter = 3 * config.Day
 	}
+	if o.Space == nil {
+		o.Space = hostinfo.Space
+	}
 	s := &Store{
-		o: o, log: o.Log, now: time.Now, space: space, stall: 30 * time.Second,
+		o: o, log: o.Log, now: time.Now, stall: 30 * time.Second,
 		closed: make(chan struct{}), wake: make(chan struct{}, 1),
 		blobs: map[string]*blob{}, transfers: map[string]*transfer{}, seq: 1,
 	}
@@ -263,15 +281,14 @@ func (s *Store) take(p *place) {
 func (s *Store) drop(p *place, ok func() bool) {
 	p.t.mu.Lock()
 	defer p.t.mu.Unlock()
+	var files []string
 	s.mu.Lock()
-	gone := p.b.on(p.t) == p && ok()
-	if gone {
+	if p.b.on(p.t) == p && ok() {
+		files = p.names()
 		s.take(p)
 	}
 	s.mu.Unlock()
-	if gone {
-		s.remove(p.t, name(p.b.digest, p.synced))
-	}
+	s.remove(p.t, files...)
 }
 
 // find says where a blob can be read: from p, or behind the transfer that brings
@@ -330,7 +347,7 @@ func (s *Store) Open(digest string) (*File, error) {
 func (s *Store) openPlace(p *place) (*File, error) {
 	for {
 		s.mu.Lock()
-		file := name(p.b.digest, p.synced)
+		file := p.name()
 		s.mu.Unlock()
 		f, err := p.t.root.Open(file)
 		if err == nil {
@@ -347,7 +364,7 @@ func (s *Store) openPlace(p *place) (*File, error) {
 func (s *Store) missing(p *place) bool {
 	p.t.mu.Lock()
 	defer p.t.mu.Unlock()
-	if _, err := p.t.root.Lstat(name(p.b.digest, p.synced)); !errors.Is(err, fs.ErrNotExist) {
+	if _, err := p.t.root.Lstat(p.name()); !errors.Is(err, fs.ErrNotExist) {
 		return false
 	}
 	s.mu.Lock()
@@ -360,7 +377,8 @@ func (s *Store) missing(p *place) bool {
 
 // Pin returns the path of a blob, on an SSD if this machine has one, and keeps
 // the blob there until release is called. It is how VMs get files. The name of the
-// file does not say what is in it.
+// file does not say what is in it. After a crash Pin waits until the content of a
+// blob is checked.
 func (s *Store) Pin(ctx context.Context, digest string) (path string, release func(), err error) {
 	for {
 		s.mu.Lock()
@@ -373,6 +391,14 @@ func (s *Store) Pin(ctx context.Context, digest string) (path string, release fu
 		}
 		s.mu.Unlock()
 		if b == nil && t == nil {
+			if checked := s.leftover(digest); checked != nil {
+				select {
+				case <-checked:
+					continue
+				case <-ctx.Done():
+					return "", nil, context.Cause(ctx)
+				}
+			}
 			return "", nil, ErrNotFound
 		}
 		if t != nil {
@@ -396,10 +422,10 @@ func (s *Store) Pin(ctx context.Context, digest string) (path string, release fu
 			s.unpin(b)
 			continue
 		}
-		// The file keeps its name from now on, because the blob is pinned.
+		// The file keeps this name from now on, because the blob is pinned.
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		path := filepath.Join(p.t.path, filepath.FromSlash(name(digest, p.synced)))
+		path := filepath.Join(p.t.path, filepath.FromSlash(p.name()))
 		return path, sync.OnceFunc(func() { s.unpin(b) }), nil
 	}
 }
@@ -519,6 +545,49 @@ func (s *Store) Changes(since uint64) (latest uint64, blobs []api.BlobState, rem
 		blobs = append(blobs, b.state())
 	}
 	return s.seq, blobs, nil, true
+}
+
+// Idle returns how much of the disk that dir is on belongs to blobs that nobody
+// is using. Run drops them as soon as something else needs the room.
+func (s *Store) Idle(dir string) (n int64) {
+	var here []*tier
+	for _, t := range s.tiers {
+		if !t.failed.Load() && s.sameDisk(t.path, dir) {
+			here = append(here, t)
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, b := range s.blobs {
+		for _, p := range b.places() {
+			if b.pins == 0 && slices.Contains(here, p.t) {
+				n += b.size
+			}
+		}
+	}
+	return n
+}
+
+// sameDisk reports whether two directories share their free space. Volumes can do
+// that too, so comparing devices would not be enough.
+func (s *Store) sameDisk(a, b string) bool {
+	x, err := s.o.Space(a)
+	for range 10 {
+		if err != nil {
+			return false
+		}
+		y, err2 := s.o.Space(b)
+		if err2 != nil {
+			return false
+		}
+		before := x
+		if x, err = s.o.Space(a); x == before { // nobody wrote anything in between
+			return x == y || x.Free == y.Free && x.Free > 0
+		} else if x.Total != y.Total {
+			return false
+		}
+	}
+	return true
 }
 
 // Tiers reports the fill level.

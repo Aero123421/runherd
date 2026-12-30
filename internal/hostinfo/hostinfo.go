@@ -38,18 +38,18 @@ const gib = 1 << 30
 // a full disk would take down the machine and not just a job.
 func DiskReserve(total int64) int64 { return min(total/20, 20*gib) }
 
-// Disk is the file system that VMs live on, in bytes.
+// Disk is a file system, in bytes.
 type Disk struct{ Total, Free int64 }
 
 // Space looks at the file system of dir, which need not exist yet.
 func Space(dir string) (Disk, error) {
 	for {
-		total, free, err := diskSpace(dir)
+		d, err := space(dir)
 		if parent := filepath.Dir(dir); os.IsNotExist(err) && parent != dir {
 			dir = parent
 			continue
 		}
-		return Disk{Total: total, Free: free}, err
+		return d, err
 	}
 }
 

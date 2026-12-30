@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"runherd/internal/hostinfo"
 )
 
 func run(t *testing.T, args ...string) {
@@ -57,7 +59,7 @@ var ext4 = []string{"mkfs.ext4", "-q", "-m", "0", "-e", "remount-ro"}
 
 func TestFullDisk(t *testing.T) {
 	dir := mount(t, newDisk(t, t.TempDir(), 100*mib, ext4...))
-	s, stop := open(t, nil, ssd(dir, 1000*mib))
+	s, stop := open(t, func(s *Store) { s.o.Space = hostinfo.Space }, ssd(dir, 1000*mib))
 	defer stop()
 	var wg sync.WaitGroup
 	for i := range 40 {
@@ -77,10 +79,10 @@ func TestFullDisk(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	total, free, err := space(dir)
+	d, err := hostinfo.Space(dir)
 	check(t, err)
-	if free < total/20 {
-		t.Errorf("%d of %d bytes are free", free, total)
+	if d.Free < spare(d.Total) {
+		t.Errorf("%d of %d bytes are free", d.Free, d.Total)
 	}
 	n := s.Tiers()[0].Blobs
 	if n < 10 {
@@ -88,13 +90,20 @@ func TestFullDisk(t *testing.T) {
 	}
 
 	// When something else takes the room, blobs have to go.
+	s.work.Wait() // until all are synced and their files closed
 	other, err := os.Create(filepath.Join(dir, "vm.img"))
 	check(t, err)
 	defer other.Close()
-	check(t, unix.Fallocate(int(other.Fd()), 0, 0, free-mib))
-	s.tidy(t.Context())
-	if _, free, err = space(dir); err != nil || free < total/20 {
-		t.Errorf("%d bytes are free, %v", free, err)
+	check(t, unix.Fallocate(int(other.Fd()), 0, 0, d.Free-mib))
+	s.yield(s.tiers[0])
+	if d, err = hostinfo.Space(dir); err != nil || d.Free < spare(d.Total) {
+		t.Errorf("%d bytes are free, %v", d.Free, err)
+	}
+	if got := s.Idle(filepath.Dir(other.Name())); got != s.Tiers()[0].Used || got == 0 {
+		t.Errorf("%d of %d bytes could go", got, s.Tiers()[0].Used)
+	}
+	if got := s.Idle(t.TempDir()); got != 0 {
+		t.Errorf("%d bytes could go from another disk", got)
 	}
 	if left := s.Tiers()[0].Blobs; left >= n || left == 0 {
 		t.Errorf("%d of %d blobs are left", left, n)

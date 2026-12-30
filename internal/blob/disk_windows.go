@@ -20,18 +20,6 @@ var (
 	}
 )
 
-func space(dir string) (total, free int64, err error) {
-	path, err := windows.UTF16PtrFromString(dir)
-	if err != nil {
-		return 0, 0, err
-	}
-	var available, all, unused uint64
-	if err := windows.GetDiskFreeSpaceEx(path, &available, &all, &unused); err != nil {
-		return 0, 0, &os.PathError{Op: "GetDiskFreeSpaceEx", Path: dir, Err: err}
-	}
-	return int64(all), int64(available), nil
-}
-
 // preallocate gives a file the room between two sizes, if the file system can do
 // that.
 func preallocate(f *os.File, _, to int64) (done bool, err error) {

@@ -23,6 +23,7 @@ func (s *Store) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer context.AfterFunc(s.ctx, cancel)()
+	go s.watch(ctx)
 	tick := time.NewTicker(time.Minute)
 	defer tick.Stop()
 	for ctx.Err() == nil {
@@ -40,6 +41,28 @@ func (s *Store) Run(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// watch looks at the disks often, because VMs write a lot in a short time.
+func (s *Store) watch(ctx context.Context) {
+	tick := time.NewTicker(2 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			return
+		}
+		if !s.busy() {
+			return
+		}
+		for _, hdd := range []bool{false, true} {
+			for _, t := range s.disks(hdd) {
+				s.yield(t)
+			}
+		}
+		s.work.Done()
+	}
 }
 
 // tidySoon makes Run look at the disks now.
@@ -79,7 +102,7 @@ func (s *Store) saveUses() {
 	s.mu.Unlock()
 	for p, used := range uses {
 		p.t.mu.Lock()
-		err := p.t.root.Chtimes(name(p.b.digest, p.synced), used, used)
+		err := p.t.root.Chtimes(p.name(), used, used)
 		p.t.mu.Unlock()
 		_ = s.check(p.t, err)
 	}
@@ -116,13 +139,7 @@ func (s *Store) trim(ctx context.Context, t *tier) {
 	now := s.now()
 	s.mu.Lock()
 	if level := t.used + t.held; level > t.limit/10*9 {
-		for _, p := range s.unused(t) {
-			if level <= t.limit/10*8 {
-				break
-			}
-			level -= p.b.size
-			out = append(out, p)
-		}
+		out, _ = s.oldest(t, level-t.limit/10*8)
 	}
 	s.mu.Unlock()
 	s.evacuate(ctx, out, now, true)

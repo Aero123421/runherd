@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"strings"
+
+	"golang.org/x/sys/unix"
 )
 
 func memory() (int64, error) {
@@ -21,6 +23,14 @@ func memory() (int64, error) {
 		}
 	}
 	return 0, errors.New("/proc/meminfo has no MemTotal")
+}
+
+func space(dir string) (Disk, error) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(dir, &st); err != nil {
+		return Disk{}, &os.PathError{Op: "statfs", Path: dir, Err: err}
+	}
+	return Disk{Total: int64(st.Blocks) * st.Frsize, Free: int64(st.Bavail) * st.Frsize}, nil
 }
 
 func osVersion() string {

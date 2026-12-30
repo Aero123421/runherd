@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -24,6 +25,7 @@ import (
 
 	"runherd/internal/api"
 	"runherd/internal/config"
+	"runherd/internal/hostinfo"
 )
 
 const mib = 1 << 20
@@ -76,7 +78,7 @@ func TestLimits(t *testing.T) {
 	const gib, tib = 1 << 30, 1 << 40
 	free := int64(tib)
 	s, _ := open(t, func(s *Store) {
-		s.space = func(string) (int64, int64, error) { return tib, free, nil }
+		s.o.Space = func(string) (hostinfo.Disk, error) { return hostinfo.Disk{Total: tib, Free: free}, nil }
 	}, ssd(t.TempDir(), 0), hdd(t.TempDir(), 0), hdd(t.TempDir(), 5*gib))
 	want := func(limits ...int64) {
 		t.Helper()
@@ -87,7 +89,7 @@ func TestLimits(t *testing.T) {
 		}
 	}
 	want(tib/10*4, tib/10*9, 5*gib)
-	free = 30 * gib // the rest belongs to somebody else
+	free = 50 * gib // the rest belongs to somebody else
 	s.tidy(t.Context())
 	want(10*gib, 10*gib, 5*gib)
 	free = gib
@@ -110,11 +112,11 @@ func TestDisksAtStart(t *testing.T) {
 		var log bytes.Buffer
 		tune := func(s *Store) {
 			logTo(&log)(s)
-			s.space = func(dir string) (int64, int64, error) {
+			s.o.Space = func(dir string) (hostinfo.Disk, error) {
 				if dir == bad {
-					return 0, 0, &os.PathError{Op: "statfs", Path: dir, Err: diskBroken[0]}
+					return hostinfo.Disk{}, &os.PathError{Op: "statfs", Path: dir, Err: diskBroken[0]}
 				}
-				return 1 << 40, 1 << 40, nil
+				return hostinfo.Disk{Total: 1 << 40, Free: 1 << 40}, nil
 			}
 		}
 		away := filepath.Join(t.TempDir(), "not", "mounted")
@@ -132,14 +134,14 @@ func TestDisksAtStart(t *testing.T) {
 		consistent(t, s)
 		stop()
 
-		s = newStore(Options{Tiers: []config.Tier{ssd(bad, 0)}})
+		s = newStore(Options{Tiers: []config.Tier{ssd(bad, 0)}, Space: plenty})
 		tune(s)
 		if err := s.start(t.Context()); err == nil || !strings.Contains(err.Error(), bad) {
 			t.Errorf("without any disk that works: %v", err)
 		}
 		notDir := filepath.Join(fast, "file")
 		check(t, os.WriteFile(notDir, nil, 0o600))
-		o := Options{Tiers: []config.Tier{ssd(fast, 0), ssd(notDir, 0)}, Log: slog.New(slog.DiscardHandler)}
+		o := Options{Tiers: []config.Tier{ssd(fast, 0), ssd(notDir, 0)}, Log: slog.New(slog.DiscardHandler), Space: plenty}
 		if _, err := Open(t.Context(), o); err == nil || !strings.Contains(err.Error(), "cannot keep cached data in "+notDir) {
 			t.Errorf("a tier that is a file: %v", err)
 		}
@@ -149,19 +151,27 @@ func TestDisksAtStart(t *testing.T) {
 	})
 }
 
-func TestReservations(t *testing.T) {
-	s, _ := open(t, func(s *Store) {
-		s.space = func(string) (total, free int64, err error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			free = 60 * mib
-			for _, t := range s.tiers {
+// disk pretends that each tier has a file system of its own, of which others use
+// some.
+func disk(s *Store, total int64, others func(dir string) int64) {
+	s.o.Space = func(dir string) (hostinfo.Disk, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		free := total - others(dir)
+		for _, t := range s.tiers {
+			if t.path == dir {
 				free -= t.used + t.held - t.unseen
 			}
-			return 1000 * mib, free, nil
 		}
+		return hostinfo.Disk{Total: total, Free: free}, nil
+	}
+}
+
+func TestReservations(t *testing.T) {
+	s, _ := open(t, func(s *Store) {
+		disk(s, 1000*mib, func(string) int64 { return 890 * mib })
 	}, ssd(t.TempDir(), 100*mib))
-	// 5% of the file system stay free, so there is room for 10 MiB.
+	// 10% of the file system stay free, so there is room for 10 MiB.
 	if got := s.Tiers()[0].Capacity; got != 10*mib {
 		t.Errorf("the capacity is %d", got)
 	}
@@ -665,6 +675,16 @@ func TestPinNewBlob(t *testing.T) {
 		if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, b) {
 			t.Errorf("pinned: %d bytes, %v", len(got), err)
 		}
+		// It has reached the disk, and the next one is given the final name.
+		if got := files(t, dir); !slices.Equal(got, []string{name(d, true), name(d, false)}) {
+			t.Errorf("pinned: %v", got)
+		}
+		final, releaseFinal, err := s.Pin(t.Context(), d)
+		check(t, err)
+		if final != filepath.Join(dir, filepath.FromSlash(name(d, true))) {
+			t.Errorf("pinned again: %s", final)
+		}
+		releaseFinal()
 		release()
 		synctest.Wait()
 		if got := files(t, dir); !slices.Equal(got, []string{name(d, true)}) {
@@ -883,11 +903,66 @@ func TestRun(t *testing.T) {
 	})
 }
 
+// TestMakingRoom has VMs on the same disk as the blobs, and later also other files.
+func TestMakingRoom(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fast, slow := t.TempDir(), t.TempDir()
+		var others atomic.Int64
+		s, _ := open(t, func(s *Store) {
+			disk(s, 1000*mib, func(dir string) int64 {
+				if dir == slow {
+					return 3
+				}
+				return others.Load()
+			})
+		}, ssd(fast, 100*mib), hdd(slow, 100*mib))
+		go func() { _ = s.Run(t.Context()) }()
+		var d []string
+		for i := range uint64(20) {
+			d = append(d, add(t, s, content(i, mib)))
+			time.Sleep(time.Second)
+		}
+		_, release, err := s.Pin(t.Context(), d[0])
+		check(t, err)
+		// What nobody uses counts as free, but only on the disk in question.
+		if got := s.Idle(fast); got != 19*mib {
+			t.Errorf("%d MiB can go from the SSD", got/mib)
+		}
+		if got := s.Idle(slow); got != 0 {
+			t.Errorf("%d MiB can go from the HDD", got/mib)
+		}
+		if got := s.Idle(filepath.Join(fast, "of", "a", "VM")); got != 0 { // the test's disks know no other directories
+			t.Errorf("%d MiB can go from elsewhere", got/mib)
+		}
+
+		// VMs fill the disk. They always find some of it free, and the blobs that go
+		// are those that nobody used for the longest time.
+		others.Store(890 * mib) // 90 are left, with 100 to be free
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if got := where(s); got[d[0]] == "" || got[d[1]] != "" || got[d[10]] != "" || got[d[11]] == "" || len(got) != 10 {
+			t.Errorf("%d blobs are left: %v", len(got), got)
+		}
+		others.Store(1000 * mib)
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if got := where(s); len(got) != 1 || got[d[0]] == "" {
+			t.Errorf("a full disk has %v", got)
+		}
+		if got := s.Idle(fast); got != 0 {
+			t.Errorf("%d MiB can still go", got/mib)
+		}
+		release()
+		others.Store(0)
+		add(t, s, content(100, mib))
+	})
+}
+
 func TestRunReleasesTheDisks(t *testing.T) {
 	dir := t.TempDir()
 	for range 3 {
 		ctx, cancel := context.WithCancel(t.Context())
-		s, err := Open(ctx, Options{Tiers: []config.Tier{ssd(dir, mib)}, Log: slog.New(slog.DiscardHandler)})
+		s, err := Open(ctx, Options{Tiers: []config.Tier{ssd(dir, mib)}, Log: slog.New(slog.DiscardHandler), Space: plenty})
 		check(t, err)
 		done := make(chan error)
 		go func() { done <- s.Run(ctx) }()
