@@ -64,7 +64,7 @@ replaced, and its machine rests for a while (1, 2, 4 … 15 minutes) so that the
 | `internal/scheduler` | Pure functions: which machine takes a VM, how many fit, why not. |
 | `internal/fleet` | Life of every VM, agent sync, tunnels into guests. |
 | `internal/github` | App credentials, discovery, scale sets, one worker per target and label. `githubtest` is a fake GitHub. |
-| `internal/server` | HTTP listener and the parts built on the fleet: `admin.go`, `cache.go`, `images.go`, `gitlab.go`. |
+| `internal/server` | HTTP listener and the parts built on the fleet: `admin.go`, `cache.go`, `images.go`, `gitlab.go`. Access checks are in `access.go`. |
 | `internal/cacheindex` | Who may read and write which cache entry; retention; S3 signatures; runtime tokens. |
 | `internal/auth` | Users, roles, OIDC, sessions, API tokens. |
 | `internal/agent` | Sync loop, VM life cycle on a machine, the interface for guests. |
@@ -156,6 +156,76 @@ images are made once with the script in `images/windows`, because Windows cannot
 
 GitHub refuses runners that are more than about a month behind a release, so images are rebuilt every week. The previous
 build stays for a rollback.
+
+### What an image provides
+
+Runherd builds the Linux images itself. An image made by hand has to offer the same:
+
+- At boot, a service running as root (SYSTEM on Windows) finds the medium labelled `RUNHERD` and runs
+  `runherd-guest run --bootstrap <medium>/bootstrap.json` from it. Nothing else about Runherd is in the image.
+- No network configuration of its own. The guest helper sets addresses and DNS when the bootstrap file has them.
+- GitHub's runner, unpacked, with its version in a file `runherd-version` next to it. Linux and macOS:
+  `/opt/runherd/runner`; Windows: `C:\runherd\runner`.
+- The user `runner` with the right to use `sudo` without a password (Linux, macOS) or as a local administrator (Windows).
+  Jobs run as this user, as on GitHub's own machines.
+- An SSH server that is installed but not started, without password logins. Only GitLab jobs use it.
+- For volumes on Linux: `mkfs.erofs`, and EROFS and overlayfs in the kernel.
+
+## Inside a guest
+
+The helper serves port 7471 on the VM's own address, so that job containers reach it as well.
+
+| Path | Purpose |
+|---|---|
+| `POST /_runherd/upstream` | the node launcher says where GitHub's own services are |
+| `POST /_runherd/volumes/restore`, `save` | used by the `runherd/cache` action |
+| `/twirp/github.actions.results.api.v1.CacheService/…` | to the agent: `/guest/v1/cache/actions/twirp/…` |
+| `/_apis/artifactcache/…` | to the agent: `/guest/v1/cache/actions/_apis/artifactcache/…` |
+| everything else | to GitHub, unchanged |
+
+Volumes are saved with the same Twirp calls below `/guest/v1/cache/volume/twirp/…`. In JavaScript actions the variable
+`RUNHERD_URL` holds the helper's address; its absence tells the action that it runs somewhere else.
+
+## Admin API
+
+The command line, the web interface and the GitLab plugin use the same API below `/api/v1/`. Callers send
+`Authorization: Bearer <token>` to the `listen` address. On the server itself, whoever may open the socket `admin.sock` in
+the data directory is an administrator without a token. The web interface calls the handlers directly with the identity
+of the signed-in person, so it can never do more than the API allows.
+
+| Endpoint | Role | Body → answer (`internal/api`) |
+|---|---|---|
+| `GET whoami` | any | `WhoAmI` |
+| `GET overview` | viewer | `Overview` |
+| `GET machines`, `machines/{id or name}` | viewer | `[]Machine`, `Machine` |
+| `PATCH machines/{id or name}` | operator to drain, admin for labels | `UpdateMachineRequest` → `Machine` |
+| `DELETE machines/{id or name}` | admin | |
+| `POST join` | admin | `CreateJoinRequest` → `CreateJoinResponse` |
+| `GET targets` | viewer | `[]Target` |
+| `PATCH targets/{id or name}` | operator | `UpdateTargetRequest` → `Target` |
+| `GET jobs?state=&repo=&limit=`, `jobs/{id}` | viewer | `[]Job`, `JobDetail` |
+| `POST jobs/{id}/stop` | operator | `ReasonRequest` |
+| `GET vms` | viewer | `[]Instance` |
+| `POST vms/{id}/stop` | operator | `ReasonRequest` |
+| `POST pause`, `resume` | operator | `ReasonRequest` |
+| `GET sizes` | viewer | `[]Size` |
+| `GET images` | viewer | `[]Image` |
+| `POST images/{name}/build` | admin | |
+| `POST images/{id}/activate` | admin | `Image` |
+| `GET cache` | viewer | `CacheSummary` |
+| `GET cache/entries?repo=` | viewer | `[]CacheEntry` |
+| `DELETE cache/entries?repo=&prefix=` | operator | `PurgeResponse` |
+| `GET tokens`, `POST tokens`, `DELETE tokens/{id}` | admin | `CreateTokenRequest` → `CreateTokenResponse` |
+| `GET audit?after=&limit=`, `GET audit/verify` | admin | `[]AuditEvent`, `AuditVerifyResponse` |
+| `GET apps`, `POST apps`, `DELETE apps/{id}` | admin | `ConnectGitHubRequest` → `App` |
+| `POST login-link` | admin | `LoginLinkResponse` |
+| `GET gitlab/cache` | admin | `GitLabCacheResponse` |
+| `POST gitlab/instances` | gitlab | `GitLabInstancesRequest` → `[]GitLabInstance` |
+| `GET gitlab/instances?group=` | gitlab | `[]GitLabInstance` |
+| `DELETE gitlab/instances/{id}` | gitlab | |
+| `GET gitlab/instances/{id}/ssh` | gitlab | upgrade to raw bytes, as for tunnels |
+
+Every change is written to the audit log before it happens.
 
 ## Things that were left out on purpose
 

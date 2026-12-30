@@ -112,6 +112,9 @@ const (
 	ForwarderPort = 7471
 	// CacheHost resolves to the agent inside every guest.
 	CacheHost = "cache.runherd.internal"
+	// PeerBlobPath is where an agent serves blobs to other agents: the digest
+	// follows. Answers support ranges.
+	PeerBlobPath = "/peer/v1/blobs/"
 	// TunnelProtocol is what a connection is upgraded to when it carries raw
 	// bytes to or from a guest.
 	TunnelProtocol = "runherd-tunnel"

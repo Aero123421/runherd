@@ -5,7 +5,9 @@ import (
 	"crypto/subtle"
 	"errors"
 	"io"
+	"net"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -116,7 +118,33 @@ func (s *Server) enroll(r *http.Request) (any, error) {
 	return api.EnrollResponse{AgentID: a.ID, Certificate: cert, CA: s.ca.PEM(), Servers: s.urls()}, nil
 }
 
-func (s *Server) urls() []string { return s.cfg.URLs }
+// urls lists the addresses at which others can reach this server. Without a
+// setting it is a guess: everything this machine is known by. Trying a wrong one
+// does no harm, because the CA's fingerprint is checked.
+func (s *Server) urls() []string {
+	if len(s.cfg.URLs) > 0 {
+		return s.cfg.URLs
+	}
+	host, port, err := net.SplitHostPort(s.cfg.Listen)
+	if err != nil {
+		return nil
+	}
+	if ip := net.ParseIP(host); host != "" && (ip == nil || !ip.IsUnspecified()) {
+		return []string{"https://" + s.cfg.Listen}
+	}
+	var out []string
+	if addrs, err := net.InterfaceAddrs(); err == nil {
+		for _, a := range addrs {
+			if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil && n.IP.IsGlobalUnicast() {
+				out = append(out, "https://"+net.JoinHostPort(n.IP.String(), port))
+			}
+		}
+	}
+	if name, err := os.Hostname(); err == nil {
+		out = append(out, "https://"+net.JoinHostPort(strings.ToLower(name), port))
+	}
+	return out
+}
 
 func (s *Server) renew(r *http.Request, a *store.Agent) (any, error) {
 	var in api.RenewRequest

@@ -1,0 +1,59 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	"runherd/internal/api"
+	"runherd/internal/auth"
+	"runherd/internal/httpjson"
+	"runherd/internal/secrets"
+	"runherd/internal/store"
+)
+
+// allow lets callers through who hold a role. fn still has to check targets.
+func (s *Server) allow(role api.Role, fn func(r *http.Request, who auth.Identity) (any, error)) http.Handler {
+	return httpjson.Handle(s.log, func(r *http.Request) (any, error) {
+		who, err := s.identify(r)
+		if err != nil {
+			return nil, err
+		}
+		if !who.Role.Allows(role) {
+			return nil, httpjson.Errorf(api.CodeForbidden, "this needs the role %s, you have %s", role, who.Role)
+		}
+		return fn(r, who)
+	})
+}
+
+// identify finds out who sent a request: whoever a listener has already
+// authenticated, or the holder of an API token.
+func (s *Server) identify(r *http.Request) (auth.Identity, error) {
+	if who, ok := auth.From(r.Context()); ok {
+		return who, nil
+	}
+	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	refused := httpjson.Errorf(api.CodeUnauthorized, "sign in first, or use a valid token")
+	if !ok || token == "" {
+		return auth.Identity{}, refused
+	}
+	t, err := s.db.TokenByHash(r.Context(), secrets.Hash(token))
+	if errors.Is(err, store.ErrNotFound) {
+		return auth.Identity{}, refused
+	}
+	if err != nil {
+		return auth.Identity{}, err
+	}
+	if !t.ExpiresAt.IsZero() && !time.Now().Before(t.ExpiresAt) {
+		return auth.Identity{}, refused
+	}
+	return auth.Identity{Name: "token:" + t.Name, Role: t.Role, Targets: t.Targets}, nil
+}
+
+// audit records what somebody did. It fails the operation when it cannot: an
+// action that leaves no trace must not happen, so call it first.
+func (s *Server) audit(ctx context.Context, who auth.Identity, action, object string, detail map[string]any) error {
+	return s.db.AppendAudit(ctx, &api.AuditEvent{Actor: who.Name, Action: action, Object: object, Detail: detail})
+}

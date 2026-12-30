@@ -187,10 +187,10 @@ func (b *Backend) Images() vm.Images { return images{b} }
 // images are ready the moment someone wants them.
 type images struct{ b *Backend }
 
-func (i images) Want(specs []api.ImageSpec) {
+func (i images) Want(s api.AgentSettings) {
 	i.b.mu.Lock()
 	defer i.b.mu.Unlock()
-	i.b.want = specs
+	i.b.want = s.Images
 }
 
 func (i images) States() []api.ImageState {

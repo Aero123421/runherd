@@ -76,9 +76,37 @@ type Backend interface {
 // Images keeps the images of one backend. All methods return at once; the work
 // happens in the background.
 type Images interface {
-	// Want says which images this machine should have. Others may be deleted once
-	// no VM uses them.
-	Want(specs []api.ImageSpec)
+	// Want says which images this machine should have, and the key that signs
+	// them: Images and SigningKey of the settings. Other images may be deleted
+	// once no VM uses them.
+	Want(s api.AgentSettings)
 	// States reports how far each wanted image is.
 	States() []api.ImageState
+}
+
+// ImageFiles are images that are files. internal/image provides them to backends
+// that boot from a file.
+type ImageFiles interface {
+	Images
+	// File returns the qcow2 file behind an image and keeps it in place until
+	// release is called. VMs use it as a read-only backing file.
+	File(name string) (path string, release func(), err error)
+}
+
+// Build is a VM that prepares an image.
+type Build struct {
+	ID        string
+	Platform  api.Platform
+	Resources api.Resources
+	Disk      string // qcow2 file that the VM boots from and changes
+	Seed      string // ISO file to attach read-only
+	Console   string // file for what the VM prints on its serial console
+}
+
+// Builder is a backend that can prepare images.
+type Builder interface {
+	// Build boots a VM and returns once its guest has powered it off. The VM has
+	// the same access to the network as any other. When ctx ends, the VM is
+	// destroyed.
+	Build(ctx context.Context, b Build) error
 }

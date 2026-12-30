@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"runherd/internal/api"
 	"runherd/internal/httpjson"
 	"runherd/internal/id"
+	"runherd/internal/pki"
 	"runherd/internal/vm"
 )
 
@@ -86,6 +88,22 @@ func (a *Agent) Server() interface {
 	Do(ctx context.Context, method, path string, in, out any) (bool, error)
 } {
 	return a.link
+}
+
+// PeerTLS is for connections between agents of the same server, both ways.
+func (a *Agent) PeerTLS() (*tls.Config, error) {
+	a.link.mu.Lock()
+	ca := a.link.id.CA
+	a.link.mu.Unlock()
+	return pki.PeerTLS(ca, a.link.certificate)
+}
+
+// GuestURL is the address of this agent as guests see it. It is empty until Run
+// has opened the port.
+func (a *Agent) GuestURL() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.guestURL
 }
 
 // poke makes the sync loop report again.
@@ -239,7 +257,7 @@ func (a *Agent) apply(ctx context.Context, resp *api.SyncResponse) {
 	if err := a.Backend.Configure(ctx, resp.Settings.AllowPrivate); err != nil {
 		a.Log.Error("could not apply the network settings", "error", err)
 	}
-	a.Backend.Images().Want(resp.Settings.Images)
+	a.Backend.Images().Want(resp.Settings)
 	if a.Settings != nil {
 		a.Settings(resp.Settings)
 	}

@@ -88,6 +88,12 @@ type CacheCommitResponse struct {
 	EntryID int64 `json:"entry_id"`
 }
 
+// CacheAbortRequest gives a reservation back.
+type CacheAbortRequest struct {
+	Instance string `json:"instance"`
+	Upload   string `json:"upload"`
+}
+
 // ObjectRequest forwards a presigned S3 request, without its body, so that only
 // the server needs the signing key.
 type ObjectRequest struct {
