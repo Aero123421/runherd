@@ -1,0 +1,171 @@
+package gitlab
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"runherd/internal/api"
+	"runherd/internal/httpjson"
+	"runherd/internal/pki"
+	"runherd/internal/version"
+)
+
+// server reaches whichever of an installation's servers leads.
+type server struct {
+	access pki.Access
+	http   *http.Client
+	best   atomic.Int32 // the one that answered last
+}
+
+const dialTimeout = 10 * time.Second
+
+func newServer(a pki.Access) *server {
+	// Without a proxy, as VMs could not be reached through one.
+	return &server{access: a, http: &http.Client{
+		Timeout: 30 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: pki.PinnedTLS(a.Fingerprint), IdleConnTimeout: 90 * time.Second,
+			DialContext: (&net.Dialer{Timeout: dialTimeout}).DialContext, TLSHandshakeTimeout: dialTimeout,
+		},
+	}}
+}
+
+// find calls fn with one server after the other until one does what it is asked or
+// refuses for good. It begins with the one that did so last.
+func (s *server) find(ctx context.Context, fn func(base string) error) error {
+	var errs []error
+	for n := range s.access.Servers {
+		at := (int(s.best.Load()) + n) % len(s.access.Servers)
+		base := s.access.Servers[at]
+		err := fn(base)
+		if e, ok := errors.AsType[*api.Error](err); err == nil || ok && e.Code != api.CodeNotLeader && e.Code != api.CodeUnavailable {
+			s.best.Store(int32(at))
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		errs = append(errs, fmt.Errorf("%s: %w", base, err))
+	}
+	return errors.Join(errs...)
+}
+
+func (s *server) call(ctx context.Context, base, method, path string, in, out any) error {
+	c := httpjson.Client{HTTP: s.http, Base: base, Token: api.Secret(s.access.Token)}
+	_, err := c.Do(ctx, method, "/api/v1/gitlab/instances"+path, in, out)
+	return err
+}
+
+func (s *server) list(ctx context.Context, group string) (out []api.GitLabInstance, err error) {
+	err = s.find(ctx, func(base string) error {
+		return s.call(ctx, base, http.MethodGet, "?group="+url.QueryEscape(group), nil, &out)
+	})
+	return out, err
+}
+
+// takeOver ends the VMs in the group that were made with another key.
+func (s *server) takeOver(ctx context.Context, in api.GitLabInstancesRequest) error {
+	return s.find(ctx, func(base string) error { return s.call(ctx, base, http.MethodPost, "", in, nil) })
+}
+
+// launch asks one server only. When its answer gets lost there may be VMs all the
+// same, and asking the next one would make more.
+func (s *server) launch(ctx context.Context, in api.GitLabInstancesRequest) (out []api.GitLabInstance, err error) {
+	base := s.access.Servers[int(s.best.Load())]
+	return out, s.call(ctx, base, http.MethodPost, "", in, &out)
+}
+
+func (s *server) end(ctx context.Context, id string) error {
+	err := s.find(ctx, func(base string) error {
+		return s.call(ctx, base, http.MethodDelete, "/"+url.PathEscape(id), nil, nil)
+	})
+	if httpjson.IsCode(err, api.CodeNotFound) {
+		return nil
+	}
+	return err
+}
+
+// dial connects to the SSH server of a VM.
+func (s *server) dial(ctx context.Context, id string) (c net.Conn, err error) {
+	err = s.find(ctx, func(base string) error {
+		c, err = s.dialAt(ctx, base, id)
+		return err
+	})
+	return c, err
+}
+
+// dialAt has a connection of its own with HTTP/1.1, because HTTP/2 cannot hand one
+// over.
+func (s *server) dialAt(ctx context.Context, base, id string) (net.Conn, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/v1/gitlab/instances/"+url.PathEscape(id)+"/ssh", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+s.access.Token)
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", api.TunnelProtocol)
+	req.Header.Set("User-Agent", version.UserAgent)
+	conf := pki.PinnedTLS(s.access.Fingerprint)
+	conf.NextProtos = []string{"http/1.1"}
+	host := req.URL.Host
+	if req.URL.Port() == "" {
+		host = net.JoinHostPort(req.URL.Hostname(), "443")
+	}
+	c, err := (&tls.Dialer{NetDialer: &net.Dialer{Timeout: dialTimeout}, Config: conf}).DialContext(ctx, "tcp", host)
+	if err != nil {
+		return nil, err
+	}
+	defer context.AfterFunc(ctx, func() { c.Close() })()
+	r := bufio.NewReader(c)
+	resp, err := (*http.Response)(nil), req.Write(c)
+	if err == nil {
+		resp, err = http.ReadResponse(r, req)
+	}
+	if err == nil && resp.StatusCode != http.StatusSwitchingProtocols {
+		e := &api.Error{}
+		if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(e) != nil || e.Code == "" {
+			e = &api.Error{Code: api.CodeInternal, Message: "unexpected answer " + resp.Status}
+		}
+		err = e
+	}
+	if err != nil {
+		c.Close()
+		return nil, err
+	}
+	return &readAhead{Conn: c, r: r}, nil
+}
+
+// readAhead is a connection of which some bytes were read already.
+type readAhead struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *readAhead) Read(p []byte) (int, error) { return c.r.Read(p) }
+
+// Join copies both ways between two connections until one side ends or ctx does,
+// and closes both.
+func Join(ctx context.Context, a, b io.ReadWriteCloser) {
+	hangUp := sync.OnceFunc(func() { a.Close(); b.Close() })
+	defer context.AfterFunc(ctx, hangUp)()
+	other := make(chan struct{})
+	go func() {
+		defer close(other)
+		_, _ = io.Copy(a, b)
+		hangUp()
+	}()
+	_, _ = io.Copy(b, a)
+	hangUp()
+	<-other
+}
