@@ -58,16 +58,20 @@ main() {
 	fi
 
 	# Parts that run already go on with the new version. Running jobs do not notice.
+	updated=
 	for part in server agent; do
 		if [ "$(uname -s)" = Linux ]; then
 			if systemctl is-active --quiet "runherd-$part" 2>/dev/null; then
 				[ "$(id -u)" = 0 ] || sudo=sudo
 				$sudo "$dir/runherd" service restart $part
+				updated=yes
 			fi
 		elif launchctl print "gui/${SUDO_UID:-$(id -u)}/dev.runherd.$part" >/dev/null 2>&1; then
 			${SUDO_UID:+sudo -H -u "#$SUDO_UID"} "$dir/runherd" service restart $part
+			updated=yes
 		fi
 	done
+	[ -z "$updated" ] || return 0
 
 	cat <<END
 

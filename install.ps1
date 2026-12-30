@@ -49,17 +49,21 @@
 
     & $program version
     # Running jobs do not notice the restart.
+    $updated = $false
     foreach ($part in 'server', 'agent') {
         if (Get-Service "runherd-$part" -ErrorAction SilentlyContinue | Where-Object Status -eq Running) {
             & $program service restart $part
             if ($LASTEXITCODE) { throw "The new version is installed, but the $part does not run. The reason is above." }
+            $updated = $true
         }
     }
     Remove-Item "$program.*.old" -ErrorAction SilentlyContinue # what still runs stays until the next update
-    Write-Host @'
+    if (-not $updated) {
+        Write-Host @'
 
 Next, in a terminal with administrator rights:
   runherd setup          on the first machine
   runherd join TOKEN     on every other one
 '@
+    }
 }
