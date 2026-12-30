@@ -19,7 +19,9 @@ Below, a value is the default unless its comment says *example*. Sizes are writt
 
 ### Basics
 
-On Linux the server runs as the user `runherd`, who has to be able to read this file and those that it names.
+On Linux the server runs as the user `runherd`, who has to be able to read this file and those that it names. When the
+service is installed, files in `/etc/runherd` that only root can read are opened to the group `runherd`; files elsewhere
+are left alone.
 
 ```yaml server.yaml
 data_dir: /var/lib/runherd/server   # the database, the private CA and the master key

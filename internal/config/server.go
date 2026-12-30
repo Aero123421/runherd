@@ -49,6 +49,18 @@ type Server struct {
 	Log    Log    `yaml:"log,omitempty"`
 }
 
+// Files lists what the server reads besides its settings.
+func (c Server) Files() []string {
+	files := []string{c.DatabasePasswordFile, c.MasterKey.File, c.UI.Cert, c.UI.Key, c.CAFile}
+	for _, g := range c.GitHub {
+		files = append(files, g.PrivateKeyFile)
+	}
+	if c.Auth.OIDC != nil {
+		files = append(files, c.Auth.OIDC.ClientSecretFile)
+	}
+	return slices.DeleteFunc(files, func(f string) bool { return f == "" })
+}
+
 // KeySource is a file, or a command that prints the key.
 type KeySource struct {
 	File    string   `yaml:"file,omitempty"`

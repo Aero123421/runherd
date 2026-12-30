@@ -3,12 +3,13 @@ package service
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
 	"os/user"
+	"path/filepath"
+	"strconv"
 	"strings"
-	"time"
+	"syscall"
 )
 
 const (
@@ -32,6 +33,7 @@ func unit(program string, d Definition) string {
 Description=Runherd server
 After=network-online.target postgresql.service
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=` + exec + `
@@ -75,6 +77,7 @@ WantedBy=multi-user.target
 Description=Runherd agent
 After=network-online.target nftables.service docker.service
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=` + exec + `
@@ -129,17 +132,17 @@ func private(path string) bool {
 	return false
 }
 
-// Install creates the service or replaces its definition, and (re)starts it.
-func Install(ctx context.Context, d Definition) error {
-	if err := Allowed(); err != nil {
-		return err
-	}
+func install(ctx context.Context, d Definition) error {
 	program, err := place("/usr/local/bin", "runherd", private)
 	if err != nil {
 		return err
 	}
 	if d.Role == Server {
-		if err := account(ctx); err != nil {
+		group, err := account(ctx)
+		if err != nil {
+			return err
+		}
+		if err := letRead(settingsDir, group, d.Files); err != nil {
 			return err
 		}
 	}
@@ -153,33 +156,56 @@ func Install(ctx context.Context, d Definition) error {
 	if err := systemctl(ctx, "enable", name); err != nil {
 		return err
 	}
-	if err := systemctl(ctx, "restart", name); err != nil {
-		return err
-	}
-	return settled(ctx, d.Role)
+	return systemctl(ctx, "restart", name)
 }
 
-func account(ctx context.Context) error {
-	var unknown user.UnknownUserError
-	if _, err := user.Lookup(Account); err == nil || !errors.As(err, &unknown) {
-		return err
+// account makes sure that the server's account exists and returns its group.
+func account(ctx context.Context) (group int, err error) {
+	u, err := user.Lookup(Account)
+	if unknown := user.UnknownUserError(""); errors.As(err, &unknown) {
+		if _, err := output(ctx, "useradd", "--system", "--user-group", "--no-create-home", "--home-dir", "/var/lib/runherd", "--shell", "/usr/sbin/nologin", Account); err != nil {
+			return 0, err
+		}
+		u, err = user.Lookup(Account)
 	}
-	_, err := output(ctx, "useradd", "--system", "--user-group", "--no-create-home", "--home-dir", "/var/lib/runherd", "--shell", "/usr/sbin/nologin", Account)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return strconv.Atoi(u.Gid)
 }
 
-// settled notices a service that ends right after its start.
-func settled(ctx context.Context, r Role) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(1500 * time.Millisecond):
+const settingsDir = "/etc/runherd"
+
+// letRead opens files in the directory for Runherd's settings to a group when
+// nobody but root can read them. Files elsewhere and files that somebody shared
+// with others on purpose stay as they are.
+func letRead(dir string, group int, files []string) error {
+	for _, path := range append([]string{dir}, files...) {
+		info, err := os.Lstat(path)
+		if errors.Is(err, fs.ErrNotExist) || path != dir && filepath.Dir(path) != dir {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		add := fs.FileMode(0o040)
+		if info.IsDir() {
+			add = 0o050
+		}
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || st.Gid != 0 || info.Mode().Perm()&0o077 != 0 || !info.IsDir() && !info.Mode().IsRegular() {
+			continue
+		}
+		if err := errors.Join(os.Chown(path, -1, group), os.Chmod(path, info.Mode().Perm()|add)); err != nil {
+			return err
+		}
 	}
-	s, err := Status(ctx, r)
-	if err == nil && !s.Running {
-		err = fmt.Errorf("the service does not stay up; look at `%s`", Logs(r))
-	}
-	return err
+	return nil
+}
+
+func lastWords(ctx context.Context, r Role) string {
+	out, _ := output(ctx, "journalctl", "--no-pager", "--output=cat", "--lines=1", "_SYSTEMD_UNIT="+r.name()+".service")
+	return strings.TrimSpace(out)
 }
 
 // Remove stops the service and forgets it. Data stays.
@@ -191,16 +217,14 @@ func Remove(ctx context.Context, r Role) error {
 	return errors.Join(systemctl(ctx, "disable", "--now", name), os.Remove(unitDir+name), systemctl(ctx, "daemon-reload"))
 }
 
-// Start starts the service.
-func Start(ctx context.Context, r Role) error { return systemctl(ctx, "start", r.name()+".service") }
+func start(ctx context.Context, r Role) error { return systemctl(ctx, "start", r.name()+".service") }
+
+func restart(ctx context.Context, r Role) error {
+	return systemctl(ctx, "restart", r.name()+".service")
+}
 
 // Stop stops the service until the next boot.
 func Stop(ctx context.Context, r Role) error { return systemctl(ctx, "stop", r.name()+".service") }
-
-// Restart restarts the service.
-func Restart(ctx context.Context, r Role) error {
-	return systemctl(ctx, "restart", r.name()+".service")
-}
 
 // Status asks the system about the service.
 func Status(ctx context.Context, r Role) (State, error) {

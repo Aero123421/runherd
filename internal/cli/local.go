@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -117,6 +118,7 @@ func install(ctx context.Context, role service.Role, file string) error {
 		if err != nil {
 			return err
 		}
+		d.Files = append(cfg.Files(), file)
 		for _, dir := range []string{cfg.DataDir, filepath.Dir(cfg.Audit.File), filepath.Dir(cfg.Log.File)} {
 			if filepath.IsAbs(dir) && dir != config.DefaultDir(string(role)) {
 				d.Writable = append(d.Writable, dir)
@@ -276,6 +278,9 @@ func (c *cli) join(ctx context.Context, cfg config.Agent, facts api.Facts, token
 		return err
 	}
 	c.line("This machine has joined as %s.", cfg.Name)
+	if runtime.GOOS == "darwin" {
+		c.line("If macOS asks whether runherd may find devices on your local network, allow it: that is how it reaches\nthe server and its virtual machines.")
+	}
 	return nil
 }
 

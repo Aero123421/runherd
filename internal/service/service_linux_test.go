@@ -1,10 +1,14 @@
 package service
 
 import (
+	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -42,6 +46,38 @@ func TestPlace(t *testing.T) {
 	}
 	if path, err := place(dir, "runherd", func(string) bool { return true }); err != nil || filepath.Dir(path) == dir {
 		t.Errorf("a program in a safe place was copied: %s, %v", path, err)
+	}
+}
+
+func TestLetRead(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("only root can give files to a group")
+	}
+	const group = 12345
+	dir, other := t.TempDir(), t.TempDir()
+	for path, mode := range map[string]fs.FileMode{dir: 0o700, dir + "/server.yaml": 0o600, dir + "/world": 0o644, dir + "/unnamed": 0o600, other + "/key": 0o600} {
+		if path != dir {
+			if err := os.WriteFile(path, nil, mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := errors.Join(os.Chown(path, 0, 0), os.Chmod(path, mode)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := letRead(dir, group, []string{dir + "/server.yaml", dir + "/world", dir + "/missing", other + "/key"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, want := range map[string]string{dir: "0750 12345", dir + "/server.yaml": "0640 12345", dir + "/world": "0644 0", dir + "/unnamed": "0600 0", other + "/key": "0600 0"} {
+		st, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := fmt.Sprintf("%#o %d", st.Mode().Perm(), st.Sys().(*syscall.Stat_t).Gid); got != want {
+			t.Errorf("%s: got %s, want %s", path, got, want)
+		}
 	}
 }
 

@@ -62,11 +62,7 @@ func Allowed() error {
 
 var errElevate = errors.New("this needs administrator rights: open the terminal with \"Run as administrator\"")
 
-// Install creates the service or replaces its definition, and (re)starts it.
-func Install(ctx context.Context, d Definition) error {
-	if err := Allowed(); err != nil {
-		return err
-	}
+func install(ctx context.Context, d Definition) error {
 	programs := os.Getenv("ProgramFiles")
 	program, err := place(filepath.Join(programs, "Runherd"), "runherd.exe", func(path string) bool {
 		return strings.HasPrefix(strings.ToLower(path), strings.ToLower(programs)+`\`)
@@ -113,8 +109,10 @@ func Install(ctx context.Context, d Definition) error {
 		return err
 	}
 	if d.Role == Server {
-		if _, err := output(ctx, "icacls", config.DefaultDir(string(Server)), "/grant", conf.ServiceStartName+":(OI)(CI)M"); err != nil {
-			return err
+		for _, dir := range append([]string{config.DefaultDir(string(Server))}, d.Writable...) {
+			if _, err := output(ctx, "icacls", dir, "/grant", conf.ServiceStartName+":(OI)(CI)M"); err != nil {
+				return err
+			}
 		}
 	}
 	if err := s.Start(); err != nil {
@@ -131,8 +129,8 @@ func wait(ctx context.Context, s *mgr.Service, want svc.State) error {
 		if err != nil {
 			return err
 		}
-		if st.State == want {
-			return nil
+		if st.State == want || st.State == svc.Stopped {
+			return nil // settled notices one that stopped again
 		}
 		select {
 		case <-ctx.Done():
@@ -154,8 +152,7 @@ func Remove(ctx context.Context, r Role) error {
 	return with(r, func(s *mgr.Service) error { return errors.Join(stop(ctx, s), s.Delete()) })
 }
 
-// Start starts the service.
-func Start(ctx context.Context, r Role) error {
+func start(ctx context.Context, r Role) error {
 	return with(r, func(s *mgr.Service) error {
 		if err := s.Start(); err != nil && !errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
 			return err
@@ -169,9 +166,8 @@ func Stop(ctx context.Context, r Role) error {
 	return with(r, func(s *mgr.Service) error { return stop(ctx, s) })
 }
 
-// Restart restarts the service.
-func Restart(ctx context.Context, r Role) error {
-	return errors.Join(Stop(ctx, r), Start(ctx, r))
+func restart(ctx context.Context, r Role) error {
+	return errors.Join(Stop(ctx, r), start(ctx, r))
 }
 
 // Status asks the system about the service.
@@ -190,6 +186,8 @@ func Status(_ context.Context, r Role) (st State, err error) {
 
 // LogFile is where the service writes its log.
 func LogFile(r Role) string { return filepath.Join(config.DefaultDir("logs"), string(r)+".log") }
+
+func lastWords(_ context.Context, r Role) string { return lastLine(LogFile(r)) }
 
 // Logs is the command that shows what the service prints.
 func Logs(r Role) string { return "Get-Content -Wait -Tail 50 '" + LogFile(r) + "'" }

@@ -49,7 +49,7 @@ func plist(program string, d Definition, logs string) string {
 	for _, a := range d.Args {
 		args += "\n\t\t" + text(a)
 	}
-	log := text(filepath.Join(logs, string(d.Role)+".out")) // crashes only, see LogFile
+	log := text(filepath.Join(logs, string(d.Role)+".out")) // what is said before LogFile is open, and crashes
 	// AbandonProcessGroup leaves VMs alone when the agent is restarted. Homebrew's
 	// directories are not in the path of launchd jobs.
 	return `<?xml version="1.0" encoding="UTF-8"?>
@@ -91,8 +91,7 @@ func launchctl(ctx context.Context, args ...string) error {
 	return err
 }
 
-// Install creates the service or replaces its definition, and (re)starts it.
-func Install(ctx context.Context, d Definition) error {
+func install(ctx context.Context, d Definition) error {
 	p, err := where(d.Role)
 	if err != nil {
 		return err
@@ -129,8 +128,7 @@ func Remove(ctx context.Context, r Role) error {
 	return errors.Join(launchctl(ctx, "bootout", p.domain+"/"+r.label()), os.Remove(p.plist))
 }
 
-// Start starts the service.
-func Start(ctx context.Context, r Role) error {
+func start(ctx context.Context, r Role) error {
 	p, err := where(r)
 	if err != nil {
 		return err
@@ -147,8 +145,7 @@ func Stop(ctx context.Context, r Role) error {
 	return launchctl(ctx, "bootout", p.domain+"/"+r.label())
 }
 
-// Restart restarts the service.
-func Restart(ctx context.Context, r Role) error {
+func restart(ctx context.Context, r Role) error {
 	p, err := where(r)
 	if err != nil {
 		return err
@@ -190,6 +187,17 @@ func LogFile(r Role) string {
 		return ""
 	}
 	return filepath.Join(p.logs, string(r)+".log")
+}
+
+func lastWords(_ context.Context, r Role) string {
+	log := LogFile(r)
+	out := strings.TrimSuffix(log, ".log") + ".out"
+	a, err1 := os.Stat(log)
+	b, err2 := os.Stat(out)
+	if err1 != nil || err2 == nil && b.ModTime().After(a.ModTime()) {
+		log = out
+	}
+	return lastLine(log)
 }
 
 // Logs is the command that shows what the service prints.
