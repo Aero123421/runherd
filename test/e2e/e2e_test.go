@@ -23,6 +23,7 @@ import (
 	"runherd/internal/config"
 	"runherd/internal/github/githubtest"
 	"runherd/internal/server"
+	"runherd/internal/vm"
 	"runherd/internal/vm/vmtest"
 )
 
@@ -214,6 +215,7 @@ func (w *testWriter) Write(p []byte) (int, error) {
 }
 
 func TestJob(t *testing.T) {
+	t.Parallel()
 	w := newWorld(t)
 	w.github.Install("acme", "Organization")
 	m := w.machine("one", big, nil)
@@ -228,4 +230,206 @@ func TestJob(t *testing.T) {
 	}
 	m.empty(t)
 	eventually(t, "the runner to be gone", func() bool { return len(w.github.Runners()) == 0 })
+}
+
+// ok waits for jobs and checks that they succeeded.
+func (w *world) ok(jobs ...*githubtest.Job) {
+	w.t.Helper()
+	for _, j := range jobs {
+		if result, log := w.github.Wait(j, 40*time.Second); result != "succeeded" {
+			w.t.Errorf("%s: result = %s, log:\n%s", j.Name, result, log)
+		}
+	}
+}
+
+// gate is a file that jobs wait for, so that a test can act while they run.
+type gate struct{ dir string }
+
+func newGate(t *testing.T) gate { return gate{t.TempDir()} }
+
+func (g gate) script() string {
+	return "touch " + g.dir + "/started-$GITHUB_JOB; while [ ! -e " + g.dir + "/open ]; do sleep 0.05; done; echo through"
+}
+func (g gate) started(t *testing.T, n int) {
+	t.Helper()
+	eventually(t, "jobs to start", func() bool {
+		m, _ := filepath.Glob(g.dir + "/started-*")
+		return len(m) >= n
+	})
+}
+func (g gate) open(t *testing.T) {
+	t.Helper()
+	if err := os.WriteFile(g.dir+"/open", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestManyJobs(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.github.Install("acme", "Organization")
+	w.github.Install("me", "User", "me/site", "me/no-ci")
+	small := api.Resources{CPU: 8, MemoryMiB: 64 * 1024, DiskGiB: 1000}
+	one, two := w.machine("one", small, nil), w.machine("two", small, nil)
+	var jobs []*githubtest.Job
+	for i := range 30 {
+		repo := "acme/site"
+		if i%3 == 0 {
+			repo = "me/site"
+		}
+		jobs = append(jobs, w.github.Queue(&githubtest.Job{Repo: repo, Label: "runherd-linux", Name: "job", Script: "sleep 0.1"}))
+	}
+	w.ok(jobs...)
+	one.empty(t)
+	two.empty(t)
+	if len(one.Specs) == 0 || len(two.Specs) == 0 {
+		t.Errorf("the work was not shared: %d and %d VMs", len(one.Specs), len(two.Specs))
+	}
+	if n := len(one.Specs) + len(two.Specs); n > 40 {
+		t.Errorf("%d VMs were started for 30 jobs", n)
+	}
+	for _, s := range w.github.ScaleSets() {
+		if strings.Contains(s, "no-ci") {
+			t.Errorf("a repository without workflows got a scale set: %s", s)
+		}
+	}
+	eventually(t, "all runners to be gone", func() bool { return len(w.github.Runners()) == 0 })
+}
+
+func TestForks(t *testing.T) {
+	t.Parallel()
+	for _, allow := range []bool{false, true} {
+		w := newWorld(t, func(c *config.Server) { c.GitHub[0].AllowForks = allow })
+		w.github.Install("acme", "Organization")
+		m := w.machine("one", big, nil)
+		fork := w.github.Queue(&githubtest.Job{Repo: "acme/site", Head: "stranger/site", Event: "pull_request", Label: "runherd-linux", Name: "fork", Script: "echo ran"})
+		own := w.github.Queue(&githubtest.Job{Repo: "acme/site", Head: "acme/site", Event: "pull_request", Label: "runherd-linux", Name: "own", Script: "echo ran"})
+		w.ok(own)
+		result, log := w.github.Wait(fork, 20*time.Second)
+		if ran := strings.Contains(log, "ran\n"); ran != allow || (result == "succeeded") != allow {
+			t.Errorf("allow=%v: result = %s, log:\n%s", allow, result, log)
+		}
+		if !allow && !strings.Contains(log, "comes from a fork") {
+			t.Errorf("the log does not say why:\n%s", log)
+		}
+		m.empty(t)
+	}
+}
+
+func TestCancel(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.github.Install("acme", "Organization")
+	// No machine has room, so the job waits.
+	m := w.machine("one", api.Resources{CPU: 4, MemoryMiB: 8 * 1024, DiskGiB: 100}, nil)
+	g := newGate(t)
+	first := w.github.Queue(&githubtest.Job{Repo: "acme/site", Label: "runherd-linux", Name: "first", Script: g.script()})
+	g.started(t, 1)
+	second := w.github.Queue(&githubtest.Job{Repo: "acme/site", Label: "runherd-linux", Name: "second", Script: "echo ran"})
+	time.Sleep(200 * time.Millisecond)
+	w.github.Cancel(second)
+	g.open(t)
+	w.ok(first)
+	third := w.github.Queue(&githubtest.Job{Repo: "acme/site", Label: "runherd-linux", Name: "third", Script: "echo ran"})
+	w.ok(third)
+	m.empty(t)
+}
+
+func TestBrokenStarts(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.github.Install("acme", "Organization")
+	broken := w.machine("broken", big, nil, func(b *vmtest.Backend) {
+		b.StartError = func(vm.Spec) error { return errors.New("the disk is full") }
+	})
+	first := w.github.Queue(&githubtest.Job{Repo: "acme/site", Label: "runherd-linux", Name: "first", Script: "true"})
+	time.Sleep(300 * time.Millisecond)
+	good := w.machine("good", api.Resources{CPU: 4, MemoryMiB: 16 * 1024, DiskGiB: 200}, nil)
+	w.ok(first)
+	good.empty(t)
+	broken.empty(t)
+}
+
+func TestVMDies(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.github.Install("acme", "Organization")
+	m := w.machine("one", big, nil)
+	g := newGate(t)
+	lost := w.github.Queue(&githubtest.Job{Repo: "acme/site", Label: "runherd-linux", Name: "lost", Script: g.script()})
+	g.started(t, 1)
+	vms, _ := m.List(t.Context())
+	m.Kill(vms[0].ID)
+	m.empty(t)
+	// GitHub notices after a while. The job must not start again by itself.
+	time.Sleep(500 * time.Millisecond)
+	if n := len(m.Specs); n != 1 {
+		t.Errorf("%d VMs were started for a job that had begun", n)
+	}
+	w.github.Cancel(lost)
+	w.ok(w.github.Queue(&githubtest.Job{Repo: "acme/site", Label: "runherd-linux", Name: "next", Script: "true"}))
+}
+
+func TestRestarts(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.github.Install("acme", "Organization")
+	m := w.machine("one", big, nil)
+	g := newGate(t)
+	running := w.github.Queue(&githubtest.Job{Repo: "acme/site", Label: "runherd-linux", Name: "running", Script: g.script()})
+	g.started(t, 1)
+
+	w.stop()
+	meanwhile := w.github.Queue(&githubtest.Job{Repo: "acme/site", Label: "runherd-linux", Name: "meanwhile", Script: "true"})
+	w.start()
+	w.ok(meanwhile)
+
+	m.stop()
+	m.run()
+	w.ok(w.github.Queue(&githubtest.Job{Repo: "acme/site", Label: "runherd-linux", Name: "after", Script: "true"}))
+
+	w.github.DropSessions()
+	w.ok(w.github.Queue(&githubtest.Job{Repo: "acme/site", Label: "runherd-linux", Name: "new session", Script: "true"}))
+
+	g.open(t)
+	w.ok(running)
+	m.empty(t)
+	if n := len(m.Specs); n != 4 {
+		t.Errorf("%d VMs for 4 jobs", n)
+	}
+	eventually(t, "all runners to be gone", func() bool { return len(w.github.Runners()) == 0 })
+}
+
+func TestWarmVMs(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t, func(c *config.Server) { c.Warm = map[string]config.Warm{"runherd-linux": {Count: 2}} })
+	w.github.Install("acme", "Organization")
+	m := w.machine("one", big, nil, func(b *vmtest.Backend) { b.StartDelay = 1500 * time.Millisecond })
+	eventually(t, "two VMs to wait", func() bool { return m.Count() == 2 })
+	time.Sleep(200 * time.Millisecond)
+	began := time.Now()
+	w.ok(w.github.Queue(&githubtest.Job{Repo: "acme/site", Label: "runherd-linux", Name: "quick", Script: "true"}))
+	if took := time.Since(began); took > time.Second {
+		t.Errorf("a job took %v although a VM was ready", took)
+	}
+	eventually(t, "the used VM to be replaced", func() bool { return m.Count() == 2 && len(m.Specs) == 3 })
+}
+
+func TestMaxJobs(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t, func(c *config.Server) { c.GitHub[0].MaxJobs = 2 })
+	w.github.Install("acme", "Organization")
+	m := w.machine("one", big, nil)
+	g := newGate(t)
+	var jobs []*githubtest.Job
+	for _, name := range []string{"a", "b", "c"} {
+		jobs = append(jobs, w.github.Queue(&githubtest.Job{Repo: "acme/site", Label: "runherd-linux", Name: name, Script: g.script()}))
+	}
+	g.started(t, 2)
+	time.Sleep(300 * time.Millisecond)
+	if n := m.Count(); n != 2 {
+		t.Errorf("%d VMs although only 2 jobs may run", n)
+	}
+	g.open(t)
+	w.ok(jobs...)
 }

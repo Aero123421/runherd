@@ -30,6 +30,7 @@ type Backend struct {
 	Platforms  []api.Platform // default: Linux on x64
 
 	mu    sync.Mutex
+	addr  string
 	procs map[string]*proc
 	Specs []vm.Spec // everything that was started, for assertions
 	Disks map[string][]vm.Disk
@@ -53,11 +54,17 @@ func (b *Backend) Probe(context.Context) (api.BackendFacts, error) {
 }
 
 func (b *Backend) Listen(ctx context.Context, _ int) (net.Listener, string, error) {
-	l, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.addr == "" {
+		b.addr = "127.0.0.1:0"
+	}
+	l, err := (&net.ListenConfig{}).Listen(ctx, "tcp", b.addr)
 	if err != nil {
 		return nil, "", err
 	}
-	return l, "http://" + l.Addr().String(), nil
+	b.addr = l.Addr().String() // guests keep it when the agent restarts
+	return l, "http://" + b.addr, nil
 }
 
 func (b *Backend) Configure(context.Context, []string) error { return nil }

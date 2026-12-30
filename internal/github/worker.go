@@ -243,15 +243,32 @@ func (w *worker) Reconcile(ctx context.Context) error {
 }
 
 func (w *worker) reconcile(ctx context.Context) error {
+	// Live VMs first, ended ones second: a VM that ends in between then shows up
+	// twice, which counting by ID sorts out, instead of not at all.
+	live := w.fleet.Instances(func(i *store.Instance) bool { return i.ScaleSetID == w.set.ID })
 	left, err := w.db.Leftovers(ctx, w.set.ID)
 	if err != nil {
 		return err
 	}
-	settling := 0
+	var waiting, idle, ready []store.Instance // idle: a runner without a job
+	busy := map[string]bool{}                 // jobs GitHub still counts, by VM
+	for _, i := range live {
+		switch {
+		case i.RunnerDone: // off GitHub's books, only the VM is still there
+		case i.HadJob():
+			busy[i.ID] = true
+		case i.State == api.InstancePending || i.State == api.InstanceBooting:
+			waiting = append(waiting, i)
+		case i.State == api.InstanceReady:
+			ready = append(ready, i)
+		case i.State == api.InstanceAssigned:
+			idle = append(idle, i)
+		}
+	}
 	var stale []*store.Instance
 	for _, i := range left {
 		if i.HadJob() {
-			settling++
+			busy[i.ID] = true
 		}
 		if !i.HadJob() || w.now().Sub(i.FinishedAt) > settleFor {
 			stale = append(stale, i)
@@ -267,30 +284,9 @@ func (w *worker) reconcile(ctx context.Context) error {
 		errs = append(errs, w.acquire(ctx))
 	}
 
-	var waiting, idle, ready []store.Instance // idle: a runner without a job
-	busy := 0
-	for _, i := range w.fleet.Instances(func(i *store.Instance) bool { return i.ScaleSetID == w.set.ID }) {
-		if i.RunnerDone {
-			continue // off GitHub's books, only the VM is still there
-		}
-		switch i.State {
-		case api.InstancePending, api.InstanceBooting:
-			waiting = append(waiting, i)
-		case api.InstanceReady:
-			ready = append(ready, i)
-		case api.InstanceAssigned:
-			if i.HadJob() {
-				busy++
-			} else {
-				idle = append(idle, i)
-			}
-		case api.InstanceRunning:
-			busy++
-		}
-	}
 	// GitHub counts a job until it knows the result, which it may learn later
 	// than we do.
-	want := w.set.Assigned - settling - busy
+	want := w.set.Assigned - len(busy)
 	have := len(idle) + len(ready) + len(waiting)
 
 	register := min(want-len(idle), len(ready))
