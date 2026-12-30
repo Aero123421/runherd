@@ -42,6 +42,7 @@ type Network struct {
 	mu     sync.Mutex
 	guests map[int]bool // numbers that may send
 	reach  api.Reach
+	kept   bool           // whether reach is in the file as well
 	near   []netip.Prefix // networks that this machine is in
 	ports  ports
 	// listing is how nft prints our rules when they are as they should be. It is
@@ -210,7 +211,7 @@ func single(a netip.Addr) *net.IPNet {
 func (n *Network) Set(r api.Reach) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.listing != "" && slices.Equal(r.Allow, n.reach.Allow) && slices.Equal(r.Block, n.reach.Block) {
+	if n.kept && n.listing != "" && slices.Equal(r.Allow, n.reach.Allow) && slices.Equal(r.Block, n.reach.Block) {
 		return nil
 	}
 	n.reach = r
@@ -221,13 +222,13 @@ func (n *Network) Set(r api.Reach) error {
 	if err == nil {
 		err = os.Rename(n.saved+".new", n.saved)
 	}
-	if err != nil {
-		return err
+	if n.kept = err == nil; err != nil { // a full disk must not leave open what is closed now
+		err = fmt.Errorf("cannot write down which networks guests may reach: %w", err)
 	}
 	if n.listing == "" {
-		return n.up()
+		return errors.Join(err, n.up())
 	}
-	return n.change(n.sets())
+	return errors.Join(err, n.change(n.sets()))
 }
 
 // Guest returns what a guest has to know about its network. The host's address is

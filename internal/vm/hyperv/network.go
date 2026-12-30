@@ -131,9 +131,12 @@ func (b *Backend) look() (surroundings, error) {
 }
 
 // policy is what guests may reach at the moment.
-func (b *Backend) policy(s surroundings) policy {
+func (b *Backend) policy(s surroundings) (policy, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if len(b.reach.Allow)+len(b.reach.Block) > 200 && !b.Network.Unprotected {
+		return policy{}, errors.New("network.allow_private and network.block: Hyper-V machines can handle up to 200 networks")
+	}
 	p := policy{subnet: b.subnet, host: b.host, port: b.port, reach: b.reach, dns: resolvers(b.Network.DNS, s.uplink, b.subnet)}
 	for _, a := range s.own {
 		// The others are out of reach anyway, and may come and go without new rules.
@@ -141,14 +144,11 @@ func (b *Backend) policy(s surroundings) policy {
 			p.own = append(p.own, a)
 		}
 	}
-	return p
+	return p, nil
 }
 
 // Configure sets which networks guests may reach.
 func (b *Backend) Configure(ctx context.Context, r api.Reach) error {
-	if len(r.Allow)+len(r.Block) > 200 {
-		return errors.New("network.allow_private and network.block: Hyper-V machines can handle up to 200 networks")
-	}
 	b.mu.Lock()
 	b.reach = r
 	b.mu.Unlock()
@@ -168,7 +168,10 @@ func (b *Backend) enforce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	want := b.policy(s)
+	want, err := b.policy(s)
+	if err != nil {
+		return err
+	}
 	b.mu.Lock()
 	before := b.enforced
 	b.mu.Unlock()

@@ -98,8 +98,11 @@ chown -R "$user" "$root"
 [ "$(sudo -H -u "$user" "$root/runner/bin/Runner.Listener" --version)" = "$version" ] || fail "GitHub's runner does not start"
 
 step "Permissions"
-# Jobs may become root, as on GitHub's own machines.
-echo "$user ALL=(ALL) NOPASSWD: ALL" >"$tmp/sudoers"
+# Jobs may become root, as on GitHub's own machines, and need the proxy then as well.
+cat >"$tmp/sudoers" <<END
+$user ALL=(ALL) NOPASSWD: ALL
+Defaults env_keep += "http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY"
+END
 visudo -cf "$tmp/sudoers" >/dev/null || fail "sudo does not take a rule for the user $user"
 mkdir -p /etc/sudoers.d
 install -m 440 "$tmp/sudoers" /etc/sudoers.d/runherd

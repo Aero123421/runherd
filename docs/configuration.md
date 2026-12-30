@@ -129,7 +129,7 @@ network:
     - 10.0.8.0/24
   block: [130.92.0.0/16]            # example. Networks of yours with public addresses, which look like the internet.
   proxy: http://10.0.5.20:3128      # example. How jobs and image builds reach the internet, if they need a proxy.
-  no_proxy: [.example.com]          # example. What they reach without it, besides everything in allow_private.
+  no_proxy: [.example.com]          # example. Names that they reach without it, besides the addresses in allow_private.
 ```
 
 ### Cache

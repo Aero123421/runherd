@@ -58,7 +58,8 @@ type Cache interface {
 // Agent is a running agent.
 type Agent struct {
 	Options
-	wake chan struct{} // capacity 1
+	wake  chan struct{} // capacity 1
+	reach *api.Reach    // of the last response, nil before the first; only sync uses it
 
 	mu        sync.Mutex
 	instances map[string]*instance
@@ -169,6 +170,9 @@ func (a *Agent) sync(ctx context.Context) error {
 			return ErrRemoved
 		case err != nil:
 			a.Log.Warn("cannot reach the server, running jobs go on", "error", err, "retry_in", pause)
+			if a.reach != nil { // this machine may have come into another network
+				a.configure(ctx)
+			}
 			select {
 			case <-ctx.Done():
 			case <-time.After(pause):
@@ -259,9 +263,8 @@ func (a *Agent) request(ctx context.Context) (api.SyncRequest, error) {
 
 // apply works towards what the server wants.
 func (a *Agent) apply(ctx context.Context, resp *api.SyncResponse) {
-	if err := a.Backend.Configure(ctx, resp.Settings.Reach); err != nil {
-		a.Log.Error("could not apply the network settings", "error", err)
-	}
+	a.reach = &resp.Settings.Reach
+	a.configure(ctx)
 	a.Backend.Images().Want(resp.Settings)
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -282,5 +285,11 @@ func (a *Agent) apply(ctx context.Context, resp *api.SyncResponse) {
 			a.tunnels[t.ID] = true
 			go a.openTunnel(ctx, t)
 		}
+	}
+}
+
+func (a *Agent) configure(ctx context.Context) {
+	if err := a.Backend.Configure(ctx, *a.reach); err != nil {
+		a.Log.Error("could not apply the network settings", "error", err)
 	}
 }

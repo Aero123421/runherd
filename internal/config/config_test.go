@@ -150,6 +150,8 @@ func TestServerErrors(t *testing.T) {
 		"proxy without scheme":  {"network: {proxy: 'proxy.lan:3128'}\n", "network.proxy"},
 		"proxy out of reach":    {"network: {proxy: 'http://10.0.0.9:3128', allow_private: [10.0.1.0/24]}\n", "allow_private"},
 		"proxy that is blocked": {"network: {proxy: 'http://130.92.0.9:3128', block: [130.92.0.0/16]}\n", "allow_private"},
+		"proxy in an overlay":   {"network: {proxy: 'http://100.64.0.9:3128'}\n", "allow_private"},
+		"proxy with IPv6":       {"network: {proxy: 'http://[fd00::9]:3128', allow_private: ['fd00::/8']}\n", "IPv4"},
 		"proxy on the machine":  {"network: {proxy: 'http://127.0.0.1:3128', allow_private: [127.0.0.1]}\n", "itself"},
 		"no network":            {"network:\n  block: [LAN]\n", `line 2: "LAN" is not an address or network`},
 		"no_proxy in one line":  {"network: {no_proxy: ['a.lan,b.lan']}\n", "network.no_proxy[0]"},

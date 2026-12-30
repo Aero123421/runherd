@@ -106,8 +106,10 @@ Also let GitHub ask for approval first: *Settings → Actions → General → Ap
 sudo runherd github connect --org NAME --url https://github.example.com
 ```
 
-If its certificate comes from your own CA, name that in [`ca_file`](configuration.md#basics). Runners with JIT
-configuration and scale sets need a version of GitHub Enterprise Server that GitHub still supports.
+Jobs talk to it as well. If its address is private or in the network of your machines, name it in
+[`network.allow_private`](configuration.md#jobs-and-network). If its certificate comes from your own CA, name that in
+[`ca_file`](configuration.md#basics). Runners with JIT configuration and scale sets need a version of GitHub Enterprise
+Server that GitHub still supports.
 
 ## An App that you made yourself
 
