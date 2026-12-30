@@ -229,6 +229,10 @@ func TestJoinAgain(t *testing.T) {
 	if err := agent.Join(t.Context(), t.TempDir(), join.Join.Reveal(), "three", api.Facts{}); !httpjson.IsCode(err, api.CodeUnauthorized) {
 		t.Errorf("the token works more than once: %v", err)
 	}
+	events, err := s.db.Audit(t.Context(), 0, 10)
+	if err != nil || len(events) != 2 || events[1].Action != "machine.join" || events[1].Object != "two" || events[1].Actor != "test" || events[1].Detail["address"] != "127.0.0.1" {
+		t.Errorf("the audit log has %+v, %v", events, err)
+	}
 }
 
 // TestCertificates follows a machine through a renewal, and through a database

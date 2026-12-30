@@ -118,14 +118,17 @@ func adminWorld(t *testing.T, edit ...func(*config.Server)) *testServer {
 }
 
 // adminTrail returns the audit log, one line per event.
+// adminTrail returns what the audit log has, except for what a test begins with.
 func adminTrail(t *testing.T, s *testServer) []string {
 	t.Helper()
 	events, err := s.db.Audit(t.Context(), 0, 1000)
 	adminCheck(t, err)
 	var out []string
 	for _, e := range events {
-		detail, _ := json.Marshal(e.Detail)
-		out = append(out, strings.Join([]string{e.Actor, e.Action, e.Object, string(detail)}, " "))
+		if e.Actor != "test" {
+			detail, _ := json.Marshal(e.Detail)
+			out = append(out, strings.Join([]string{e.Actor, e.Action, e.Object, string(detail)}, " "))
+		}
 	}
 	return out
 }
@@ -174,6 +177,10 @@ func TestAdminRoles(t *testing.T) {
 		{"GET", "audit", nil, api.RoleAdmin, true, ""},
 		{"GET", "audit/verify", nil, api.RoleAdmin, true, ""},
 		{"POST", "login-link", nil, api.RoleAdmin, true, api.CodeConflict}, // there is no web interface
+		{"GET", "apps", nil, api.RoleAdmin, true, ""},
+		{"POST", "apps", api.ConnectGitHubRequest{}, api.RoleAdmin, true, api.CodeBadRequest},
+		{"DELETE", "apps/none", nil, api.RoleAdmin, true, api.CodeNotFound},
+		{"GET", "gitlab/cache", nil, api.RoleAdmin, true, ""},
 	}
 	for _, c := range []struct {
 		role    api.Role
@@ -714,6 +721,7 @@ func TestAdminTampering(t *testing.T) {
 		"changed":     {"UPDATE audit SET actor = 'nobody' WHERE seq = 2", nil, "the audit log was changed at or before event 2"},
 		"no JSON":     {"UPDATE audit SET detail = 'x' WHERE seq = 4", nil, "the audit log was changed at or before event 4"},
 		"removed":     {"DELETE FROM audit WHERE seq = 2", nil, "the audit log was changed at or before event 3"},
+		"old ones":    {"DELETE FROM audit WHERE seq <= 2", nil, "the audit log was changed at or before event 3"},
 		"cut off":     {"DELETE FROM audit WHERE seq > 2", nil, "event 4, and maybe some before it, was removed or replaced"},
 		"all new":     {"DELETE FROM audit", forge, "event 4, and maybe some before it, was removed or replaced"},
 		"no mark":     {"DELETE FROM kv WHERE id = 'audit.mark'", nil, "mark at the end of the audit log was removed"},

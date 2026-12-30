@@ -56,7 +56,7 @@ approval.
 ## A stolen database
 
 Secrets in it are sealed with the master key, which is kept in a separate file or a KMS. Tokens are stored as hashes. The
-audit log is a hash chain whose end is sealed with the master key, so changing entries or removing some shows. Putting back
+audit log is a hash chain whose ends are sealed with the master key, so changing entries or removing some shows. Putting back
 an older copy of the whole database does not, nor does what somebody does who controls the server itself. Against both, send
 the entries elsewhere with `audit.file`.
 

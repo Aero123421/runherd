@@ -320,8 +320,8 @@ const pages = {
 const facts = rows => h('dl', null, rows.filter(([, v]) => v).flatMap(([k, v]) => [h('dt', null, k), h('dd', null, v)]));
 
 const nav = [
-  ['', 'Overview', 'viewer'], ['jobs', 'Jobs', 'viewer'], ['machines', 'Machines', 'viewer'],
-  ['images', 'Images', 'viewer'], ['cache', 'Cache', 'viewer'], ['audit', 'Audit log', 'admin'],
+  ['', 'Overview', () => true], ['jobs', 'Jobs', () => true], ['machines', 'Machines', () => mayAll('viewer')],
+  ['images', 'Images', () => mayAll('viewer')], ['cache', 'Cache', () => true], ['audit', 'Audit log', () => mayAll('admin')],
 ];
 
 // ---- moving between pages and staying up to date
@@ -394,7 +394,7 @@ async function start() {
     return setTimeout(start, 3000);
   }
   say();
-  $('nav').replaceChildren(...nav.filter(([, , role]) => may(role)).map(([to, text]) => h('a', { href: `#/${to}` }, text)));
+  $('nav').replaceChildren(...nav.filter(([, , allowed]) => allowed()).map(([to, text]) => h('a', { href: `#/${to}` }, text)));
   $('who').replaceChildren(`${me.name} (${me.role})`,
     h('form', { method: 'post', action: '/auth/logout' }, h('button', null, 'Sign out')));
   await refresh();

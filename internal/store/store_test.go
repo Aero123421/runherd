@@ -152,7 +152,7 @@ func TestAudit(t *testing.T) {
 		for _, a := range []string{"login", "drain", "kill"} {
 			check(t, s.AppendAudit(ctx, &api.AuditEvent{Actor: "me", Action: a, Detail: map[string]any{"n": 1.0}}))
 		}
-		if n, err := s.VerifyAudit(ctx); n != 3 || err != nil {
+		if n, err := s.VerifyAudit(ctx, 0, ""); n != 3 || err != nil {
 			t.Fatalf("verify = %d, %v", n, err)
 		}
 		last, err := s.Audit(ctx, -1, 2)
@@ -161,13 +161,23 @@ func TestAudit(t *testing.T) {
 			t.Errorf("newest two = %+v", last)
 		}
 		// Retention keeps the newest event and a chain that still verifies.
-		check(t, s.PruneAudit(ctx, time.Now().Add(time.Hour)))
-		if n, err := s.VerifyAudit(ctx); n != 1 || err != nil {
-			t.Fatalf("after pruning: %d, %v", n, err)
+		if _, _, err := s.AuditBefore(ctx, time.Now().Add(-time.Hour)); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("an hour ago there was nothing: %v", err)
+		}
+		seq, hash, err := s.AuditBefore(ctx, time.Now().Add(time.Hour))
+		check(t, err)
+		check(t, s.DropAudit(ctx, seq))
+		if n, err := s.VerifyAudit(ctx, seq, hash); seq != 2 || n != 1 || err != nil {
+			t.Fatalf("after dropping: %d, %d, %v", seq, n, err)
 		}
 		check(t, s.AppendAudit(ctx, &api.AuditEvent{Actor: "me", Action: "again"}))
-		if n, err := s.VerifyAudit(ctx); n != 2 || err != nil {
+		if n, err := s.VerifyAudit(ctx, seq, hash); n != 2 || err != nil {
 			t.Fatalf("after appending: %d, %v", n, err)
+		}
+		// Nobody can shorten it further without knowing where it begins.
+		check(t, s.DropAudit(ctx, 3))
+		if _, err := s.VerifyAudit(ctx, seq, hash); !errors.Is(err, store.ErrTampered) {
+			t.Errorf("a shorter log: %v", err)
 		}
 	})
 }

@@ -15,8 +15,21 @@ import (
 	"runherd/internal/store"
 )
 
-// allow lets callers through who hold a role. fn still has to check targets.
-func (s *Server) allow(role api.Role, fn func(r *http.Request, who auth.Identity) (any, error)) http.Handler {
+type handler = func(r *http.Request, who auth.Identity) (any, error)
+
+// allow lets callers through who hold a role for the whole installation.
+func (s *Server) allow(role api.Role, fn handler) http.Handler {
+	return s.allowLimited(role, func(r *http.Request, who auth.Identity) (any, error) {
+		if !who.Can(role) {
+			return nil, httpjson.Errorf(api.CodeForbidden, "this concerns the whole installation, and you are limited to %s", strings.Join(who.Targets, ", "))
+		}
+		return fn(r, who)
+	})
+}
+
+// allowLimited also lets callers through who hold the role for some accounts or
+// repositories only. fn has to look after that.
+func (s *Server) allowLimited(role api.Role, fn handler) http.Handler {
 	return httpjson.Handle(s.log, func(r *http.Request) (any, error) {
 		who, err := s.identify(r)
 		if err != nil {

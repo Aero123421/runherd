@@ -32,13 +32,16 @@ type adminAudit struct {
 	since  time.Time // since when
 }
 
-// adminMark says where the audit log ended when the server last looked. Every
-// event up to it has been copied. The mark is sealed with the master key, so
-// whoever can write to the database can still not cut events off the end, or
+// adminMark says where the audit log begins, and where it ended when the server
+// last looked. Every event up to there has been copied. The mark is sealed with the
+// master key, so whoever can write to the database can still not cut events off, or
 // replace the whole chain by one of their own, without it showing.
 type adminMark struct {
 	Seq  int64  `json:"seq"`
 	Hash string `json:"hash"`
+	// Start is the newest event that was dropped because of its age.
+	Start     int64  `json:"start,omitempty"`
+	StartHash string `json:"start_hash,omitempty"`
 	// Damage is what was wrong the last time that something was, noticed At.
 	Damage string    `json:"damage,omitempty"`
 	At     time.Time `json:"at,omitzero"`
@@ -158,7 +161,7 @@ func (l *adminAudit) pass(ctx context.Context, s *Server) error {
 		s.log.Error(damage)
 		// Nobody can tell which of the events that are there now are new, so all
 		// are copied again. Their numbers and hashes tell them apart.
-		m = adminMark{Damage: damage, At: time.Now().UTC()}
+		m = adminMark{Damage: damage, At: time.Now().UTC(), Start: m.Start, StartHash: m.StartHash}
 	}
 	for saved := damage == ""; ; saved = true {
 		events, err := s.db.Audit(ctx, m.Seq, 500)
@@ -230,24 +233,36 @@ func adminAppend(path string, events []*api.AuditEvent) error {
 	return f.Sync()
 }
 
-// tidy drops old events and then checks what is left.
+// tidy checks the log and then drops old events.
 func (l *adminAudit) tidy(ctx context.Context, s *Server) error {
 	l.walk.Lock()
 	defer l.walk.Unlock()
-	if err := s.db.PruneAudit(ctx, time.Now().Add(-s.cfg.Audit.Retention.D())); err != nil {
+	m, damage, err := l.mark(ctx, s)
+	if err != nil || damage != "" {
+		return err // the next pass deals with the damage
+	}
+	_, err = s.db.VerifyAudit(ctx, m.Start, m.StartHash)
+	if errors.Is(err, store.ErrTampered) {
+		s.log.Error(err.Error())
+		if m.Damage != err.Error() {
+			m.Damage, m.At = err.Error(), time.Now().UTC()
+		}
+	} else if err != nil {
 		return err
 	}
-	_, err := s.db.VerifyAudit(ctx)
-	if !errors.Is(err, store.ErrTampered) {
+	seq, hash, err := s.db.AuditBefore(ctx, time.Now().Add(-s.cfg.Audit.Retention.D()))
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
-	s.log.Error(err.Error())
-	m, _, merr := l.mark(ctx, s)
-	if merr != nil || m.Damage == err.Error() {
-		return merr
+	// The mark comes first. If the server ends here, events before the start do not
+	// count, and go the next time.
+	if err == nil {
+		m.Start, m.StartHash = seq, hash
 	}
-	m.Damage, m.At = err.Error(), time.Now().UTC()
-	return l.set(ctx, s, m)
+	if err := l.set(ctx, s, m); err != nil {
+		return err
+	}
+	return s.db.DropAudit(ctx, m.Start)
 }
 
 func (l *adminAudit) problems() (out []api.Problem) {
@@ -286,16 +301,16 @@ func (a adminAPI) verifyAudit(r *http.Request, who auth.Identity) (any, error) {
 	l := &a.admin.audit
 	l.walk.Lock()
 	defer l.walk.Unlock()
-	n, err := a.db.VerifyAudit(r.Context())
-	if errors.Is(err, store.ErrTampered) {
-		return api.AuditVerifyResponse{Checked: n, Problem: err.Error()}, nil
-	}
-	if err != nil {
-		return nil, err
-	}
 	m, damage, err := l.mark(r.Context(), a.Server)
 	if err != nil {
 		return nil, err
+	}
+	n, err := a.db.VerifyAudit(r.Context(), m.Start, m.StartHash)
+	if err != nil && !errors.Is(err, store.ErrTampered) {
+		return nil, err
+	}
+	if err != nil && damage == "" {
+		return api.AuditVerifyResponse{Checked: n, Problem: err.Error()}, nil
 	}
 	if m.Damage != "" {
 		m.Damage += ", which was noticed on " + m.At.Format(time.DateOnly)

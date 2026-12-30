@@ -21,8 +21,6 @@ CREATE TABLE audit (
 );
 `
 
-const auditAnchor = "audit.anchor" // hash of the newest event that retention removed
-
 // ErrTampered means that somebody changed the audit log behind the server's back.
 var ErrTampered = errors.New("the audit log was changed")
 
@@ -94,17 +92,11 @@ func (s *Store) audit(ctx context.Context, after int64, limit int) (events []*ap
 	return events, details, rows.Err()
 }
 
-// VerifyAudit walks the whole log and reports the first event that does not
-// follow from the one before it with ErrTampered. It cannot see that events are
-// missing at the end. PruneAudit must not run at the same time.
-func (s *Store) VerifyAudit(ctx context.Context) (checked int64, err error) {
-	prev := ""
-	if b, err := s.Get(ctx, auditAnchor); err == nil {
-		prev = string(b)
-	} else if !errors.Is(err, ErrNotFound) {
-		return 0, err
-	}
-	var last int64
+// VerifyAudit walks the log from the event that follows a given one, by number and
+// hash, and reports the first that does not follow from the one before it with
+// ErrTampered. It cannot see that events are missing at the end. DropAudit must not
+// run at the same time.
+func (s *Store) VerifyAudit(ctx context.Context, last int64, prev string) (checked int64, err error) {
 	for {
 		events, details, err := s.audit(ctx, last, 1000)
 		if err != nil {
@@ -114,7 +106,7 @@ func (s *Store) VerifyAudit(ctx context.Context) (checked int64, err error) {
 			return checked, nil
 		}
 		for i, e := range events {
-			if (last != 0 && e.Seq != last+1) || e.Prev != prev || auditHash(e, details[i]) != e.Hash {
+			if e.Seq != last+1 || e.Prev != prev || auditHash(e, details[i]) != e.Hash {
 				return checked, fmt.Errorf("%w at or before event %d", ErrTampered, e.Seq)
 			}
 			last, prev = e.Seq, e.Hash
@@ -123,35 +115,15 @@ func (s *Store) VerifyAudit(ctx context.Context) (checked int64, err error) {
 	}
 }
 
-// PruneAudit removes events older than before. The chain stays verifiable from
-// the oldest event that is kept.
-func (s *Store) PruneAudit(ctx context.Context, before time.Time) error {
-	return s.tx(ctx, func(q querier) error {
-		var seq int64
-		var hash string
-		err := q.QueryRowContext(ctx, s.sql("SELECT seq, hash FROM audit WHERE at < ? ORDER BY seq DESC LIMIT 1"), ms(before)).Scan(&seq, &hash)
-		if err = s.wrap(err); errors.Is(err, ErrNotFound) {
-			return nil
-		} else if err != nil {
-			return err
-		}
-		// The newest event always stays, so that numbering goes on from it.
-		var newest int64
-		if err := q.QueryRowContext(ctx, "SELECT MAX(seq) FROM audit").Scan(&newest); err != nil {
-			return err
-		}
-		if seq == newest {
-			err := q.QueryRowContext(ctx, s.sql("SELECT seq, hash FROM audit WHERE seq < ? ORDER BY seq DESC LIMIT 1"), newest).Scan(&seq, &hash)
-			if err = s.wrap(err); errors.Is(err, ErrNotFound) {
-				return nil
-			} else if err != nil {
-				return err
-			}
-		}
-		if _, err := q.ExecContext(ctx, s.sql("DELETE FROM audit WHERE seq <= ?"), seq); err != nil {
-			return err
-		}
-		_, err = q.ExecContext(ctx, s.sql("INSERT INTO kv (id, value) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET value = excluded.value"), auditAnchor, []byte(hash))
-		return err
-	})
+// AuditBefore returns number and hash of the newest event older than a time, or
+// ErrNotFound. The newest of all never counts, so that numbering can go on from it.
+func (s *Store) AuditBefore(ctx context.Context, t time.Time) (seq int64, hash string, err error) {
+	err = s.db.QueryRowContext(ctx, s.sql("SELECT seq, hash FROM audit WHERE at < ? AND seq < (SELECT MAX(seq) FROM audit) ORDER BY seq DESC LIMIT 1"), ms(t)).Scan(&seq, &hash)
+	return seq, hash, s.wrap(err)
+}
+
+// DropAudit removes the events up to a number.
+func (s *Store) DropAudit(ctx context.Context, seq int64) error {
+	_, err := s.db.ExecContext(ctx, s.sql("DELETE FROM audit WHERE seq <= ?"), seq)
+	return err
 }

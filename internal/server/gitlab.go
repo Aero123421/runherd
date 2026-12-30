@@ -64,9 +64,9 @@ func (p *gitlabPart) open(ctx context.Context, s *Server) error {
 }
 
 func (p *gitlabPart) routes(s *Server, mux *http.ServeMux) {
-	mux.Handle("GET /api/v1/gitlab/instances", s.allow(api.RoleGitLab, p.list))
-	mux.Handle("POST /api/v1/gitlab/instances", s.allow(api.RoleGitLab, p.launch))
-	mux.Handle("DELETE /api/v1/gitlab/instances/{id}", s.allow(api.RoleGitLab, p.end))
+	mux.Handle("GET /api/v1/gitlab/instances", s.allowLimited(api.RoleGitLab, p.list))
+	mux.Handle("POST /api/v1/gitlab/instances", s.allowLimited(api.RoleGitLab, p.launch))
+	mux.Handle("DELETE /api/v1/gitlab/instances/{id}", s.allowLimited(api.RoleGitLab, p.end))
 	mux.HandleFunc("GET /api/v1/gitlab/instances/{id}/ssh", p.ssh)
 }
 

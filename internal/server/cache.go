@@ -328,9 +328,6 @@ func (s *Server) cacheInventory(r *http.Request, a *store.Agent) (any, error) {
 // cacheGitLab tells an administrator what to write into gitlab-runner's
 // configuration.
 func (s *Server) cacheGitLab(r *http.Request, who auth.Identity) (any, error) {
-	if !who.Can(api.RoleAdmin) {
-		return nil, httpjson.Errorf(api.CodeForbidden, "the cache for GitLab belongs to no single account, and you are limited to some")
-	}
 	if err := s.audit(r.Context(), who, "gitlab.cache.show", "", nil); err != nil {
 		return nil, err
 	}

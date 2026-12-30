@@ -68,42 +68,33 @@ func (p *adminPart) run(ctx context.Context, s *Server) error {
 func (p *adminPart) routes(s *Server, mux *http.ServeMux) {
 	p.mux = mux
 	a := adminAPI{s}
-	type handler = func(r *http.Request, who auth.Identity) (any, error)
-	// handle is for what may belong to a target; fn looks after that.
-	handle := func(pattern string, role api.Role, fn handler) {
+	handle := func(pattern string, h http.Handler) {
 		method, path, _ := strings.Cut(pattern, " ")
-		mux.Handle(method+" /api/v1/"+path, s.allow(role, fn))
+		mux.Handle(method+" /api/v1/"+path, h)
 	}
-	// everywhere is for what concerns the whole installation.
-	everywhere := func(pattern string, role api.Role, fn handler) {
-		handle(pattern, role, func(r *http.Request, who auth.Identity) (any, error) {
-			if !who.Can(role) {
-				return nil, httpjson.Errorf(api.CodeForbidden, "this concerns the whole installation, and you are limited to %s", strings.Join(who.Targets, ", "))
-			}
-			return fn(r, who)
-		})
-	}
+	limited := func(pattern string, role api.Role, fn handler) { handle(pattern, s.allowLimited(role, fn)) }
+	everywhere := func(pattern string, role api.Role, fn handler) { handle(pattern, s.allow(role, fn)) }
 
 	mux.Handle("GET /api/v1/whoami", httpjson.Handle(s.log, a.whoami))
-	handle("GET overview", api.RoleViewer, a.overview)
+	limited("GET overview", api.RoleViewer, a.overview)
 	everywhere("GET machines", api.RoleViewer, a.listMachines)
 	everywhere("GET machines/{machine}", api.RoleViewer, a.showMachine)
 	everywhere("PATCH machines/{machine}", api.RoleOperator, a.updateMachine)
 	everywhere("DELETE machines/{machine}", api.RoleAdmin, a.removeMachine)
 	everywhere("POST join", api.RoleAdmin, a.join)
-	handle("GET targets", api.RoleViewer, a.listTargets)
-	handle("PATCH targets/{target...}", api.RoleOperator, a.updateTarget)
-	handle("GET jobs", api.RoleViewer, a.listJobs)
-	handle("GET jobs/{job}", api.RoleViewer, a.showJob)
-	handle("POST jobs/{job}/stop", api.RoleOperator, a.stopJob)
-	handle("GET vms", api.RoleViewer, a.listVMs)
-	handle("POST vms/{vm}/stop", api.RoleOperator, a.stopVM)
+	limited("GET targets", api.RoleViewer, a.listTargets)
+	limited("PATCH targets/{target...}", api.RoleOperator, a.updateTarget)
+	limited("GET jobs", api.RoleViewer, a.listJobs)
+	limited("GET jobs/{job}", api.RoleViewer, a.showJob)
+	limited("POST jobs/{job}/stop", api.RoleOperator, a.stopJob)
+	limited("GET vms", api.RoleViewer, a.listVMs)
+	limited("POST vms/{vm}/stop", api.RoleOperator, a.stopVM)
 	everywhere("POST pause", api.RoleOperator, a.pause)
 	everywhere("POST resume", api.RoleOperator, a.resume)
-	handle("GET sizes", api.RoleViewer, a.listSizes)
-	handle("GET cache", api.RoleViewer, a.showCache)
-	handle("GET cache/entries", api.RoleViewer, a.listCacheEntries)
-	handle("DELETE cache/entries", api.RoleOperator, a.purgeCache)
+	limited("GET sizes", api.RoleViewer, a.listSizes)
+	limited("GET cache", api.RoleViewer, a.showCache)
+	limited("GET cache/entries", api.RoleViewer, a.listCacheEntries)
+	limited("DELETE cache/entries", api.RoleOperator, a.purgeCache)
 	everywhere("GET tokens", api.RoleAdmin, a.listTokens)
 	everywhere("POST tokens", api.RoleAdmin, a.createToken)
 	everywhere("DELETE tokens/{token}", api.RoleAdmin, a.deleteToken)

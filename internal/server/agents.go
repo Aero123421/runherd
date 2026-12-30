@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"runherd/internal/api"
+	"runherd/internal/auth"
 	"runherd/internal/fleet"
 	"runherd/internal/httpjson"
 	"runherd/internal/id"
@@ -127,6 +128,10 @@ func (s *Server) enroll(r *http.Request) (any, error) {
 		return nil, httpjson.Errorf(api.CodeBadRequest, "the certificate request is not valid: %v", err)
 	}
 	a.CertSerial = serial
+	from, _, _ := net.SplitHostPort(r.RemoteAddr)
+	if err := s.audit(r.Context(), auth.Identity{Name: t.CreatedBy}, "machine.join", a.Name, map[string]any{"id": a.ID, "address": from}); err != nil {
+		return nil, err
+	}
 	if err := s.fleet.AddAgent(r.Context(), a); errors.Is(err, store.ErrExists) {
 		return nil, exists
 	} else if err != nil {
