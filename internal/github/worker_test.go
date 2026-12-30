@@ -3,6 +3,7 @@ package github
 import (
 	"bytes"
 	"cmp"
+	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
@@ -32,6 +33,44 @@ func TestJob(t *testing.T) {
 		}
 		if j := jobs[0]; j.Result != "succeeded" || j.InstanceID == "" || j.FinishedAt.Sub(j.StartedAt) < time.Minute {
 			w.Errorf("%+v", j)
+		}
+	})
+}
+
+// Only a job that waits alone hears how long that took: among several, GitHub decides
+// which one a VM gets. The last of them can be alone again.
+func TestWaited(t *testing.T) {
+	inWorld(t, func(w *world) {
+		w.github.Install("acme", "Organization")
+		w.within(time.Minute, "a scale set", w.sets("acme linux"))
+		for _, count := range []int{1, 2} {
+			var jobs []*githubtest.Job
+			for range count {
+				jobs = append(jobs, w.job("acme/site", "linux", time.Minute))
+			}
+			time.Sleep(bootTime + 10*time.Second)
+			vms := w.fleet.Instances(nil)
+			if len(vms) != count {
+				w.Errorf("%d VMs for %d jobs", len(vms), count)
+			}
+			heard := 0
+			for _, i := range vms {
+				var a api.Assignment
+				plain, err := w.box.Open("assignment/"+i.ID, i.Assignment)
+				if err == nil {
+					err = json.Unmarshal(plain, &a)
+				}
+				if err != nil {
+					w.Fatal(err)
+				}
+				if time.Duration(a.GitHub.WaitedSeconds)*time.Second >= bootTime {
+					heard++
+				}
+			}
+			if heard > 1 || count == 1 && heard == 0 {
+				w.Errorf("%d of %d jobs hear how long they have waited", heard, count)
+			}
+			w.succeeds(2*time.Minute, jobs...)
 		}
 	})
 }

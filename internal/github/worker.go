@@ -824,17 +824,17 @@ func (w *worker) launch(ctx context.Context, n int) error {
 
 // register makes runners out of ready VMs.
 func (w *worker) register(ctx context.Context, ready []store.Instance) error {
-	assigned, err := w.c.DB.Jobs(ctx, store.JobFilter{ScaleSetID: w.set.ID, States: []api.JobState{api.JobAssigned}, Oldest: true, Limit: len(ready)})
+	assigned, err := w.c.DB.Jobs(ctx, store.JobFilter{ScaleSetID: w.set.ID, States: []api.JobState{api.JobAssigned}, Limit: 2})
 	if err != nil {
 		return err
 	}
+	var waited time.Duration
+	if len(assigned) == 1 { // among several, GitHub decides which runner gets which job
+		waited = time.Since(assigned[0].QueuedAt)
+	}
 	var g errgroup.Group
 	g.SetLimit(8)
-	for n, i := range ready {
-		waited := time.Duration(0)
-		if n < len(assigned) {
-			waited = time.Since(assigned[n].QueuedAt)
-		}
+	for _, i := range ready {
 		g.Go(func() error {
 			if err := w.registerOne(ctx, i, waited); err != nil {
 				return fmt.Errorf("register %s: %w", i.ID, err)

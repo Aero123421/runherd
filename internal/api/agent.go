@@ -262,7 +262,8 @@ type GitHubAssignment struct {
 	ServerURL string `json:"server_url"` // https://github.com or a GHES address
 	// AllowForks lets pull requests from other repositories run.
 	AllowForks bool `json:"allow_forks"`
-	// WaitedSeconds is how long the job had waited when it got this VM.
+	// WaitedSeconds is how long the job had waited when it got this VM, or 0 if
+	// nobody can say which job that will be.
 	WaitedSeconds int64 `json:"waited_seconds"`
 }
 
