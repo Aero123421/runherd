@@ -88,7 +88,7 @@ VMs come in [sizes](docs/configuration.md#sizes-images-and-warm-vms), and you ca
 
 | | |
 |---|---|
-| Tests on Linux | the server, the agent, the cache and the protocols of GitHub and GitLab, against stand-ins for both |
+| Tried, on Linux | whole jobs in real virtual machines, with cache, volumes, Docker, and restarts of every part in between; installing and updating. `actions/cache`, BuildKit and gitlab-runner were the real ones, GitHub and GitLab themselves were stand-ins |
 | Not tried yet | jobs from the real GitHub and GitLab; Macs; Windows; how fast it is on real hardware |
 
 Please [open an issue](https://github.com/runherd/runherd/issues) when something does not work, and also when it does.
