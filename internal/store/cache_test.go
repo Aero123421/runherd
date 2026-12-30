@@ -1,0 +1,471 @@
+package store_test
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/go-cmp/cmp"
+
+	"runherd/internal/api"
+	"runherd/internal/store"
+	"runherd/internal/store/storetest"
+)
+
+// clock is the time of a store under test. Entries are ordered by milliseconds.
+type clock struct{ now time.Time }
+
+func newClock(s *store.Store) *clock {
+	c := &clock{time.Now().UTC().Truncate(time.Millisecond)}
+	s.SetNow(func() time.Time { return c.now })
+	return c
+}
+
+func (c *clock) pass(d time.Duration) { c.now = c.now.Add(d) }
+
+// upload is a reservation of agent "agt" for one key of a repository's branch.
+func (c *clock) upload(id, repoID, ref, key string) *store.CacheUpload {
+	return &store.CacheUpload{
+		ID: id, Agent: "agt", Instance: "ins", RepoID: repoID, Until: c.now.Add(6 * time.Hour),
+		Entry: api.CacheEntry{Kind: api.CacheActions, Repo: "name/" + repoID, Scope: ref, Key: key, Version: "v"},
+	}
+}
+
+// save stores an entry whose bytes agent "agt" has.
+func (c *clock) save(t *testing.T, s *store.Store, u *store.CacheUpload, digest string, size int64) *api.CacheEntry {
+	t.Helper()
+	check(t, s.ReserveCache(t.Context(), u))
+	e, err := s.CommitCache(t.Context(), u.ID, u.Instance, u.Agent, digest, size)
+	check(t, err)
+	c.pass(time.Millisecond)
+	return e
+}
+
+func digest(t *testing.T, e *api.CacheEntry, err error) string {
+	t.Helper()
+	if errors.Is(err, store.ErrNotFound) {
+		return ""
+	}
+	check(t, err)
+	return e.Digest
+}
+
+func TestFindCache(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, s *store.Store) {
+		c := newClock(s)
+		pr, main := store.CacheScope{RepoID: "1", Ref: "refs/pull/1/merge"}, store.CacheScope{RepoID: "1", Ref: "refs/heads/main"}
+		for n, u := range []*store.CacheUpload{
+			c.upload("", "1", main.Ref, "deps-abc"),
+			c.upload("", "1", main.Ref, "deps-abcdef"),
+			c.upload("", "1", main.Ref, "deps-x%_"),
+			c.upload("", "1", pr.Ref, "deps-old"),
+			c.upload("", "2", main.Ref, "deps-abc"),
+			c.upload("", "1", main.Ref, "日本語-1"),
+		} {
+			u.ID = fmt.Sprint("u", n+1)
+			c.save(t, s, u, fmt.Sprint("d", n+1), 10)
+		}
+		for _, tt := range []struct {
+			want   string
+			keys   []string
+			scopes []store.CacheScope
+		}{
+			{"d1", []string{"deps-abc"}, []store.CacheScope{main}},              // exact beats newer prefix match
+			{"d2", []string{"deps-abcd"}, []store.CacheScope{main}},             // prefix
+			{"d3", []string{"deps-"}, []store.CacheScope{main}},                 // newest prefix match
+			{"d4", []string{"deps-abc", "deps-"}, []store.CacheScope{pr, main}}, // own branch first, even for a later key
+			{"d6", []string{"日本"}, []store.CacheScope{main}},
+			{"", []string{"deps-x_"}, []store.CacheScope{main}}, // no wildcards
+			{"", []string{"DEPS-abc"}, []store.CacheScope{main}},
+			{"", []string{"deps-abc"}, []store.CacheScope{{RepoID: "3", Ref: main.Ref}}},
+			{"", []string{"deps-abc"}, []store.CacheScope{{RepoID: "1", Ref: "refs/heads/other"}}},
+			{"", nil, []store.CacheScope{main}},
+		} {
+			e, err := s.FindCache(t.Context(), api.CacheActions, tt.scopes, tt.keys, "v")
+			if got := digest(t, e, err); got != tt.want {
+				t.Errorf("find %v in %v = %q, want %q", tt.keys, tt.scopes, got, tt.want)
+			}
+		}
+		for what, find := range map[string]func() (*api.CacheEntry, error){
+			"another version": func() (*api.CacheEntry, error) {
+				return s.FindCache(t.Context(), api.CacheActions, []store.CacheScope{main}, []string{"deps-abc"}, "w")
+			},
+			"another kind": func() (*api.CacheEntry, error) {
+				return s.FindCache(t.Context(), api.CacheVolume, []store.CacheScope{main}, []string{"deps-abc"}, "v")
+			},
+			"part of a key": func() (*api.CacheEntry, error) {
+				return s.CacheEntry(t.Context(), api.CacheActions, main, "deps-ab", "v")
+			},
+		} {
+			if e, err := find(); !errors.Is(err, store.ErrNotFound) {
+				t.Errorf("%s: %+v, %v", what, e, err)
+			}
+		}
+	})
+}
+
+func TestFindSharedCache(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, s *store.Store) {
+		c := newClock(s)
+		for n, u := range []struct{ repoID, server, key string }{
+			{"1", "github.com", "deps-1"},
+			{"2", "github.com", "deps-1"},
+			{"3", "github.com", "deps-3"},
+			{"4", "", "deps-1"}, // not from the default branch
+			{"5", "ghe.example.com", "deps-1"},
+			{"6", "github.com", "deps-6"},
+		} {
+			up := c.upload(fmt.Sprint("u", n+1), u.repoID, "refs/heads/main", u.key)
+			up.Shared = u.server
+			c.save(t, s, up, "d"+u.repoID, 10)
+		}
+		friends := func(repo string) bool { return repo != "name/6" }
+		for _, tt := range []struct {
+			want string
+			keys []string
+			me   string
+		}{
+			{"d2", []string{"deps-1"}, "1"}, // the own repository has other rules
+			{"d2", []string{"deps-1"}, "9"}, // the newest
+			{"d3", []string{"deps-"}, "9"},  // the newest that is allowed
+			{"", []string{"deps-6"}, "9"},
+			{"d3", []string{"deps-6", "deps-3"}, "9"},
+		} {
+			e, err := s.FindSharedCache(t.Context(), api.CacheActions, "github.com", tt.me, tt.keys, "v", friends)
+			if got := digest(t, e, err); got != tt.want {
+				t.Errorf("%s finds %q for %v, want %q", tt.me, got, tt.keys, tt.want)
+			}
+		}
+
+		// Saved again, after main has stopped being the default branch.
+		up := c.upload("again", "3", "refs/heads/main", "deps-3")
+		up.Lost = "d3"
+		c.save(t, s, up, "new", 10)
+		if e, err := s.FindSharedCache(t.Context(), api.CacheActions, "github.com", "9", []string{"deps-3"}, "v", friends); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("the entry is still shared: %+v, %v", e, err)
+		}
+	})
+}
+
+func TestCacheUploads(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, s *store.Store) {
+		ctx, c := t.Context(), newClock(s)
+		reserve := func(id, instance, lost string) error {
+			u := c.upload(id, "1", "refs/heads/main", "k")
+			u.Instance, u.Lost, u.Replace = instance, lost, lost == "*"
+			return s.ReserveCache(ctx, u)
+		}
+		refuse := func(what, id, instance, agent string) {
+			t.Helper()
+			if _, err := s.CommitCache(ctx, id, instance, agent, "bad", 1); !errors.Is(err, store.ErrNotFound) {
+				t.Errorf("%s: %v", what, err)
+			}
+		}
+		check(t, reserve("a", "ins", ""))
+		if err := reserve("b", "ins2", ""); !errors.Is(err, store.ErrExists) {
+			t.Errorf("two VMs save the same key: %v", err)
+		}
+		check(t, reserve("c", "ins", "")) // asks again
+		refuse("a reservation that was replaced", "a", "ins", "agt")
+		refuse("another machine's", "c", "ins", "agt2")
+		refuse("another VM's", "c", "ins2", "agt")
+		refuse("one that never was", "zzz", "ins", "agt")
+		check(t, s.AbortCache(ctx, "c", "ins", "agt2"))
+		check(t, s.AbortCache(ctx, "c", "ins2", "agt"))
+		if _, err := s.CommitCache(ctx, "c", "ins", "agt", "d1", 1); err != nil {
+			t.Errorf("others must not be able to give it back: %v", err)
+		}
+		refuse("a second time", "c", "ins", "agt")
+
+		if err := reserve("d", "ins", ""); !errors.Is(err, store.ErrExists) {
+			t.Errorf("an entry is saved again: %v", err)
+		}
+		if err := reserve("d", "ins", "d0"); !errors.Is(err, store.ErrExists) {
+			t.Errorf("an entry is saved again because another one was lost: %v", err)
+		}
+		check(t, reserve("d", "ins", "d1"))
+		check(t, s.AbortCache(ctx, "d", "ins", "agt"))
+		check(t, s.AbortCache(ctx, "d", "ins", "agt"))
+		refuse("given back", "d", "ins", "agt")
+
+		check(t, reserve("e", "ins", "d1"))
+		check(t, s.AbortUploads(ctx, "ins"))
+		refuse("of a VM that is gone", "e", "ins", "agt")
+
+		check(t, reserve("f", "ins", "d1"))
+		c.pass(7 * time.Hour)
+		refuse("too late", "f", "ins", "agt")
+		check(t, reserve("g", "ins2", "d1")) // no longer blocked
+		check(t, reserve("h", "ins", "*"))
+		refuse("replaced", "g", "ins2", "agt")
+
+		e, err := s.CacheEntry(ctx, api.CacheActions, store.CacheScope{RepoID: "1", Ref: "refs/heads/main"}, "k", "v")
+		if got := digest(t, e, err); got != "d1" {
+			t.Errorf("the entry has changed to %q", got)
+		}
+
+		// Only one of many commits at the same moment works.
+		var wg sync.WaitGroup
+		done := make(chan string, 8)
+		for n := range cap(done) {
+			wg.Go(func() {
+				if e, err := s.CommitCache(ctx, "h", "ins", "agt", fmt.Sprint("race", n), 1); err == nil {
+					done <- e.Digest
+				} else if !errors.Is(err, store.ErrNotFound) {
+					t.Error(err)
+				}
+			})
+		}
+		wg.Wait()
+		if len(done) != 1 {
+			t.Errorf("%d commits of one reservation", len(done))
+		}
+	})
+}
+
+func TestCacheObjects(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, s *store.Store) {
+		c := newClock(s)
+		scope := store.CacheScope{RepoID: "project/1"}
+		var first int64
+		for n, d := range []string{"o1", "o2"} {
+			u := &store.CacheUpload{
+				ID: d, Agent: "agt", RepoID: scope.RepoID, Until: c.now.Add(time.Hour), Replace: true,
+				Entry: api.CacheEntry{Kind: api.CacheObject, Repo: scope.RepoID, Key: "k", Meta: map[string]string{"n": d}},
+			}
+			check(t, s.ReserveCache(t.Context(), u))
+			e, err := s.CommitCache(t.Context(), d, "", "agt", d, int64(n))
+			check(t, err)
+			c.pass(time.Second)
+			if n == 0 {
+				first = e.ID
+			}
+		}
+		e, err := s.CacheEntry(t.Context(), api.CacheObject, scope, "k", "")
+		check(t, err)
+		want := &api.CacheEntry{
+			ID: first, Kind: api.CacheObject, Repo: "project/1", Key: "k", Digest: "o2", Size: 1, Meta: map[string]string{"n": "o2"},
+			CreatedAt: c.now.Add(-time.Second), UsedAt: c.now.Add(-time.Second),
+		}
+		if d := cmp.Diff(want, e); d != "" {
+			t.Error(d)
+		}
+	})
+}
+
+func TestTooManyCacheUploads(t *testing.T) {
+	t.Parallel()
+	s := storetest.Open(t)
+	c := newClock(s)
+	reserve := func(agent, instance string, n int) error {
+		name := fmt.Sprint(agent, "-", instance, "-", n)
+		u := c.upload(name, "1", "refs/heads/main", name)
+		u.Agent, u.Instance = agent, instance
+		return s.ReserveCache(t.Context(), u)
+	}
+	for n := range 200 {
+		check(t, reserve("agt", "", n))
+	}
+	if err := reserve("agt", "", 200); !errors.Is(err, store.ErrUploads) {
+		t.Errorf("one more: %v", err)
+	}
+	check(t, reserve("agt", "", 7)) // instead of the first one
+	check(t, reserve("agt", "ins", 0))
+	check(t, reserve("agt2", "", 0)) // objects have no VM; their machines count
+}
+
+func TestInventory(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, s *store.Store) {
+		ctx, c := t.Context(), newClock(s)
+		has := func(digest string, want ...store.BlobHolder) {
+			t.Helper()
+			got, err := s.BlobHolders(ctx, digest)
+			check(t, err)
+			if d := cmp.Diff(want, got); d != "" {
+				t.Errorf("%s: %s", digest, d)
+			}
+		}
+		unused := func(what string, want ...string) {
+			t.Helper()
+			got, err := s.UnusedBlobs(ctx, "agt", c.now.Add(-time.Hour))
+			check(t, err)
+			if d := cmp.Diff(want, got); d != "" {
+				t.Errorf("%s: %s", what, d)
+			}
+		}
+		upkeep := func() {
+			t.Helper()
+			_, err := s.ExpireCache(ctx, c.now.Add(-24*time.Hour), 1000, 10)
+			check(t, err)
+		}
+		c.save(t, s, c.upload("u1", "1", "refs/heads/main", "k1"), "d1", 10)
+		c.save(t, s, c.upload("u2", "1", "refs/heads/main", "k2"), "d2", 10)
+		check(t, s.PutInventory(ctx, "agt2", api.InventoryRequest{Full: true, Blobs: []api.BlobState{{Digest: "d1", Size: 10, Tier: "hdd"}}}))
+		has("d1", store.BlobHolder{Agent: "agt", Tier: "ssd"}, store.BlobHolder{Agent: "agt2", Tier: "hdd"})
+		check(t, s.PutInventory(ctx, "agt2", api.InventoryRequest{Blobs: []api.BlobState{{Digest: "d1", Size: 10, Tier: "ssd"}, {Digest: "d2", Tier: "ssd"}}, Removed: []string{"d2", "d9"}}))
+		check(t, s.PutInventory(ctx, "agt", api.InventoryRequest{Blobs: []api.BlobState{{Digest: "d1", Size: 10, Tier: "hdd"}, {Digest: "junk", Tier: "ssd"}}}))
+		has("d1", store.BlobHolder{Agent: "agt2", Tier: "ssd"}, store.BlobHolder{Agent: "agt", Tier: "hdd"})
+		has("d2", store.BlobHolder{Agent: "agt", Tier: "ssd"})
+		has("d9")
+
+		// Junk goes an hour after it was noticed, whatever the machine reports
+		// meanwhile, and what an entry refers to stays.
+		full := []api.BlobState{{Digest: "d1", Size: 10, Tier: "hdd"}, {Digest: "d2", Size: 10, Tier: "hdd"}, {Digest: "junk", Tier: "hdd"}}
+		c.pass(2 * time.Hour)
+		unused("nobody has looked yet")
+		upkeep()
+		c.pass(59 * time.Minute)
+		check(t, s.PutInventory(ctx, "agt", api.InventoryRequest{Full: true, Blobs: full}))
+		upkeep()
+		unused("not for an hour")
+		c.pass(time.Minute)
+		unused("for an hour", "junk")
+
+		// An entry that goes away starts the hour, one that appears ends it.
+		if n, err := s.PurgeCache(ctx, "name/1", "k2"); n != 1 || err != nil {
+			t.Fatalf("purge = %d, %v", n, err)
+		}
+		unused("just purged", "junk")
+		upkeep()
+		c.pass(30 * time.Minute)
+		c.save(t, s, c.upload("u3", "2", "refs/heads/main", "k"), "d2", 10)
+		c.pass(time.Hour)
+		upkeep()
+		unused("saved again", "junk")
+		if n, err := s.PurgeCache(ctx, "name/2", ""); n != 1 || err != nil {
+			t.Fatalf("purge = %d, %v", n, err)
+		}
+		unused("just purged again", "junk")
+
+		// A full inventory ends all doubt.
+		check(t, s.PutInventory(ctx, "agt", api.InventoryRequest{Full: true, Blobs: full[1:2], Removed: []string{"d2"}}))
+		has("d1", store.BlobHolder{Agent: "agt2", Tier: "ssd"})
+		has("d2", store.BlobHolder{Agent: "agt", Tier: "hdd"})
+		has("junk")
+
+		// Machines with many blobs send it in parts.
+		check(t, s.PutInventory(ctx, "agt3", api.InventoryRequest{Blobs: []api.BlobState{{Digest: "0a", Tier: "ssd"}, {Digest: "5a", Tier: "ssd"}, {Digest: "5b", Tier: "ssd"}, {Digest: "f0", Tier: "ssd"}}}))
+		third := store.BlobHolder{Agent: "agt3", Tier: "ssd"}
+		check(t, s.PutInventory(ctx, "agt3", api.InventoryRequest{Full: true, To: "5b", Blobs: []api.BlobState{{Digest: "0a", Tier: "ssd"}}}))
+		has("0a", third)
+		has("5a")
+		has("5b", third)
+		has("f0", third)
+		check(t, s.PutInventory(ctx, "agt3", api.InventoryRequest{Full: true, From: "5b", Blobs: []api.BlobState{{Digest: "5b", Tier: "ssd"}}}))
+		has("0a", third)
+		has("5b", third)
+		has("f0")
+	})
+}
+
+func TestExpireCache(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, s *store.Store) {
+		ctx, c := t.Context(), newClock(s)
+		main := store.CacheScope{RepoID: "1", Ref: "refs/heads/main"}
+		left := func(what string, want ...string) {
+			t.Helper()
+			entries, err := s.CacheEntries(ctx, "name/1", 10)
+			check(t, err)
+			var got []string
+			for _, e := range entries {
+				got = append(got, e.Digest)
+			}
+			if d := cmp.Diff(want, got); d != "" {
+				t.Errorf("%s: %s", what, d)
+			}
+		}
+		for n, size := range []int64{10, 20, 30, 40} {
+			c.save(t, s, c.upload(fmt.Sprint("u", n+1), "1", main.Ref, fmt.Sprint("k", n+1)), fmt.Sprint("d", n+1), size)
+		}
+		c.save(t, s, c.upload("other", "2", main.Ref, "k"), "d5", 60)
+		check(t, s.CountCache(ctx, "name/1", true))
+		check(t, s.CountCache(ctx, "name/1", true))
+		check(t, s.CountCache(ctx, "name/1", false))
+		sum, err := s.CacheSummary(ctx, 7)
+		check(t, err)
+		if sum.Entries != 5 || sum.Bytes != 160 || sum.Hits != 2 || sum.Misses != 1 || sum.Repos[0].Repo != "name/1" || sum.Repos[0].Bytes != 100 {
+			t.Errorf("summary = %+v", sum)
+		}
+
+		// With room for 70 bytes, the least recently used go.
+		for _, k := range []string{"k1", "k4"} {
+			c.pass(time.Millisecond)
+			_, err := s.FindCache(ctx, api.CacheActions, []store.CacheScope{main}, []string{k}, "v")
+			check(t, err)
+		}
+		n, err := s.ExpireCache(ctx, c.now.Add(-time.Hour), 70, 3)
+		if n != 2 || err != nil {
+			t.Errorf("dropped %d, %v", n, err)
+		}
+		left("by size", "d4", "d1")
+		for n := range 3 {
+			c.save(t, s, c.upload(fmt.Sprint("t", n), "3", main.Ref, fmt.Sprint("k", n)), "tiny", 0)
+		}
+		if n, err := s.ExpireCache(ctx, c.now.Add(-time.Hour), 70, 2); n != 1 || err != nil {
+			t.Errorf("dropped %d of 3 where 2 may stay, %v", n, err)
+		}
+
+		// Bytes that nobody has any more are given an hour to turn up again, from
+		// the moment that this is noticed.
+		upkeep := func() {
+			t.Helper()
+			_, err := s.ExpireCache(ctx, c.now.Add(-24*time.Hour), 70, 3)
+			check(t, err)
+		}
+		c.pass(2 * time.Hour)
+		check(t, s.PutInventory(ctx, "agt", api.InventoryRequest{Full: true, Blobs: []api.BlobState{{Digest: "d1", Tier: "ssd"}, {Digest: "d5", Tier: "ssd"}, {Digest: "tiny", Tier: "ssd"}}}))
+		upkeep()
+		c.pass(59 * time.Minute)
+		upkeep()
+		left("too early", "d4", "d1")
+		check(t, s.PutInventory(ctx, "agt", api.InventoryRequest{Blobs: []api.BlobState{{Digest: "d4", Tier: "ssd"}}}))
+		c.pass(time.Hour)
+		upkeep()
+		left("bytes found again", "d4", "d1")
+		check(t, s.PutInventory(ctx, "agt", api.InventoryRequest{Removed: []string{"d4"}}))
+		upkeep()
+		left("bytes lost again", "d4", "d1")
+		again := c.upload("again", "1", main.Ref, "k1") // saved while it is lost
+		check(t, s.PutInventory(ctx, "agt", api.InventoryRequest{Removed: []string{"d1"}}))
+		upkeep()
+		again.Lost = "d1"
+		c.save(t, s, again, "d6", 10)
+		c.pass(time.Hour)
+		upkeep()
+		left("bytes lost for an hour", "d6")
+
+		c.pass(24 * time.Hour)
+		n, err = s.ExpireCache(ctx, c.now.Add(-24*time.Hour), 70, 3)
+		if n != 4 || err != nil { // of all three repositories
+			t.Errorf("dropped %d, %v", n, err)
+		}
+		left("unused for a day")
+		c.pass(100 * 24 * time.Hour)
+		_, err = s.ExpireCache(ctx, c.now, 70, 3)
+		check(t, err)
+		if sum, err := s.CacheSummary(ctx, 365); err != nil || sum.Hits != 0 {
+			t.Errorf("old counts stay: %+v, %v", sum, err)
+		}
+	})
+}
+
+// TestLongCacheNames uses the longest names the server lets through. PostgreSQL
+// limits the size of index entries.
+func TestLongCacheNames(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, s *store.Store) {
+		c := newClock(s)
+		noise := func(n int) string {
+			var b strings.Builder
+			for i := 0; b.Len() < n; i++ {
+				fmt.Fprintf(&b, "%x", i*i*7919+i)
+			}
+			return b.String()[:n]
+		}
+		u := c.upload("u", strings.Repeat("a.", 126)+"/"+noise(20), "refs/heads/"+noise(255), noise(1024))
+		u.Entry.Version = noise(1024)
+		c.save(t, s, u, "d", 1)
+	})
+}

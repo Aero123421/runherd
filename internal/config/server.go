@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -499,6 +500,13 @@ func (c *Server) validate() error {
 	}
 	if c.Cache.Scope == "group" && len(c.Cache.Groups) == 0 {
 		bad("cache.groups: scope group needs at least one group")
+	}
+	for name, patterns := range c.Cache.Groups {
+		for _, p := range patterns {
+			if _, err := path.Match(p, ""); err != nil {
+				bad("cache.groups.%s: %q is not a valid pattern", name, p)
+			}
+		}
 	}
 	if c.Cache.MaxEntrySize > c.Cache.MaxSizePerRepo {
 		bad("cache.max_entry_size: must not exceed max_size_per_repo")

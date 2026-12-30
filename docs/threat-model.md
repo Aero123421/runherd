@@ -25,7 +25,7 @@ is enforced, and what is *not* protected.
 | Get a second assignment or another VM's | Assignments are bound to a per-VM token and end with the first job report. |
 | Lie about its repository | The hook reports before any code of the repository runs, and only the first report counts. Cache access also needs GitHub's signed token. |
 | Poison the cache of a trusted branch | Pull requests write to a scope that no branch reads. Writes to a branch's scope need an allowlisted event. `pull_request_target`, `issue_comment` and `workflow_run` are not on the list. |
-| Read another repository's cache | Entries are looked up by the repository in GitHub's signed token. Sharing is off unless configured. |
+| Read another repository's cache | Entries are looked up by the repository's ID in GitHub's signed token. Sharing is off unless configured, and never extends to forks. |
 | Fill the disk | Entry, repository and tier limits; the disk of a VM is bounded. |
 | Attack the host through a cache volume | The host never mounts or parses volumes; it only moves bytes. |
 | Mine coins forever | `jobs.max_duration`, enforced by agent and server. |

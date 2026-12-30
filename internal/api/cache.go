@@ -121,10 +121,13 @@ type BlobState struct {
 }
 
 // InventoryRequest tells the server which blobs an agent has. Full replaces what
-// the server knows; otherwise Blobs are additions or tier moves and Removed went
-// away.
+// the server knows about the digests from From up to but without To, where an
+// empty To means the end; otherwise Blobs are additions or tier moves and Removed
+// went away.
 type InventoryRequest struct {
 	Full    bool        `json:"full"`
+	From    string      `json:"from,omitempty"`
+	To      string      `json:"to,omitempty"`
 	Blobs   []BlobState `json:"blobs,omitempty"`
 	Removed []string    `json:"removed,omitempty"`
 }

@@ -139,7 +139,10 @@ to the guest while they arrive. The peer port is optional: an unreachable peer i
 (`ACTIONS_RUNTIME_TOKEN`, checked against GitHub's keys), which lists the scopes the job may use, and the repository the
 job-started hook reported. Writing to a branch's scope also needs an event from `cache.write_events` and GitHub's own
 *job started* message. With `cache.scope: group` or `organization`, jobs can also read what the default branch of other
-repositories wrote. Nothing makes a job write into another repository's cache.
+repositories wrote. Nothing makes a job write into another repository's cache. Entries belong to the repository's ID on
+its GitHub server, not to its name, so a new repository with an old name starts empty. Shared entries never cross GitHub
+servers, and forks never read them. An entry that no online machine can deliver is a miss and may be saved again. Unused
+bytes, and entries whose bytes are lost, are removed one to two hours after that is noticed.
 
 **Protocols.**
 - GitHub's cache service v2 (Twirp plus Azure block blobs) and v1 for GitHub Enterprise Server. Nothing changes in the
