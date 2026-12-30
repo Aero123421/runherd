@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -432,9 +431,8 @@ func TestGitLabRules(t *testing.T) {
 			did = append(did, e.Actor+" "+e.Action+" "+e.Object)
 		}
 	}
-	const by = "token:gitlab gitlab."
-	if want := []string{by + "launch g", by + "launch h", by + "end " + out[0].ID, by + "launch g", by + "end " + out[1].ID}; !slices.Equal(did, want) {
-		t.Errorf("the audit log has %q, want %q", did, want)
+	if len(did) > 0 {
+		t.Errorf("the audit log is filled with daily work: %q", did)
 	}
 }
 

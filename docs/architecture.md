@@ -255,8 +255,9 @@ have the header `X-Runherd-Background`; they do not keep a session alive.
 | `DELETE gitlab/instances/{id}` | gitlab | |
 | `GET gitlab/instances/{id}/ssh` | gitlab | upgrade to raw bytes, as for tunnels |
 
-Every change is written to the audit log before it happens. Jobs and VMs are forgotten 30 days after their end. Images are served by `images.go`, apps by `apps.go`,
-`gitlab/instances` by `gitlab.go`, `gitlab/cache` by `cache.go`, everything else by `admin.go`.
+Every change is written to the audit log before it happens. Jobs and their VMs are daily work, not changes: they are kept
+for 30 days after their end. Images are served by `images.go`, apps by `apps.go`, `gitlab/instances` by `gitlab.go`,
+`gitlab/cache` by `cache.go`, everything else by `admin.go`.
 
 ## Things that were left out on purpose
 

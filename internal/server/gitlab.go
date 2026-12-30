@@ -227,9 +227,8 @@ func (p *gitlabPart) launch(r *http.Request, who auth.Identity) (any, error) {
 			return nil, httpjson.Errorf(api.CodeUnavailable, "gitlab.max_vms allows %d VMs, and all of them are there", most)
 		}
 	}
-	if err := s.audit(r.Context(), who, "gitlab.launch", in.Group, map[string]any{"size": in.Size, "count": n}); err != nil {
-		return nil, err
-	}
+	// VMs for jobs are daily work, not changes, so the audit log has none of them.
+	s.log.Info("GitLab asks for VMs", "group", in.Group, "size", in.Size, "count", n, "by", who.Name)
 	p.heard[in.Group] = time.Now()
 	out := []api.GitLabInstance{}
 	for range n {
@@ -276,9 +275,6 @@ func (p *gitlabPart) vm(r *http.Request, who auth.Identity) (store.Instance, err
 func (p *gitlabPart) end(r *http.Request, who auth.Identity) (any, error) {
 	i, err := p.vm(r, who)
 	if err != nil || i.State == api.InstanceEnding {
-		return nil, err
-	}
-	if err := p.s.audit(r.Context(), who, "gitlab.end", i.ID, map[string]any{"group": i.Group}); err != nil {
 		return nil, err
 	}
 	if err := p.s.fleet.End(r.Context(), i.ID, "gitlab-runner no longer needs it"); err != nil && !errors.Is(err, store.ErrNotFound) {
