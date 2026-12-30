@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +28,7 @@ import (
 	"runherd/internal/id"
 	"runherd/internal/image"
 	"runherd/internal/presence"
+	"runherd/internal/private"
 	"runherd/internal/version"
 	"runherd/internal/vm"
 )
@@ -54,8 +56,12 @@ func Run(parent context.Context, cfg config.Agent, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	disks, err := tiers(cfg)
+	if err != nil {
+		return err
+	}
 	g, ctx := errgroup.WithContext(parent)
-	blobs, err := blob.Open(ctx, blob.Options{Tiers: tiers(cfg), DemoteAfter: cfg.Cache.DemoteAfter.D(), Log: log})
+	blobs, err := blob.Open(ctx, blob.Options{Tiers: disks, DemoteAfter: cfg.Cache.DemoteAfter.D(), Log: log})
 	if err != nil {
 		return err
 	}
@@ -180,17 +186,25 @@ func room(cfg config.Agent, info hostinfo.Info, disk hostinfo.Disk) api.Resource
 	return r
 }
 
-// tiers limits the cache on a computer that is there for somebody's own work.
-func tiers(cfg config.Agent) []config.Tier {
-	out := append([]config.Tier(nil), cfg.Cache.Tiers...)
+// tiers prepares the directories of the cache. On other disks people create them,
+// so that nothing lands on the wrong disk while the right one is not mounted. On a
+// computer that is there for somebody's own work the cache stays small.
+func tiers(cfg config.Agent) ([]config.Tier, error) {
+	out := slices.Clone(cfg.Cache.Tiers)
 	for i := range out {
-		if t := &out[i]; t.Max == 0 && cfg.Mode == "shared" {
+		t := &out[i]
+		if below, err := filepath.Rel(cfg.DataDir, t.Path); err == nil && filepath.IsLocal(below) {
+			if err := private.Dir(t.Path); err != nil {
+				return nil, err
+			}
+		}
+		if t.Max == 0 && cfg.Mode == "shared" {
 			if d, err := hostinfo.Space(t.Path); err == nil {
 				t.Max = min(config.Bytes(d.Total/10), 50*config.GiB)
 			}
 		}
 	}
-	return out
+	return out, nil
 }
 
 // machine knows the condition of this machine and tells the agent when it

@@ -23,7 +23,7 @@ more when they can:
 |---|---|
 | `RUNHERD_TEST_POSTGRES=postgres://…` | also test against PostgreSQL; needs the right to create databases |
 | `RUNHERD_TEST_VM=1` | boot a real VM with QEMU (slow without KVM) |
-| `RUNHERD_TEST_ROOT=1` | test the firewall in a network namespace, as root |
+| `RUNHERD_TEST_ROOT=1` | test the firewall in a network namespace, and the cache on small disks that fill up, fail or lose power, as root; needs `mkfs.ext4` and `mkfs.xfs` |
 
 `test/e2e` runs a whole installation in one process, with a fake GitHub and VMs that are really processes. Start there
 when you change how things fit together.

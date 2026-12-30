@@ -121,7 +121,8 @@ func (b *blob) state() api.BlobState {
 	return api.BlobState{Digest: b.digest, Size: b.size, Tier: b.best().t.kind()}
 }
 
-// Open looks through the tiers and removes what a crash left behind. The disks
+// Open looks through the tiers and removes what a crash left behind. It goes on
+// without a disk that does not work, or whose directory does not exist. The disks
 // belong to the store, and it works on them in the background, until ctx ends.
 // Another store can open them after that.
 func Open(ctx context.Context, o Options) (*Store, error) {
@@ -155,7 +156,7 @@ func (s *Store) start(ctx context.Context) error {
 		switch {
 		case err == nil:
 			s.tiers = append(s.tiers, t)
-		case isOneOf(err, diskBroken):
+		case isOneOf(err, diskBroken) || errors.Is(err, fs.ErrNotExist):
 			broken = err
 			s.log.Error("a disk does not work, going on without it", "path", c.Path, "error", err)
 		default:

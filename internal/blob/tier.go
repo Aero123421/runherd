@@ -83,7 +83,10 @@ func (s *Store) openTier(ctx context.Context, c config.Tier) (_ *tier, err error
 	if t.path, err = filepath.Abs(c.Path); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(t.path, 0o700); err != nil {
+	if _, err := os.Stat(t.path); errors.Is(err, fs.ErrNotExist) {
+		// Creating it would fill the disk below when its own is not mounted.
+		return nil, fmt.Errorf("%w; mount its disk, or create the directory if the disk is new", err)
+	} else if err != nil {
 		return nil, err
 	}
 	if t.unlock, err = lockFile(ctx, filepath.Join(t.path, "lock")); err != nil {

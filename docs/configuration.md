@@ -218,7 +218,7 @@ cache:
     - path: /var/lib/runherd/agent/cache
       kind: auto                    # auto, ssd, hdd
       max: 400GiB                   # Default: 40% of an SSD, 90% of an HDD; in mode shared 10%, at most 50GiB.
-    - path: /mnt/hdd/runherd        # what nobody used for a while moves here
+    - path: /mnt/hdd/runherd        # what nobody used for a while moves here; create this directory yourself
       kind: hdd
   demote_after: 3d                  # "a while"
 

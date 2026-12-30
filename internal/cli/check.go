@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 
 	"github.com/spf13/cobra"
@@ -106,6 +107,11 @@ func (c *cli) doctorCommand() *cobra.Command {
 				err = fmt.Errorf("only %s are left on the disk of %s", config.Bytes(disk.Free), cfg.VMDir)
 			}
 			check("there is room on its disk", err)
+			for _, t := range cfg.Cache.Tiers {
+				if _, err := os.Stat(t.Path); installed {
+					check("it can keep cached data in "+t.Path, err)
+				}
+			}
 			l, err := agent.OpenLink(cfg.DataDir)
 			switch {
 			case errors.Is(err, agent.ErrNotJoined) && !installed:

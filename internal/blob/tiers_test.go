@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -116,9 +117,13 @@ func TestDisksAtStart(t *testing.T) {
 				return 1 << 40, 1 << 40, nil
 			}
 		}
-		s, stop := open(t, tune, ssd(bad, 0), ssd(fast, 0), config.Tier{Path: other, Kind: "auto"}, hdd(slow, 0))
-		if n := strings.Count(log.String(), "level=ERROR"); n != 1 || !strings.Contains(log.String(), "going on without it") {
+		away := filepath.Join(t.TempDir(), "not", "mounted")
+		s, stop := open(t, tune, ssd(bad, 0), ssd(fast, 0), config.Tier{Path: other, Kind: "auto"}, hdd(away, 0), hdd(slow, 0))
+		if n := strings.Count(log.String(), "going on without it"); n != 2 || strings.Count(log.String(), "level=ERROR") != 2 || !strings.Contains(log.String(), "mount its disk") {
 			t.Errorf("logged: %s", &log)
+		}
+		if _, err := os.Stat(filepath.Dir(away)); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("the directory of a disk that is not mounted: %v", err)
 		}
 		// One copy on each kind of disk is enough.
 		if got := s.Tiers(); len(got) != 3 || got[0].Blobs != 1 || got[1].Kind == "ssd" && got[1].Blobs != 0 || got[2].Blobs != 1 {

@@ -63,6 +63,9 @@ cache:
     - path: /mnt/hdd/runherd                 # a hard disk
 ```
 
+Create the directory on a further disk yourself. Runherd does not: when it is missing, the disk is not mounted, and the
+data would land on the wrong one. The machine then works without that disk.
+
 New data goes to the SSD. What nobody used for three days (`demote_after`) moves to the hard disk, and back when somebody
 needs it. When a disk is full, what was not used for the longest time goes first. Runherd finds out by itself which kind
 of disk it is; set `kind` if it is wrong, for example behind a RAID controller.
