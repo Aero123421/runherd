@@ -105,6 +105,9 @@ sizes:
 The version is that of your gitlab-runner. Docker still asks the registry whether an image has changed, and loads only
 what has.
 
+gitlab-runner looks for jobs, and then for a VM, only every second or two. A job that finds a waiting VM saves most of
+that and the start of the VM: set `idle_count` in `[[runners.autoscaler.policy]]` to 1 or more.
+
 ## Updates
 
 gitlab-runner steers every job over a connection that leads through Runherd's server to the machine. When one of the

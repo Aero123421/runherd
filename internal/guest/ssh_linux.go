@@ -7,6 +7,10 @@ import (
 )
 
 func startSSH(ctx context.Context) error {
+	// The first thing that gitlab-runner wants is a container, so Docker starts at the
+	// same time. An image may be without it.
+	_ = command(ctx, "systemctl", "start", "--no-block", "docker.service")
+
 	// Images have no host keys, or all their VMs would share them. One is enough, and
 	// this kind takes no time to make.
 	keys, err := filepath.Glob("/etc/ssh/ssh_host_*_key")
