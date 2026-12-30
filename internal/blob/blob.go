@@ -2,17 +2,20 @@
 //
 // New blobs land on the first SSD. What nobody used for a while moves to an HDD,
 // if there is one, and comes back to the SSD when somebody needs it.
+//
+// Each disk, or tier, is a directory. A blob is the file blobs/ab/abcdef…, and
+// what is still being written lies in tmp/. After a power failure a file can have
+// the right name and size and still the wrong content. That is why a blob's name
+// ends in .new until its content has safely reached the disk, and why a blob that
+// has such a name when the store opens is only offered after its hash was checked.
 package blob
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -40,180 +43,454 @@ type Options struct {
 
 // Store is safe for concurrent use.
 type Store struct {
-	o   Options
-	dir string
+	o     Options
+	log   *slog.Logger
+	now   func() time.Time
+	space func(dir string) (total, free int64, err error)
+	stall time.Duration // a source that is silent for longer has failed
 
-	mu    sync.Mutex
-	blobs map[string]int64
-	seq   uint64
+	ctx    context.Context // ends all work in the background
+	work   sync.WaitGroup
+	closed chan struct{} // when the disks were let go
+	wake   chan struct{} // capacity 1, for Run
+	tiers  []*tier
+
+	// mu guards everything below, blobs and the numbers in tiers. It is never
+	// held while a disk works: a tier's own mutex, which is always taken first,
+	// keeps its files and what is known about them together.
+	mu        sync.Mutex
+	stopped   bool
+	blobs     map[string]*blob
+	transfers map[string]*transfer
+	seq       uint64   // number of the latest change
+	changes   []string // digests of the latest changes
 }
 
-// Open looks through the tiers and removes what a crash left behind.
-func Open(ctx context.Context, o Options) (*Store, error) {
-	s := &Store{o: o, dir: o.Tiers[0].Path, blobs: map[string]int64{}}
-	if err := os.MkdirAll(s.dir, 0o700); err != nil {
-		return nil, err
+// blob is a file on an SSD, an HDD or both.
+type blob struct {
+	digest   string
+	size     int64
+	used     time.Time
+	pins     int
+	doomed   bool // to be deleted as soon as nobody pins it
+	ssd, hdd *place
+}
+
+// place is one copy of a blob.
+type place struct {
+	b      *blob
+	t      *tier
+	synced bool      // it survives a power failure and has its final name
+	saved  time.Time // the last use as the file itself remembers it, if it does
+}
+
+func (b *blob) slot(t *tier) **place {
+	if t.hdd {
+		return &b.hdd
 	}
-	files, err := os.ReadDir(s.dir)
-	if err != nil {
-		return nil, err
-	}
-	for _, f := range files {
-		if info, err := f.Info(); err == nil && len(f.Name()) == 64 {
-			s.blobs["sha256:"+f.Name()] = info.Size()
+	return &b.ssd
+}
+
+// on returns b's place on t, if there is one. b may be nil.
+func (b *blob) on(t *tier) *place {
+	if b != nil {
+		if p := *b.slot(t); p != nil && p.t == t {
+			return p
 		}
+	}
+	return nil
+}
+
+func (b *blob) best() *place {
+	if b.ssd != nil {
+		return b.ssd
+	}
+	return b.hdd
+}
+
+func (b *blob) places() (all []*place) {
+	for _, p := range []*place{b.ssd, b.hdd} {
+		if p != nil {
+			all = append(all, p)
+		}
+	}
+	return all
+}
+
+func (b *blob) state() api.BlobState {
+	return api.BlobState{Digest: b.digest, Size: b.size, Tier: b.best().t.kind()}
+}
+
+// Open looks through the tiers and removes what a crash left behind. The disks
+// belong to the store, and it works on them in the background, until ctx ends.
+// Another store can open them after that.
+func Open(ctx context.Context, o Options) (*Store, error) {
+	s := newStore(o)
+	if err := s.start(ctx); err != nil {
+		return nil, err
 	}
 	return s, nil
 }
 
-// Run moves and drops blobs until ctx ends.
-func (s *Store) Run(ctx context.Context) error {
-	<-ctx.Done()
+func newStore(o Options) *Store {
+	if o.DemoteAfter == 0 {
+		o.DemoteAfter = 3 * config.Day
+	}
+	s := &Store{
+		o: o, log: o.Log, now: time.Now, space: space, stall: 30 * time.Second,
+		closed: make(chan struct{}), wake: make(chan struct{}, 1),
+		blobs: map[string]*blob{}, transfers: map[string]*transfer{}, seq: 1,
+	}
+	if s.log == nil {
+		s.log = slog.Default()
+	}
+	return s
+}
+
+func (s *Store) start(ctx context.Context) error {
+	s.ctx = ctx
+	var broken error
+	for _, c := range s.o.Tiers {
+		t, err := s.openTier(ctx, c)
+		switch {
+		case err == nil:
+			s.tiers = append(s.tiers, t)
+		case isOneOf(err, diskBroken):
+			broken = err
+			s.log.Error("a disk does not work, going on without it", "path", c.Path, "error", err)
+		default:
+			s.letGo()
+			return err
+		}
+	}
+	if len(s.tiers) == 0 {
+		return errors.Join(errors.New("there is no disk to keep blobs on"), broken)
+	}
+	for _, t := range s.tiers {
+		s.work.Go(func() { s.verify(t) })
+	}
+	go func() {
+		<-ctx.Done()
+		s.mu.Lock()
+		s.stopped = true
+		s.mu.Unlock()
+		s.work.Wait()
+		s.letGo()
+		close(s.closed)
+	}()
 	return nil
 }
 
-func (s *Store) path(digest string) string {
-	return filepath.Join(s.dir, strings.TrimPrefix(digest, "sha256:"))
-}
-
-// Create starts a new blob. size is how much is going to be written, or 0 when
-// that is not known. It fails with ErrFull when no tier can take that much.
-func (s *Store) Create(size int64) (*Writer, error) {
-	f, err := os.CreateTemp(s.dir, "new-*")
-	if err != nil {
-		return nil, err
+// busy keeps the disks from being let go before work.Done is called. It returns
+// false when the store has ended.
+func (s *Store) busy() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.stopped {
+		s.work.Add(1)
 	}
-	return &Writer{s: s, f: f}, nil
+	return !s.stopped
 }
 
-// Writer receives one new blob. WriteAt may be called for any part in any order
-// and at the same time. Every byte is written once.
-type Writer struct {
-	s    *Store
-	f    *os.File
-	end  int64 // of what Write appended
-	done bool
-}
-
-func (w *Writer) Write(p []byte) (int, error) {
-	n, err := w.WriteAt(p, w.end)
-	w.end += int64(n)
-	return n, err
-}
-
-func (w *Writer) WriteAt(p []byte, off int64) (int, error) { return w.f.WriteAt(p, off) }
-
-// Commit finishes a blob of size bytes, all of which must have been written, and
-// makes it available. A blob that is there already is kept.
-func (w *Writer) Commit(size int64) (api.BlobState, error) {
-	defer w.Abort()
-	h := sha256.New()
-	n, err := io.Copy(h, io.NewSectionReader(w.f, 0, size))
-	if err != nil {
-		return api.BlobState{}, err
-	}
-	if n != size {
-		return api.BlobState{}, fmt.Errorf("the blob has %d of %d bytes", n, size)
-	}
-	b := api.BlobState{Digest: "sha256:" + hex.EncodeToString(h.Sum(nil)), Size: size, Tier: "ssd"}
-	if err := os.Rename(w.f.Name(), w.s.path(b.Digest)); err != nil {
-		return api.BlobState{}, err
-	}
-	w.s.mu.Lock()
-	defer w.s.mu.Unlock()
-	w.s.blobs[b.Digest] = size
-	w.s.seq++
-	return b, nil
-}
-
-// Abort drops the blob. After Commit it does nothing.
-func (w *Writer) Abort() {
-	if !w.done {
-		w.done = true
-		_ = w.f.Close()
-		_ = os.Remove(w.f.Name())
+func (s *Store) letGo() {
+	for _, t := range s.tiers {
+		t.letGo()
 	}
 }
 
-// File is an open blob. It stays readable when the blob is moved or deleted
-// meanwhile.
-type File struct {
-	*os.File
-	size int64
+// name is where a tier keeps a blob.
+func name(digest string, synced bool) string {
+	hex := strings.TrimPrefix(digest, "sha256:")
+	if !synced {
+		return "blobs/" + hex[:2] + "/" + hex + ".new"
+	}
+	return "blobs/" + hex[:2] + "/" + hex
 }
 
-// Size is the length of the whole blob.
-func (f *File) Size() int64 { return f.size }
+// valid keeps everything else out of file names.
+func valid(digest string) bool {
+	hex, ok := strings.CutPrefix(digest, "sha256:")
+	return ok && len(hex) == 64 && strings.Trim(hex, "0123456789abcdef") == ""
+}
+
+// put notes that t has a blob now, and when it was used according to the file, or
+// zero if the file does not know. It returns nil when another disk of the same
+// kind has the blob already, or when t has failed. mu is held.
+func (s *Store) put(t *tier, digest string, size int64, used time.Time, synced bool) *place {
+	if t.failed.Load() {
+		return nil
+	}
+	b := s.blobs[digest]
+	if b == nil {
+		b = &blob{digest: digest, size: size}
+		s.blobs[digest] = b
+	}
+	if used.After(b.used) {
+		b.used = used
+	}
+	slot := b.slot(t)
+	if *slot != nil {
+		return nil
+	}
+	if b.ssd == nil {
+		s.changed(digest)
+	}
+	*slot = &place{b: b, t: t, synced: synced, saved: used}
+	t.used += size
+	t.blobs++
+	return *slot
+}
+
+// take forgets one copy of a blob. mu is held.
+func (s *Store) take(p *place) {
+	b := p.b
+	if b.best() == p {
+		s.changed(b.digest)
+	}
+	*b.slot(p.t) = nil
+	p.t.used -= b.size
+	p.t.blobs--
+	if b.best() == nil {
+		delete(s.blobs, b.digest)
+		if t := s.transfers[b.digest]; t != nil && t.source != nil {
+			delete(s.transfers, b.digest) // only its present followers still get it
+		}
+	}
+}
+
+// drop removes one copy of a blob if it is still there and ok agrees.
+func (s *Store) drop(p *place, ok func() bool) {
+	p.t.mu.Lock()
+	defer p.t.mu.Unlock()
+	s.mu.Lock()
+	gone := p.b.on(p.t) == p && ok()
+	if gone {
+		s.take(p)
+	}
+	s.mu.Unlock()
+	if gone {
+		s.remove(p.t, name(p.b.digest, p.synced))
+	}
+}
+
+// find says where a blob can be read: from p, or behind the transfer that brings
+// it. A blob that only an HDD has starts its way to an SSD, unless stay is set.
+// mu is held.
+func (s *Store) find(digest string, stay bool) (b *blob, p *place, t *transfer) {
+	b, t = s.blobs[digest], s.transfers[digest]
+	if b != nil {
+		b.used = s.now()
+	}
+	switch {
+	case b != nil && b.ssd != nil:
+		return b, b.ssd, nil
+	case t != nil && !stay && (t.source != nil || t.started()):
+		return b, nil, t
+	case b == nil:
+		return nil, nil, nil
+	case t == nil && !stay && !s.stopped && len(s.disks(false)) > 0:
+		return b, nil, s.promote(b.hdd)
+	}
+	return b, b.hdd, nil
+}
 
 // Open returns a blob, or ErrNotFound. It counts as a use.
 func (s *Store) Open(digest string) (*File, error) {
+	for stay := false; ; {
+		s.mu.Lock()
+		b, p, t := s.find(digest, stay)
+		if t != nil {
+			t.followers++
+		}
+		s.mu.Unlock()
+		if t != nil {
+			f, err := s.follow(context.Background(), t)
+			if f != nil || err != nil && b == nil {
+				return f, err
+			}
+			stay = err != nil // reading from the HDD is slow, but it works
+			continue
+		}
+		if p == nil {
+			return nil, ErrNotFound
+		}
+		f, err := s.openPlace(p)
+		if err == nil {
+			return f, nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) && !isOneOf(err, diskBroken) {
+			return nil, err
+		}
+		// That copy is out, but there may be another one.
+	}
+}
+
+// openPlace opens one copy of a blob.
+func (s *Store) openPlace(p *place) (*File, error) {
+	for {
+		s.mu.Lock()
+		file := name(p.b.digest, p.synced)
+		s.mu.Unlock()
+		f, err := p.t.root.Open(file)
+		if err == nil {
+			return s.file(p.t, f, p.b.size), nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) || s.missing(p) {
+			return nil, s.check(p.t, err)
+		}
+	}
+}
+
+// missing says whether a blob's file is gone because somebody removed it by hand,
+// and forgets it then. It waits for a change of the name that is going on.
+func (s *Store) missing(p *place) bool {
+	p.t.mu.Lock()
+	defer p.t.mu.Unlock()
+	if _, err := p.t.root.Lstat(name(p.b.digest, p.synced)); !errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
 	s.mu.Lock()
-	size, ok := s.blobs[digest]
-	s.mu.Unlock()
-	if !ok {
-		return nil, ErrNotFound
+	defer s.mu.Unlock()
+	if p.b.on(p.t) == p {
+		s.take(p)
 	}
-	f, err := os.Open(s.path(digest))
-	if err != nil {
-		return nil, err
-	}
-	return &File{File: f, size: size}, nil
+	return true
 }
 
 // Pin returns the path of a blob, on an SSD if this machine has one, and keeps
-// the blob there until release is called. It is how VMs get files.
+// the blob there until release is called. It is how VMs get files. The name of the
+// file does not say what is in it.
 func (s *Store) Pin(ctx context.Context, digest string) (path string, release func(), err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.blobs[digest]; !ok {
-		return "", nil, ErrNotFound
+	for {
+		s.mu.Lock()
+		b, p, t := s.find(digest, false)
+		if b != nil {
+			b.pins++
+		}
+		if t != nil {
+			t.followers++
+		}
+		s.mu.Unlock()
+		if b == nil && t == nil {
+			return "", nil, ErrNotFound
+		}
+		if t != nil {
+			err := t.wait(ctx, func() bool { return t.done })
+			s.leave(t)
+			if b == nil {
+				if err != nil {
+					return "", nil, err
+				}
+				continue // it has just arrived
+			}
+			if ctx.Err() != nil {
+				s.unpin(b)
+				return "", nil, ctx.Err()
+			}
+			s.mu.Lock()
+			p = b.best() // still on the HDD if the SSD has no room
+			s.mu.Unlock()
+		}
+		if p == nil || s.missing(p) {
+			s.unpin(b)
+			continue
+		}
+		// The file keeps its name from now on, because the blob is pinned.
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		path := filepath.Join(p.t.path, filepath.FromSlash(name(digest, p.synced)))
+		return path, sync.OnceFunc(func() { s.unpin(b) }), nil
 	}
-	return s.path(digest), func() {}, nil
+}
+
+func (s *Store) unpin(b *blob) {
+	s.mu.Lock()
+	b.pins--
+	b.used = s.now()
+	free, doomed := b.pins == 0, b.doomed
+	if free && !doomed {
+		for _, p := range b.places() {
+			s.settleLater(p)
+		}
+	}
+	s.mu.Unlock()
+	if free && doomed {
+		s.bury(b)
+	}
 }
 
 // Fetch returns a blob that this machine may not have yet. get opens its content
 // somewhere else. Everyone who asks for the same blob shares one transfer, and
 // each File can be read while the transfer goes on. The end of the content is
 // only handed out once the digest has been checked.
+//
+// ctx only bounds the wait for the transfer to start. The context that get
+// receives ends with the transfer, which is when the last File is closed, or when
+// the source sends nothing for half a minute. What get returns is closed then,
+// even if a Read is going on.
 func (s *Store) Fetch(ctx context.Context, digest string, size int64, get func(ctx context.Context) (io.ReadCloser, error)) (*File, error) {
-	if f, err := s.Open(digest); err == nil {
-		return f, nil
+	if !valid(digest) || size < 0 {
+		return nil, errors.New("cannot fetch " + digest + ": not a blob's digest and size")
 	}
-	r, err := get(ctx)
-	if err != nil {
-		return nil, err
+	for {
+		if f, err := s.Open(digest); !errors.Is(err, ErrNotFound) {
+			return f, err
+		}
+		s.mu.Lock()
+		t := s.transfers[digest]
+		switch {
+		case s.stopped:
+			s.mu.Unlock()
+			return nil, context.Cause(s.ctx)
+		case s.blobs[digest] != nil:
+			s.mu.Unlock()
+			continue
+		case t == nil:
+			t = s.begin(&transfer{digest: digest, size: size}, get)
+		}
+		t.followers++
+		s.mu.Unlock()
+		if f, err := s.follow(ctx, t); f != nil || err != nil {
+			return f, err
+		}
 	}
-	defer r.Close()
-	w, err := s.Create(size)
-	if err != nil {
-		return nil, err
-	}
-	defer w.Abort()
-	if _, err := io.Copy(w, r); err != nil {
-		return nil, err
-	}
-	b, err := w.Commit(size)
-	if err != nil {
-		return nil, err
-	}
-	if b.Digest != digest {
-		s.Delete(b.Digest)
-		return nil, ErrDigest
-	}
-	return s.Open(digest)
 }
 
 // Delete drops blobs. Pinned ones go once they are released.
 func (s *Store) Delete(digests ...string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	for _, d := range digests {
-		if _, ok := s.blobs[d]; ok {
-			delete(s.blobs, d)
-			_ = os.Remove(s.path(d))
-			s.seq++
+		s.mu.Lock()
+		b := s.blobs[d]
+		if b != nil {
+			b.doomed = true
+		}
+		s.mu.Unlock()
+		if b != nil {
+			s.bury(b)
 		}
 	}
+}
+
+// bury removes a doomed blob unless somebody pins it.
+func (s *Store) bury(b *blob) {
+	s.mu.Lock()
+	places := b.places()
+	s.mu.Unlock()
+	for _, p := range places {
+		s.drop(p, func() bool { return b.doomed && b.pins == 0 })
+	}
+}
+
+// Changes older than this many are only visible in the list of all blobs.
+const keptChanges = 4096
+
+// changed notes that a blob came, went or moved. mu is held.
+func (s *Store) changed(digest string) {
+	s.seq++
+	if len(s.changes) == 2*keptChanges {
+		s.changes = append(s.changes[:0], s.changes[keptChanges:]...)
+	}
+	s.changes = append(s.changes, digest)
 }
 
 // Changes returns the blobs that came or moved and the digests that went after
@@ -222,11 +499,23 @@ func (s *Store) Delete(digests ...string) {
 func (s *Store) Changes(since uint64) (latest uint64, blobs []api.BlobState, removed []string, full bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if since == s.seq && since != 0 {
-		return s.seq, nil, nil, false
+	if missed := s.seq - since; since > 0 && since <= s.seq && missed <= uint64(len(s.changes)) {
+		seen := map[string]bool{}
+		for _, d := range s.changes[len(s.changes)-int(missed):] {
+			if seen[d] {
+				continue
+			}
+			seen[d] = true
+			if b := s.blobs[d]; b != nil {
+				blobs = append(blobs, b.state())
+			} else {
+				removed = append(removed, d)
+			}
+		}
+		return s.seq, blobs, removed, false
 	}
-	for d, n := range s.blobs {
-		blobs = append(blobs, api.BlobState{Digest: d, Size: n, Tier: "ssd"})
+	for _, b := range s.blobs {
+		blobs = append(blobs, b.state())
 	}
 	return s.seq, blobs, nil, true
 }
@@ -235,9 +524,9 @@ func (s *Store) Changes(since uint64) (latest uint64, blobs []api.BlobState, rem
 func (s *Store) Tiers() []api.TierState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	t := api.TierState{Kind: "ssd", Path: s.dir, Blobs: len(s.blobs)}
-	for _, n := range s.blobs {
-		t.Used += n
+	var all []api.TierState
+	for _, t := range s.tiers {
+		all = append(all, api.TierState{Kind: t.kind(), Path: t.path, Capacity: t.limit, Used: t.used, Blobs: t.blobs})
 	}
-	return []api.TierState{t}
+	return all
 }
