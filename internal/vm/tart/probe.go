@@ -14,13 +14,14 @@ import (
 )
 
 const (
+	minMacOS   = "26" // Softnet needs it, and Homebrew installs Tart only together with Softnet
 	minTart    = "2.40.0"
 	minSoftnet = "0.25.0" // the first one with rules for ports
 	maxMacOS   = 2        // VMs with macOS on one Mac, says Apple's licence, and macOS enforces it
 )
 
-// errKeychain says why macOS 15 and newer did not start a VM. Only a VM can find that
-// out: asking macOS puts a dialog on the screen or counts as a wrong password.
+// errKeychain says why macOS did not start a VM. Only a VM can find that out: asking
+// macOS puts a dialog on the screen or counts as a wrong password.
 var errKeychain = errors.New("macOS starts VMs only while the login keychain is unlocked: log in at the screen of this Mac, best with automatic login (System Settings > Users & Groups), or run `security unlock-keychain login.keychain`")
 
 // facts are what decides whether this Mac can run guests. The version of a program
@@ -39,8 +40,8 @@ func (f facts) problem() error {
 	switch {
 	case !f.appleSilicon:
 		return errors.New("this Mac has an Intel processor, and guests need one with Apple silicon")
-	case older(f.macOS, "14"):
-		return fmt.Errorf("this Mac has macOS %s, and guests need macOS 14 or newer: update macOS", f.macOS)
+	case older(f.macOS, minMacOS):
+		return fmt.Errorf("this Mac has macOS %s, and at least macOS %s is needed: update macOS", f.macOS, minMacOS)
 	case f.tart == "":
 		return errors.New("Tart is not installed: run `brew install openai/tools/tart`")
 	case older(f.tart, minTart):
@@ -52,8 +53,6 @@ func (f facts) problem() error {
 // softnetProblem says what keeps Softnet from guarding the network of guests.
 func (f facts) softnetProblem() error {
 	switch {
-	case older(f.macOS, "26"):
-		return fmt.Errorf("this Mac has macOS %s, and keeping guests away from the local network needs macOS 26 or newer: update macOS", f.macOS)
 	case f.softnet == "":
 		return errors.New("Softnet, which keeps guests away from the local network, is not installed: run `brew install openai/tools/softnet`")
 	case older(f.softnet, minSoftnet):

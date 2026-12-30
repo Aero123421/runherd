@@ -83,14 +83,15 @@ func Run(parent context.Context, cfg config.Agent, log *slog.Logger) error {
 		return err
 	}
 	m := &machine{
-		cfg: cfg, info: info, backend: b, link: link, log: log, wake: make(chan struct{}, 1), owner: &presence.Watcher{},
+		cfg: cfg, info: info, backend: b, link: link, log: log, wake: make(chan struct{}, 1), stayAwake: presence.KeepAwake,
+		idle:  new(presence.Watcher).Idle,
 		space: func() (hostinfo.Disk, error) { return blobs.Space(cfg.VMDir) }, // the cache makes room when VMs need it
 	}
 	room := func() api.Resources { return m.currentState().Room }
 	images.SetBuilder(b, room)
 	own, _ := b.(preparer)
 	if cfg.Mode == "shared" {
-		m.owner = presence.Watch(ctx, log)
+		m.idle = presence.Watch(ctx, log).Idle
 	}
 	if cfg.Peer.Listen != "off" {
 		l, err := net.Listen("tcp", cfg.Peer.Listen)
@@ -141,46 +142,59 @@ func Run(parent context.Context, cfg config.Agent, log *slog.Logger) error {
 	return end()
 }
 
-// Check finds out whether this machine can run VMs, and describes it.
-func Check(ctx context.Context, cfg config.Agent) (api.Facts, error) {
+// Check finds out whether this machine can run VMs. It describes the machine and
+// returns the most that VMs may use of it.
+func Check(ctx context.Context, cfg config.Agent) (f api.Facts, most api.Resources, err error) {
 	log := slog.New(slog.DiscardHandler)
 	info, err := hostinfo.Read()
 	if err != nil {
-		return api.Facts{}, err
+		return f, most, err
 	}
 	b, err := openBackend(cfg, image.New(image.Options{Dir: ImageDir(cfg), Log: log}), log)
 	if err != nil {
-		return api.Facts{}, err
+		return f, most, err
 	}
 	found, err := b.Probe(ctx)
 	if err != nil {
-		return api.Facts{}, err
+		return f, most, err
+	}
+	disk, err := hostinfo.Space(cfg.VMDir)
+	if err != nil {
+		return f, most, err
 	}
 	m := &machine{cfg: cfg, info: info}
-	return m.describe(found), nil
+	return m.describe(found), room(cfg, info, disk), nil
 }
 
-// Clean destroys the VMs that an agent has left behind, because nobody would end
-// them after it is gone for good, and what they needed on this machine.
-func Clean(ctx context.Context, cfg config.Agent) error {
+// Clean destroys the VMs on this machine, because without an agent nobody would ever
+// end them, and returns how many ran. Once the agent is gone for good, it also takes
+// back what they needed.
+func Clean(ctx context.Context, cfg config.Agent, forGood bool) (ran int, err error) {
 	log := slog.New(slog.DiscardHandler)
 	b, err := openBackend(cfg, image.New(image.Options{Dir: ImageDir(cfg), Log: log}), log)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	vms, err := b.List(ctx)
-	for _, v := range vms {
-		err = errors.Join(err, b.Destroy(ctx, v.ID))
+	if ran, err = end(ctx, b); err != nil {
+		return ran, fmt.Errorf("virtual machines may still run: %w", err)
 	}
-	if err != nil {
-		return fmt.Errorf("virtual machines may still run: %w", err)
-	}
-	if own, ok := b.(interface{ Leave(context.Context) error }); ok {
+	if own, ok := b.(interface{ Leave(context.Context) error }); ok && forGood {
 		if err := own.Leave(ctx); err != nil {
-			return fmt.Errorf("the network for virtual machines is still set up: %w", err)
+			return ran, fmt.Errorf("the network for virtual machines is still set up: %w", err)
 		}
 	}
-	return nil
+	return ran, nil
+}
+
+func end(ctx context.Context, b vm.Backend) (ran int, err error) {
+	vms, err := b.List(ctx)
+	for _, v := range vms {
+		if v.Running {
+			ran++
+		}
+		err = errors.Join(err, b.Destroy(ctx, v.ID))
+	}
+	return ran, err
 }
 
 // outbound is the client for downloads from the internet.
@@ -234,18 +248,22 @@ func tiers(cfg config.Agent) ([]config.Tier, error) {
 // machine knows the condition of this machine and tells the agent when it
 // changes.
 type machine struct {
-	cfg     config.Agent
-	info    hostinfo.Info
-	backend vm.Backend
-	link    *agent.Link
-	owner   *presence.Watcher
-	peers   bool // other machines can copy blobs from this one
-	log     *slog.Logger
-	wake    chan struct{}
-	space   func() (hostinfo.Disk, error) // for the disks of VMs
+	cfg       config.Agent
+	info      hostinfo.Info
+	backend   vm.Backend
+	link      *agent.Link
+	peers     bool // other machines can copy blobs from this one
+	log       *slog.Logger
+	wake      chan struct{}
+	idle      func() time.Duration          // since its owner has used it
+	stayAwake func(context.Context) error   // until the context ends
+	space     func() (hostinfo.Disk, error) // for the disks of VMs
 
-	battery bool      // as of powerAt
-	powerAt time.Time // only look uses these
+	// Only look uses these.
+	battery bool // as of powerAt
+	powerAt time.Time
+	up      time.Time // when it was switched on or woke up
+	looked  time.Time
 	free    peak
 
 	mu      sync.Mutex
@@ -390,14 +408,21 @@ func (m *machine) look() {
 	if m.cfg.Mode == "shared" && time.Since(m.powerAt) > 30*time.Second { // it starts a program on Macs
 		m.battery, m.powerAt = presence.OnBattery(), time.Now()
 	}
-	s.Accepting, s.Reason = presence.Judge(&m.cfg, time.Now(), m.owner.Idle(), m.battery)
+	// Whoever switches a computer on or wakes it up is there, even before the first
+	// key press. Only the time of day goes on while it sleeps, hence Round.
+	now := time.Now()
+	if now.Round(0).Sub(m.looked) > time.Minute {
+		m.up = now
+	}
+	m.looked = now.Round(0)
+	s.Accepting, s.Reason = presence.Judge(&m.cfg, now, min(m.idle(), now.Sub(m.up)), m.battery)
 	disk, err := m.space()
 	if err != nil {
 		s.Accepting, s.Reason = false, "its disk cannot be read: "+err.Error()
 	} else if hostinfo.LowDisk(disk) {
 		s.Accepting, s.Reason = false, fmt.Sprintf("its disk is almost full, %s are left", config.Bytes(disk.Free))
 	}
-	disk.Free = m.free.add(time.Now(), disk.Free)
+	disk.Free = m.free.add(now, disk.Free)
 	s.Room = room(m.cfg, m.info, disk)
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -432,19 +457,22 @@ func (m *machine) watch(ctx context.Context, vms func() int) {
 		}
 		m.look()
 
-		// Jobs that already run go on when the owner comes back, but step aside.
-		if busy := m.cfg.Mode == "shared" && m.owner.Idle() < m.cfg.Shared.IdleAfter.D(); busy != yields {
-			if err := m.backend.Yield(ctx, busy); err != nil {
+		// Jobs that still run when the owner comes back or outside of hours go on, but
+		// step aside.
+		inUse := m.cfg.Mode == "shared" && m.idle() < m.cfg.Shared.IdleAfter.D()
+		if aside := inUse || m.cfg.Mode != "dedicated" && !m.cfg.Hours.Contains(time.Now()); aside != yields {
+			if err := m.backend.Yield(ctx, aside); err != nil {
 				m.log.Warn("could not change the priority of the VMs", "error", err)
 			}
-			yields = busy
+			yields = aside
 		}
-		switch working := vms() > 0; {
+		// The owner may send it to sleep.
+		switch working := vms() > 0 && !inUse; {
 		case working && awake == nil:
 			var hold context.Context
 			hold, awake = context.WithCancel(ctx)
 			go func() {
-				if err := presence.KeepAwake(hold); err != nil && hold.Err() == nil {
+				if err := m.stayAwake(hold); err != nil && hold.Err() == nil {
 					m.log.Warn("this machine may go to sleep while jobs run", "error", err)
 				}
 			}()

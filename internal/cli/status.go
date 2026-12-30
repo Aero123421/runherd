@@ -2,17 +2,26 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"runherd/internal/api"
+	"runherd/internal/client"
 )
+
+const standsBy = "This server stands by: another one leads, and this one takes over when that one ends."
 
 func (c *cli) statusCommand() *cobra.Command {
 	return command("status", "Show what is going on and what needs attention", cobra.NoArgs, func(ctx context.Context, _ []string) error {
-		return show(ctx, c, "overview", c.overview)
+		err := show(ctx, c, "overview", c.overview)
+		if errors.Is(err, client.ErrStandby) && !c.json {
+			c.line(standsBy)
+			return nil
+		}
+		return err
 	})
 }
 

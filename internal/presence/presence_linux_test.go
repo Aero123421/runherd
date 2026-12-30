@@ -1,6 +1,7 @@
 package presence
 
 import (
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -55,5 +56,25 @@ func TestOnBattery(t *testing.T) {
 		if got := onBattery(dir); got != tt.want {
 			t.Errorf("%s: %v, want %v", name, got, tt.want)
 		}
+	}
+}
+
+func TestPlaying(t *testing.T) {
+	dir := t.TempDir()
+	status := func(stream, text string) {
+		t.Helper()
+		d := filepath.Join(dir, "card0", stream, "sub0")
+		if err := errors.Join(os.MkdirAll(d, 0o755), os.WriteFile(filepath.Join(d, "status"), []byte(text), 0o644)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	status("pcm0p", "closed\n")
+	status("pcm0c", "state: RUNNING\nowner_pid   : 1234\n") // a microphone
+	if playing(dir) {
+		t.Error("it plays something although only a microphone is on")
+	}
+	status("pcm3p", "state: RUNNING\nowner_pid   : 1234\n")
+	if !playing(dir) {
+		t.Error("a film goes unnoticed")
 	}
 }

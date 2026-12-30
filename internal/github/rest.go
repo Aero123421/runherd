@@ -89,26 +89,6 @@ func CommandSigner(clientID string, command []string) scaleset.JWTProvider {
 	})
 }
 
-// Check asks GitHub whether an App's credentials work and what they may do.
-func Check(ctx context.Context, app App, client *http.Client) (AppInfo, error) {
-	r := newREST(app, client)
-	jwt, err := app.Signer.Token(ctx)
-	if err != nil {
-		return AppInfo{}, err
-	}
-	var info AppInfo
-	_, err = r.do(ctx, http.MethodGet, "/app", jwt, &info)
-	return info, err
-}
-
-// AppInfo is an App as GitHub describes it.
-type AppInfo struct {
-	ID          int64             `json:"id"`
-	Slug        string            `json:"slug"`
-	ClientID    string            `json:"client_id"`
-	Permissions map[string]string `json:"permissions"`
-}
-
 // forPolls makes a client fit for many long polls. Over HTTP/2 they share one
 // connection, which may die without a word, as when a router starts anew: without
 // pings the system gives it up only after a quarter of an hour. Over HTTP/1.1 each

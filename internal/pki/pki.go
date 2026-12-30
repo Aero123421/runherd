@@ -65,13 +65,20 @@ type CA struct {
 	server *tls.Certificate
 }
 
-// Exists reports whether a server has run with this database before.
-func Exists(ctx context.Context, s *store.Store) (bool, error) {
-	_, err := s.Get(ctx, keyCA)
+// Exists reports whether a server has run with this database before. It is an error
+// if that one had another master key.
+func Exists(ctx context.Context, s *store.Store, box *secrets.Box) (bool, error) {
+	sealed, err := s.Get(ctx, keyCA)
 	if errors.Is(err, store.ErrNotFound) {
 		return false, nil
 	}
-	return err == nil, err
+	if err != nil {
+		return false, err
+	}
+	if _, err := box.Open(keyCA, sealed); err != nil {
+		return false, fmt.Errorf("the server needs the master key that its database was made with: %w", err)
+	}
+	return true, nil
 }
 
 // Open loads the CA from the database, or makes it on first start.

@@ -93,7 +93,7 @@ func (c *cli) imageCommand() *cobra.Command {
 
 func (c *cli) githubCommand() *cobra.Command {
 	var o github.ConnectOptions
-	connect := command("connect", "Connect your account or an organization (opens a browser)", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+	connect := command("connect", "Connect your account or an organization, in a browser", cobra.NoArgs, func(ctx context.Context, _ []string) error {
 		return c.connectGitHub(ctx, o)
 	})
 	connectFlags(connect, &o)
@@ -128,17 +128,23 @@ func connectFlags(cmd *cobra.Command, o *github.ConnectOptions) {
 }
 
 func (c *cli) connectGitHub(ctx context.Context, o github.ConnectOptions) error {
-	if _, err := c.open(); err != nil {
-		return err // before anything is made at GitHub
-	}
-	o.Open, o.Out = openBrowser, c.out
-	req, err := github.Connect(ctx, o)
-	if err != nil {
+	// Before anything is made at GitHub: the server only answers people who may also
+	// connect Apps.
+	var apps []api.App
+	if err := c.call(ctx, http.MethodGet, "apps", nil, &apps); err != nil {
 		return err
 	}
-	var a api.App
-	if err := c.call(ctx, http.MethodPost, "apps", req, &a); err != nil {
-		return fmt.Errorf("the App was made at GitHub but not saved here: %w", err)
+	if o.Name != "" && slices.ContainsFunc(apps, func(a api.App) bool { return a.Name == o.Name }) {
+		return fmt.Errorf("there is already a GitHub App named %s, choose another --app-name", o.Name)
+	}
+	o.Open, o.Out = openBrowser, c.out
+	o.Save = func(ctx context.Context, req api.ConnectGitHubRequest) (a api.App, err error) {
+		err = c.call(ctx, http.MethodPost, "apps", req, &a)
+		return a, err
+	}
+	a, err := github.Connect(ctx, o)
+	if err != nil {
+		return err
 	}
 	c.line("GitHub is connected as %s.", a.Name)
 	return nil
@@ -271,21 +277,29 @@ func (c *cli) auditCommand() *cobra.Command {
 
 // secret returns an argument, or a line of the standard input for "-": arguments
 // can be seen by everybody on the machine while the command runs.
-func (c *cli) secret(arg string) (string, error) {
+func (c *cli) secret(ctx context.Context, arg string) (string, error) {
 	if arg != "-" {
 		return arg, nil
 	}
-	text, err := bufio.NewReader(c.in).ReadString('\n')
-	if text = strings.TrimSpace(text); text == "" {
-		return "", cmp.Or(err, errors.New("nothing was entered"))
+	line := make(chan string, 1)
+	go func() { // because nothing ends a read from a terminal
+		text, _ := bufio.NewReader(c.in).ReadString('\n')
+		line <- strings.TrimSpace(text)
+	}()
+	select {
+	case <-ctx.Done():
+	case text := <-line:
+		if text != "" {
+			return text, nil
+		}
 	}
-	return text, nil
+	return "", errors.New("nothing was entered")
 }
 
 func (c *cli) loginCommand() *cobra.Command {
 	return command("login", "Use a server that runs somewhere else", cobra.NoArgs, func(ctx context.Context, _ []string) error {
 		c.line("Paste an access token. `runherd token create` makes one on the server.")
-		text, err := c.secret("-")
+		text, err := c.secret(ctx, "-")
 		if err != nil {
 			return err
 		}
@@ -318,16 +332,18 @@ func (c *cli) uiCommand() *cobra.Command {
 			return err
 		}
 		return c.print(l, func() {
-			if openBrowser(l.URL.Reveal()) == nil {
-				c.line("Your browser opens the web interface.")
-				return
+			c.line("The web interface is at this address, which works once, until %s:\n\n  %s", l.ExpiresAt.Local().Format("15:04"), l.URL.Reveal())
+			if u, err := url.Parse(l.URL.Reveal()); err == nil && u.Hostname() == "localhost" {
+				c.line("\nIf your browser is not on the server itself, run this first where it is:\n\n  ssh -N -L %[1]s:localhost:%[1]s SERVER", u.Port())
 			}
-			c.line("Open this address in a browser. It works once, until %s:\n\n  %s", l.ExpiresAt.Local().Format("15:04"), l.URL.Reveal())
+			openBrowser(l.URL.Reveal())
 		})
 	})
 }
 
-func openBrowser(address string) error {
+// openBrowser opens an address where there is a desktop. It is on the screen as well,
+// because nobody can tell whether that works.
+func openBrowser(address string) {
 	name, args := "xdg-open", []string{address}
 	switch {
 	case runtime.GOOS == "darwin":
@@ -335,9 +351,9 @@ func openBrowser(address string) error {
 	case runtime.GOOS == "windows":
 		name, args = "rundll32", []string{"url.dll,FileProtocolHandler", address}
 	case os.Geteuid() == 0, os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "":
-		return errors.New("there is no desktop here")
+		return
 	}
-	return exec.Command(name, args...).Run()
+	_ = exec.Command(name, args...).Start() // some only end together with the browser
 }
 
 // --- backup

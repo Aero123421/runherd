@@ -14,6 +14,7 @@ import (
 
 	"runherd/internal/api"
 	"runherd/internal/auth"
+	"runherd/internal/httpjson"
 )
 
 // socket serves the admin API on admin.sock in the data directory. Whoever may
@@ -26,6 +27,19 @@ func (p *adminPart) socket(ctx context.Context, s *Server) {
 			return auth.With(ctx, auth.Identity{Name: "local:" + adminPeer(c), Role: api.RoleAdmin})
 		},
 	})
+}
+
+// standBy tells people on this machine until ctx ends that another server leads.
+func (s *Server) standBy(ctx context.Context) {
+	l, err := adminListen(ctx, s.cfg.DataDir)
+	if err == nil {
+		err = adminServe(ctx, l, &http.Server{Handler: httpjson.Handle(s.log, func(*http.Request) (any, error) {
+			return nil, httpjson.Errorf(api.CodeNotLeader, "another server leads, this one stands by")
+		})})
+	}
+	if err != nil {
+		s.log.Warn("commands on this machine do not work", "error", err)
+	}
 }
 
 // api is the admin API without anything else that the main listener serves.

@@ -5,9 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
+	"io/fs"
 	"os"
-	"path/filepath"
+	"slices"
 
 	"github.com/spf13/cobra"
 	"go.yaml.in/yaml/v3"
@@ -37,7 +37,12 @@ func (c *cli) configCommand() *cobra.Command {
 		if _, err := load(args[0], file); err != nil {
 			return err
 		}
-		c.line("%s is fine.", cmp.Or(file, config.DefaultFile(args[0])))
+		path := cmp.Or(file, config.DefaultFile(args[0]))
+		if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+			c.line("There is no %s, so the defaults apply.", path)
+			return nil
+		}
+		c.line("%s is fine.", path)
 		return nil
 	})
 	all := command("show server|agent", "Print all options with the values that are in effect", cobra.ExactArgs(1), func(_ context.Context, args []string) error {
@@ -62,6 +67,10 @@ func (c *cli) configCommand() *cobra.Command {
 // server looks after everything else, see status.
 func (c *cli) doctorCommand() *cobra.Command {
 	return command("doctor", "Find out what is wrong with this machine", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+		managed := service.Allowed()
+		if managed != nil && !errors.Is(managed, service.ErrNoManager) {
+			return managed // it would look in the wrong places
+		}
 		bad := 0
 		check := func(what string, err error) {
 			if err == nil {
@@ -72,11 +81,14 @@ func (c *cli) doctorCommand() *cobra.Command {
 			c.line("  PROBLEM  %s: %v", what, err)
 		}
 		runs := func(r service.Role) bool {
-			s, err := service.Status(ctx, r)
-			if err != nil || !s.Installed {
+			if managed != nil {
 				return false
 			}
-			if !s.Running {
+			s, err := service.Status(ctx, r)
+			if err == nil && !s.Installed {
+				return false
+			}
+			if err == nil && !s.Running {
 				err = fmt.Errorf("%s; look at `%s`", s.Detail, service.Logs(r))
 			}
 			check("the service runs", err)
@@ -87,11 +99,15 @@ func (c *cli) doctorCommand() *cobra.Command {
 		if !runs(service.Server) {
 			c.line("  not on this machine")
 		} else {
-			cfg, err := config.LoadServer(config.DefaultFile("server"))
+			d, err := define(service.Server)
 			check("the configuration is valid", err)
 			if err == nil {
-				_, err = client.Get[api.WhoAmI](ctx, client.Local(filepath.Join(cfg.DataDir, client.SocketName)), "whoami")
-				check("it answers", err)
+				check("it can write to its directories", service.Check(ctx, d))
+				if err := answers(ctx); errors.Is(err, client.ErrStandby) {
+					check("it stands by, because another server leads", nil)
+				} else {
+					check("it answers", err)
+				}
 			}
 		}
 
@@ -100,8 +116,8 @@ func (c *cli) doctorCommand() *cobra.Command {
 		cfg, err := config.LoadAgent(config.DefaultFile("agent"))
 		check("the configuration is valid", err)
 		if err == nil {
-			_, err = host.Check(ctx, cfg)
-			check("it can run virtual machines", err)
+			facts, most, able := host.Check(ctx, cfg)
+			check("it can run virtual machines", able)
 			disk, err := hostinfo.Space(cfg.VMDir)
 			if err == nil && hostinfo.LowDisk(disk) {
 				err = fmt.Errorf("only %s are left on the disk of %s", config.Bytes(disk.Free), cfg.VMDir)
@@ -119,8 +135,12 @@ func (c *cli) doctorCommand() *cobra.Command {
 			case err != nil:
 				check("it has joined a server", err)
 			default:
-				_, err = l.Do(ctx, http.MethodGet, "/agent/v1/whoami", nil, nil)
+				fit, others, err := fitting(ctx, l, facts, most)
 				check("the server knows it", err)
+				if err == nil && able == nil && len(fit) == 0 && len(others) > 0 {
+					least := slices.MinFunc(others, func(a, b api.Size) int { return cmp.Compare(a.Resources.MemoryMiB, b.Resources.MemoryMiB) })
+					check("one of the server's sizes fits on it", fmt.Errorf("not even %s, because it %s", least.Name, least.Problem))
+				}
 			}
 		}
 		if bad > 0 {

@@ -24,7 +24,7 @@ func TestCommandSigner(t *testing.T) {
 	}
 	check := func(script string) error {
 		signer := CommandSigner(githubtest.ClientID, []string{"sh", "-c", script, key})
-		_, err := Check(t.Context(), App{URL: g.URL, Signer: signer}, g.HTTP())
+		_, err := newREST(App{URL: g.URL, Signer: signer}, g.HTTP()).installations(t.Context())
 		return err
 	}
 	if err := check(`openssl dgst -sha256 -sign "$0" | openssl base64`); err != nil {

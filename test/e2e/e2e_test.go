@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 
 	"runherd/internal/agent"
 	"runherd/internal/api"
+	"runherd/internal/client"
 	"runherd/internal/config"
 	"runherd/internal/github/githubtest"
 	"runherd/internal/server"
@@ -432,10 +434,11 @@ func TestTakeover(t *testing.T) {
 		c.URLs = append(c.URLs, "https://"+other)
 		standby = *c
 		standby.Listen, standby.DataDir = other, t.TempDir()
+		// Before the first server runs, because both have the same list of Apps.
+		if err := standby.Finish(); err != nil {
+			t.Fatal(err)
+		}
 	})
-	if err := standby.Finish(); err != nil {
-		t.Fatal(err)
-	}
 	w.github.Install("acme", "Organization")
 	m := w.machine("one", big, nil)
 	g := newGate(t)
@@ -449,9 +452,14 @@ func TestTakeover(t *testing.T) {
 		t.Fatal("two servers lead at the same time")
 	case <-time.After(300 * time.Millisecond):
 	}
+	socket := client.Local(filepath.Join(standby.DataDir, client.SocketName))
+	eventually(t, "the second server to stand by", func() bool {
+		return errors.Is(socket.Do(t.Context(), http.MethodGet, "whoami", nil, nil), client.ErrStandby)
+	})
 	w.stop()
 	meanwhile := w.github.Queue(&githubtest.Job{Repo: "acme/site", Label: "runherd-linux", Name: "meanwhile", Script: "true"})
 	w.leads(second)
+	eventually(t, "its commands", func() bool { return socket.Do(t.Context(), http.MethodGet, "whoami", nil, nil) == nil })
 	w.ok(meanwhile)
 	g.open(t)
 	w.ok(running)

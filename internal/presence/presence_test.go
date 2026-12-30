@@ -25,7 +25,7 @@ func TestJudge(t *testing.T) {
 		"dedicated":        {config.Agent{}, noon, 0, true, ""},
 		"schedule, open":   {config.Agent{Hours: night}, evening, 0, true, ""},
 		"schedule, closed": {config.Agent{Hours: night}, noon, time.Hour, false, "it only works mon-fri 19:00-08:00"},
-		"owner is there":   {shared(config.Agent{}), noon, 4 * time.Minute, false, "its owner is using it"},
+		"owner is there":   {shared(config.Agent{}), noon, 4 * time.Minute, false, "somebody used it in the last 5m"},
 		"owner is away":    {shared(config.Agent{}), noon, 6 * time.Minute, false, ""},
 		"on battery":       {shared(config.Agent{}), noon, time.Hour, true, "it runs on battery"},
 		"battery allowed":  {shared(config.Agent{Shared: config.Shared{OnBattery: true}}), noon, time.Hour, true, ""},
@@ -45,9 +45,8 @@ func TestIdle(t *testing.T) {
 	if w.Idle() < 1000*time.Hour {
 		t.Error("a machine nobody touched is not idle")
 	}
-	now := time.Now()
-	w.seen(now.Add(-time.Minute))
-	w.seen(now.Add(-time.Hour)) // late news
+	w.seen(time.Minute)
+	w.seen(time.Hour) // late news
 	if got := w.Idle(); got < time.Minute || got > 2*time.Minute {
 		t.Errorf("idle for %v, want a minute", got)
 	}

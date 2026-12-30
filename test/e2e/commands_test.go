@@ -3,13 +3,19 @@
 package e2e
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"html"
+	"io"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"runherd/internal/api"
 	"runherd/internal/cli"
@@ -17,6 +23,18 @@ import (
 	"runherd/internal/config"
 	"runherd/internal/github/githubtest"
 )
+
+// token makes an access token. Whoever may open the server's socket is an
+// administrator, everybody else needs one.
+func (w *world) token(role api.Role) string {
+	w.t.Helper()
+	local := client.Local(filepath.Join(w.cfg.DataDir, client.SocketName))
+	var token api.CreateTokenResponse
+	eventually(w.t, "the local socket", func() bool {
+		return local.Do(w.t.Context(), http.MethodPost, "tokens", api.CreateTokenRequest{Name: string(role), Role: role}, &token) == nil
+	})
+	return token.Secret.Reveal()
+}
 
 // TestCommands uses all commands that talk to a server, after one job has run and
 // while another one does.
@@ -31,13 +49,8 @@ func TestCommands(t *testing.T) {
 	running := w.github.Queue(&githubtest.Job{Repo: "acme/site", Label: "runherd-linux", Name: "present", Script: g.script()})
 	g.started(t, 1)
 
-	// Whoever may open the socket is an administrator; everybody else needs a token.
-	local := client.Local(filepath.Join(w.cfg.DataDir, client.SocketName))
-	var token api.CreateTokenResponse
-	eventually(t, "the local socket", func() bool {
-		return local.Do(t.Context(), http.MethodPost, "tokens", api.CreateTokenRequest{Name: "admin", Role: api.RoleAdmin}, &token) == nil
-	})
-	t.Setenv(client.Env, token.Secret.Reveal())
+	admin := w.token(api.RoleAdmin)
+	t.Setenv(client.Env, admin)
 
 	try := func(args ...string) (string, int) {
 		t.Helper()
@@ -72,7 +85,7 @@ func TestCommands(t *testing.T) {
 
 	run(`(?s)1 of 1 machine online, 1 job running.*acme .*runherd-linux`, "status")
 	run(`one +ready +linux/x64`, "machine", "list")
-	run(`(?s)one is ready.*room=3.*linux-x64 +ready`, "machine", "show", "one")
+	run(`(?s)one: ready.*room=3.*linux-x64 +ready`, "machine", "show", "one")
 	run(`one `, "machine", "label", "one", "team=web", "room-")
 	run(`team=web`, "machine", "show", "one")
 	run(`one `, "machine", "drain", "one", "--reason", "new disk")
@@ -114,11 +127,11 @@ func TestCommands(t *testing.T) {
 	t.Setenv(client.Env, viewer)
 	run(`one +ready`, "machine", "list")
 	refuse(`needs the role`, "machine", "drain", "one")
-	t.Setenv(client.Env, token.Secret.Reveal())
+	t.Setenv(client.Env, admin)
 	run(``, "token", "delete", "watcher")
 	t.Setenv(client.Env, viewer)
 	refuse(`sign in|valid token`, "status")
-	t.Setenv(client.Env, token.Secret.Reveal())
+	t.Setenv(client.Env, admin)
 
 	run(`(?s)token.*new disk`, "audit", "list")
 	run(``, "audit", "verify")
@@ -136,4 +149,72 @@ func TestCommands(t *testing.T) {
 	m.stop()
 	run(`one is removed`, "machine", "remove", "one")
 	run(`(?i)no machines|machine add`, "machine", "list")
+}
+
+// TestConnectGitHub creates an App with the command and a browser on this computer.
+// Only the server can reach GitHub's API, and it alone gets to see the App's key.
+func TestConnectGitHub(t *testing.T) {
+	w := newWorld(t, func(c *config.Server) { c.GitHub = nil })
+	w.github.Install("acme", "Organization")
+	viewer, admin := w.token(api.RoleViewer), w.token(api.RoleAdmin)
+	t.Setenv("PATH", t.TempDir()) // the command finds no real browser there
+	args := []string{"github", "connect", "--org", "acme", "--url", w.github.URL}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+
+	t.Setenv(client.Env, viewer)
+	var out strings.Builder
+	if code := cli.Run(ctx, args, strings.NewReader(""), &out, &out); code == 0 || !strings.Contains(out.String(), "needs the role admin") {
+		t.Errorf("exit code %d:\n%s", code, &out)
+	}
+
+	t.Setenv(client.Env, admin)
+	r, pipe := io.Pipe()
+	done := make(chan int, 1)
+	go func() {
+		done <- cli.Run(ctx, args, strings.NewReader(""), pipe, pipe)
+		pipe.Close()
+	}()
+	lines := bufio.NewScanner(r)
+	for lines.Scan() && !strings.HasPrefix(lines.Text(), "  http://127.0.0.1:") {
+	}
+	browser := w.github.HTTP()
+	browser.CheckRedirect = func(r *http.Request, _ []*http.Request) error {
+		if strings.HasSuffix(r.URL.Path, "/installations/new") {
+			return http.ErrUseLastResponse
+		}
+		return nil
+	}
+	resp, err := browser.Get(strings.TrimSpace(lines.Text()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	form := regexp.MustCompile(`(?s)action="([^"]+)".*name="manifest" value="([^"]+)"`).FindSubmatch(page)
+	if err != nil || form == nil {
+		t.Fatalf("%v:\n%s", err, page)
+	}
+	resp, err = browser.PostForm(html.UnescapeString(string(form[1])), url.Values{"manifest": {html.UnescapeString(string(form[2]))}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if to := resp.Header.Get("Location"); to != w.github.URL+"/github-apps/runherd-test/installations/new" {
+		t.Errorf("the browser ends with %s at %q", resp.Status, to)
+	}
+	rest, err := io.ReadAll(r)
+	if code := <-done; err != nil || code != 0 || !strings.Contains(string(rest), "GitHub is connected as runherd-test.") {
+		t.Errorf("exit code %d, %v:\n%s", code, err, rest)
+	}
+	eventually(t, "the account that the App serves", func() bool {
+		var out strings.Builder
+		cli.Run(ctx, []string{"target", "list"}, strings.NewReader(""), &out, &out)
+		return strings.Contains(out.String(), "acme")
+	})
+	out.Reset()
+	args = append(args, "--app-name", "runherd-test")
+	if code := cli.Run(ctx, args, strings.NewReader(""), &out, &out); code == 0 || !strings.Contains(out.String(), "choose another --app-name") {
+		t.Errorf("exit code %d:\n%s", code, &out)
+	}
 }

@@ -37,10 +37,11 @@ curl -fsSL https://raw.githubusercontent.com/runherd/runherd/main/install.sh | s
 sudo runherd setup   # on a Mac without sudo
 ```
 
-That starts the server, lets this machine run jobs, and opens your browser to connect GitHub. Then write
-`runs-on: runherd-linux` into a workflow. The first job waits a few minutes, because an image is being built.
+That starts the server, lets this machine run jobs, and prints an address where you connect GitHub. In the end it shows
+what to write after `runs-on` in a workflow. With 12 GB of memory that can be `runherd-linux` or `runherd-macos`, with
+8 GB `runherd-linux-small` or `runherd-macos-small`. The first job waits a few minutes, because an image is being built.
 
-[Installation](docs/install.md) covers Windows, packages, containers and what each system needs.
+[Installation](docs/install.md) covers Windows, packages and what each system needs.
 
 ### More machines
 

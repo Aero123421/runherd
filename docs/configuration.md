@@ -23,6 +23,12 @@ On Linux the server runs as the user `runherd`, who has to be able to read this 
 service is installed, files in `/etc/runherd` that only root can read are opened to the group `runherd`; files elsewhere
 are left alone.
 
+`runherd setup` and `runherd service restart server` create the directories of `data_dir`, `audit.file` and `log.file`
+if they are missing. On Linux they give them to this user, and also the files in `data_dir`, which may come from a
+backup. Directories of yours that exist already stay as they are. So name ones that only the server uses, such as
+`/var/log/runherd`, and none in a home directory, which the service does not see. To move `data_dir`, stop the server,
+move the directory, change the setting and restart.
+
 ```yaml server.yaml
 data_dir: /var/lib/runherd/server   # the database, the private CA and the master key
 
@@ -45,7 +51,7 @@ ca_file: /etc/ssl/company-ca.pem                        # example. More certific
 log:
   level: info                       # debug, info, warn, error
   format: text                      # text, json
-  file: /var/log/runherd/server.log # example. Default: the system's log, or on macOS and Windows a file in the data directory.
+  file: /var/log/runherd/server.log # example. Default: what `runherd service status` shows.
 ```
 
 ### Sizes, images and warm VMs
@@ -60,8 +66,12 @@ default one:
 | `runherd-linux-medium` | Linux x64 | 4 | 16 GiB | 64 GiB |
 | `runherd-linux-large` | Linux x64 | 8 | 32 GiB | 64 GiB |
 | `runherd-linux-arm64` | Linux arm64 | 4 | 8 GiB | 64 GiB |
+| `runherd-linux-arm64-small` | Linux arm64 | 2 | 4 GiB | 64 GiB |
 | `runherd-macos` | macOS arm64 | 4 | 8 GiB | 100 GiB |
+| `runherd-macos-small` | macOS arm64 | 2 | 4 GiB | 100 GiB |
 | `runherd-windows` | Windows x64 | 4 | 8 GiB | 100 GiB |
+
+[install.md](install.md#memory-and-disk) says which of them fit on a computer with how much memory.
 
 ```yaml server.yaml
 sizes:                              # example
@@ -202,7 +212,7 @@ mode: dedicated                     # dedicated: always work
                                     # schedule: only during hours
 hours: mon-fri 19:00-08:00, sat-sun 00:00-24:00         # example. Default: always.
 shared:
-  idle_after: 5m                    # how long its owner must be away
+  idle_after: 5m                    # how long its owner must be away, also after it was switched on or has woken up
   on_battery: false                 # also work on battery power
 
 limits:                             # what all VMs together may use
@@ -240,5 +250,9 @@ proxy: http://proxy.example.com:3128                    # example. For downloads
 log:
   level: info
   format: text
-  file: /var/log/runherd/agent.log  # example
+  file: /var/log/runherd-agent.log  # example. Keep it out of the server's directories: the agent has more rights.
 ```
+
+On a Mac some of this is different: `network.subnet` and `network.dns` have no effect, because macOS decides about both.
+`nested` is for Linux VMs only and needs an M3 or newer. Tart downloads the images for macOS, and it uses the proxy from
+System Settings instead of `proxy`.

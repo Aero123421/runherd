@@ -13,11 +13,15 @@ import (
 
 func (w *Watcher) run(ctx context.Context) {
 	every(ctx, 10*time.Second, func() {
+		if out, err := exec.CommandContext(ctx, "/usr/bin/pmset", "-g", "assertions").Output(); err == nil && displayStaysOn.Match(out) {
+			w.seen(0)
+			return
+		}
 		out, err := exec.CommandContext(ctx, "/usr/sbin/ioreg", "-r", "-d", "1", "-c", "IOHIDSystem").Output()
 		if err == nil {
 			var idle time.Duration
 			if idle, err = parseIdle(string(out)); err == nil {
-				w.seen(time.Now().Add(-idle))
+				w.seen(idle)
 			}
 		}
 		if err != nil && ctx.Err() == nil {
@@ -36,6 +40,10 @@ func OnBattery() bool {
 func KeepAwake(ctx context.Context) error {
 	return exec.CommandContext(ctx, "/usr/bin/caffeinate", "-i", "-s", "-w", strconv.Itoa(os.Getpid())).Run()
 }
+
+// displayStaysOn finds out from pmset whether a program keeps the display on, as
+// players and video calls do.
+var displayStaysOn = regexp.MustCompile(`(?m)^ *PreventUserIdleDisplaySleep +[1-9]`)
 
 var idleLine = regexp.MustCompile(`"HIDIdleTime" = (\d+)`)
 

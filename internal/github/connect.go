@@ -21,12 +21,13 @@ import (
 
 // ConnectOptions say which GitHub App to make.
 type ConnectOptions struct {
-	URL          string                 // of GitHub, https://github.com if empty
-	Organization string                 // empty for the person's own account
-	Name         string                 // of the App; empty lets Connect suggest one
-	Open         func(url string) error // starts a browser and returns at once; may fail
-	HTTP         *http.Client
-	Out          io.Writer // what the person should know
+	URL          string           // of GitHub, https://github.com if empty
+	Organization string           // empty for the person's own account
+	Name         string           // of the App; empty lets Connect suggest one
+	Open         func(url string) // starts a browser, if there is one, and returns at once
+	Out          io.Writer        // what the person should know
+	// Save hands GitHub's code for the new App to the server.
+	Save func(context.Context, api.ConnectGitHubRequest) (api.App, error)
 }
 
 // connectFor is how long Connect waits for the person. GitHub's code is good for
@@ -38,8 +39,9 @@ var connectPage = template.Must(template.New("").Parse(`<!doctype html>
 <html lang="en">
 <meta charset="utf-8">
 <title>Runherd: connect GitHub</title>
-{{if .Problem}}<p>GitHub did not hand over the key of the App: {{.Problem}}
-<p>Reload this page to try again, or <a href="{{.Start}}">start over</a>.
+{{if .Problem}}<p>The App is not connected yet: {{.Problem}}
+<p>Reload this page to try again. If that does not help, delete the new App in its settings at GitHub and
+<a href="{{.Start}}">start over</a>.
 {{else}}<p>GitHub asks you next to create an App for Runherd.
 <form method="post" action="{{.Action}}">
 <input type="hidden" name="manifest" value="{{.Manifest}}">
@@ -48,14 +50,14 @@ var connectPage = template.Must(template.New("").Parse(`<!doctype html>
 <script>document.forms[0].submit()</script>
 {{end}}`))
 
-// Connect makes a GitHub App and returns its credentials. A page on this computer
-// sends the browser to GitHub with everything filled in; when the person agrees
-// there, GitHub sends it back with a code that stands for the App's key. After
-// that the browser goes on to where the App gets installed.
+// Connect makes a GitHub App. A page on this computer sends the browser to GitHub
+// with everything filled in; when the person agrees there, GitHub sends it back
+// with a code that stands for the App's key. Once that is saved, the browser goes
+// on to where the App gets installed.
 //
 // https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest
-func Connect(ctx context.Context, o ConnectOptions) (api.ConnectGitHubRequest, error) {
-	none := api.ConnectGitHubRequest{}
+func Connect(ctx context.Context, o ConnectOptions) (api.App, error) {
+	none := api.App{}
 	github, err := Address(o.URL)
 	if err != nil {
 		return none, err
@@ -72,7 +74,6 @@ func Connect(ctx context.Context, o ConnectOptions) (api.ConnectGitHubRequest, e
 	address := "http://" + l.Addr().String()
 	start := address + "/" + secret
 	manifest, action := newApp(github, o.Organization, o.Name, address+"/created")
-	calls := newREST(App{URL: github}, o.HTTP)
 
 	mux := http.NewServeMux()
 	show := func(w http.ResponseWriter, status int, data map[string]string) {
@@ -83,25 +84,22 @@ func Connect(ctx context.Context, o ConnectOptions) (api.ConnectGitHubRequest, e
 	mux.HandleFunc("GET /"+secret, func(w http.ResponseWriter, r *http.Request) {
 		show(w, http.StatusOK, map[string]string{"Action": action + "?state=" + secret, "Manifest": manifest})
 	})
-	created := make(chan newlyMade, 1)
+	saved := make(chan api.App, 1)
 	mux.HandleFunc("GET /created", func(w http.ResponseWriter, r *http.Request) {
 		if subtle.ConstantTimeCompare([]byte(r.FormValue("state")), []byte(secret)) != 1 {
 			http.Error(w, "This link belongs to an earlier attempt.", http.StatusForbidden)
 			return
 		}
-		var app newlyMade
-		_, err := calls.do(r.Context(), http.MethodPost, "/app-manifests/"+url.PathEscape(r.FormValue("code"))+"/conversions", "", &app)
-		if err == nil && (app.ClientID == "" || app.PEM == "") {
-			err = errors.New("its answer has no key")
-		}
+		// This goes on when the browser does not wait for it.
+		app, err := o.Save(ctx, api.ConnectGitHubRequest{Name: o.Name, URL: github, Code: api.Secret(r.FormValue("code"))})
 		if err != nil {
-			fmt.Fprintf(o.Out, "GitHub did not hand over the key of the App: %v\n", err)
+			fmt.Fprintf(o.Out, "The App is not connected yet: %v\nReload the page in your browser to try again.\n\n", err)
 			show(w, http.StatusBadGateway, map[string]string{"Problem": err.Error(), "Start": start})
 			return
 		}
-		http.Redirect(w, r, app.HTMLURL+"/installations/new", http.StatusSeeOther)
+		http.Redirect(w, r, app.InstallURL, http.StatusSeeOther)
 		select {
-		case created <- app:
+		case saved <- app:
 		default: // the page was reloaded
 		}
 	})
@@ -120,15 +118,11 @@ func Connect(ctx context.Context, o ConnectOptions) (api.ConnectGitHubRequest, e
 	_, port, _ := net.SplitHostPort(l.Addr().String())
 	fmt.Fprintf(o.Out, "Open this page to create the GitHub App:\n\n  %s\n\n"+
 		"If your browser is on another computer, run this there first: ssh -N -L %s:127.0.0.1:%s THIS-COMPUTER\n\n", start, port, port)
-	if o.Open != nil {
-		_ = o.Open(start) // the address is on the screen
-	}
+	o.Open(start)
 	select {
-	case app := <-created:
-		fmt.Fprintf(o.Out, "GitHub has created the App %s. Now choose where to install it:\n\n  %s/installations/new\n\n", app.Slug, app.HTMLURL)
-		return api.ConnectGitHubRequest{
-			Name: cmp.Or(o.Name, app.Slug), URL: github, ClientID: app.ClientID, AppID: app.ID, Slug: app.Slug, PrivateKey: api.Secret(app.PEM),
-		}, nil
+	case app := <-saved:
+		fmt.Fprintf(o.Out, "GitHub has created the App %s. Now choose where to install it:\n\n  %s\n\n", app.Slug, app.InstallURL)
+		return app, nil
 	case err := <-served:
 		served <- err
 		return none, err
@@ -140,14 +134,28 @@ func Connect(ctx context.Context, o ConnectOptions) (api.ConnectGitHubRequest, e
 	}
 }
 
-// newlyMade is GitHub's answer to the code. It has more secrets, for webhooks and
+// CreatedApp is GitHub's answer to the code. It has more secrets, for webhooks and
 // for signing people in, which are of no use here.
-type newlyMade struct {
-	ID       int64  `json:"id"`
-	Slug     string `json:"slug"`
-	ClientID string `json:"client_id"`
-	PEM      string `json:"pem"`
-	HTMLURL  string `json:"html_url"`
+type CreatedApp struct {
+	ID       int64      `json:"id"`
+	Slug     string     `json:"slug"`
+	ClientID string     `json:"client_id"`
+	PEM      api.Secret `json:"pem"`
+	HTMLURL  string     `json:"html_url"`
+}
+
+// Trade gets the App that a code from Connect stands for. GitHub answers each code
+// only once.
+func Trade(ctx context.Context, github, code string, client *http.Client) (CreatedApp, error) {
+	var app CreatedApp
+	_, err := newREST(App{URL: github}, client).do(ctx, http.MethodPost, "/app-manifests/"+url.PathEscape(code)+"/conversions", "", &app)
+	if e, ok := errors.AsType[*url.Error](err); ok {
+		err = e.Err // without the address, which has the code in it
+	}
+	if err == nil && (app.ClientID == "" || app.PEM == "") {
+		err = errors.New("its answer has no key")
+	}
+	return app, err
 }
 
 // newApp describes the App to GitHub, and says where to submit that.

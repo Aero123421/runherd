@@ -232,15 +232,16 @@ func TestLead(t *testing.T) {
 			a, b := open(t)
 			defer a.Close()
 			defer b.Close()
-			_, release, err := a.Lead(t.Context())
+			alone := func() { t.Error("stands by although nobody else leads") }
+			_, release, err := a.Lead(t.Context(), alone)
 			check(t, err)
 			short, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 			defer cancel()
-			if _, _, err := b.Lead(short); err == nil {
+			if _, _, err := b.Lead(short, alone); err == nil {
 				t.Fatal("two leaders at once")
 			}
 			release()
-			_, release, err = b.Lead(t.Context())
+			_, release, err = b.Lead(t.Context(), alone)
 			check(t, err)
 			release()
 		})

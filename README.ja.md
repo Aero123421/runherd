@@ -37,10 +37,11 @@ curl -fsSL https://raw.githubusercontent.com/runherd/runherd/main/install.sh | s
 sudo runherd setup   # Mac では sudo なし
 ```
 
-サーバーが動き出し、このマシンでジョブを動かせるようになり、ブラウザが開いて GitHub とつながります。あとはワークフローに
-`runs-on: runherd-linux` と書くだけです。最初だけはイメージを作るので、ジョブが始まるまで数分かかります。
+サーバーが動き出し、このマシンでジョブを動かせるようになり、GitHub とつなぐためのアドレスが表示されます。最後に、ワークフローの
+`runs-on` に何と書けばよいかも表示されます。メモリが 12 GB 以上なら `runherd-linux` や `runherd-macos`、8 GB なら
+`runherd-linux-small` や `runherd-macos-small` です。最初だけはイメージを作るので、ジョブが始まるまで数分かかります。
 
-Windows、パッケージ、コンテナ、各 OS で必要なものは[インストール](docs/install.md)(英語)にあります。
+Windows、パッケージ、各 OS で必要なものは[インストール](docs/install.md)(英語)にあります。
 
 ### マシンを増やす
 

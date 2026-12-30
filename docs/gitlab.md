@@ -29,8 +29,8 @@ fresh VM, from the same pool as the jobs of GitHub.
    sudo runherd gitlab config --url https://gitlab.example.com --group linux --size runherd-linux
    ```
 
-   Leave out `--url` for gitlab.com. Put the output into `/etc/gitlab-runner/config.toml`, fill in the token of step 1,
-   and restart:
+   Leave out `--url` for gitlab.com. `runherd size list` shows which sizes your machines can run. Put the configuration
+   into `/etc/gitlab-runner/config.toml`, fill in the token of step 1, and restart:
 
    ```bash
    sudo systemctl restart gitlab-runner

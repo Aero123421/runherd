@@ -16,6 +16,7 @@ import (
 	"golang.org/x/sys/windows/svc/mgr"
 
 	"runherd/internal/config"
+	"runherd/internal/private"
 )
 
 // open connects to the service manager and finds the service. The error is
@@ -109,8 +110,13 @@ func install(ctx context.Context, d Definition) error {
 		return err
 	}
 	if d.Role == Server {
-		for _, dir := range append([]string{config.DefaultDir(string(Server))}, d.Writable...) {
-			if _, err := output(ctx, "icacls", dir, "/grant", conf.ServiceStartName+":(OI)(CI)M"); err != nil {
+		// Its log is in a directory that the agent may have made for itself. It needs
+		// full access, because it closes the one for its data to everybody else.
+		for _, dir := range append(d.Writable, filepath.Dir(LogFile(Server))) {
+			if err := private.Dir(dir); err != nil {
+				return err
+			}
+			if _, err := output(ctx, "icacls", dir, "/grant", conf.ServiceStartName+":(OI)(CI)F"); err != nil {
 				return err
 			}
 		}

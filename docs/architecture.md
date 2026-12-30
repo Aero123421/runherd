@@ -104,7 +104,7 @@ with a client certificate that lives for 48 hours and renews itself. Bodies are 
 |---|---|
 | `POST /agent/v1/enroll` | join token → certificate |
 | `POST /agent/v1/renew` | next certificate |
-| `GET /agent/v1/whoami` | the machine's name, to check the connection |
+| `GET /agent/v1/whoami` | the machine's name and room, and all sizes; also checks the connection |
 | `POST /agent/v1/sync` | complete state in both directions, held for up to 25 s |
 | `GET /agent/v1/tunnels/{id}` | upgrade to raw bytes; joins a guest's port to a server-side caller (`fleet.Dial`) |
 | `POST /agent/v1/cache/lookup`, `reserve`, `commit`, `abort` | cache index |
@@ -176,7 +176,7 @@ Every machine runs Linux VMs. Macs also run macOS VMs and Windows machines Windo
 | Image | Kept as | Where it comes from |
 |---|---|---|
 | Linux | QCOW2 blob | One agent builds it from a cloud image: boot it once with a provisioning script, install GitHub's runner and the usual tools, power off. |
-| Windows | VHDX blob | A person makes it once with the script in `images/windows`, because Windows cannot be redistributed, and imports it on one machine. |
+| Windows | VHDX blob | A person makes it with the [script in `images/windows`](../images/windows/README.md), because Windows cannot be redistributed, and imports it on one machine. |
 | macOS | Tart VM | Each Mac derives it from a Tart registry image with a provisioning script. |
 
 Blobs are copied from machine to machine. The server signs a manifest with the digest, and every agent checks both before
@@ -235,10 +235,11 @@ Volumes are saved with the same Twirp calls below `/guest/v1/cache/volume/twirp/
 ## Admin API
 
 The command line, the web interface and the GitLab plugin use the same API below `/api/v1/`. Callers send
-`Authorization: Bearer <token>` to the `listen` address. On the server itself, whoever may open the socket `admin.sock` in
-the data directory is an administrator without a token. The web interface calls the handlers directly with the identity
-of the signed-in person, so it can never do more than the API allows. It can do less: it refuses `POST tokens`,
-`POST join`, `POST login-link` and everything below `gitlab/`, so that nobody gets a secret or a shell out of a browser.
+`Authorization: Bearer <token>` to the `listen` address. On the server itself, whoever may open the socket `admin.sock`
+in the data directory is an administrator without a token; while the server stands by, everything there gets the error
+`not_leader`. The web interface calls the handlers directly with the identity of the signed-in person, so it can never
+do more than the API allows. It can do less: it refuses `POST tokens`, `POST join`, `POST login-link` and everything
+below `gitlab/`, so that nobody gets a secret or a shell out of a browser.
 
 The web interface also has the pages for signing in: `GET /auth/login`, `/auth/start`, `/auth/callback` and `/auth/link`,
 `POST /auth/link` and `/auth/logout`. Without a session, the API answers 401 there. Requests that a page sends by itself

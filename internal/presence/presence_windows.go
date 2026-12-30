@@ -19,11 +19,13 @@ import (
 var (
 	user32   = windows.NewLazySystemDLL("user32.dll")
 	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
+	shell32  = windows.NewLazySystemDLL("shell32.dll")
 
-	procGetLastInputInfo        = user32.NewProc("GetLastInputInfo")
-	procGetTickCount            = kernel32.NewProc("GetTickCount")
-	procGetSystemPowerStatus    = kernel32.NewProc("GetSystemPowerStatus")
-	procSetThreadExecutionState = kernel32.NewProc("SetThreadExecutionState")
+	procGetLastInputInfo             = user32.NewProc("GetLastInputInfo")
+	procGetTickCount                 = kernel32.NewProc("GetTickCount")
+	procGetSystemPowerStatus         = kernel32.NewProc("GetSystemPowerStatus")
+	procSetThreadExecutionState      = kernel32.NewProc("SetThreadExecutionState")
+	procSHQueryUserNotificationState = shell32.NewProc("SHQueryUserNotificationState")
 )
 
 // Windows only tells a program about input in its own session, and services have
@@ -33,7 +35,7 @@ func (w *Watcher) run(ctx context.Context) {
 	if service, err := svc.IsWindowsService(); err != nil || !service {
 		every(ctx, 5*time.Second, func() {
 			if idle, err := sessionIdle(); err == nil {
-				w.seen(time.Now().Add(-idle))
+				w.seen(idle)
 			}
 		})
 		return
@@ -110,7 +112,7 @@ func (w *Watcher) follow(ctx context.Context, session uint32) error {
 		if err != nil {
 			return err
 		}
-		w.seen(time.Now().Add(-time.Duration(n) * time.Second))
+		w.seen(time.Duration(n) * time.Second)
 	}
 	return errors.New("the helper has ended")
 }
@@ -169,8 +171,14 @@ func activeSessions() []uint32 {
 	return out
 }
 
-// sessionIdle is how long ago the last input in this session was.
+// sessionIdle is how long ago the last input in this session was. A film, a game or
+// a presentation that fills the screen counts like input.
 func sessionIdle() (time.Duration, error) {
+	const fullScreen, presentation = 2, 4 // of QUERY_USER_NOTIFICATION_STATE; 3 is a game in full screen
+	var state int32
+	if failed, _, _ := procSHQueryUserNotificationState.Call(uintptr(unsafe.Pointer(&state))); uint32(failed) == 0 && state >= fullScreen && state <= presentation {
+		return 0, nil
+	}
 	var info struct{ size, tick uint32 }
 	info.size = uint32(unsafe.Sizeof(info))
 	if ok, _, err := procGetLastInputInfo.Call(uintptr(unsafe.Pointer(&info))); ok == 0 {

@@ -3,13 +3,17 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
+
+	"runherd/internal/private"
 )
 
 const (
@@ -28,7 +32,7 @@ func unit(program string, d Definition) string {
 	if d.Role == Server {
 		var writable string
 		for _, dir := range d.Writable {
-			writable += "ReadWritePaths=" + quote(dir) + "\n"
+			writable += "ReadWritePaths=" + quote("-"+dir) + "\n" // it starts without them as well
 		}
 		return `[Unit]
 Description=Runherd server
@@ -136,13 +140,13 @@ func Allowed() error {
 		return errors.New("this needs root, use sudo")
 	}
 	if _, err := os.Stat("/run/systemd/system"); err != nil {
-		return errors.New("this system does not use systemd; let the service manager it has run `runherd server` or `runherd agent`")
+		return ErrNoManager
 	}
 	return nil
 }
 
-// private reports whether only root can replace the program at path.
-func private(path string) bool {
+// rootOnly reports whether nobody else can replace the program at path.
+func rootOnly(path string) bool {
 	for _, dir := range []string{"/usr/", "/opt/", "/bin/", "/sbin/", "/nix/store/"} {
 		if strings.HasPrefix(path, dir) {
 			return true
@@ -152,16 +156,19 @@ func private(path string) bool {
 }
 
 func install(ctx context.Context, d Definition) error {
-	program, err := place("/usr/local/bin", "runherd", private)
+	program, err := place("/usr/local/bin", "runherd", rootOnly)
 	if err != nil {
 		return err
 	}
 	if d.Role == Server {
-		group, err := account(ctx)
+		as, err := account(ctx)
 		if err != nil {
 			return err
 		}
-		if err := letRead(settingsDir, group, d.Files); err != nil {
+		if err := letRead(settingsDir, int(as.Gid), d.Files); err != nil {
+			return err
+		}
+		if err := letWrite(ctx, as, stateDir, d.Writable); err != nil {
 			return err
 		}
 	}
@@ -183,19 +190,31 @@ func install(ctx context.Context, d Definition) error {
 	return systemctl(ctx, "restart", name)
 }
 
-// account makes sure that the server's account exists and returns its group.
-func account(ctx context.Context) (group int, err error) {
+// account makes sure that the server's account exists.
+func account(ctx context.Context) (*syscall.Credential, error) {
 	u, err := user.Lookup(Account)
 	if unknown := user.UnknownUserError(""); errors.As(err, &unknown) {
 		if _, err := output(ctx, "useradd", "--system", "--user-group", "--no-create-home", "--home-dir", "/var/lib/runherd", "--shell", "/usr/sbin/nologin", Account); err != nil {
-			return 0, err
+			return nil, err
 		}
 		u, err = user.Lookup(Account)
 	}
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return strconv.Atoi(u.Gid)
+	groups, err := u.GroupIds()
+	if err != nil {
+		return nil, err
+	}
+	var ids []uint32
+	for _, s := range append([]string{u.Uid, u.Gid}, groups...) {
+		id, err := strconv.ParseUint(s, 10, 32)
+		if err != nil {
+			return nil, err
+		}
+		ids = append(ids, uint32(id))
+	}
+	return &syscall.Credential{Uid: ids[0], Gid: ids[1], Groups: ids[2:]}, nil
 }
 
 const settingsDir = "/etc/runherd"
@@ -225,6 +244,98 @@ func letRead(dir string, group int, files []string) error {
 		}
 	}
 	return nil
+}
+
+const stateDir = "/var/lib/runherd/server" // StateDirectory in the unit
+
+// letWrite makes those of the server's directories that do not exist, gives it the
+// files in the first one, where a backup may have been put back, and makes sure that
+// it can write to all of them. Only the usual directory certainly has no other use,
+// so it takes that one from whoever made it.
+func letWrite(ctx context.Context, as *syscall.Credential, usual string, dirs []string) error {
+	for i, dir := range dirs {
+		err := writable(ctx, as, dir, i == 0)
+		if errors.Is(err, fs.ErrNotExist) || err != nil && dir == usual {
+			if err = private.Dir(dir); err == nil {
+				err = os.Lchown(dir, int(as.Uid), int(as.Gid))
+			}
+			if err == nil {
+				err = writable(ctx, as, dir, i == 0)
+			}
+		}
+		if err == nil && i == 0 {
+			err = own(as, dir)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// own gives the files in a directory to an account that may already have been there
+// before: links, which could lead to files of others, stay as they are.
+func own(as *syscall.Credential, dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if !e.Type().IsRegular() {
+			continue
+		}
+		f, err := os.OpenFile(filepath.Join(dir, e.Name()), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			return err
+		}
+		info, err := f.Stat()
+		if err == nil && info.Mode().IsRegular() && info.Sys().(*syscall.Stat_t).Nlink == 1 {
+			err = f.Chown(int(as.Uid), int(as.Gid))
+		}
+		if err = errors.Join(err, f.Close()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// check finds out whether the server can write to its directories.
+func check(ctx context.Context, d Definition) error {
+	as, err := account(ctx)
+	if err != nil {
+		return err
+	}
+	for i, dir := range d.Writable {
+		if err := writable(ctx, as, dir, i == 0); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// writable finds out whether the server can write to a directory. The one for its data
+// has to belong to it, because it closes that one to everybody else.
+func writable(ctx context.Context, as *syscall.Credential, dir string, data bool) error {
+	for _, home := range []string{"/home/", "/root/", "/run/user/"} { // see ProtectHome above
+		if strings.HasPrefix(dir+"/", home) {
+			return fmt.Errorf("the server has no access to home directories, choose another place than %s", dir)
+		}
+	}
+	if _, err := os.Stat(dir); err != nil {
+		return err
+	}
+	needs, lacks := "-w", "cannot write to"
+	if data {
+		needs, lacks = "-O", "does not own"
+	}
+	cmd := exec.CommandContext(ctx, "test", needs, dir)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: as}
+	err := cmd.Run()
+	if _, ok := errors.AsType[*exec.ExitError](err); ok {
+		return fmt.Errorf("the server runs as the user %s, who %s %s. If nothing else uses that directory, run `sudo chown %s: %s`, "+
+			"or else choose another one. The directories above it must let everybody in", Account, lacks, dir, Account, dir)
+	}
+	return err
 }
 
 func lastWords(ctx context.Context, r Role) string {

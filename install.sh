@@ -49,10 +49,17 @@ $sudo chmod 0755 "$dir/runherd.new"
 $sudo mv "$dir/runherd.new" "$dir/runherd"
 "$dir/runherd" version
 
+# Red Hat's sudo does not look into /usr/local/bin.
+if [ "$(uname -s)" = Linux ] && [ "$dir" = /usr/local/bin ] && command -v sudo >/dev/null &&
+	! sudo sh -c 'command -v runherd' >/dev/null; then
+	sudo ln -sf "$dir/runherd" /usr/bin/runherd || echo "With sudo, write $dir/runherd instead of runherd."
+fi
+
 # Parts that run already go on with the new version. Running jobs do not notice.
 for part in server agent; do
 	if [ "$(uname -s)" = Linux ]; then
 		if systemctl is-active --quiet "runherd-$part" 2>/dev/null; then
+			[ "$(id -u)" = 0 ] || sudo=sudo
 			$sudo "$dir/runherd" service restart $part
 		fi
 	elif launchctl print "gui/$(id -u)/dev.runherd.$part" >/dev/null 2>&1; then

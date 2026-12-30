@@ -226,21 +226,22 @@ type Metrics struct {
 	Listen string `yaml:"listen,omitempty"` // default: off
 }
 
-// DefaultSizes are offered when the file does not say otherwise.
+// DefaultSizes are offered when the file does not say otherwise. The small ones fit
+// on a computer with 8 GB of memory.
 func DefaultSizes() map[string]Size {
-	linux := func(cpu int, mem Bytes) Size {
-		return Size{OS: api.Linux, Arch: api.X64, CPU: cpu, Memory: mem, Disk: 64 * GiB}
+	linux := func(arch api.Arch, cpu int, mem Bytes) Size {
+		return Size{OS: api.Linux, Arch: arch, CPU: cpu, Memory: mem, Disk: 64 * GiB}
 	}
-	arm := linux(4, 8*GiB)
-	arm.Arch = api.ARM64
 	return map[string]Size{
-		"runherd-linux":        linux(4, 8*GiB),
-		"runherd-linux-small":  linux(2, 4*GiB), // fits on a computer with 8GiB
-		"runherd-linux-medium": linux(4, 16*GiB),
-		"runherd-linux-large":  linux(8, 32*GiB),
-		"runherd-linux-arm64":  arm,
-		"runherd-macos":        {OS: api.MacOS, Arch: api.ARM64, CPU: 4, Memory: 8 * GiB, Disk: 100 * GiB},
-		"runherd-windows":      {OS: api.Windows, Arch: api.X64, CPU: 4, Memory: 8 * GiB, Disk: 100 * GiB},
+		"runherd-linux":             linux(api.X64, 4, 8*GiB),
+		"runherd-linux-small":       linux(api.X64, 2, 4*GiB),
+		"runherd-linux-medium":      linux(api.X64, 4, 16*GiB),
+		"runherd-linux-large":       linux(api.X64, 8, 32*GiB),
+		"runherd-linux-arm64":       linux(api.ARM64, 4, 8*GiB),
+		"runherd-linux-arm64-small": linux(api.ARM64, 2, 4*GiB),
+		"runherd-macos":             {OS: api.MacOS, Arch: api.ARM64, CPU: 4, Memory: 8 * GiB, Disk: 100 * GiB},
+		"runherd-macos-small":       {OS: api.MacOS, Arch: api.ARM64, CPU: 2, Memory: 4 * GiB, Disk: 100 * GiB},
+		"runherd-windows":           {OS: api.Windows, Arch: api.X64, CPU: 4, Memory: 8 * GiB, Disk: 100 * GiB},
 	}
 }
 

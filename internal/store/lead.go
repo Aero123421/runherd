@@ -15,11 +15,11 @@ const (
 	lockMigrate = 0x7268657200000002
 )
 
-// Lead waits until this process is the only active server on the database. The
-// returned channel closes when that is no longer certain; the caller must then
-// stop at once, best by exiting. GitHub adds a second line of defence: it keeps
-// one message session per scale set.
-func (s *Store) Lead(ctx context.Context) (lost <-chan struct{}, release func(), err error) {
+// Lead waits until this process is the only active server on the database, and
+// calls standby when another one leads. The returned channel closes when that is no
+// longer certain; the caller must then stop at once, best by exiting. GitHub adds a
+// second line of defence: it keeps one message session per scale set.
+func (s *Store) Lead(ctx context.Context, standby func()) (lost <-chan struct{}, release func(), err error) {
 	if !s.postgres {
 		unlock, err := lockFile(ctx, s.path+".lock")
 		if err != nil {
@@ -38,7 +38,7 @@ func (s *Store) Lead(ctx context.Context) (lost <-chan struct{}, release func(),
 	for _, set := range []string{"tcp_keepalives_idle = 10", "tcp_keepalives_interval = 5", "tcp_keepalives_count = 3"} {
 		_, _ = conn.Exec(ctx, "SET "+set) // not every system can
 	}
-	for {
+	for try := 1; ; try++ {
 		var ok bool
 		if err := conn.QueryRow(ctx, "SELECT pg_try_advisory_lock($1)", int64(lockLead)).Scan(&ok); err != nil {
 			conn.Close(context.WithoutCancel(ctx))
@@ -46,6 +46,9 @@ func (s *Store) Lead(ctx context.Context) (lost <-chan struct{}, release func(),
 		}
 		if ok {
 			break
+		}
+		if try == 2 { // the first time it can be the server before this one, which has just ended
+			standby()
 		}
 		select {
 		case <-ctx.Done():

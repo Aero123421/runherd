@@ -102,7 +102,7 @@ func (c *cli) addMachineCommand() *cobra.Command {
 			c.line("  Windows    runherd join %s", token)
 			c.line("             (in a terminal opened with \"Run as administrator\")\n")
 			c.line("Add --shared on a PC that somebody works on: it then only takes jobs while nobody uses it.")
-			c.line("The command works for %s until %s.", count(uses, "machine", "machines"), j.ExpiresAt.Local().Format("Mon 15:04"))
+			c.line("The command works for %s until %s.", count(uses, "machine", "machines"), j.ExpiresAt.Local().Format("Mon 2 Jan 15:04"))
 		})
 	})
 	cmd.Flags().StringToStringVar(&set, "label", nil, "labels for the machine, KEY=VALUE")
@@ -113,7 +113,7 @@ func (c *cli) addMachineCommand() *cobra.Command {
 
 func (c *cli) machine(m api.Machine) {
 	f, s := m.Facts, m.State
-	c.line("%s is %s.", m.Name, machineStatus(m))
+	c.line("%s: %s", m.Name, machineStatus(m))
 	c.line("  %s, %s, agent %s, %d CPUs, %d GiB of memory", f.Platform, cmp.Or(f.OSVersion, "unknown version"), f.AgentVersion, f.CPUs, f.MemoryMiB>>10)
 	c.line("  For jobs: %d CPUs (shared up to %s times), %d GiB of memory, %d GiB of disk", s.Room.CPU, strconv.FormatFloat(s.CPURatio, 'g', 3, 64), s.Room.MemoryMiB>>10, s.Room.DiskGiB)
 	busy := count(m.Instances, "VM", "VMs")
