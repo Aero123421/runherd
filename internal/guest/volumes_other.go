@@ -14,7 +14,7 @@ import (
 type volumes struct{ unusable error }
 
 func newVolumes(string, api.Secret, *slog.Logger) *volumes {
-	return &volumes{unusable: httpjson.Errorf(codeUnsupported, "volumes only work on Linux, not on %s", runtime.GOOS)}
+	return &volumes{unusable: httpjson.Errorf(api.CodeUnsupported, "volumes only work on Linux, not on %s", runtime.GOOS)}
 }
 
 func (v *volumes) restore(context.Context, api.Secret, VolumeRequest) (RestoreResponse, error) {

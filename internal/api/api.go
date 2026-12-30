@@ -89,6 +89,7 @@ const (
 	CodeConflict     = "conflict"
 	CodeNotLeader    = "not_leader"
 	CodeUnavailable  = "unavailable"
+	CodeUnsupported  = "unsupported" // not possible here, so do it another way
 	CodeInternal     = "internal"
 )
 

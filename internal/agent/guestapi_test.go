@@ -1,13 +1,19 @@
 package agent
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
+
+	"runherd/internal/api"
+	"runherd/internal/httpjson"
+	"runherd/internal/vm"
 )
 
 // TestCrowd opens more connections than a VM may have.
@@ -53,5 +59,47 @@ func TestCrowd(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("a connection that has ended still counts")
 		}
+	}
+}
+
+// volumes has every volume, on a hypervisor that can attach only one.
+type volumes struct {
+	Cache
+	vm.Backend
+	attached []vm.Disk
+}
+
+func (*volumes) Volume(_ context.Context, _ string, r api.AttachRequest) (api.AttachResponse, string, error) {
+	return api.AttachResponse{Hit: true, MatchedKey: r.Key, Serial: r.Key}, "/cache/" + r.Key, nil
+}
+
+func (v *volumes) Attach(_ context.Context, _ string, d vm.Disk) error {
+	if len(v.attached) > 0 {
+		return vm.ErrUnsupported
+	}
+	v.attached = append(v.attached, d)
+	return nil
+}
+
+func TestAttach(t *testing.T) {
+	v := &volumes{}
+	a, i := &Agent{Options: Options{Backend: v}}, &instance{attached: map[string]api.AttachResponse{}}
+	attach := func(key string) (any, error) {
+		return a.attach(httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"key": "`+key+`"}`)), i)
+	}
+	if _, err := attach("one"); !httpjson.IsCode(err, api.CodeUnsupported) {
+		t.Error("without a cache the VM is told", err)
+	}
+	a.Cache = v
+	for range 2 {
+		if r, err := attach("one"); err != nil || r.(api.AttachResponse).Serial != "one" {
+			t.Errorf("got %+v, %v", r, err)
+		}
+	}
+	if _, err := attach("two"); !httpjson.IsCode(err, api.CodeUnsupported) || len(i.attached) != 1 {
+		t.Errorf("once no more disks fit, the VM is told %v; it has %v", err, i.attached)
+	}
+	if len(v.attached) != 1 || v.attached[0] != (vm.Disk{Serial: "one", Path: "/cache/one"}) {
+		t.Errorf("attached %+v", v.attached)
 	}
 }

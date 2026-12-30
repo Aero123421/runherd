@@ -77,7 +77,7 @@ func hasFilesystem(kind string) bool {
 // locate finds the directory of the VM that the request is about.
 func (v *volumes) locate(q VolumeRequest) (string, error) {
 	if v.unusable != nil {
-		return "", httpjson.Errorf(codeUnsupported, "volumes do not work in this VM: %v", v.unusable)
+		return "", httpjson.Errorf(api.CodeUnsupported, "volumes do not work in this VM: %v", v.unusable)
 	}
 	path := q.Path
 	if !filepath.IsAbs(path) {
@@ -108,7 +108,7 @@ func (v *volumes) locate(q VolumeRequest) (string, error) {
 			}
 		}
 	}
-	return "", httpjson.Errorf(codeUnsupported, "%s only exists inside the job container", q.Path)
+	return "", httpjson.Errorf(api.CodeUnsupported, "%s only exists inside the job container", q.Path)
 }
 
 func (v *volumes) restore(ctx context.Context, token api.Secret, q VolumeRequest) (RestoreResponse, error) {
@@ -145,9 +145,9 @@ func mustBeEmpty(path string) error {
 	case errors.Is(err, fs.ErrNotExist):
 		return nil
 	case errors.Is(err, unix.ENOTDIR):
-		return httpjson.Errorf(codeUnsupported, "%s is not a directory", path)
+		return httpjson.Errorf(api.CodeUnsupported, "%s is not a directory", path)
 	case err == nil && len(entries) > 0:
-		return httpjson.Errorf(codeUnsupported, "%s exists and is not empty", path)
+		return httpjson.Errorf(api.CodeUnsupported, "%s exists and is not empty", path)
 	}
 	return err
 }
@@ -267,7 +267,7 @@ func (v *volumes) save(ctx context.Context, token api.Secret, q VolumeRequest) (
 		return SaveResponse{}, err
 	}
 	if !info.IsDir() {
-		return SaveResponse{}, httpjson.Errorf(codeUnsupported, "%s is not a directory", q.Path)
+		return SaveResponse{}, httpjson.Errorf(api.CodeUnsupported, "%s is not a directory", q.Path)
 	}
 	a, err := v.call(ctx, "CreateCacheEntry", token, cacheCall{Key: q.Key, Version: q.Version})
 	if err != nil {
@@ -397,7 +397,7 @@ func (v *volumes) call(ctx context.Context, method string, token api.Secret, in 
 		err = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&a)
 		return a, err
 	case http.StatusNotFound:
-		return a, httpjson.Errorf(codeUnsupported, "this machine has no cache for volumes")
+		return a, httpjson.Errorf(api.CodeUnsupported, "this machine has no cache for volumes")
 	}
 	return a, unexpected(resp)
 }

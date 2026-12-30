@@ -1,6 +1,7 @@
 package guest
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"runherd/internal/api"
+	"runherd/internal/httpjson"
 )
 
 // Files next to the state file, by which the helper talks to its hooks.
@@ -64,9 +66,20 @@ func Hook(ctx context.Context, event, statePath string, out io.Writer) error {
 		if problems, _ := os.ReadFile(filepath.Join(filepath.Dir(statePath), problemsFile)); len(problems) > 0 {
 			fmt.Fprintln(out, string(problems))
 		}
+		// The agent may be in the middle of an update, which takes a few seconds.
 		var resp api.JobStartedResponse
-		if _, err := agent.Do(ctx, http.MethodPost, "/guest/v1/job-started", jobReport(), &resp); err != nil {
-			return fmt.Errorf("Runherd could not check whether this job may run: %w", err)
+		for report := jobReport(); ; {
+			_, err := agent.Do(ctx, http.MethodPost, "/guest/v1/job-started", report, &resp)
+			if err == nil {
+				break
+			}
+			select {
+			case <-time.After(500 * time.Millisecond):
+			case <-ctx.Done():
+			}
+			if httpjson.Decided(err) || ctx.Err() != nil {
+				return fmt.Errorf("Runherd could not check whether this job may run: %w", err)
+			}
 		}
 		for _, l := range resp.Lines {
 			fmt.Fprintln(out, l)
@@ -102,7 +115,7 @@ func jobReport() api.JobReport {
 		Repository struct {
 			DefaultBranch string `json:"default_branch"`
 		} `json:"repository"`
-		PullRequest struct {
+		PullRequest *struct {
 			Head struct {
 				Repo struct {
 					FullName string `json:"full_name"`
@@ -111,8 +124,11 @@ func jobReport() api.JobReport {
 		} `json:"pull_request"`
 	}
 	if data, err := os.ReadFile(os.Getenv("GITHUB_EVENT_PATH")); err == nil && json.Unmarshal(data, &event) == nil {
-		r.HeadRepository = event.PullRequest.Head.Repo.FullName
 		r.DefaultBranch = event.Repository.DefaultBranch
+		if event.PullRequest != nil {
+			// There is no repository when somebody has deleted their fork since.
+			r.HeadRepository = cmp.Or(event.PullRequest.Head.Repo.FullName, "unknown")
+		}
 	}
 	return r
 }

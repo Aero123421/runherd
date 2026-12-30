@@ -185,8 +185,9 @@ Runherd builds Linux and macOS images itself. An image made by hand has to offer
   - macOS: a launch agent of the user that is logged in automatically, so that simulators and interface tests work. The
     medium is the shared folder `/Volumes/My Shared Files/runherd`. macOS keeps such programs away from private addresses,
     the agent's included, until the image allows them (`com.apple.network.local-network`, see `images/macos/provision.sh`).
-- No network configuration of its own. The guest helper sets addresses and DNS when the bootstrap file has them, and
-  otherwise the system uses DHCP.
+- No network configuration except DHCP. The guest helper sets addresses and DNS when the bootstrap file has them, and
+  keeps systemd-networkd away with a file of its own. The image's file for DHCP must have a name that sorts after
+  `00-runherd.network`.
 - GitHub's runner, unpacked and writable for the user, with its version in a file `runherd-version` next to it. Linux and
   macOS: `/opt/runherd/runner`; Windows: `C:\runherd\runner`.
 - The right to become root without a password (`sudo` on Linux and macOS) or a local administrator (Windows) for the user
@@ -198,12 +199,14 @@ Runherd builds Linux and macOS images itself. An image made by hand has to offer
 
 ## Inside a guest
 
-The helper serves port 7471 on the VM's own address, so that job containers reach it as well.
+The helper serves port 7471, on Linux on all addresses of the VM, so that job containers reach it as well, and elsewhere
+only on 127.0.0.1. The node launcher takes the place of `node` in the runner's `externals`, with the real one next to it as
+`node-original`.
 
 | Path | Purpose |
 |---|---|
 | `POST /_runherd/upstream` | the node launcher says where GitHub's own services are |
-| `POST /_runherd/volumes/restore`, `save` | used by the `runherd/cache` action |
+| `POST /_runherd/volumes/restore`, `save` | used by the action in `actions/cache`. The error code `unsupported` tells it to use the normal cache. |
 | `/twirp/github.actions.results.api.v1.CacheService/…` | to the agent: `/guest/v1/cache/actions/twirp/…` |
 | `/_apis/artifactcache/…` | to the agent: `/guest/v1/cache/actions/_apis/artifactcache/…` |
 | everything else | to GitHub, unchanged |

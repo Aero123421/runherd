@@ -42,10 +42,6 @@ type SaveResponse struct {
 	Size    int64  `json:"size"`
 }
 
-// codeUnsupported is the code of errors after which the caller should use the
-// normal cache, because volumes cannot work for this path or on this machine.
-const codeUnsupported = "unsupported"
-
 func (f *forwarder) restore(r *http.Request) (any, error) {
 	return volumeCall(r, f.volumes.restore)
 }

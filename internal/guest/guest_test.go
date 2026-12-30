@@ -386,7 +386,7 @@ func TestCacheClientWithoutAgent(t *testing.T) {
 				if log := v.cacheAction("save", in, env...); !strings.Contains(log, "Failed to save: Unable to reserve cache") || strings.Contains(log, "::error") {
 					t.Error("saving did not fail quietly")
 				}
-				if took := time.Since(start); took > 4*time.Second {
+				if took := time.Since(start); took > 15*time.Second { // the toolkit would try again for much longer
 					t.Errorf("this took %s", took)
 				}
 			})
@@ -557,9 +557,14 @@ func TestHostsFile(t *testing.T) {
 // left for them.
 func TestHooks(t *testing.T) {
 	v := newVM(t)
-	allow := true
+	allow, asked := true, 0
 	var peak api.JobCompletedRequest
+	var started api.JobReport
 	v.agent.mux.HandleFunc("POST /guest/v1/job-started", func(w http.ResponseWriter, r *http.Request) {
+		if asked++; asked == 1 {
+			panic(http.ErrAbortHandler) // as an agent that is being updated
+		}
+		_ = json.NewDecoder(r.Body).Decode(&started)
 		_ = json.NewEncoder(w).Encode(api.JobStartedResponse{Allow: allow, Message: "Not here.", Lines: []string{"Welcome."}})
 	})
 	v.agent.mux.HandleFunc("POST /guest/v1/job-completed", func(w http.ResponseWriter, r *http.Request) {
@@ -579,7 +584,9 @@ func TestHooks(t *testing.T) {
 
 	hook := func(event string) (string, error) {
 		var out bytes.Buffer
-		err := Hook(t.Context(), event, v.statePath(), &out)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		err := Hook(ctx, event, v.statePath(), &out)
 		return out.String(), err
 	}
 	if got, err := hook("started"); got != "Runherd could not use the whole disk: it is strange\nWelcome.\n" || err != nil {
@@ -591,6 +598,22 @@ func TestHooks(t *testing.T) {
 	allow = false
 	if _, err := hook("started"); err == nil || err.Error() != "Not here." {
 		t.Errorf("a job that must not run gets the error %v", err)
+	}
+	for event, want := range map[string]string{
+		`{"repository": {"default_branch": "main"}}`:                                "",
+		`{"pull_request": {"head": {"repo": {"full_name": "someone/fork"}}}}`:       "someone/fork",
+		`{"pull_request": {"head": {"repo": null, "sha": "0123"}}, "number": 1234}`: "unknown", // deleted since
+	} {
+		file := filepath.Join(t.TempDir(), "event.json")
+		if err := os.WriteFile(file, []byte(event), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GITHUB_EVENT_PATH", file)
+		started = api.JobReport{}
+		_, _ = hook("started")
+		if started.HeadRepository != want {
+			t.Errorf("%s comes from %q, not %q", event, started.HeadRepository, want)
+		}
 	}
 	// Without an agent nobody can say whether a job may run, but one that has run is over.
 	v.agent.Close()

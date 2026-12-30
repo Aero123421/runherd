@@ -31,6 +31,7 @@ var statuses = map[string]int{
 	api.CodeConflict:     http.StatusConflict,
 	api.CodeNotLeader:    http.StatusServiceUnavailable,
 	api.CodeUnavailable:  http.StatusServiceUnavailable,
+	api.CodeUnsupported:  http.StatusNotImplemented,
 	api.CodeInternal:     http.StatusInternalServerError,
 }
 

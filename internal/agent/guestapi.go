@@ -240,14 +240,15 @@ func (a *Agent) exited(r *http.Request, i *instance) (any, error) {
 	return nil, nil
 }
 
-// attach plugs a cached volume into the VM.
+// attach plugs a cached volume into the VM. The code unsupported makes jobs use
+// the normal cache instead.
 func (a *Agent) attach(r *http.Request, i *instance) (any, error) {
 	var in api.AttachRequest
 	if err := httpjson.Read(r, &in); err != nil {
 		return nil, err
 	}
 	if a.Cache == nil {
-		return api.AttachResponse{}, nil
+		return nil, httpjson.Errorf(api.CodeUnsupported, "this machine has no cache")
 	}
 	resp, path, err := a.Cache.Volume(r.Context(), i.Spec.ID, in)
 	if err != nil || !resp.Hit {
@@ -264,14 +265,14 @@ func (a *Agent) attach(r *http.Request, i *instance) (any, error) {
 		return known, nil
 	}
 	if tooMany {
-		return nil, httpjson.Errorf(api.CodeConflict, "this VM has too many volumes")
+		return nil, httpjson.Errorf(api.CodeUnsupported, "this VM has too many volumes")
 	}
 	if err := a.Backend.Attach(r.Context(), i.Spec.ID, vm.Disk{Serial: resp.Serial, Path: path}); err != nil {
 		a.mu.Lock()
 		delete(i.attached, resp.Serial)
 		a.mu.Unlock()
 		if errors.Is(err, vm.ErrUnsupported) {
-			return api.AttachResponse{}, nil
+			return nil, httpjson.Errorf(api.CodeUnsupported, "this VM cannot get another volume")
 		}
 		return nil, err
 	}

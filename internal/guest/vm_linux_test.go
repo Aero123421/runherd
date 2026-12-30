@@ -71,9 +71,9 @@ echo more >> node_modules/file
 // TestInVM boots Ubuntu and lets the helper do what needs a real system: networks
 // with systemd-resolved, disks that grow or are plugged in, and the SSH server.
 func TestInVM(t *testing.T) {
-	image := os.Getenv("RUNHERD_TEST_CLOUD_IMAGE")
+	image := os.Getenv("RUNHERD_TEST_IMAGE")
 	if os.Getenv("RUNHERD_TEST_VM") == "" || image == "" {
-		t.Skip("set RUNHERD_TEST_VM=1, and RUNHERD_TEST_CLOUD_IMAGE to the path of an Ubuntu cloud image for x64")
+		t.Skip("set RUNHERD_TEST_VM=1, and RUNHERD_TEST_IMAGE to the path of an Ubuntu cloud image for x64")
 	}
 	dir := t.TempDir()
 	disk, console, qmp := filepath.Join(dir, "disk.qcow2"), filepath.Join(dir, "console"), filepath.Join(dir, "qmp")
