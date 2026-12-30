@@ -85,8 +85,14 @@ func Run(parent context.Context, cfg config.Agent, log *slog.Logger) error {
 			g.Go(func() error { return store.ServePeers(ctx, l) })
 		}
 	}
-	if err := m.await(ctx); err != nil {
-		return nil // parent has ended
+	end := func() error {
+		if err := g.Wait(); parent.Err() == nil {
+			return err
+		}
+		return nil
+	}
+	if m.await(ctx) != nil {
+		return end()
 	}
 	a, err := agent.New(ctx, agent.Options{
 		Link: link, VMDir: cfg.VMDir, Backend: b, Cache: store, Log: log,
@@ -110,10 +116,7 @@ func Run(parent context.Context, cfg config.Agent, log *slog.Logger) error {
 	g.Go(func() error { m.watch(ctx, a.VMs); return nil })
 	g.Go(func() error { return a.Run(ctx) })
 	log.Info("ready", "machine", cfg.Name)
-	if err := g.Wait(); parent.Err() == nil {
-		return err
-	}
-	return nil
+	return end()
 }
 
 // Check finds out whether this machine can run VMs, and describes it.
@@ -255,7 +258,7 @@ func (m *machine) await(ctx context.Context) error {
 	for {
 		m.probe(ctx)
 		m.look()
-		if m.problem == "" {
+		if len(m.facts.Backends) > 0 {
 			return ctx.Err()
 		}
 		req := api.SyncRequest{Session: id.New("ses"), Seq: 1, Facts: m.facts, State: m.state, Instances: []api.InstanceStatus{}}
@@ -273,11 +276,17 @@ func (m *machine) await(ctx context.Context) error {
 // probe finds out what this machine can run. People install or repair a
 // hypervisor while the agent runs.
 func (m *machine) probe(ctx context.Context) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	limited, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	b, err := m.backend.Probe(ctx)
+	b, err := m.backend.Probe(limited)
 	if ctx.Err() != nil {
 		return
+	}
+	if err != nil && limited.Err() != nil {
+		if len(m.facts.Backends) > 0 {
+			return // it is only busy
+		}
+		err = errors.New("its hypervisor does not answer")
 	}
 	facts, problem := m.describe(b), ""
 	if err != nil {
