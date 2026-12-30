@@ -5,6 +5,8 @@
 package github
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"crypto"
 	"crypto/rsa"
@@ -71,7 +73,11 @@ func CommandSigner(clientID string, command []string) scaleset.JWTProvider {
 		input := b64.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`)) + "." + b64.EncodeToString(claims)
 		cmd := exec.CommandContext(ctx, command[0], command[1:]...)
 		cmd.Stdin = strings.NewReader(input)
+		cmd.WaitDelay = time.Second // or whatever it leaves running could hold us up
 		out, err := cmd.Output()
+		if e, ok := errors.AsType[*exec.ExitError](err); ok {
+			return "", fmt.Errorf("sign_command: %w: %s", err, bytes.TrimSpace(e.Stderr))
+		}
 		if err != nil {
 			return "", fmt.Errorf("sign_command: %w", err)
 		}
@@ -82,6 +88,44 @@ func CommandSigner(clientID string, command []string) scaleset.JWTProvider {
 		return input + "." + b64.EncodeToString(sig), nil
 	})
 }
+
+// Check asks GitHub whether an App's credentials work and what they may do.
+func Check(ctx context.Context, app App, client *http.Client) (AppInfo, error) {
+	r := newREST(app, client)
+	jwt, err := app.Signer.Token(ctx)
+	if err != nil {
+		return AppInfo{}, err
+	}
+	var info AppInfo
+	_, err = r.do(ctx, http.MethodGet, "/app", jwt, &info)
+	return info, err
+}
+
+// AppInfo is an App as GitHub describes it.
+type AppInfo struct {
+	ID          int64             `json:"id"`
+	Slug        string            `json:"slug"`
+	ClientID    string            `json:"client_id"`
+	Permissions map[string]string `json:"permissions"`
+}
+
+// forPolls makes a client fit for many long polls. Over HTTP/2 they share one
+// connection, which may die without a word, as when a router starts anew: without
+// pings the system gives it up only after a quarter of an hour. Over HTTP/1.1 each
+// has its own, which stays when many end at the same time.
+func forPolls(h *http.Client) *http.Client {
+	own := *h
+	if tr, ok := h.Transport.(*http.Transport); ok {
+		tr = tr.Clone()
+		tr.HTTP2 = &http.HTTP2Config{SendPingTimeout: 30 * time.Second, PingTimeout: 15 * time.Second}
+		tr.MaxIdleConnsPerHost = tr.MaxIdleConns
+		own.Transport = tr
+	}
+	return &own
+}
+
+// restTimeout bounds one REST request.
+const restTimeout = 30 * time.Second
 
 // rest calls GitHub's REST API as an App.
 type rest struct {
@@ -100,6 +144,16 @@ type token struct {
 
 func newREST(app App, client *http.Client) *rest {
 	return &rest{app: app, base: APIBase(app.URL), http: client, tokens: map[int64]token{}}
+}
+
+// Address checks the address of a GitHub and brings it into the form that this
+// package expects. Empty stands for github.com.
+func Address(s string) (string, error) {
+	address := strings.ToLower(strings.TrimRight(cmp.Or(s, "https://github.com"), "/"))
+	if u, err := url.Parse(address); err != nil || u.Host == "" || address != "https://"+u.Host {
+		return "", fmt.Errorf("%q must be https://github.com or the address of your GitHub Enterprise Server", s)
+	}
+	return address, nil
 }
 
 // APIBase returns the REST address that belongs to a GitHub address.
@@ -127,6 +181,8 @@ type Error struct {
 func (e *Error) Error() string { return fmt.Sprintf("GitHub answered %d: %s", e.Status, e.Message) }
 
 func (r *rest) do(ctx context.Context, method, path, bearer string, out any) (http.Header, error) {
+	ctx, cancel := context.WithTimeout(ctx, restTimeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, method, r.base+path, nil)
 	if err != nil {
 		return nil, err
@@ -134,7 +190,9 @@ func (r *rest) do(ctx context.Context, method, path, bearer string, out any) (ht
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	req.Header.Set("User-Agent", version.UserAgent)
-	req.Header.Set("Authorization", "Bearer "+bearer)
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
 	resp, err := r.http.Do(req)
 	if err != nil {
 		return nil, err
@@ -149,7 +207,7 @@ func (r *rest) do(ctx context.Context, method, path, bearer string, out any) (ht
 		if json.Unmarshal(body, &e) != nil || e.Message == "" {
 			e.Message = resp.Status
 		}
-		return resp.Header, &Error{Status: resp.StatusCode, Message: e.Message, RetryAfter: retryAfter(resp)}
+		return resp.Header, &Error{Status: resp.StatusCode, Message: e.Message, RetryAfter: retryAfter(resp, e.Message)}
 	}
 	if out == nil {
 		return resp.Header, nil
@@ -157,19 +215,23 @@ func (r *rest) do(ctx context.Context, method, path, bearer string, out any) (ht
 	return resp.Header, json.Unmarshal(body, out)
 }
 
-// retryAfter reads GitHub's rate limit headers.
-func retryAfter(resp *http.Response) time.Duration {
+// retryAfter tells whether an answer means that we ask too often, and how long to
+// wait: https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api
+func retryAfter(resp *http.Response, message string) time.Duration {
 	if resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusTooManyRequests {
 		return 0
 	}
 	var n int64
 	if _, err := fmt.Sscan(resp.Header.Get("Retry-After"), &n); err == nil {
-		return time.Duration(n) * time.Second
+		return time.Duration(max(min(n, 3600), 1)) * time.Second
 	}
 	if resp.Header.Get("X-RateLimit-Remaining") == "0" {
 		if _, err := fmt.Sscan(resp.Header.Get("X-RateLimit-Reset"), &n); err == nil {
 			return max(time.Until(time.Unix(n, 0)), time.Second)
 		}
+	}
+	if resp.StatusCode == http.StatusTooManyRequests || strings.Contains(strings.ToLower(message), "rate limit") {
+		return time.Minute
 	}
 	return 0
 }
@@ -202,6 +264,7 @@ func (r *rest) installationToken(ctx context.Context, installation int64) (strin
 type installation struct {
 	ID      int64 `json:"id"`
 	Account struct {
+		ID    int64  `json:"id"`
 		Login string `json:"login"`
 		Slug  string `json:"slug"` // enterprises have no login
 	} `json:"account"`
@@ -214,6 +277,7 @@ func (r *rest) installations(ctx context.Context) ([]installation, error) {
 }
 
 type repository struct {
+	ID       int64     `json:"id"`
 	FullName string    `json:"full_name"`
 	Archived bool      `json:"archived"`
 	Disabled bool      `json:"disabled"`
@@ -226,7 +290,14 @@ type repositoryPage struct {
 
 func (r *rest) repositories(ctx context.Context, installation int64) ([]repository, error) {
 	bearer := func(ctx context.Context) (string, error) { return r.installationToken(ctx, installation) }
-	return pages(ctx, r, "/installation/repositories?per_page=100", bearer, func(p repositoryPage) []repository { return p.Repositories })
+	all, err := pages(ctx, r, "/installation/repositories?per_page=100", bearer, func(p repositoryPage) []repository { return p.Repositories })
+	if e, ok := errors.AsType[*Error](err); ok && e.Status == http.StatusUnauthorized {
+		// The token was withdrawn before its time, as after a suspension.
+		r.mu.Lock()
+		delete(r.tokens, installation)
+		r.mu.Unlock()
+	}
+	return all, err
 }
 
 // workflows counts a repository's workflows. The App needs actions: read.
@@ -245,8 +316,12 @@ func (r *rest) workflows(ctx context.Context, installation int64, repo string) (
 // pages collects all pages of a list. It never follows a link to another host,
 // because the token goes along.
 func pages[P, T any](ctx context.Context, r *rest, path string, bearer func(context.Context) (string, error), items func(P) []T) ([]T, error) {
+	const most = 1000
 	var all []T
-	for path != "" {
+	for n := 0; path != ""; n++ {
+		if n == most {
+			return nil, errors.New("GitHub's list does not end")
+		}
 		t, err := bearer(ctx)
 		if err != nil {
 			return nil, err

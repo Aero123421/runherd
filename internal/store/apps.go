@@ -21,6 +21,9 @@ type App struct {
 	KeySealed []byte
 	CreatedBy string
 	CreatedAt time.Time
+	// Removed is set when an administrator disconnects the App. The record goes
+	// once nothing is left at GitHub that needs its key.
+	Removed time.Time
 }
 
 var apps = table[App]{"apps", func(v *App) string { return v.ID }, []string{"name"}, func(v *App) []any { return []any{v.Name} }}

@@ -5,19 +5,26 @@
 package githubtest
 
 import (
+	"context"
+	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,29 +42,56 @@ type Server struct {
 	KeyPEM []byte
 	// PollTime is how long an empty message poll is held.
 	PollTime time.Duration
+	// SessionTime is how long a session that nobody closed outlives its last
+	// poll.
+	SessionTime time.Duration
+	// Manifest is the last App manifest that was submitted.
+	Manifest map[string]any
+	// Permissions of the App, if it does not have all that Runherd can use.
+	Permissions map[string]string
 
-	t        testing.TB
-	mu       sync.Mutex
-	cond     *sync.Cond
-	nextID   int
-	installs []*install
-	sets     map[int]*set
-	runners  map[int]*runner
-	jobs     []*Job
-	fail     func(*http.Request) int
+	t         testing.TB
+	key       *rsa.PrivateKey
+	pipes     chan net.Conn // set for servers without a network
+	cut       *atomic.Bool  // of the connections made since the last Cut
+	mu        sync.Mutex
+	cond      *sync.Cond
+	nextID    int
+	installs  []*install
+	groups    []*group
+	sets      map[int]*set
+	runners   map[int]*runner
+	jobs      []*Job
+	intercept func(http.ResponseWriter, *http.Request) bool
+	lose      func(*http.Request) bool
+	code      string // for the App that was just made
+	requests  map[string]int
+	ids       map[string]int // of repositories, by name
+	open      map[net.Conn]bool
+	accepted  int
 }
 
 type install struct {
-	id    int
-	login string
-	kind  string // Organization, User
-	repos []string
+	id        int
+	login     string
+	kind      string // Organization, User
+	repos     []string
+	archived  []string
+	suspended bool
+}
+
+// group is a runner group. Number 1 always exists.
+type group struct {
+	id   int
+	org  string
+	name string
 }
 
 type set struct {
 	scaleset.RunnerScaleSet
 	target   string // org or owner/repo
 	session  *scaleset.RunnerScaleSetSession
+	polled   time.Time // when the session was last heard of
 	messages []message
 }
 
@@ -86,29 +120,75 @@ type Job struct {
 	Script string            // run by the fake runner
 	Env    map[string]string // for the script
 
-	id      int
-	set     *set
-	state   string // queued, available, assigned, running, completed
-	result  string
-	log     string
-	runner  string
-	queued  time.Time
-	started time.Time
+	id       int
+	set      *set
+	state    string // queued, available, assigned, running, completed
+	result   string
+	log      string
+	runner   string
+	queued   time.Time
+	assigned time.Time
+	started  time.Time
+	finished time.Time
+}
+
+// State returns queued, available, assigned, running or completed.
+func (s *Server) State(j *Job) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return j.state
 }
 
 // New starts a fake GitHub that ends with the test.
 func New(t testing.TB) *Server {
 	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	s := prepare(t)
+	s.StartTLS()
+	return s
+}
+
+// NewInMemory starts a fake GitHub without a network, for tests that run in fake
+// time: package synctest cannot tell whether anything still happens on a real
+// connection. Only the client that HTTP returns reaches it.
+func NewInMemory(t testing.TB) *Server {
+	t.Helper()
+	s := prepare(t)
+	s.pipes = make(chan net.Conn)
+	s.Listener.Close()
+	s.Listener = pipeListener{s.pipes, make(chan struct{})}
+	s.PollTime = 50 * time.Second // as at GitHub; it costs nothing here
+	s.StartTLS()
+	s.URL = "https://example.com" // the name in httptest's certificate
+	return s
+}
+
+var newKey = sync.OnceValues(func() (*rsa.PrivateKey, error) { return rsa.GenerateKey(rand.Reader, 2048) })
+
+func prepare(t testing.TB) *Server {
+	key, err := newKey()
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := &Server{
 		KeyPEM:   pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}),
-		PollTime: 2 * time.Second, t: t, nextID: 100, sets: map[int]*set{}, runners: map[int]*runner{},
+		PollTime: 2 * time.Second, SessionTime: 5 * time.Minute, t: t, key: key, nextID: 100,
+		cut: new(atomic.Bool), sets: map[int]*set{}, runners: map[int]*runner{}, requests: map[string]int{}, ids: map[string]int{}, open: map[net.Conn]bool{},
 	}
 	s.cond = sync.NewCond(&s.mu)
-	s.Server = httptest.NewTLSServer(s.routes())
+	s.Server = httptest.NewUnstartedServer(s.routes())
+	s.EnableHTTP2 = true
+	s.TLS = &tls.Config{NextProtos: []string{"h2", "http/1.1"}} // the client chooses, as at GitHub
+	s.Config.ConnState = func(c net.Conn, state http.ConnState) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		switch state {
+		case http.StateNew:
+			s.open[c] = true
+			s.accepted++
+		case http.StateClosed, http.StateHijacked:
+			delete(s.open, c)
+		}
+	}
 	t.Cleanup(func() {
 		s.CloseClientConnections()
 		s.Close()
@@ -116,16 +196,135 @@ func New(t testing.TB) *Server {
 	return s
 }
 
+type pipeListener struct {
+	conns chan net.Conn
+	done  chan struct{}
+}
+
+func (l pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+func (l pipeListener) Close() error {
+	select {
+	case <-l.done:
+	default:
+		close(l.done)
+	}
+	return nil
+}
+func (l pipeListener) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)} }
+
+// HTTP returns a client like Runherd's own that trusts and reaches this server.
+func (s *Server) HTTP() *http.Client {
+	pool := x509.NewCertPool()
+	pool.AddCert(s.Certificate())
+	client := scaleset.NewHTTPClient(scaleset.HTTPClientConfig{RootCAs: pool})
+	tr := client.Transport.(*http.Transport)
+	if s.pipes != nil {
+		tr.Proxy = nil
+		tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			ours, theirs := net.Pipe()
+			select {
+			case s.pipes <- theirs:
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				return &line{Conn: ours, cut: s.cut}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+	}
+	s.t.Cleanup(tr.CloseIdleConnections)
+	return client
+}
+
+// Cut makes all connections go dead without a word, as when a router forgets
+// them. New ones work. It is for servers in memory.
+func (s *Server) Cut() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cut.Store(true)
+	s.cut = new(atomic.Bool)
+}
+
+// line is a connection that can go dead: what is written to it is lost, and
+// nothing arrives any more.
+type line struct {
+	net.Conn
+	cut *atomic.Bool
+}
+
+func (l *line) Read(b []byte) (int, error) {
+	for {
+		n, err := l.Conn.Read(b)
+		if err != nil || !l.cut.Load() {
+			return n, err
+		}
+	}
+}
+
+func (l *line) Write(b []byte) (int, error) {
+	if l.cut.Load() {
+		return len(b), nil
+	}
+	return l.Conn.Write(b)
+}
+
 // CAPEM is the certificate clients must trust.
 func (s *Server) CAPEM() []byte {
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.Certificate().Raw})
 }
 
-// Fail makes requests fail with the status fn returns. 0 lets one through.
-func (s *Server) Fail(fn func(*http.Request) int) {
+// Intercept lets fn answer requests in place of the fake. It returns false for
+// those it leaves alone. Nil ends it.
+func (s *Server) Intercept(fn func(http.ResponseWriter, *http.Request) bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.fail = fn
+	s.intercept = fn
+}
+
+// Fail makes requests fail with the status fn returns. 0 lets one through.
+func (s *Server) Fail(fn func(*http.Request) int) {
+	if fn == nil {
+		s.Intercept(nil)
+		return
+	}
+	s.Intercept(func(w http.ResponseWriter, r *http.Request) bool {
+		status := fn(r)
+		if status != 0 {
+			reply(w, status, map[string]string{"message": "made to fail"})
+		}
+		return status != 0
+	})
+}
+
+// Lose drops the answers to requests that fn picks, after the fake has done what
+// they ask for.
+func (s *Server) Lose(fn func(*http.Request) bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lose = fn
+}
+
+// Requests returns how many requests came since the last call, by pattern.
+func (s *Server) Requests() map[string]int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := s.requests
+	s.requests = map[string]int{}
+	return out
+}
+
+// Connections returns how many connections are open and how many there were.
+func (s *Server) Connections() (open, accepted int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.open), s.accepted
 }
 
 // Install puts the App on an account. kind is Organization or User; repos are
@@ -142,6 +341,120 @@ func (s *Server) Uninstall(login string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.installs = slices.DeleteFunc(s.installs, func(i *install) bool { return i.login == login })
+}
+
+// change runs fn on the installation of an account.
+func (s *Server) change(login string, fn func(*install)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, i := range s.installs {
+		if i.login == login {
+			fn(i)
+		}
+	}
+}
+
+// Suspend suspends the App on an account, or lifts that.
+func (s *Server) Suspend(login string, yes bool) {
+	s.change(login, func(i *install) { i.suspended = yes })
+}
+
+// Repos changes the repositories of an account that the App may see.
+func (s *Server) Repos(login string, repos ...string) {
+	s.change(login, func(i *install) { i.repos = repos })
+}
+
+// Archive makes a repository read-only.
+func (s *Server) Archive(login, repo string) {
+	s.change(login, func(i *install) { i.archived = append(i.archived, repo) })
+}
+
+// Rename gives a repository or an organization another name.
+func (s *Server) Rename(from, to string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, i := range s.installs {
+		if i.login == from {
+			i.login = to
+		}
+		for n := range i.repos {
+			if i.repos[n] == from {
+				i.repos[n] = to
+				s.ids[to] = s.ids[from]
+				delete(s.ids, from)
+			}
+		}
+	}
+	for _, v := range s.sets {
+		if v.target == from {
+			v.target = to
+		}
+	}
+}
+
+// AddGroup makes a runner group in an organization.
+func (s *Server) AddGroup(org, name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nextID++
+	s.groups = append(s.groups, &group{s.nextID, org, name})
+}
+
+// RemoveGroup deletes a runner group. Its scale sets move to the default group.
+func (s *Server) RemoveGroup(org, name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.groups = slices.DeleteFunc(s.groups, func(g *group) bool {
+		if g.org != org || g.name != name {
+			return false
+		}
+		for _, v := range s.sets {
+			if v.RunnerGroupID == g.id {
+				v.RunnerGroupID = 1
+			}
+		}
+		return true
+	})
+}
+
+// RemoveSet deletes a scale set, as a person can do on the website. Its jobs go
+// back to the queue.
+func (s *Server) RemoveSet(target, label string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, v := range s.sets {
+		if v.target == target && v.Name == label {
+			s.removeSet(v)
+		}
+	}
+}
+
+func (s *Server) removeSet(v *set) {
+	delete(s.sets, v.ID)
+	for _, j := range s.jobs {
+		if j.set == v && (j.state == "available" || j.state == "assigned") {
+			j.set, j.state = nil, "queued"
+		}
+	}
+	for id, r := range s.runners {
+		if r.set == v && r.job == nil {
+			delete(s.runners, id)
+		}
+	}
+	s.offer()
+	s.cond.Broadcast()
+}
+
+// RemoveRunner deletes a runner, as a person can do on the website.
+func (s *Server) RemoveRunner(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, r := range s.runners {
+		if r.name == name {
+			delete(s.runners, id)
+		}
+	}
+	s.cond.Broadcast()
 }
 
 // Queue adds a job. It waits like at GitHub until a matching scale set exists.
@@ -166,6 +479,21 @@ func (s *Server) Cancel(j *Job) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.complete(j, "canceled")
+}
+
+// Requeue takes an assigned job back because no runner picked it up in time, and
+// offers it again under the same number, all in one message.
+func (s *Server) Requeue(j *Job) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if j.state != "assigned" {
+		s.t.Errorf("a job that is %s cannot be put back", j.state)
+		return
+	}
+	j.state, j.finished = "available", time.Now()
+	s.send(j.set,
+		scaleset.JobAvailable{JobMessageBase: base(j, scaleset.MessageTypeJobAvailable)},
+		scaleset.JobCompleted{Result: "canceled", JobMessageBase: base(j, scaleset.MessageTypeJobCompleted)})
 }
 
 // Wait returns the result and log of a job once it is completed.
@@ -218,6 +546,35 @@ func (s *Server) Runners() []string {
 	return out
 }
 
+// Sessions returns "target label owner" for every open session.
+func (s *Server) Sessions() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []string
+	for _, v := range s.sets {
+		if v.session != nil {
+			out = append(out, v.target+" "+v.Name+" "+v.session.OwnerName)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// Hold gives a scale set a session of somebody else that stays, or ends it.
+func (s *Server) Hold(target, label string, yes bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, v := range s.sets {
+		if v.target == target && v.Name == label {
+			v.session = nil
+			if yes {
+				v.session, v.polled = &scaleset.RunnerScaleSetSession{OwnerName: "somebody else"}, time.Now().AddDate(1, 0, 0)
+			}
+		}
+	}
+	s.cond.Broadcast()
+}
+
 // ScaleSets returns "target label" for every scale set.
 func (s *Server) ScaleSets() []string {
 	s.mu.Lock()
@@ -228,6 +585,18 @@ func (s *Server) ScaleSets() []string {
 	}
 	slices.Sort(out)
 	return out
+}
+
+// ExpireTokens makes GitHub refuse the message tokens it has given out.
+func (s *Server) ExpireTokens() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, v := range s.sets {
+		if v.session != nil {
+			v.session.MessageQueueAccessToken = uuid.NewString()
+		}
+	}
+	s.cond.Broadcast()
 }
 
 // DropSessions forgets all sessions without telling anyone.
@@ -247,6 +616,7 @@ func base(j *Job, kind scaleset.MessageType) scaleset.JobMessageBase {
 		RunnerRequestID: int64(j.id), OwnerName: owner, RepositoryName: repo, JobID: strconv.Itoa(j.id),
 		JobDisplayName: j.Name, JobWorkflowRef: j.Repo + "/.github/workflows/ci.yml@" + j.Ref, WorkflowRunID: int64(j.id) * 10,
 		EventName: j.Event, RequestLabels: []string{j.Label}, QueueTime: j.queued,
+		ScaleSetAssignTime: j.assigned, RunnerAssignTime: j.started, FinishTime: j.finished,
 	}
 }
 
@@ -268,9 +638,9 @@ func (s *Server) offer() {
 	}
 }
 
-func (s *Server) send(v *set, body any) {
+func (s *Server) send(v *set, body ...any) {
 	s.nextID++
-	v.messages = append(v.messages, message{id: s.nextID, body: []any{body}})
+	v.messages = append(v.messages, message{id: s.nextID, body: body})
 	s.cond.Broadcast()
 }
 
@@ -296,7 +666,7 @@ func (s *Server) complete(j *Job, result string) {
 		return
 	}
 	known := j.set != nil && j.state != "available"
-	j.state, j.result = "completed", result
+	j.state, j.result, j.finished = "completed", result, time.Now()
 	if known {
 		m := scaleset.JobCompleted{Result: result, RunnerName: j.runner, JobMessageBase: base(j, scaleset.MessageTypeJobCompleted)}
 		for id, r := range s.runners {
@@ -346,27 +716,44 @@ func (s *Server) routes() http.Handler {
 	handle := func(pattern string, fn func(w http.ResponseWriter, r *http.Request)) {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 			s.mu.Lock()
-			fail := s.fail
+			s.requests[pattern]++
+			intercept, lose := s.intercept, s.lose
 			s.mu.Unlock()
-			if fail != nil {
-				if status := fail(r); status != 0 {
-					http.Error(w, `{"message":"made to fail"}`, status)
-					return
-				}
+			if intercept != nil && intercept(w, r) {
+				return
+			}
+			if lose != nil && lose(r) {
+				fn(httptest.NewRecorder(), r)
+				panic(http.ErrAbortHandler)
 			}
 			fn(w, r)
 		})
 	}
 
 	// The App.
-	handle("GET /api/v3/app/installations", s.listInstallations)
-	handle("POST /api/v3/app/installations/{id}/access_tokens", func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ey") {
-			reply(w, http.StatusUnauthorized, map[string]string{"message": "not a JWT"})
+	handle("GET /api/v3/app", s.asApp(func(w http.ResponseWriter, r *http.Request) {
+		reply(w, http.StatusOK, s.app())
+	}))
+	handle("GET /api/v3/app/installations", s.asApp(s.listInstallations))
+	handle("POST /api/v3/app/installations/{id}/access_tokens", s.asApp(func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for _, in := range s.installs {
+			if strconv.Itoa(in.id) != r.PathValue("id") {
+				continue
+			}
+			if in.suspended {
+				reply(w, http.StatusForbidden, map[string]string{"message": "This installation has been suspended"})
+				return
+			}
+			reply(w, http.StatusCreated, map[string]any{"token": "ghs_" + r.PathValue("id"), "expires_at": time.Now().Add(time.Hour)})
 			return
 		}
-		reply(w, http.StatusCreated, map[string]any{"token": "ghs_" + r.PathValue("id"), "expires_at": time.Now().Add(time.Hour)})
-	})
+		reply(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
+	}))
+	handle("POST /settings/apps/new", s.submitManifest)
+	handle("POST /organizations/{org}/settings/apps/new", s.submitManifest)
+	handle("POST /api/v3/app-manifests/{code}/conversions", s.convertManifest)
 	handle("GET /api/v3/installation/repositories", s.listRepositories)
 	handle("GET /api/v3/repos/{owner}/{repo}/actions/workflows", func(w http.ResponseWriter, r *http.Request) {
 		n := 1
@@ -383,14 +770,27 @@ func (s *Server) routes() http.Handler {
 	const sets = "/tenant/_apis/runtime/runnerscalesets"
 	handle("GET "+sets, s.findSet)
 	handle("POST "+sets, s.createSet)
-	handle("GET "+sets+"/{id}", s.withSet(func(w http.ResponseWriter, r *http.Request, v *set) { reply(w, http.StatusOK, v.RunnerScaleSet) }))
+	handle("GET "+sets+"/{id}", s.withSet(func(w http.ResponseWriter, r *http.Request, v *set) {
+		out := v.RunnerScaleSet
+		out.Statistics = s.statistics(v)
+		reply(w, http.StatusOK, out)
+	}))
 	handle("PATCH "+sets+"/{id}", s.withSet(s.updateSet))
 	handle("DELETE "+sets+"/{id}", s.withSet(func(w http.ResponseWriter, r *http.Request, v *set) {
-		delete(s.sets, v.ID)
+		s.removeSet(v)
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	handle("GET /tenant/_apis/runtime/runnergroups/", func(w http.ResponseWriter, r *http.Request) {
-		reply(w, http.StatusOK, scaleset.RunnerGroupList{Count: 1, RunnerGroups: []scaleset.RunnerGroup{{ID: 7, Name: r.FormValue("groupName")}}})
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		out := scaleset.RunnerGroupList{RunnerGroups: []scaleset.RunnerGroup{}}
+		for _, g := range s.groups {
+			if g.org == target(r) && g.name == r.FormValue("groupName") {
+				out.RunnerGroups = append(out.RunnerGroups, scaleset.RunnerGroup{ID: g.id, Name: g.name})
+			}
+		}
+		out.Count = len(out.RunnerGroups)
+		reply(w, http.StatusOK, out)
 	})
 	handle("POST "+sets+"/{id}/sessions", s.withSet(s.openSession))
 	handle("PATCH "+sets+"/{id}/sessions/{session}", s.withSet(func(w http.ResponseWriter, r *http.Request, v *set) {
@@ -398,7 +798,7 @@ func (s *Server) routes() http.Handler {
 			reply(w, http.StatusNotFound, exception("session not found"))
 			return
 		}
-		v.session.MessageQueueAccessToken = uuid.NewString()
+		v.session.MessageQueueAccessToken, v.polled = uuid.NewString(), time.Now()
 		reply(w, http.StatusOK, v.session)
 	}))
 	handle("DELETE "+sets+"/{id}/sessions/{session}", s.withSet(func(w http.ResponseWriter, r *http.Request, v *set) {
@@ -443,7 +843,11 @@ func (s *Server) listInstallations(w http.ResponseWriter, r *http.Request) {
 	// One per page, to exercise paging.
 	if page = max(page, 1); page <= len(s.installs) {
 		in := s.installs[page-1]
-		out = append(out, map[string]any{"id": in.id, "target_type": in.kind, "account": map[string]string{"login": in.login}})
+		entry := map[string]any{"id": in.id, "target_type": in.kind, "account": map[string]any{"id": in.id, "login": in.login}}
+		if in.suspended {
+			entry["suspended_at"] = "2000-01-01T00:00:00Z"
+		}
+		out = append(out, entry)
 		if page < len(s.installs) {
 			w.Header().Set("Link", fmt.Sprintf(`<%s/api/v3/app/installations?per_page=100&page=%d>; rel="next"`, s.URL, page+1))
 		}
@@ -455,10 +859,16 @@ func (s *Server) listRepositories(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, in := range s.installs {
-		if r.Header.Get("Authorization") == fmt.Sprintf("Bearer ghs_%d", in.id) {
+		if r.Header.Get("Authorization") == fmt.Sprintf("Bearer ghs_%d", in.id) && !in.suspended {
 			repos := []any{}
 			for _, name := range in.repos {
-				repos = append(repos, map[string]any{"full_name": name, "pushed_at": "2026-01-01T00:00:00Z"})
+				if s.ids[name] == 0 {
+					s.nextID++
+					s.ids[name] = s.nextID
+				}
+				repos = append(repos, map[string]any{
+					"id": s.ids[name], "full_name": name, "pushed_at": "1999-01-01T00:00:00Z", "archived": slices.Contains(in.archived, name),
+				})
 			}
 			reply(w, http.StatusOK, map[string]any{"total_count": len(repos), "repositories": repos})
 			return
@@ -468,11 +878,24 @@ func (s *Server) listRepositories(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) registrationToken(w http.ResponseWriter, r *http.Request) {
-	if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ghs_") {
-		reply(w, http.StatusUnauthorized, map[string]string{"message": "Bad credentials"})
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	target := r.PathValue("org")
+	if target == "" {
+		target = r.PathValue("owner") + "/" + r.PathValue("repo")
+	}
+	for _, in := range s.installs {
+		if r.Header.Get("Authorization") != fmt.Sprintf("Bearer ghs_%d", in.id) || in.suspended {
+			continue
+		}
+		if in.login != target && !slices.Contains(in.repos, target) {
+			reply(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
+			return
+		}
+		reply(w, http.StatusCreated, map[string]any{"token": "registration", "expires_at": time.Now().Add(time.Hour)})
 		return
 	}
-	reply(w, http.StatusCreated, map[string]any{"token": "registration", "expires_at": time.Now().Add(time.Hour)})
+	reply(w, http.StatusUnauthorized, map[string]string{"message": "Bad credentials"})
 }
 
 func (s *Server) registration(w http.ResponseWriter, r *http.Request) {
@@ -521,6 +944,12 @@ func (s *Server) createSet(w http.ResponseWriter, r *http.Request) {
 		reply(w, http.StatusBadRequest, exception("bad request"))
 		return
 	}
+	for _, other := range s.sets {
+		if other.target == v.target && other.Name == v.Name && other.RunnerGroupID == v.RunnerGroupID {
+			reply(w, http.StatusConflict, exception("a scale set with this name exists already"))
+			return
+		}
+	}
 	s.nextID++
 	v.ID, v.CreatedOn = s.nextID, time.Now()
 	s.sets[v.ID] = v
@@ -553,10 +982,11 @@ func (s *Server) withSet(fn func(http.ResponseWriter, *http.Request, *set)) func
 }
 
 func (s *Server) openSession(w http.ResponseWriter, r *http.Request, v *set) {
-	if v.session != nil {
-		reply(w, http.StatusConflict, exception("the scale set already has a session for "+v.session.OwnerName))
+	if v.session != nil && time.Since(v.polled) < s.SessionTime {
+		reply(w, http.StatusConflict, exception("The runner scale set "+v.Name+" already has an active session for owner "+v.session.OwnerName+"."))
 		return
 	}
+	v.polled = time.Now()
 	var in scaleset.RunnerScaleSetSession
 	_ = json.NewDecoder(r.Body).Decode(&in)
 	v.session = &scaleset.RunnerScaleSetSession{
@@ -582,6 +1012,7 @@ func (s *Server) poll(w http.ResponseWriter, r *http.Request) {
 	last, _ := strconv.Atoi(r.FormValue("lastMessageId"))
 	timeout := time.AfterFunc(s.PollTime, s.cond.Broadcast)
 	defer timeout.Stop()
+	defer context.AfterFunc(r.Context(), s.cond.Broadcast)()
 	deadline := time.Now().Add(s.PollTime)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -590,6 +1021,7 @@ func (s *Server) poll(w http.ResponseWriter, r *http.Request) {
 		if v == nil {
 			return
 		}
+		v.polled = time.Now()
 		for _, m := range v.messages {
 			if m.id > last {
 				body, _ := json.Marshal(m.body)
@@ -629,7 +1061,7 @@ func (s *Server) acquire(w http.ResponseWriter, r *http.Request, v *set) {
 	got := []int64{}
 	for _, j := range s.jobs {
 		if j.set == v && j.state == "available" && slices.Contains(ids, int64(j.id)) {
-			j.state = "assigned"
+			j.state, j.assigned = "assigned", time.Now()
 			got = append(got, int64(j.id))
 			s.send(v, scaleset.JobAssigned{JobMessageBase: base(j, scaleset.MessageTypeJobAssigned)})
 		}
@@ -717,8 +1149,9 @@ func (s *Server) auth(r *http.Request) *runner {
 }
 
 func (s *Server) runnerJob(w http.ResponseWriter, r *http.Request) {
-	stop := time.AfterFunc(time.Second, s.cond.Broadcast)
-	defer stop.Stop()
+	timeout := time.AfterFunc(time.Second, s.cond.Broadcast)
+	defer timeout.Stop()
+	defer context.AfterFunc(r.Context(), s.cond.Broadcast)()
 	deadline := time.Now().Add(time.Second)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -759,4 +1192,62 @@ func (s *Server) runnerResult(w http.ResponseWriter, r *http.Request) {
 	n.job.log = in.Log
 	s.complete(n.job, in.Result)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// app is the App as GitHub describes it.
+func (s *Server) app() map[string]any {
+	permissions := s.Permissions
+	if permissions == nil {
+		permissions = map[string]string{"organization_self_hosted_runners": "write", "administration": "write", "actions": "read", "metadata": "read"}
+	}
+	return map[string]any{
+		"id": 4711, "slug": "runherd-test", "client_id": ClientID, "name": "Runherd test", "html_url": s.URL + "/github-apps/runherd-test",
+		"permissions": permissions,
+	}
+}
+
+// asApp lets requests through that are signed with the App's key.
+func (s *Server) asApp(fn http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		cut := strings.LastIndexByte(token, '.')
+		sig, err := base64.RawURLEncoding.DecodeString(token[cut+1:])
+		if cut > 0 && err == nil {
+			sum := sha256.Sum256([]byte(token[:cut]))
+			err = rsa.VerifyPKCS1v15(&s.key.PublicKey, crypto.SHA256, sum[:], sig)
+		}
+		if cut <= 0 || err != nil {
+			reply(w, http.StatusUnauthorized, map[string]string{"message": "A JSON web token could not be decoded"})
+			return
+		}
+		fn(w, r)
+	}
+}
+
+// submitManifest does what GitHub does once the person has confirmed the new
+// App: it sends the browser back with a code.
+func (s *Server) submitManifest(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.Manifest = nil
+	if err := json.Unmarshal([]byte(r.PostFormValue("manifest")), &s.Manifest); err != nil {
+		http.Error(w, "the manifest is not JSON", http.StatusUnprocessableEntity)
+		return
+	}
+	back, _ := s.Manifest["redirect_url"].(string)
+	s.code = uuid.NewString()
+	http.Redirect(w, r, back+"?"+url.Values{"code": {s.code}, "state": {r.URL.Query().Get("state")}}.Encode(), http.StatusFound)
+}
+
+func (s *Server) convertManifest(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.code == "" || r.PathValue("code") != s.code {
+		reply(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
+		return
+	}
+	s.code = "" // it works once
+	out := s.app()
+	out["pem"], out["client_secret"], out["webhook_secret"] = string(s.KeyPEM), "unused", nil
+	reply(w, http.StatusCreated, out)
 }

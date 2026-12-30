@@ -1,10 +1,12 @@
 package github
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"slices"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/actions/scaleset"
+	"golang.org/x/sync/errgroup"
 
 	"runherd/internal/api"
 	"runherd/internal/config"
@@ -25,12 +28,19 @@ import (
 
 const (
 	discoverEvery = time.Minute
-	upkeepEvery   = 10 * time.Second
-	keyOwner      = "github.owner"
-	// connecting bounds how many workers set themselves up at the same time, so
-	// that a start with hundreds of repositories does not run into GitHub's rate
-	// limits.
+	// connecting bounds how many workers of one App set themselves up at the same
+	// time, so that a start with hundreds of repositories does not run into
+	// GitHub's rate limits.
 	connecting = 8
+	// missingFor is how long no machine may offer a size before its scale sets
+	// are deleted. A machine may only be on its way into this fleet again.
+	missingFor = 10 * time.Minute
+	// failingFor is how long GitHub may give no list of accounts before people
+	// hear about it.
+	failingFor = 3 * time.Minute
+	// disconnectFor bounds how long a disconnected App is kept to clean up with.
+	disconnectFor = 24 * time.Hour
+	keyOwner      = "github.owner"
 )
 
 // Controller finds out who sends jobs, and runs one worker per target and label.
@@ -44,24 +54,28 @@ type Controller struct {
 	HTTP  *http.Client
 	Log   *slog.Logger
 
-	kick    chan struct{}
-	connect chan struct{}
-	once    sync.Once
-	mu      sync.Mutex
-	running map[string]*running // by target, installation and label
-	roomMu  sync.Mutex
-	owner   string
+	once  sync.Once
+	kick  chan struct{}
+	owner string // what our sessions at GitHub are called
 
-	// used by discover only
-	rests   map[string]*rest            // by App
-	clients map[string]*scaleset.Client // by target and installation
-	repos   map[string]checked          // by name
+	roomMu   sync.Mutex
+	errorMu  sync.Mutex
+	problems map[string]string // what is wrong with a target as a whole, by ID
+
+	// Only Run uses these.
+	sources []*source
+	running map[duty]*running
+	offered map[string]time.Time // when a machine was last there for an App's size
 }
 
-// checked remembers whether a repository has workflows, as of a push.
-type checked struct {
-	pushed    time.Time
-	workflows bool
+// duty is what one worker does. A worker is restarted when any of it changes.
+type duty struct {
+	source       *source
+	target       string // ID
+	name         string
+	installation int64
+	label        string
+	leave        bool // delete the scale set once its last job has ended
 }
 
 type running struct {
@@ -72,11 +86,9 @@ type running struct {
 func (c *Controller) init() {
 	c.once.Do(func() {
 		c.kick = make(chan struct{}, 1)
-		c.connect = make(chan struct{}, connecting)
-		c.running = map[string]*running{}
-		c.rests = map[string]*rest{}
-		c.clients = map[string]*scaleset.Client{}
-		c.repos = map[string]checked{}
+		c.running = map[duty]*running{}
+		c.offered = map[string]time.Time{}
+		c.problems = map[string]string{}
 	})
 }
 
@@ -101,24 +113,33 @@ func (c *Controller) Run(ctx context.Context) error {
 		return err
 	}
 	c.owner = string(owner)
-	defer c.stopAll()
-	for {
-		changed, offered := c.Fleet.Changed(fleet.Machines), c.offered(nil)
-		if err := c.discover(ctx); err != nil && ctx.Err() == nil {
-			c.Log.Error("looking for repositories failed", "error", err)
+	c.HTTP = forPolls(c.HTTP)
+	defer c.HTTP.CloseIdleConnections()
+	defer func() { c.stop(func(duty) bool { return true }) }()
+	for all := false; ; {
+		changed, offers := c.Fleet.Changed(fleet.Machines), c.offers()
+		if err := c.round(ctx, all); err != nil && ctx.Err() == nil {
+			c.Log.Error("could not bring the work for GitHub up to date", "error", err)
 		}
-		for next := time.After(discoverEvery); next != nil; {
+		all = false
+		wait := discoverEvery
+		for _, s := range c.sources {
+			if s.rest != nil {
+				wait = min(wait, time.Until(s.next))
+			}
+		}
+		for next := time.After(wait); next != nil; {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
 			case <-next:
 				next = nil
 			case <-c.kick:
-				next = nil
+				all, next = true, nil
 			case <-changed:
-				// Ask GitHub again only when the machines bring something new.
+				// Machines change all the time, what they can run hardly ever.
 				changed = c.Fleet.Changed(fleet.Machines)
-				if !slices.Equal(c.offered(nil), offered) {
+				if !slices.Equal(c.offers(), offers) {
 					next = nil
 				}
 			}
@@ -126,231 +147,609 @@ func (c *Controller) Run(ctx context.Context) error {
 	}
 }
 
-// offered lists the sizes that some machine with the labels could run.
-func (c *Controller) offered(machines map[string]string) []string {
+// offers lists what the machines could run now, by App and size.
+func (c *Controller) offers() []string {
 	var out []string
-	for name := range c.Sizes {
-		if c.Fleet.Offered(name, machines) {
-			out = append(out, name)
+	for _, s := range c.sources {
+		for name := range c.Sizes {
+			if c.Fleet.Offered(name, s.policy.Machines) {
+				out = append(out, s.app.Name+"/"+name)
+			}
 		}
 	}
 	slices.Sort(out)
 	return out
 }
 
-func (c *Controller) stopAll() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, r := range c.running {
-		r.stop()
+// round asks GitHub about the Apps whose turn it is, or about all of them, and
+// adapts targets and workers.
+func (c *Controller) round(ctx context.Context, all bool) error {
+	if err := c.load(ctx); err != nil {
+		return err
 	}
-	for _, r := range c.running {
-		<-r.done
+	targets, err := c.DB.Targets(ctx)
+	if err != nil {
+		return err
 	}
-	clear(c.running)
+	repos := map[int64]bool{} // installations of which we know single repositories
+	for _, t := range targets {
+		if !t.Gone && isRepo(t.Name) {
+			repos[t.InstallationID] = true
+		}
+	}
+	var wg sync.WaitGroup
+	for _, s := range c.sources {
+		if s.rest != nil && (all && patience(s.err) == 0 || !time.Now().Before(s.next)) {
+			wg.Go(func() { s.ask(ctx, repos, c.Log) })
+		}
+	}
+	wg.Wait()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return c.arrange(ctx, targets)
 }
 
-// apps merges the Apps from the configuration file with those that were
-// connected at run time. An entry in the file that has the name of a connected
-// App and no client ID sets that App's policy.
-func (c *Controller) apps(ctx context.Context) ([]*account, error) {
-	var out []*account
+func isRepo(name string) bool {
+	return strings.Contains(name, "/") && !strings.HasPrefix(name, "enterprises/")
+}
+
+// load reads the Apps from the configuration file and those that were connected
+// at run time. An entry in the file that has the name of a connected App and no
+// client ID sets that App's policy.
+func (c *Controller) load(ctx context.Context) error {
+	stored, err := c.DB.Apps(ctx)
+	if err != nil {
+		return err
+	}
+	var all []*source
 	policies := map[string]config.Policy{}
 	for _, g := range c.Apps {
 		if g.ClientID == "" {
 			policies[g.Name] = g.Policy
 			continue
 		}
-		a := &account{app: App{Name: g.Name, URL: g.URL, ClientID: g.ClientID}, policy: g.Policy}
+		s := &source{app: App{Name: g.Name, URL: g.URL, ClientID: g.ClientID}, policy: g.Policy}
 		if len(g.SignCommand) > 0 {
-			a.app.Signer = CommandSigner(g.ClientID, g.SignCommand)
+			s.app.Signer, s.key = CommandSigner(g.ClientID, g.SignCommand), strings.Join(g.SignCommand, "\x00")
 		} else {
 			key, err := os.ReadFile(g.PrivateKeyFile)
-			if err == nil {
-				a.app.Signer, err = KeySigner(g.ClientID, key)
+			s.sign(key, err)
+		}
+		all = append(all, s)
+	}
+	for _, a := range stored {
+		if slices.ContainsFunc(all, func(s *source) bool { return s.app.Name == a.Name }) {
+			if c.sources == nil {
+				c.Log.Error("the configuration file has a GitHub App with the name of a connected one, which is ignored now", "app", a.Name)
 			}
-			if err != nil {
-				return nil, fmt.Errorf("GitHub App %s: %w", g.Name, err)
-			}
+			continue
 		}
-		out = append(out, a)
+		s := &source{app: App{Name: a.Name, URL: a.URL, ClientID: a.ClientID}, policy: config.Policy{RunnerGroup: scaleset.DefaultRunnerGroup}, stored: a}
+		if p, ok := policies[a.Name]; ok {
+			s.policy = p
+		}
+		s.sign(c.Box.Open("app/"+a.ID, a.KeySealed))
+		all = append(all, s)
 	}
-	stored, err := c.DB.Apps(ctx)
-	if err != nil {
-		return nil, err
+	for n, s := range all {
+		var old *source
+		if at := slices.IndexFunc(c.sources, func(old *source) bool { return old.app.Name == s.app.Name }); at >= 0 {
+			old = c.sources[at]
+		}
+		if s.badKey != "" && (old == nil || old.badKey != s.badKey) {
+			c.Log.Error("cannot use the key of a GitHub App", "app", s.app.Name, "error", s.badKey)
+		}
+		// Keep one that is the same, or whose key cannot be read right now.
+		if old != nil && (s.badKey != "" || old.key == s.key && old.app.URL == s.app.URL && old.app.ClientID == s.app.ClientID) {
+			old.stored, old.badKey = s.stored, s.badKey
+			all[n] = old
+			continue
+		}
+		s.since, s.connect = time.Now(), make(chan struct{}, connecting)
+		s.places, s.repos = map[int64]*place{}, map[string]checked{}
+		if s.badKey == "" {
+			s.rest = newREST(s.app, c.HTTP)
+		} else {
+			s.err = problem("The key of the GitHub App " + s.app.Name + " cannot be used: " + s.badKey)
+		}
 	}
-	for _, s := range stored {
-		key, err := c.Box.Open("app/"+s.ID, s.KeySealed)
-		if err != nil {
-			return nil, err
-		}
-		signer, err := KeySigner(s.ClientID, key)
-		if err != nil {
-			return nil, fmt.Errorf("GitHub App %s: %w", s.Name, err)
-		}
-		policy, ok := policies[s.Name]
-		if !ok {
-			policy = config.Policy{RunnerGroup: "default"}
-		}
-		out = append(out, &account{app: App{Name: s.Name, URL: s.URL, ClientID: s.ClientID, Signer: signer}, policy: policy})
-	}
-	return out, nil
+	c.sources = all
+	return nil
 }
 
-// account is an App with its policy.
-type account struct {
-	app    App
-	policy config.Policy
-}
-
-// found is a target as GitHub reports it.
-type found struct {
-	name         string
-	installation int64
-}
-
-// discover updates the list of targets and the workers.
-func (c *Controller) discover(ctx context.Context) error {
-	apps, err := c.apps(ctx)
+// arrange brings targets and workers in line with what GitHub last said.
+func (c *Controller) arrange(ctx context.Context, targets []*store.Target) error {
+	list, err := c.DB.ScaleSets(ctx)
 	if err != nil {
 		return err
+	}
+	sets := map[string][]*store.ScaleSet{}
+	for _, v := range list {
+		sets[v.TargetID] = append(sets[v.TargetID], v)
 	}
 	var errs []error
-	want := map[string]bool{}
-	complete := map[string]bool{} // Apps whose list is known to be complete
-	for _, a := range apps {
-		targets, err := c.targets(ctx, a)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("GitHub App %s: %w", a.app.Name, err))
-			continue
+	duties := map[duty]store.Target{}
+	problems := map[string]string{}
+	served := map[string]bool{}
+	leave := func(d duty, t *store.Target, set *store.ScaleSet) {
+		d.label, d.leave = set.Label, true
+		if set.RemoteID != 0 {
+			duties[d] = *t
+		} else if err := c.DB.DeleteScaleSet(ctx, set.ID); err != nil { // it only held an error
+			errs = append(errs, err)
 		}
-		complete[a.app.Name] = true
-		for _, f := range targets {
-			t, err := c.upsert(ctx, a, f)
-			if err != nil {
-				errs = append(errs, err)
-				continue
-			}
-			base := fmt.Sprintf("%s/%d/", t.ID, t.InstallationID)
-			if c.clients[base] == nil {
-				if c.clients[base], err = c.client(a, t); err != nil {
+	}
+	for _, s := range c.sources {
+		for installation, p := range s.places {
+			for _, f := range p.wanted {
+				if s.removed() {
+					break
+				}
+				t, err := c.target(ctx, s, installation, f, served)
+				if err != nil {
 					errs = append(errs, err)
+				}
+				if t == nil {
 					continue
 				}
-			}
-			for _, label := range c.labels(a) {
-				want[base+label] = true
-				c.start(ctx, base+label, a, *t, label, c.clients[base])
+				served[t.ID] = true
+				problems[t.ID] = s.problem(p, t)
+				d := duty{source: s, target: t.ID, name: t.Name, installation: installation}
+				labels := c.labels(s, sets[t.ID])
+				for _, d.label = range labels {
+					duties[d] = *t
+				}
+				for _, set := range sets[t.ID] {
+					if !slices.Contains(labels, set.Label) {
+						leave(d, t, set)
+					}
+				}
 			}
 		}
 	}
-	return errors.Join(append(errs, c.retire(ctx, want, complete, apps))...)
-}
 
-// retire stops workers nobody wants any more, unless GitHub could not be asked.
-func (c *Controller) retire(ctx context.Context, want, complete map[string]bool, apps []*account) error {
-	targets, err := c.DB.Targets(ctx)
-	if err != nil {
-		return err
-	}
-	exists := map[string]bool{}
-	for _, a := range apps {
-		exists[a.app.Name] = true
-	}
+	idle := map[string]bool{} // targets that cannot send jobs
 	for _, t := range targets {
-		if t.Kind != "github" || (exists[t.App] && !complete[t.App]) {
+		if t.Kind != "github" || t.Gone || served[t.ID] {
 			continue
 		}
-		wanted := false
-		for key := range want {
-			wanted = wanted || strings.HasPrefix(key, t.ID+"/")
-		}
-		c.mu.Lock()
-		var stopped []*running
-		for key, r := range c.running {
-			if strings.HasPrefix(key, t.ID+"/") && !want[key] {
-				r.stop()
-				stopped = append(stopped, r)
-				delete(c.running, key)
+		var s *source
+		if n := slices.IndexFunc(c.sources, func(s *source) bool { return s.app.Name == t.App }); n >= 0 {
+			s = c.sources[n]
+			if !s.known {
+				problems[t.ID] = s.problem(nil, t)
+				continue // nothing is certain yet
+			}
+			p := s.places[t.InstallationID]
+			switch {
+			case p == nil:
+			case p.suspended:
+				idle[t.ID] = true
+				problems[t.ID] = explain(&Error{Status: http.StatusForbidden, Message: "This installation has been suspended"}, t)
+				continue
+			case isRepo(t.Name) && p.err != nil:
+				problems[t.ID] = s.problem(p, t)
+				continue
+			case len(sets[t.ID]) > 0 && (!isRepo(t.Name) || p.usable[t.Name]):
+				problems[t.ID] = s.problem(p, t)
+				for _, set := range sets[t.ID] {
+					leave(duty{source: s, target: t.ID, name: t.Name, installation: t.InstallationID}, t, set)
+				}
+				continue
 			}
 		}
-		c.mu.Unlock()
-		for _, r := range stopped {
-			<-r.done
+		if s == nil && len(sets[t.ID]) > 0 {
+			c.Log.Warn("this server no longer has the GitHub App, so its scale sets stay at GitHub; delete them there", "app", t.App, "target", t.Name)
 		}
-		if t.Gone == wanted {
-			if _, err := c.DB.UpdateTarget(ctx, t.ID, func(t *store.Target) error { t.Gone = !wanted; return nil }); err != nil {
+		// Uninstalled, deleted or archived. The scale sets are remembered, in case
+		// it comes back.
+		idle[t.ID] = true
+		if _, err := c.DB.UpdateTarget(ctx, t.ID, func(t *store.Target) error { t.Gone = true; return nil }); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		t.Gone = true
+	}
+	for _, i := range c.Fleet.Instances(func(i *store.Instance) bool { return idle[i.TargetID] && !i.HadJob() && i.State != api.InstanceEnding }) {
+		if err := c.Fleet.End(ctx, i.ID, "the GitHub App cannot be used there any more"); err != nil && !errors.Is(err, store.ErrNotFound) {
+			errs = append(errs, err)
+		}
+	}
+
+	c.stop(func(d duty) bool { _, ok := duties[d]; return !ok })
+	for d, t := range duties {
+		if c.running[d] == nil {
+			errs = append(errs, c.start(ctx, d, t))
+		}
+	}
+	c.errorMu.Lock()
+	c.problems = problems
+	c.errorMu.Unlock()
+	for _, t := range targets {
+		if t.Kind == "github" && t.Error != firstError(problems[t.ID], sets[t.ID]) {
+			errs = append(errs, c.report(ctx, t.ID))
+		}
+	}
+	return errors.Join(append(errs, c.disconnect(ctx, targets))...)
+}
+
+// disconnect forgets Apps that an administrator has removed, once their scale
+// sets are deleted.
+func (c *Controller) disconnect(ctx context.Context, targets []*store.Target) error {
+	for _, s := range c.sources {
+		if !s.removed() {
+			continue
+		}
+		left := slices.ContainsFunc(targets, func(t *store.Target) bool { return t.App == s.app.Name && !t.Gone })
+		status := 0
+		if s.err != nil {
+			status, _ = said(s.err)
+		}
+		refused := s.rest == nil || status == http.StatusUnauthorized || status == http.StatusNotFound
+		if s.known && !left || refused || time.Since(s.stored.Removed) > disconnectFor {
+			c.Log.Info("the GitHub App is disconnected", "app", s.app.Name)
+			if err := c.DB.DeleteApp(ctx, s.stored.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
 				return err
 			}
+			c.Refresh()
 		}
 	}
 	return nil
 }
 
-// targets asks GitHub where an App is installed. An organization is one target;
-// for a user each repository is one, because GitHub has no runners for users.
-func (c *Controller) targets(ctx context.Context, a *account) ([]found, error) {
-	r := c.rests[a.app.Name]
-	if r == nil || r.app.ClientID != a.app.ClientID {
-		r = newREST(a.app, c.HTTP)
-		c.rests[a.app.Name] = r
+// target returns the record of a target, which may have got a new name since. It
+// returns nil when another App serves it already.
+func (c *Controller) target(ctx context.Context, s *source, installation int64, f found, served map[string]bool) (*store.Target, error) {
+	address := s.app.URL + "/" + f.name
+	key := fmt.Sprintf("github.target/%s/%t/%d", s.app.URL, isRepo(f.name), f.id)
+	known, err := c.DB.Get(ctx, key)
+	var t *store.Target
+	if err == nil {
+		t, err = c.DB.Target(ctx, string(known))
 	}
-	installations, err := r.installations(ctx)
-	if err != nil {
+	if errors.Is(err, store.ErrNotFound) {
+		t, err = c.DB.TargetByURL(ctx, address)
+	}
+	fresh := errors.Is(err, store.ErrNotFound)
+	if fresh {
+		t, err = &store.Target{ID: id.New("tgt"), Kind: "github", CreatedAt: time.Now().UTC()}, nil
+	}
+	if err != nil || served[t.ID] {
 		return nil, err
 	}
-	var out []found
-	for _, in := range installations {
-		if in.SuspendedAt != nil {
-			continue
+	if t.URL == address && t.App == s.app.Name && t.InstallationID == installation && !t.Gone {
+		return t, nil
+	}
+	change := func(t *store.Target) error {
+		t.App, t.Name, t.URL, t.InstallationID, t.Gone = s.app.Name, f.name, address, installation, false
+		return nil
+	}
+	if fresh {
+		_ = change(t)
+		err = c.DB.PutTarget(ctx, t)
+	} else {
+		t, err = c.DB.UpdateTarget(ctx, t.ID, change)
+	}
+	if err == nil {
+		err = c.DB.Set(ctx, key, []byte(t.ID))
+	}
+	return t, err
+}
+
+// labels returns the sizes to offer at a target: those in the policy, or all that
+// a machine could run.
+func (c *Controller) labels(s *source, sets []*store.ScaleSet) []string {
+	if len(s.policy.Labels) > 0 {
+		return s.policy.Labels
+	}
+	var out []string
+	for name := range c.Sizes {
+		key := s.app.Name + "/" + name
+		offered := c.Fleet.Offered(name, s.policy.Machines)
+		if offered || c.offered[key].IsZero() {
+			c.offered[key] = time.Now()
 		}
-		login := in.Account.Login
-		if in.TargetType == "Enterprise" {
-			if selected(a.policy, "enterprises/"+in.Account.Slug) {
-				out = append(out, found{name: "enterprises/" + in.Account.Slug, installation: in.ID})
-			}
-			continue
+		exists := slices.ContainsFunc(sets, func(v *store.ScaleSet) bool { return v.Label == name && v.RemoteID != 0 })
+		if offered || exists && time.Since(c.offered[key]) < missingFor {
+			out = append(out, name)
 		}
-		if in.TargetType == "Organization" && !named(a.policy.Only, login+"/") {
-			if selected(a.policy, login) {
-				out = append(out, found{name: login, installation: in.ID})
-			}
-			continue
+	}
+	return out
+}
+
+// firstError is what people see as a target's error: what is wrong with it as a
+// whole, or else with one of its sizes.
+func firstError(problem string, sets []*store.ScaleSet) string {
+	for _, v := range sets {
+		problem = cmp.Or(problem, v.Error)
+	}
+	return problem
+}
+
+// report brings a target's error up to date.
+func (c *Controller) report(ctx context.Context, targetID string) error {
+	c.errorMu.Lock()
+	defer c.errorMu.Unlock()
+	sets, err := c.DB.ScaleSets(ctx)
+	if err != nil {
+		return err
+	}
+	sets = slices.DeleteFunc(sets, func(v *store.ScaleSet) bool { return v.TargetID != targetID })
+	text := firstError(c.problems[targetID], sets)
+	_, err = c.DB.UpdateTarget(ctx, targetID, func(t *store.Target) error {
+		if t.Error == text {
+			return nil
 		}
-		repos, err := r.repositories(ctx, in.ID)
+		t.Error, t.ErrorAt = text, time.Time{}
+		if text != "" {
+			t.ErrorAt = time.Now().UTC()
+		}
+		return nil
+	})
+	return err
+}
+
+// room enforces max_jobs of an App over all of its workers.
+func (c *Controller) room(s *source) func(context.Context, int) (int, func()) {
+	return func(ctx context.Context, want int) (int, func()) {
+		if s.policy.MaxJobs == 0 {
+			return want, func() {}
+		}
+		c.roomMu.Lock()
+		targets, err := c.DB.Targets(ctx)
+		if err != nil {
+			return 0, c.roomMu.Unlock
+		}
+		mine := map[string]bool{}
+		for _, t := range targets {
+			mine[t.ID] = t.App == s.app.Name && t.Kind == "github"
+		}
+		used := len(c.Fleet.Instances(func(i *store.Instance) bool { return mine[i.TargetID] && i.State != api.InstanceEnding }))
+		return max(min(want, s.policy.MaxJobs-used), 0), c.roomMu.Unlock
+	}
+}
+
+func (c *Controller) start(ctx context.Context, d duty, t store.Target) error {
+	set, err := c.DB.ScaleSet(ctx, t.ID, d.label)
+	if errors.Is(err, store.ErrNotFound) {
+		set, err = &store.ScaleSet{ID: id.New("set"), TargetID: t.ID, Label: d.label}, nil
+	}
+	if err != nil {
+		return err
+	}
+	client, err := d.source.client(&t, c.HTTP)
+	if err != nil {
+		return err
+	}
+	ctx, stop := context.WithCancel(ctx)
+	r := &running{stop: stop, done: make(chan struct{})}
+	c.running[d] = r
+	w := &worker{
+		c: c, duty: d, target: t, set: set, client: client, limit: &d.source.places[d.installation].limit, room: c.room(d.source),
+		log: c.Log.With("target", t.Name, "label", d.label), lock: make(chan struct{}, 1), news: make(chan struct{}, 1),
+	}
+	go func() {
+		defer close(r.done)
+		w.run(ctx)
+	}()
+	return nil
+}
+
+// stop ends the workers that match and waits for them.
+func (c *Controller) stop(match func(duty) bool) {
+	var stopped []*running
+	for d, r := range c.running {
+		if match(d) {
+			r.stop()
+			stopped = append(stopped, r)
+			delete(c.running, d)
+		}
+	}
+	for _, r := range stopped {
+		<-r.done
+	}
+}
+
+// source is a GitHub App and what GitHub last said about it.
+type source struct {
+	app     App
+	key     string // tells whether the credentials have changed
+	badKey  string // why the key that is there now is of no use
+	policy  config.Policy
+	stored  *store.App // nil for an App from the configuration file
+	rest    *rest      // nil when the App has no usable key
+	connect chan struct{}
+
+	known  bool             // whether GitHub has answered at all
+	places map[int64]*place // by installation
+	repos  map[string]checked
+	next   time.Time // when to ask again
+	since  time.Time // when GitHub last answered
+	retry  backoff
+	err    error
+
+	clients map[string]*scaleset.Client // by installation and name
+}
+
+// place is one installation of an App.
+type place struct {
+	suspended bool
+	wanted    []found         // whom to serve there
+	usable    map[string]bool // the repositories that could be served, if we asked
+	err       error
+	limit     limit
+}
+
+// found is a target as GitHub reports it: an organization, or a repository of a
+// user, because GitHub has no runners for users.
+type found struct {
+	id   int64 // stays the same when the name changes
+	name string
+}
+
+// checked remembers whether a repository has workflows, as of a push.
+type checked struct {
+	pushed    time.Time
+	workflows bool
+}
+
+func (s *source) removed() bool { return s.stored != nil && !s.stored.Removed.IsZero() }
+
+func (s *source) sign(key []byte, err error) {
+	if err == nil {
+		s.key = string(key)
+		s.app.Signer, err = KeySigner(s.app.ClientID, key)
+	}
+	if err != nil {
+		s.badKey = err.Error()
+	}
+}
+
+// problem says why GitHub gives no list, if that is not just a moment's trouble.
+func (s *source) problem(p *place, t *store.Target) string {
+	err := s.err
+	if err == nil && p != nil {
+		err = p.err
+	}
+	if err == nil || s.known && time.Since(s.since) < failingFor {
+		return ""
+	}
+	return explain(err, t)
+}
+
+// client returns the client for a target, which its workers share.
+func (s *source) client(t *store.Target, h *http.Client) (*scaleset.Client, error) {
+	key := fmt.Sprintf("%d/%s", t.InstallationID, t.Name)
+	if s.clients == nil {
+		s.clients = map[string]*scaleset.Client{}
+	}
+	if s.clients[key] == nil {
+		retry := scaleset.DefaultRetryConfig()
+		retry.OnRateLimit = scaleset.RateLimitRetries(scaleset.RateLimitRule{}, scaleset.RateLimitRule{}) // waiting is our business
+		client, err := scaleset.NewClientWithJWTProvider(scaleset.ClientWithJWTProviderConfig{
+			GitHubConfigURL: t.URL, InstallationID: t.InstallationID,
+			SystemInfo: scaleset.SystemInfo{System: "runherd", Version: version.Version, CommitSHA: version.Commit(), Subsystem: "server"},
+		}, s.app.Signer, scaleset.WithHTTPClient(h), scaleset.WithRetry(retry))
 		if err != nil {
 			return nil, err
 		}
-		for _, repo := range repos {
-			if !repo.Archived && !repo.Disabled && selected(a.policy, repo.FullName) && c.hasWorkflows(ctx, r, in.ID, repo) {
-				out = append(out, found{name: repo.FullName, installation: in.ID})
+		s.clients[key] = client
+	}
+	return s.clients[key], nil
+}
+
+// ask finds out where the App is installed and whom to serve there. What GitHub
+// does not answer stays as it was.
+func (s *source) ask(ctx context.Context, repos map[int64]bool, log *slog.Logger) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	s.next = time.Now().Add(discoverEvery*3/4 + rand.N(discoverEvery/2))
+	list, err := s.rest.installations(ctx)
+	s.err = err
+	if err != nil {
+		wait := s.retry.after(err)
+		s.next = time.Now().Add(wait)
+		log.Warn("GitHub does not say where an App is installed", "app", s.app.Name, "error", err, "retry_in", wait)
+		return
+	}
+	places := map[int64]*place{}
+	for _, in := range list {
+		p := s.places[in.ID]
+		if p == nil {
+			p = &place{}
+		}
+		places[in.ID], p.suspended = p, in.SuspendedAt != nil
+		if p.suspended {
+			p.wanted = nil
+			continue
+		}
+		login := cmp.Or(in.Account.Login, "enterprises/"+in.Account.Slug)
+		single := in.TargetType == "User" || named(s.policy.Only, login+"/")
+		if single || repos[in.ID] {
+			if p.limit.left() > 0 {
+				continue
+			}
+			if p.err = s.look(ctx, in.ID, p, single); p.err != nil {
+				p.limit.hit(p.err)
+				wait := s.retry.after(p.err)
+				s.next = time.Now().Add(min(wait, discoverEvery))
+				log.Warn("GitHub does not list the repositories of an account", "app", s.app.Name, "account", login, "error", p.err)
+			}
+		}
+		if !single {
+			p.wanted = nil
+			if selected(s.policy, login) {
+				p.wanted = []found{{in.Account.ID, login}}
 			}
 		}
 	}
-	return out, nil
+	s.places, s.known, s.since = places, true, time.Now()
+}
+
+// look lists the repositories of an installation, and picks those to serve when
+// they are served one by one.
+func (s *source) look(ctx context.Context, installation int64, p *place, single bool) error {
+	repos, err := s.rest.repositories(ctx, installation)
+	if err != nil {
+		return err
+	}
+	usable, wanted := map[string]bool{}, []found{}
+	var mu sync.Mutex
+	var g errgroup.Group
+	g.SetLimit(connecting)
+	for _, r := range repos {
+		if r.Archived || r.Disabled {
+			continue
+		}
+		usable[r.FullName] = true
+		if !single || !selected(s.policy, r.FullName) {
+			continue
+		}
+		g.Go(func() error {
+			yes, err := s.hasWorkflows(ctx, installation, r, &mu)
+			if err != nil || !yes {
+				return err
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			wanted = append(wanted, found{r.ID, r.FullName})
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	p.usable = usable
+	if single {
+		p.wanted = wanted
+	}
+	return nil
 }
 
 // hasWorkflows keeps repositories without any CI from costing a connection per
 // label. It asks again after each push.
-func (c *Controller) hasWorkflows(ctx context.Context, r *rest, installation int64, repo repository) bool {
-	known, ok := c.repos[repo.FullName]
-	if ok && known.pushed.Equal(repo.PushedAt) {
-		return known.workflows
+func (s *source) hasWorkflows(ctx context.Context, installation int64, r repository, mu *sync.Mutex) (bool, error) {
+	mu.Lock()
+	known, ok := s.repos[r.FullName]
+	mu.Unlock()
+	if ok && known.pushed.Equal(r.PushedAt) {
+		return known.workflows, nil
 	}
-	n, err := r.workflows(ctx, installation, repo.FullName)
+	n, err := s.rest.workflows(ctx, installation, r.FullName)
+	if e, ok := errors.AsType[*Error](err); ok && e.RetryAfter == 0 && e.Status/100 == 4 {
+		return true, nil // the App may not look, so assume there are some
+	}
 	if err != nil {
-		c.Log.Debug("cannot tell whether a repository has workflows, assuming so", "repository", repo.FullName, "error", err)
-		return true
+		return false, err
 	}
-	c.repos[repo.FullName] = checked{pushed: repo.PushedAt, workflows: n > 0}
-	return n > 0
-}
-
-func (c *Controller) client(a *account, t *store.Target) (*scaleset.Client, error) {
-	return scaleset.NewClientWithJWTProvider(scaleset.ClientWithJWTProviderConfig{
-		GitHubConfigURL: t.URL, InstallationID: t.InstallationID,
-		SystemInfo: scaleset.SystemInfo{System: "runherd", Version: version.Version, CommitSHA: version.Commit(), Subsystem: "server"},
-	}, a.app.Signer, scaleset.WithHTTPClient(c.HTTP), scaleset.WithRetry(scaleset.DefaultRetryConfig()))
+	// GitHub notices a new workflow a moment after the push.
+	if n > 0 || time.Since(r.PushedAt) > 10*time.Minute {
+		mu.Lock()
+		s.repos[r.FullName] = checked{pushed: r.PushedAt, workflows: n > 0}
+		mu.Unlock()
+	}
+	return n > 0, nil
 }
 
 // named reports whether an entry of the list starts with prefix.
@@ -366,227 +765,4 @@ func selected(p config.Policy, name string) bool {
 		return slices.ContainsFunc(list, func(s string) bool { return strings.EqualFold(s, name) || strings.EqualFold(s, owner) })
 	}
 	return (len(p.Only) == 0 || in(p.Only)) && !in(p.Except)
-}
-
-func (c *Controller) upsert(ctx context.Context, a *account, f found) (*store.Target, error) {
-	address := a.app.URL + "/" + f.name
-	t, err := c.DB.TargetByURL(ctx, address)
-	if errors.Is(err, store.ErrNotFound) {
-		t = &store.Target{ID: id.New("tgt"), Kind: "github", URL: address, CreatedAt: time.Now().UTC()}
-		err = nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if t.App == a.app.Name && t.Name == f.name && t.InstallationID == f.installation && !t.Gone {
-		return t, nil
-	}
-	t.App, t.Name, t.InstallationID, t.Gone = a.app.Name, f.name, f.installation, false
-	return t, c.DB.PutTarget(ctx, t)
-}
-
-// labels returns the sizes to offer: those in the policy, or all that a machine
-// could run.
-func (c *Controller) labels(a *account) []string {
-	if len(a.policy.Labels) > 0 {
-		return a.policy.Labels
-	}
-	return c.offered(a.policy.Machines)
-}
-
-// room enforces max_jobs of an App over all of its workers.
-func (c *Controller) room(a *account) func(int) (int, func()) {
-	if a.policy.MaxJobs == 0 {
-		return nil
-	}
-	return func(want int) (int, func()) {
-		c.roomMu.Lock()
-		targets, err := c.DB.Targets(context.Background())
-		if err != nil {
-			return 0, c.roomMu.Unlock
-		}
-		mine := map[string]bool{}
-		for _, t := range targets {
-			mine[t.ID] = t.App == a.app.Name && t.Kind == "github"
-		}
-		used := len(c.Fleet.Instances(func(i *store.Instance) bool { return mine[i.TargetID] && i.State != api.InstanceEnding }))
-		return max(min(want, a.policy.MaxJobs-used), 0), c.roomMu.Unlock
-	}
-}
-
-func (c *Controller) start(ctx context.Context, key string, a *account, t store.Target, label string, client *scaleset.Client) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.running[key] != nil {
-		return
-	}
-	ctx, stop := context.WithCancel(ctx)
-	r := &running{stop: stop, done: make(chan struct{})}
-	c.running[key] = r
-	log := c.Log.With("target", t.Name, "label", label)
-	go func() {
-		defer close(r.done)
-		c.serve(ctx, a, t, label, client, log)
-	}()
-}
-
-// serve keeps one scale set going, whatever happens.
-func (c *Controller) serve(ctx context.Context, a *account, t store.Target, label string, client *scaleset.Client, log *slog.Logger) {
-	const slowest = time.Minute
-	pause := time.Second
-	for ctx.Err() == nil {
-		began := time.Now()
-		err := c.serveOnce(ctx, a, t, label, client, log)
-		if ctx.Err() != nil {
-			return
-		}
-		if time.Since(began) > slowest {
-			pause = time.Second
-		}
-		wait := pause
-		var limit *scaleset.RateLimitError
-		switch {
-		case errors.Is(err, errReopen):
-			log.Info("reopening the session", "reason", err)
-			wait = time.Second
-		case errors.Is(err, scaleset.ConflictError):
-			// Our own session from before a crash, or another server.
-			wait = 15 * time.Second
-			err = errors.New("another server listens for these jobs, or this one did until a moment ago")
-		case errors.As(err, &limit) && limit.RetryAfter > 0:
-			wait = limit.RetryAfter
-		}
-		if err != nil && !errors.Is(err, errReopen) {
-			log.Warn("connection to GitHub failed", "error", err, "retry_in", wait)
-			c.note(t.ID, label, err)
-		}
-		pause = min(pause*2, slowest)
-		select {
-		case <-ctx.Done():
-		case <-time.After(wait):
-		}
-	}
-}
-
-// note stores the error for people to see.
-func (c *Controller) note(targetID, label string, cause error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	now := time.Now().UTC()
-	if set, err := c.DB.ScaleSet(ctx, targetID, label); err == nil {
-		set.Error, set.ErrorAt = cause.Error(), now
-		_ = c.DB.PutScaleSet(ctx, set)
-		return
-	}
-	_, _ = c.DB.UpdateTarget(ctx, targetID, func(t *store.Target) error { t.Error, t.ErrorAt = cause.Error(), now; return nil })
-}
-
-func (c *Controller) serveOnce(ctx context.Context, a *account, t store.Target, label string, client *scaleset.Client, log *slog.Logger) error {
-	select {
-	case c.connect <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	connected := sync.OnceFunc(func() { <-c.connect })
-	defer connected()
-	set, err := c.ensure(ctx, client, a, t, label)
-	if err != nil {
-		return err
-	}
-	w := &worker{
-		db: c.DB, fleet: c.Fleet, log: log, now: time.Now, target: t, label: label, remote: client, set: set,
-		policy: Policy{
-			AllowForks: a.policy.AllowForks, Machines: a.policy.Machines, MaxDuration: c.Jobs.MaxDuration.D(),
-			ServerURL: a.app.URL, Room: c.room(a),
-		},
-	}
-
-	// VMs need attention even while no session can be opened.
-	ctx, cancel := context.WithCancel(ctx)
-	upkeep := make(chan struct{})
-	go func() {
-		defer close(upkeep)
-		c.upkeep(ctx, w, log)
-	}()
-	defer func() { cancel(); <-upkeep }()
-
-	session, err := client.MessageSessionClient(ctx, set.RemoteID, c.owner)
-	if err != nil {
-		return err
-	}
-	connected()
-	defer func() {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		if err := session.Close(ctx); err != nil {
-			log.Warn("could not close the session, GitHub will after a while", "error", err)
-		}
-	}()
-	if t.Error != "" {
-		_, _ = c.DB.UpdateTarget(ctx, t.ID, func(t *store.Target) error { t.Error, t.ErrorAt = "", time.Time{}; return nil })
-	}
-	log.Info("listening for jobs")
-	return w.listen(ctx, session)
-}
-
-func (c *Controller) upkeep(ctx context.Context, w *worker, log *slog.Logger) {
-	for t := time.NewTicker(upkeepEvery); ; {
-		changed := c.Fleet.Changed(w.set.ID)
-		if target, err := c.DB.Target(ctx, w.target.ID); err == nil {
-			w.mu.Lock()
-			w.target = *target
-			w.mu.Unlock()
-		}
-		if err := w.Reconcile(ctx); err != nil && ctx.Err() == nil {
-			log.Warn("could not update VMs", "error", err)
-		}
-		select {
-		case <-ctx.Done():
-			t.Stop()
-			return
-		case <-changed:
-			// Many changes come in bursts.
-			select {
-			case <-ctx.Done():
-			case <-time.After(50 * time.Millisecond):
-			}
-		case <-t.C:
-		}
-	}
-}
-
-// ensure makes the scale set at GitHub and its record here.
-func (c *Controller) ensure(ctx context.Context, client *scaleset.Client, a *account, t store.Target, label string) (*store.ScaleSet, error) {
-	group := 1 // the default group; repositories have no other
-	if a.policy.RunnerGroup != "" && a.policy.RunnerGroup != scaleset.DefaultRunnerGroup && !strings.Contains(t.Name, "/") {
-		g, err := client.GetRunnerGroupByName(ctx, a.policy.RunnerGroup)
-		if err != nil {
-			return nil, err
-		}
-		group = g.ID
-	}
-	want := &scaleset.RunnerScaleSet{
-		Name: label, RunnerGroupID: group, Labels: []scaleset.Label{{Name: label}},
-		// The image brings the runner. An update inside a VM that lives for one
-		// job would only cost time.
-		RunnerSetting: scaleset.RunnerSetting{DisableUpdate: true},
-	}
-	remote, err := client.GetRunnerScaleSet(ctx, group, label)
-	if err == nil && remote == nil {
-		remote, err = client.CreateRunnerScaleSet(ctx, want)
-	} else if err == nil && (!remote.RunnerSetting.DisableUpdate || len(remote.Labels) != 1 || remote.Labels[0].Name != label) {
-		remote, err = client.UpdateRunnerScaleSet(ctx, remote.ID, want)
-	}
-	if err != nil {
-		return nil, err
-	}
-	set, err := c.DB.ScaleSet(ctx, t.ID, label)
-	if errors.Is(err, store.ErrNotFound) {
-		set, err = &store.ScaleSet{ID: id.New("set"), TargetID: t.ID, Label: label}, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	set.RemoteID, set.Group = remote.ID, a.policy.RunnerGroup
-	return set, c.DB.PutScaleSet(ctx, set)
 }
