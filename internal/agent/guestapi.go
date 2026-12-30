@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math"
 	"net"
 	"net/http"
 	"strings"
@@ -211,13 +210,10 @@ func (a *Agent) jobStarted(r *http.Request, i *instance) (any, error) {
 	return api.JobStartedResponse{Allow: in.Refused == "", Message: in.Refused, Lines: a.banner(i)}, nil
 }
 
-// gib rounds to what people would say, such as 8 or 1.5.
-func gib(mib int64) float64 { return math.Round(float64(mib)/1024*10) / 10 }
-
 // banner is what people see in the job's log.
 func (a *Agent) banner(i *instance) []string {
 	res := i.Spec.Resources
-	line := fmt.Sprintf("Runherd: %s with %d CPUs and %v GiB of memory, started for this job only", i.Spec.Size, res.CPU, gib(res.MemoryMiB))
+	line := fmt.Sprintf("Runherd: %s with %d CPUs and %s of memory, started for this job only", i.Spec.Size, res.CPU, api.GiB(res.MemoryMiB))
 	if i.Waited > 0 {
 		line += fmt.Sprintf(", after waiting %v", time.Duration(i.Waited)*time.Second)
 	}
@@ -231,8 +227,8 @@ func (a *Agent) jobCompleted(r *http.Request, i *instance) (any, error) {
 	}
 	var resp api.JobCompletedResponse
 	if in.PeakMemoryMiB > 0 {
-		resp.Lines = append(resp.Lines, fmt.Sprintf("Runherd: the job used up to %.1f of %v GiB of memory.",
-			gib(in.PeakMemoryMiB), gib(i.Spec.Resources.MemoryMiB)))
+		resp.Lines = append(resp.Lines, fmt.Sprintf("Runherd: the job used up to %.1f of %s of memory.",
+			float64(in.PeakMemoryMiB)/1024, api.GiB(i.Spec.Resources.MemoryMiB)))
 	}
 	if a.Cache != nil {
 		resp.Lines = append(resp.Lines, a.Cache.Lines(i.Spec.ID)...)

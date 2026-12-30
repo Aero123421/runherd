@@ -6,7 +6,6 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"runherd/internal/api"
@@ -73,7 +72,7 @@ func judge(now time.Time, m *Machine, r Request) (Verdict, bool) {
 		return no(true, "has %d CPUs, %d needed", m.Room.CPU, r.Resources.CPU)
 	}
 	if r.Resources.MemoryMiB > m.Room.MemoryMiB {
-		return no(true, "has %s of memory for jobs, %s needed", gib(m.Room.MemoryMiB), gib(r.Resources.MemoryMiB))
+		return no(true, "has %s of memory for jobs, %s needed", api.GiB(m.Room.MemoryMiB), api.GiB(r.Resources.MemoryMiB))
 	}
 	if r.Resources.DiskGiB > m.Room.DiskGiB {
 		return no(true, "has %d GiB of disk for jobs, %d needed", m.Room.DiskGiB, r.Resources.DiskGiB)
@@ -100,10 +99,6 @@ func (m *Machine) vms() (n int) {
 		n += c
 	}
 	return n
-}
-
-func gib(mib int64) string {
-	return strings.TrimSuffix(fmt.Sprintf("%.1f", float64(mib)/1024), ".0") + " GiB"
 }
 
 // Pick returns the machine for a VM, or why there is none. It spreads VMs over

@@ -96,7 +96,7 @@ func (c *cli) machines(list []api.Machine) {
 		rows = append(rows, []string{
 			m.Name, machineStatus(m), m.Facts.Platform.String(), count(m.Instances, "VM", "VMs"),
 			ratio(int64(m.Used.CPU), cpus) + " CPUs",
-			ratio(m.Used.MemoryMiB>>10, room.MemoryMiB>>10) + " GiB", labels(m.Labels),
+			strings.TrimSuffix(api.GiB(m.Used.MemoryMiB), " GiB") + "/" + api.GiB(room.MemoryMiB), labels(m.Labels),
 		})
 	}
 	c.table("MACHINE STATUS SYSTEM RUNNING CPU MEMORY LABELS", rows)

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -20,9 +19,6 @@ import (
 )
 
 func ratio(a, b int64) string { return fmt.Sprintf("%d/%d", a, b) }
-
-// gib writes the memory of a size, such as 8 GiB or 1.5 GiB.
-func gib(mib int64) string { return fmt.Sprintf("%v GiB", math.Round(float64(mib)/1024*10)/10) }
 
 func seg(s string) string { return url.PathEscape(s) }
 
@@ -118,13 +114,13 @@ func (c *cli) addMachineCommand() *cobra.Command {
 func (c *cli) machine(m api.Machine) {
 	f, s := m.Facts, m.State
 	c.line("%s: %s", m.Name, machineStatus(m))
-	c.line("  %s, %s, agent %s, %d CPUs, %d GiB of memory", f.Platform, cmp.Or(f.OSVersion, "unknown version"), f.AgentVersion, f.CPUs, f.MemoryMiB>>10)
-	c.line("  For jobs: %d CPUs (shared up to %s times), %d GiB of memory, %d GiB of disk", s.Room.CPU, strconv.FormatFloat(s.CPURatio, 'g', 3, 64), s.Room.MemoryMiB>>10, s.Room.DiskGiB)
+	c.line("  %s, %s, agent %s, %d CPUs, %s of memory", f.Platform, cmp.Or(f.OSVersion, "unknown version"), f.AgentVersion, f.CPUs, api.GiB(f.MemoryMiB))
+	c.line("  For jobs: %d CPUs (shared up to %s times), %s of memory, %d GiB of disk", s.Room.CPU, strconv.FormatFloat(s.CPURatio, 'g', 3, 64), api.GiB(s.Room.MemoryMiB), s.Room.DiskGiB)
 	busy := count(m.Instances, "VM", "VMs")
 	if s.Building.CPU > 0 {
 		busy += " and an image build"
 	}
-	c.line("  In use: %s with %d CPUs and %d GiB", busy, m.Used.CPU, m.Used.MemoryMiB>>10)
+	c.line("  In use: %s with %d CPUs and %s", busy, m.Used.CPU, api.GiB(m.Used.MemoryMiB))
 	for _, b := range f.Backends {
 		guests := make([]string, 0, len(b.Guests))
 		for _, g := range b.Guests {
@@ -223,7 +219,7 @@ func (c *cli) job(j api.JobDetail) {
 		c.line("  The VM: %s", j.VM.Reason)
 	}
 	if o := j.Outcome; o != nil {
-		c.line("  Used up to %.1f GiB of memory; %d cache hits, %d misses", float64(o.PeakMemoryMiB)/1024, o.CacheHits, o.CacheMisses)
+		c.line("  Used up to %s of memory; %d cache hits, %d misses", api.GiB(o.PeakMemoryMiB), o.CacheHits, o.CacheMisses)
 	}
 	if len(j.Waiting) > 0 {
 		c.line("\nWhy it waits:")
@@ -291,7 +287,7 @@ func (c *cli) sizeCommand() *cobra.Command {
 					status = s.Problem
 				}
 				rows = append(rows, []string{s.Name, s.Platform.String(), strconv.Itoa(s.Resources.CPU),
-					gib(s.Resources.MemoryMiB), fmt.Sprintf("%d GiB", s.Resources.DiskGiB), status})
+					api.GiB(s.Resources.MemoryMiB), fmt.Sprintf("%d GiB", s.Resources.DiskGiB), status})
 			}
 			c.table("RUNS-ON SYSTEM CPUS MEMORY DISK AVAILABLE", rows)
 		})

@@ -6,6 +6,8 @@ package api
 import (
 	"log/slog"
 	"runtime"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -68,6 +70,11 @@ type Resources struct {
 // Add returns r + o.
 func (r Resources) Add(o Resources) Resources {
 	return Resources{r.CPU + o.CPU, r.MemoryMiB + o.MemoryMiB, r.DiskGiB + o.DiskGiB}
+}
+
+// GiB writes an amount of memory for people, such as 8 GiB or 1.5 GiB.
+func GiB(mib int64) string {
+	return strings.TrimSuffix(strconv.FormatFloat(float64(mib)/1024, 'f', 1, 64), ".0") + " GiB"
 }
 
 // Error is the body of every failed request.
