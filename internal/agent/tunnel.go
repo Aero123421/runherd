@@ -36,7 +36,7 @@ func (l *Link) dialTunnelAt(ctx context.Context, server, id string) (io.ReadWrit
 	if err != nil {
 		return nil, err
 	}
-	conf := l.http.Transport.(*http.Transport).TLSClientConfig.Clone()
+	conf := l.tls.Clone()
 	conf.NextProtos = []string{"http/1.1"}
 	d := &tls.Dialer{NetDialer: &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}, Config: conf}
 	host := u.Host

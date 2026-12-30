@@ -94,10 +94,11 @@ func Join(ctx context.Context, dir, joinToken, name string, facts api.Facts) err
 // Link is the authenticated way to the server. It renews its certificate and
 // moves on to another server when one does not answer.
 type Link struct {
-	dir  string
-	http *http.Client
+	dir string
+	tls *tls.Config
 
 	mu   sync.Mutex
+	http *http.Client // its connections all use cert
 	id   *Identity
 	cert *tls.Certificate
 	next int // index of the server that worked last
@@ -110,16 +111,11 @@ func OpenLink(dir string) (*Link, error) {
 	if err != nil {
 		return nil, err
 	}
-	l := &Link{dir: dir, id: id}
-	if err := l.use(id); err != nil {
+	l := &Link{dir: dir}
+	if l.tls, err = pki.ClientTLS(id.CA, l.certificate); err != nil {
 		return nil, err
 	}
-	conf, err := pki.ClientTLS(id.CA, l.certificate)
-	if err != nil {
-		return nil, err
-	}
-	l.http = &http.Client{Transport: transport(conf)}
-	return l, nil
+	return l, l.use(id)
 }
 
 // transport leads to the server, which is in the same network. It gives up on an
@@ -147,9 +143,29 @@ func (l *Link) use(id *Identity) error {
 		return err
 	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	l.id, l.cert, l.next = id, &pair, 0
+	l.mu.Unlock()
+	l.reconnect()
 	return nil
+}
+
+// reconnect leaves the present connections to the requests that use them. A
+// connection keeps the certificate it began with, and the server stops accepting
+// that once it has seen its successor.
+func (l *Link) reconnect() {
+	l.mu.Lock()
+	old := l.http
+	l.http = &http.Client{Transport: transport(l.tls)}
+	l.mu.Unlock()
+	if old != nil {
+		old.CloseIdleConnections()
+	}
+}
+
+func (l *Link) client() *http.Client {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.http
 }
 
 func (l *Link) certificate() (*tls.Certificate, error) {
@@ -207,7 +223,7 @@ func (l *Link) prefer(server string) {
 func (l *Link) Do(ctx context.Context, method, path string, in, out any) (bool, error) {
 	var errs []error
 	for _, server := range l.servers() {
-		c := httpjson.Client{HTTP: l.http, Base: server}
+		c := httpjson.Client{HTTP: l.client(), Base: server}
 		got, err := c.Do(ctx, method, path, in, out)
 		if err == nil {
 			l.prefer(server)
@@ -233,6 +249,10 @@ func (l *Link) renew(ctx context.Context) error {
 	if time.Until(cert.Leaf.NotAfter) > life*2/3 {
 		return nil
 	}
+	return l.replace(ctx)
+}
+
+func (l *Link) replace(ctx context.Context) error {
 	key, csr, err := pki.NewKey()
 	if err != nil {
 		return err
@@ -253,9 +273,5 @@ func (l *Link) renew(ctx context.Context) error {
 	if err := id.save(l.dir); err != nil {
 		return err
 	}
-	if err := l.use(&id); err != nil {
-		return err
-	}
-	l.http.CloseIdleConnections()
-	return nil
+	return l.use(&id)
 }

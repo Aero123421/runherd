@@ -138,7 +138,7 @@ var ErrRemoved = errors.New("the server has removed this machine; add it again w
 // its side.
 func (a *Agent) sync(ctx context.Context) error {
 	session := id.New("ses")
-	pause := time.Second
+	pause, refused := time.Second, 0
 	for seq := uint64(1); ctx.Err() == nil; seq++ {
 		req, err := a.request(ctx)
 		if err != nil {
@@ -152,6 +152,16 @@ func (a *Agent) sync(ctx context.Context) error {
 		case errors.Is(err, errPoked):
 			continue
 		case httpjson.IsCode(err, api.CodeUnauthorized):
+			// This ends all jobs, so be sure. It may have been the last request
+			// with a certificate that has just been replaced.
+			if refused++; refused < 3 {
+				a.Link.reconnect()
+				select {
+				case <-ctx.Done():
+				case <-time.After(time.Second):
+				}
+				continue
+			}
 			a.abandon(ctx)
 			return ErrRemoved
 		case err != nil:
@@ -163,7 +173,7 @@ func (a *Agent) sync(ctx context.Context) error {
 			pause = min(pause*2, 15*time.Second)
 			continue
 		}
-		pause = time.Second
+		pause, refused = time.Second, 0
 		a.apply(ctx, resp)
 	}
 	return nil
