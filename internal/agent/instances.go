@@ -280,18 +280,29 @@ func (a *Agent) watch(ctx context.Context) {
 		}
 		a.mu.Lock()
 		changed := false
+		fail := func(i *instance, why string) {
+			if !i.set(api.PhaseFailed, why) {
+				return
+			}
+			changed = true
+			said := []any{"instance", i.Spec.ID, "reason", why}
+			if c, ok := a.Backend.(vm.Console); ok {
+				said = append(said, "console", c.Console(i.Spec.ID))
+			}
+			a.Log.Warn("a VM has failed", said...)
+		}
 		now := time.Now()
 		for id, i := range a.instances {
 			switch {
 			case i.busy || i.Status.Phase.Ended() || i.started.After(asked): // the list may be older than the VM
 			case !running[id]:
-				changed = i.set(api.PhaseFailed, "the VM stopped by itself") || changed
+				fail(i, "the VM stopped by itself")
 			case i.Status.Phase == api.PhaseBooting && now.Sub(i.CreatedAt) > time.Duration(i.Spec.BootSeconds)*time.Second:
-				changed = i.set(api.PhaseFailed, silent) || changed
+				fail(i, silent)
 			case !i.HandedAt.IsZero() && i.MaxSeconds > 0 && now.Sub(i.HandedAt) > time.Duration(i.MaxSeconds)*time.Second:
-				changed = i.set(api.PhaseFailed, "the job ran for longer than allowed") || changed
+				fail(i, "the job ran for longer than allowed")
 			case !i.RefusedAt.IsZero() && now.Sub(i.RefusedAt) > refusedFor:
-				changed = i.set(api.PhaseFailed, "a job that may not run did not end") || changed
+				fail(i, "a job that may not run did not end")
 			}
 		}
 		reserve := hostinfo.DiskReserve(disk.Total)

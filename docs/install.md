@@ -308,3 +308,6 @@ everything else, `runherd job show ID` explains why a job waits, and `runherd se
 
 A job that stays queued at GitHub without appearing in `runherd job list` never reached Runherd: check that the
 repository is in `runherd target list` and that `runs-on` names one of the sizes shown there.
+
+VMs are deleted when they fail, so the agent's log on their machine keeps the last words: those of GitHub's runner, and
+on Linux also the end of the VM's console.

@@ -71,6 +71,7 @@ type Backend struct {
 var _ interface {
 	vm.Backend
 	vm.Builder
+	vm.Console
 } = (*Backend)(nil)
 
 type guest struct {
@@ -266,6 +267,9 @@ func (b *Backend) running(g *guest) bool {
 	b.log.Log(context.Background(), level, "a VM has ended by itself", "vm", g.id, "qemu", status, "log", tail(g.file("qemu.log")))
 	return false
 }
+
+// Console implements vm.Console.
+func (b *Backend) Console(id string) string { return tail(b.guest(id).console) }
 
 // find returns a VM that runs.
 func (b *Backend) find(id string) (*guest, error) {

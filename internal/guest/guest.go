@@ -131,9 +131,10 @@ func (h *Helper) Run(ctx context.Context) error {
 	switch {
 	case a.Assignment.GitHub != nil:
 		go h.watchMemory(ctx)
-		code := h.runGitHub(ctx, a.Assignment.GitHub.JITConfig)
+		out := &runnerOutput{listening: func() { go h.listening(ctx) }}
+		code := h.runGitHub(ctx, a.Assignment.GitHub.JITConfig, out)
 		return h.retry(ctx, "report the end", func() error {
-			_, err := h.agent.Do(ctx, http.MethodPost, "/guest/v1/exited", api.RunnerExitedRequest{ExitCode: code, PeakMemoryMiB: h.peak.Load()}, nil)
+			_, err := h.agent.Do(ctx, http.MethodPost, "/guest/v1/exited", api.RunnerExitedRequest{ExitCode: code, PeakMemoryMiB: h.peak.Load(), Output: string(out.last)}, nil)
 			return err
 		})
 	case a.Assignment.GitLab != nil:
@@ -274,7 +275,7 @@ func (h *Helper) saveState() error {
 }
 
 // runGitHub runs GitHub's runner for one job.
-func (h *Helper) runGitHub(ctx context.Context, config api.Secret) int {
+func (h *Helper) runGitHub(ctx context.Context, config api.Secret, out *runnerOutput) int {
 	hooks, err := h.writeHooks()
 	if err != nil {
 		h.Log.Error("could not write the hooks", "error", err)
@@ -286,7 +287,7 @@ func (h *Helper) runGitHub(ctx context.Context, config api.Secret) int {
 	}
 	cmd := exec.CommandContext(ctx, filepath.Join(h.RunnerDir, script))
 	cmd.Dir = h.RunnerDir
-	cmd.Stdout, cmd.Stderr = &runnerOutput{listening: func() { go h.listening(ctx) }}, os.Stderr
+	cmd.Stdout, cmd.Stderr = out, out
 	cmd.WaitDelay = 5 * time.Second // what the job left behind may hold on to the output
 	cmd.Env = os.Environ()
 	ownConsole(cmd)
@@ -322,20 +323,16 @@ func (h *Helper) listening(ctx context.Context) error {
 // that GitHub has accepted it. Until then the runner tries without end.
 type runnerOutput struct {
 	listening func() // nil once they came
-	last      []byte
+	last      []byte // the end of what it said
 }
 
 func (o *runnerOutput) Write(b []byte) (int, error) {
-	const words = "Listening for Jobs"
-	if o.listening != nil {
-		o.last = append(o.last, b...)
-		if bytes.Contains(o.last, []byte(words)) {
-			o.listening()
-			o.listening, o.last = nil, nil
-		} else {
-			o.last = o.last[max(0, len(o.last)-len(words)):]
-		}
+	o.last = append(o.last, b...)
+	if o.listening != nil && bytes.Contains(o.last, []byte("Listening for Jobs")) {
+		o.listening()
+		o.listening = nil
 	}
+	o.last = o.last[max(0, len(o.last)-1000):]
 	_, _ = os.Stdout.Write(b)
 	return len(b), nil // the runner must not get stuck when nobody takes our output
 }

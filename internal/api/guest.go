@@ -64,6 +64,9 @@ type JobCompletedResponse struct {
 type RunnerExitedRequest struct {
 	ExitCode      int   `json:"exit_code"`
 	PeakMemoryMiB int64 `json:"peak_memory_mib,omitempty"`
+	// Output is the end of what the runner said. Its exit code is 0 even when it
+	// could not begin.
+	Output string `json:"output,omitempty"`
 }
 
 // AttachRequest asks for a cached volume as a read-only disk.

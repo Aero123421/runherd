@@ -248,6 +248,9 @@ func (a *Agent) exited(r *http.Request, i *instance) (any, error) {
 	}
 	i.Status.Result = &api.RunResult{ExitCode: in.ExitCode, EndedAt: time.Now().UTC(), PeakMemoryMiB: in.PeakMemoryMiB}
 	i.set(api.PhaseExited, "")
+	if i.Status.Job == nil {
+		a.Log.Warn("a runner has ended without a job", "instance", i.Spec.ID, "exit_code", in.ExitCode, "output", in.Output[max(0, len(in.Output)-1000):])
+	}
 	a.poke()
 	return nil, nil
 }

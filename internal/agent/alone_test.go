@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"log/slog"
@@ -28,7 +29,10 @@ type herd struct {
 	written    map[string]int64
 	destroyed  []string
 	free       atomic.Int64 // of 400 GiB, 20 of them reserved
+	log        bytes.Buffer // the agent's
 }
+
+func (h *herd) Console(id string) string { return "the end of " + id }
 
 func (h *herd) space() (hostinfo.Disk, error) {
 	return hostinfo.Disk{Total: 400 << 30, Free: h.free.Load()}, nil
@@ -76,7 +80,7 @@ func alone(t *testing.T, h *herd) (*Agent, shelf) {
 	h.free.Store(100 << 30)
 	s := shelf{ended: make(chan string, 9)}
 	a := &Agent{
-		Options: Options{Backend: h, VMDir: t.TempDir(), Space: h.space, Cache: s, Log: slog.New(slog.DiscardHandler)},
+		Options: Options{Backend: h, VMDir: t.TempDir(), Space: h.space, Cache: s, Log: slog.New(slog.NewTextHandler(&h.log, nil))},
 		wake:    make(chan struct{}, 1), instances: map[string]*instance{},
 	}
 	for id := range h.written {
@@ -106,7 +110,7 @@ func TestWithoutServer(t *testing.T) {
 		a.mu.Lock()
 		a.instances["late"].MaxSeconds = 3600
 		a.mu.Unlock()
-		if _, err := a.exited(post(`{"exit_code": 0}`), a.instances["exited"]); err != nil {
+		if _, err := a.exited(post(`{"exit_code": 0, "output": "`+strings.Repeat("x", 2000)+`bad configuration"}`), a.instances["exited"]); err != nil {
 			t.Fatal(err)
 		}
 		resp, err := a.jobStarted(post(`{"repository": "acme/site", "head_repository": "stranger/site"}`), a.instances["fork"])
@@ -133,8 +137,13 @@ func TestWithoutServer(t *testing.T) {
 			}
 		}
 
-		// Now the server hears how they ended, and is content.
+		// The VMs are deleted, so their last words have to be in the log.
 		a.mu.Lock()
+		if log := h.log.String(); len(log) > 2000 || !strings.Contains(log, `xbad configuration"`) || !strings.Contains(log, `console="the end of late"`) {
+			t.Errorf("the agent's log says:\n%s", log)
+		}
+
+		// Now the server hears how they ended, and is content.
 		for id, want := range map[string]api.InstancePhase{"exited": api.PhaseExited, "fork": api.PhaseFailed, "late": api.PhaseFailed, "fine": api.PhaseRunning} {
 			if i := a.instances[id]; i == nil || i.Status.Phase != want {
 				t.Errorf("the server hears about %s: %+v", id, i)

@@ -75,6 +75,12 @@ type Backend interface {
 	Images() Images
 }
 
+// Console is a backend that knows what a VM prints on its serial console.
+type Console interface {
+	// Console returns the end of it, to explain why a VM has failed.
+	Console(id string) string
+}
+
 // Images keeps the images of one backend. All methods return at once; the work
 // happens in the background.
 type Images interface {

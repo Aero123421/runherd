@@ -706,6 +706,10 @@ func TestRunnerOutput(t *testing.T) {
 			t.Errorf("after %q: heard %d times", s, heard)
 		}
 	}
+	_, _ = o.Write([]byte(strings.Repeat("x", 3000) + "the end"))
+	if len(o.last) != 1000 || !strings.HasSuffix(string(o.last), "xthe end") {
+		t.Errorf("the last words are %q", o.last)
+	}
 }
 
 func TestWaitForSSH(t *testing.T) {
