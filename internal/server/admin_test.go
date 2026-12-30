@@ -666,13 +666,13 @@ func TestAdminAudit(t *testing.T) {
 	pause("2")
 	eventually(t, "the copy", func() bool { return slices.Equal(copied(file), []string{"1", "2"}) })
 
-	// Somebody rotates the file.
-	adminCheck(t, os.Rename(file, file+".1"))
+	// Somebody rotates the file. Windows refuses that while it is open.
+	eventually(t, "the file to be moved", func() bool { return os.Rename(file, file+".1") == nil })
 	pause("3")
 	eventually(t, "a new file", func() bool { return slices.Equal(copied(file), []string{"3"}) })
 
 	// While it cannot be written, events wait and somebody is told.
-	adminCheck(t, os.Remove(file))
+	eventually(t, "the file to be removed", func() bool { return os.Remove(file) == nil })
 	adminCheck(t, os.Mkdir(file, 0o700))
 	pause("4")
 	problem := func() string {
