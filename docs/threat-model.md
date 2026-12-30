@@ -19,7 +19,7 @@ is enforced, and what is *not* protected.
 
 | Attempt | What stops it |
 |---|---|
-| Reach machines in the LAN, the host, or other VMs | Each VM has a point-to-point link to its host. The host's firewall drops private, link-local and CGNAT ranges, the networks that the host is in, IPv6, and forged addresses. Guests reach the internet and three ports of the host: DNS and the agent's guest port. On Windows, all guests are on one internal switch, and rules on each port do the same. Exceptions need `network.allow_private`. |
+| Reach machines in the LAN, the host, or other VMs | Each VM has a point-to-point link to its host. The host's firewall drops private, link-local and CGNAT ranges, the networks that the host is in, IPv6, and forged addresses. Guests reach the internet and three ports of the host: DNS and the agent's guest port. On Windows, all guests are on one internal switch, and rules on each port do the same. Exceptions need `network.allow_private`. Other networks of yours with public addresses have to be named in `network.block`. |
 | Leave something for the next job | VMs are destroyed, never reused. |
 | Break out of the VM | Hardware virtualization; QEMU runs unprivileged with few devices. A hypervisor escape is not covered further. |
 | Get a second assignment or another VM's | Assignments are bound to a per-VM token and end with the first job report. |
@@ -66,6 +66,7 @@ the entries elsewhere with `audit.file`.
 - Secrets that a workflow hands to its own job. Whoever controls the code of the job has them.
 - Data that jobs send to the internet.
 - What a proxy in `network.proxy` can reach. Jobs may ask it for anything, so its own rules decide.
+- Data in questions to DNS servers. Jobs can ask for any name, even if `network.block` closes everything else.
 - Machines on which `network.unprotected` is set, where guests share the host's network.
 - On macOS and Windows, isolation depends on Tart's Softnet and on Hyper-V's port ACLs. The agent refuses to start VMs
   without them unless `network.unprotected` is set.

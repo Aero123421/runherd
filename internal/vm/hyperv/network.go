@@ -11,6 +11,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"runherd/internal/api"
+	"runherd/internal/vm"
 )
 
 // network is the name of the switch of the guests and of their NAT.
@@ -100,9 +103,9 @@ func resolvers(configured []string, uplink *adapter, guests netip.Prefix) []neti
 // surroundings are what the guests' network depends on and nobody configures.
 type surroundings struct {
 	adapters []adapter
-	uplink   *adapter     // the way to the internet, nil while there is none
-	link     *adapter     // our side of the guests' network, nil while it does not exist
-	own      []netip.Addr // public addresses of this machine
+	uplink   *adapter       // the way to the internet, nil while there is none
+	link     *adapter       // our side of the guests' network, nil while it does not exist
+	own      []netip.Prefix // addresses of this machine that are not for guests
 }
 
 func (b *Backend) look() (surroundings, error) {
@@ -118,13 +121,12 @@ func (b *Backend) look() (surroundings, error) {
 		for _, p := range a.Addresses {
 			if p.Addr() == b.host {
 				s.link = &a
-			}
-			if !slices.ContainsFunc(reserved, func(r netip.Prefix) bool { return r.Contains(p.Addr()) }) {
-				s.own = append(s.own, p.Addr())
+			} else {
+				s.own = append(s.own, p)
 			}
 		}
 	}
-	slices.SortFunc(s.own, netip.Addr.Compare)
+	slices.SortFunc(s.own, netip.Prefix.Compare)
 	return s, nil
 }
 
@@ -132,29 +134,23 @@ func (b *Backend) look() (surroundings, error) {
 func (b *Backend) policy(s surroundings) policy {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return policy{subnet: b.subnet, host: b.host, port: b.port, private: b.private, own: s.own, dns: resolvers(b.Network.DNS, s.uplink, b.subnet)}
+	p := policy{subnet: b.subnet, host: b.host, port: b.port, reach: b.reach, dns: resolvers(b.Network.DNS, s.uplink, b.subnet)}
+	for _, a := range s.own {
+		// The others are out of reach anyway, and may come and go without new rules.
+		if alone := netip.PrefixFrom(a.Addr(), a.Addr().BitLen()); !vm.Within(alone, vm.Reserved) || vm.Within(alone, b.reach.Allow) {
+			p.own = append(p.own, a)
+		}
+	}
+	return p
 }
 
-// Configure sets which private networks guests may reach.
-func (b *Backend) Configure(ctx context.Context, allowPrivate []string) error {
-	private := make([]netip.Prefix, 0, len(allowPrivate))
-	for _, s := range allowPrivate {
-		p, err := netip.ParsePrefix(s)
-		if a, e := netip.ParseAddr(s); e == nil {
-			p, err = a.Prefix(a.BitLen())
-		}
-		if err != nil {
-			return fmt.Errorf("network.allow_private: %q is not an address or network", s)
-		}
-		if p.Addr().Is4() { // guests have no IPv6
-			private = append(private, p.Masked())
-		}
-	}
-	if len(private) > 200 {
-		return errors.New("network.allow_private: Hyper-V machines can handle up to 200 networks")
+// Configure sets which networks guests may reach.
+func (b *Backend) Configure(ctx context.Context, r api.Reach) error {
+	if len(r.Allow)+len(r.Block) > 200 {
+		return errors.New("network.allow_private and network.block: Hyper-V machines can handle up to 200 networks")
 	}
 	b.mu.Lock()
-	b.private = private
+	b.reach = r
 	b.mu.Unlock()
 	err := b.connect(ctx)
 	if _, ok := errors.AsType[natError](err); ok {

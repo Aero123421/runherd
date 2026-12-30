@@ -99,7 +99,7 @@ type record struct {
 // nothing, because the agent may still be running, or somebody only wants to know
 // about this machine. The machine need not be ready for VMs, see Probe.
 func New(o Options) (*Backend, error) {
-	network, err := netiso.New(o.Network, filepath.Join(o.Dir, "allow_private"), o.Log)
+	network, err := netiso.New(o.Network, filepath.Join(o.Dir, "reach.json"), o.Log)
 	if err != nil {
 		return nil, err
 	}
@@ -219,9 +219,7 @@ func (b *Backend) trimLogs() {
 func (b *Backend) Leave(context.Context) error { return b.net.Leave() }
 
 // Configure implements vm.Backend.
-func (b *Backend) Configure(_ context.Context, allowPrivate []string) error {
-	return b.net.Allow(allowPrivate)
-}
+func (b *Backend) Configure(_ context.Context, r api.Reach) error { return b.net.Set(r) }
 
 // List implements vm.Backend.
 func (b *Backend) List(context.Context) ([]vm.State, error) {

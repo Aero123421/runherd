@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"math"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -54,6 +55,39 @@ func (b Bytes) String() string {
 	}
 	return strconv.FormatInt(int64(b), 10) + "B"
 }
+
+// Network is a network such as 10.0.8.0/24, or a single address.
+type Network struct{ netip.Prefix }
+
+// ParseNetwork reads 10.0.8.0/24 or 10.0.8.1.
+func ParseNetwork(s string) (Network, error) {
+	p, err := netip.ParsePrefix(s)
+	if a, wrong := netip.ParseAddr(s); wrong == nil {
+		p, err = a.WithZone("").Prefix(a.BitLen())
+	}
+	if err != nil {
+		return Network{}, fmt.Errorf("%q is not an address or network", s)
+	}
+	return Network{p.Masked()}, nil
+}
+
+func (n Network) String() string {
+	if n.IsSingleIP() {
+		return n.Addr().String()
+	}
+	return n.Prefix.String()
+}
+
+func (n *Network) UnmarshalYAML(node *yaml.Node) error {
+	v, err := ParseNetwork(node.Value)
+	if err != nil {
+		return at(node, err)
+	}
+	*n = v
+	return nil
+}
+
+func (n Network) MarshalYAML() (any, error) { return n.String(), nil }
 
 func trimZero(f float64) string {
 	return strings.TrimSuffix(strconv.FormatFloat(f, 'f', 1, 64), ".0")

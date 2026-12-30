@@ -3,7 +3,11 @@ package hyperv
 import (
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
+
+	"runherd/internal/api"
+	"runherd/internal/vm"
 )
 
 // rule is an extended port ACL on the network adapter of a VM. The names are those
@@ -31,33 +35,14 @@ const (
 // icmp is given as a number, the switch only knows names for TCP and UDP.
 const icmp = "1"
 
-// reserved is what a guest must not reach although it is no address of this
-// machine: private networks, shared ones of internet providers (CGNAT), link-local
-// addresses with the metadata services of clouds, multicast and everything else
-// that is not on the internet.
-var reserved = prefixes("0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
-	"192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24",
-	"203.0.113.0/24", "224.0.0.0/3")
-
-// neighbours are the reserved networks that machines nearby may send from.
-var neighbours = prefixes("10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16")
-
-func prefixes(list ...string) []netip.Prefix {
-	out := make([]netip.Prefix, len(list))
-	for i, s := range list {
-		out[i] = netip.MustParsePrefix(s)
-	}
-	return out
-}
-
 // policy is what all guests may reach.
 type policy struct {
-	subnet  netip.Prefix // of the guests and the host
-	host    netip.Addr
-	port    int // the guest port of the host
-	dns     []netip.Addr
-	private []netip.Prefix // from Configure
-	own     []netip.Addr   // addresses of this machine that look like the internet
+	subnet netip.Prefix // of the guests and the host
+	host   netip.Addr
+	port   int // the guest port of the host
+	dns    []netip.Addr
+	reach  api.Reach
+	own    []netip.Prefix // addresses of this machine that are public or allowed, with their networks
 }
 
 // rules returns the port ACLs of the guest with the given address. A guest whose
@@ -88,23 +73,29 @@ func (p policy) rules(guest netip.Addr, dhcp bool) []rule {
 			}
 		}
 	}
-	// A private network may be larger than that of the guests, such as 10.0.0.0/8.
+	// What is allowed may contain the guests, such as 10.0.0.0/8, or this machine.
 	for _, direction := range []int{outbound, inbound} {
 		add(rule{Direction: direction, Action: deny, RemoteIPAddress: text(p.subnet)})
 	}
-	for _, network := range p.private {
+	closed := slices.Concat(vm.Reserved, p.reach.Block)
+	for _, a := range p.own {
+		// Universities and older companies have public addresses even in their networks.
+		closed = append(closed, a.Masked())
+		if alone := netip.PrefixFrom(a.Addr(), a.Addr().BitLen()); !slices.Contains(p.reach.Allow, alone) {
+			add(rule{Direction: outbound, Action: deny, RemoteIPAddress: text(alone)})
+		}
+	}
+	for _, network := range p.reach.Allow {
 		for _, direction := range []int{outbound, inbound} {
 			add(rule{Direction: direction, Action: allow, LocalIPAddress: self, RemoteIPAddress: text(network)})
 		}
 	}
-	for _, network := range reserved {
-		add(rule{Direction: outbound, Action: deny, RemoteIPAddress: text(network)})
-	}
-	for _, a := range p.own {
-		add(rule{Direction: outbound, Action: deny, RemoteIPAddress: a.String()})
-	}
-	for _, network := range neighbours {
-		add(rule{Direction: inbound, Action: deny, RemoteIPAddress: text(network)})
+	for i, network := range closed {
+		if !vm.Within(network, closed[:i]) {
+			for _, direction := range []int{outbound, inbound} {
+				add(rule{Direction: direction, Action: deny, RemoteIPAddress: text(network)})
+			}
+		}
 	}
 	for _, direction := range []int{outbound, inbound} {
 		add(rule{Direction: direction, Action: allow, LocalIPAddress: self, RemoteIPAddress: "0.0.0.0/0"})

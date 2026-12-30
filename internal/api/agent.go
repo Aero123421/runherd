@@ -1,6 +1,7 @@
 package api
 
 import (
+	"net/netip"
 	"strings"
 	"time"
 )
@@ -125,14 +126,20 @@ type SyncResponse struct {
 
 // AgentSettings apply to the whole machine.
 type AgentSettings struct {
-	// AllowPrivate lists private networks guests may reach. Everything else that
-	// is not public stays blocked.
-	AllowPrivate []string `json:"allow_private,omitempty"`
+	Reach Reach `json:"reach"`
 	// Proxy is for guests. Nil: they reach the internet directly.
 	Proxy  *Proxy      `json:"proxy,omitempty"`
 	Images []ImageSpec `json:"images,omitempty"`
 	// SigningKey checks the signatures of images.
 	SigningKey string `json:"signing_key,omitempty"`
+}
+
+// Reach is where guests may go besides the internet, and where they may not although
+// it looks like the internet. What Allow names wins. Private networks, and those
+// that the machine itself is in, need not be in Block. Guests have no IPv6.
+type Reach struct {
+	Allow []netip.Prefix `json:"allow,omitempty"`
+	Block []netip.Prefix `json:"block,omitempty"`
 }
 
 // Proxy is how guests reach the internet where no other way leads there.

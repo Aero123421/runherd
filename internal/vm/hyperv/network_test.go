@@ -80,7 +80,7 @@ func TestConnect(t *testing.T) {
 	b, m := testBackend(t)
 	withBase(t, b)
 	for range 3 {
-		if err := b.Configure(t.Context(), nil); err != nil {
+		if err := b.Configure(t.Context(), api.Reach{}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -95,7 +95,7 @@ func TestConnect(t *testing.T) {
 	// Somebody creates a NAT of his own, which costs us ours.
 	m.answer(t, "network", `{"nats":[{"name":"docker","prefix":"172.28.0.0/20"}]}`)
 	b.connected = b.connected.Add(-2 * time.Minute)
-	if err := b.Configure(t.Context(), nil); err != nil {
+	if err := b.Configure(t.Context(), api.Reach{}); err != nil {
 		t.Errorf("the rules do not depend on the NAT, but: %v", err)
 	}
 	if err := b.Start(t.Context(), testSpec(t, "vm-1")); err == nil || !strings.Contains(err.Error(), "docker") {
@@ -149,7 +149,7 @@ func TestListen(t *testing.T) {
 	go accept()
 	m.setAdapters(lan)
 	time.AfterFunc(100*time.Millisecond, func() { m.setAdapters(lan, inner) })
-	if err := b.Configure(t.Context(), nil); err != nil {
+	if err := b.Configure(t.Context(), api.Reach{}); err != nil {
 		t.Fatal(err)
 	}
 	if n := len(m.requests(t, "network")); n != 2 {

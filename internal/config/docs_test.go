@@ -163,7 +163,7 @@ func options(t reflect.Type, prefix string) []string {
 		if ft.Kind() == reflect.Map && example != "" {
 			ft, at = ft.Elem(), at+"."+example
 		}
-		if ft.Kind() == reflect.Struct && ft != reflect.TypeFor[Hours]() {
+		if ft.Kind() == reflect.Struct && !ft.Implements(reflect.TypeFor[yaml.Marshaler]()) { // such as Hours
 			out = append(out, options(ft, at+".")...)
 		}
 	}

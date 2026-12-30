@@ -18,6 +18,7 @@ import (
 	"golang.org/x/time/rate"
 
 	"runherd/internal/api"
+	"runherd/internal/vm"
 )
 
 // Bounds for what guests can make the resolver do.
@@ -109,13 +110,10 @@ func (n *Network) hidden(a netip.Addr) bool {
 	if !a.Is4() {
 		return !globalIPv6.Contains(a)
 	}
-	in := func(p netip.Prefix) bool { return p.Contains(a) }
-	if !slices.ContainsFunc(private, in) {
-		return false
-	}
+	p := netip.PrefixFrom(a, a.BitLen())
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return !slices.ContainsFunc(n.allowed, in)
+	return vm.Within(p, n.closed()) && !vm.Within(p, n.reach.Allow)
 }
 
 // systemServers are those of this machine. They are read again for every query,

@@ -23,7 +23,9 @@ import (
 	"golang.org/x/net/ipv4"
 	"golang.org/x/sys/unix"
 
+	"runherd/internal/api"
 	"runherd/internal/config"
+	"runherd/internal/vm"
 )
 
 // listen starts the machine's side with an agent that echoes.
@@ -144,7 +146,7 @@ func TestGuestsReachOnlyTheInternet(t *testing.T) {
 			t.Errorf("%s: %v after %s", address, err, time.Since(start))
 		}
 	}
-	for _, p := range private {
+	for _, p := range vm.Reserved {
 		for _, to := range []string{p.Addr().String(), lastOf(p).String()} {
 			g.sendIP(udpPacket("10.213.0.6", to, 1000, 123, "x"))
 			g.sendIP(tcpPacket("10.213.0.6", to, 1000, 80, 0x02))
@@ -502,7 +504,7 @@ func TestAllowPrivate(t *testing.T) {
 		}
 	}
 	reach("10.1.2.3:80", false)
-	must(t, l.net.Allow([]string{"10.0.0.0/8", "10.1.0.0/16", "192.168.77.0/24", "172.20.0.5", "fd00::/8"}))
+	must(t, l.net.Set(api.Reach{Allow: networks("10.0.0.0/8", "10.1.0.0/16", "192.168.77.0/24", "172.20.0.5/32")}))
 	reach("10.1.2.3:80", true)
 	reach("192.168.77.1:80", true)
 	reach("172.20.0.5:80", true)
@@ -526,7 +528,7 @@ func TestAllowPrivate(t *testing.T) {
 	b := make([]byte, 100)
 	_, err = c.Read(b)
 	must(t, err)
-	must(t, again.Allow([]string{"172.20.0.0/16"}))
+	must(t, again.Set(api.Reach{Allow: networks("172.20.0.0/16")}))
 	_, _ = c.Write([]byte("anybody there?"))
 	_ = c.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
 	if n, err := c.Read(b); err == nil {
@@ -534,9 +536,6 @@ func TestAllowPrivate(t *testing.T) {
 	}
 	reach("10.1.2.3:80", false)
 	reach("172.20.0.6:80", true)
-	if err := again.Allow([]string{"LAN"}); err == nil || !strings.Contains(err.Error(), "LAN") {
-		t.Error(err)
-	}
 }
 
 // TestNeighbours is a machine that comes into a network whose addresses are public.
@@ -569,9 +568,13 @@ func TestNeighbours(t *testing.T) {
 	if reach("130.92.10.1:80") || !reach("130.92.11.20:80") {
 		t.Error("a guest reaches the router, or not what is behind it")
 	}
-	must(t, l.net.Allow([]string{"130.92.10.20"}))
-	if !reach("130.92.10.20:80") || reach("130.92.10.21:80") {
+	must(t, l.net.Set(api.Reach{Allow: networks("130.92.10.20/32"), Block: networks("130.92.0.0/16")}))
+	if !reach("130.92.10.20:80") || reach("130.92.10.21:80") || reach("130.92.11.20:80") || !reach("130.93.0.1:80") {
 		t.Error("a guest cannot reach the neighbour that it may reach, or others too")
+	}
+	must(t, l.net.Set(api.Reach{Allow: networks("130.92.10.20/32"), Block: networks("0.0.0.0/0")}))
+	if !reach("130.92.10.20:80") || reach("130.93.0.1:80") {
+		t.Error("a guest reaches more than what is allowed")
 	}
 }
 
@@ -868,7 +871,7 @@ func TestDNSForGuests(t *testing.T) {
 	stop()
 	done.Wait()
 
-	must(t, l.net.Allow([]string{"10.1.0.0/16"}))
+	must(t, l.net.Set(api.Reach{Allow: networks("10.1.0.0/16")}))
 	if got := resolve("udp", "corp.example."); got != "10.1.2.3" {
 		t.Errorf("a name in a permitted network: %q", got)
 	}

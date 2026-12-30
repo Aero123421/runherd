@@ -168,7 +168,9 @@ type Jobs struct {
 
 // ServerNetwork is what guests may reach apart from the internet.
 type ServerNetwork struct {
-	AllowPrivate []string `yaml:"allow_private,omitempty"`
+	AllowPrivate []Network `yaml:"allow_private,omitempty"`
+	// Block is what jobs cannot reach although it has public addresses.
+	Block []Network `yaml:"block,omitempty"`
 	// Proxy is how guests reach the internet, where they need one. Jobs can read
 	// it. NoProxy lists names that they reach without it.
 	Proxy   string   `yaml:"proxy,omitempty"`
@@ -180,18 +182,25 @@ func (n ServerNetwork) GuestProxy() *api.Proxy {
 	if n.Proxy == "" {
 		return nil
 	}
-	return &api.Proxy{URL: n.Proxy, Direct: slices.Concat(n.NoProxy, n.AllowPrivate)}
+	p := &api.Proxy{URL: n.Proxy, Direct: slices.Clone(n.NoProxy)}
+	for _, a := range n.AllowPrivate {
+		p.Direct = append(p.Direct, a.String())
+	}
+	return p
 }
 
-// allows reports whether guests may reach a private address.
-func (n ServerNetwork) allows(addr netip.Addr) bool {
-	return slices.ContainsFunc(n.AllowPrivate, func(s string) bool {
-		if p, err := netip.ParsePrefix(s); err == nil {
-			return p.Contains(addr)
+// Reach returns where guests may go.
+func (n ServerNetwork) Reach() api.Reach {
+	ipv4 := func(list []Network) (out []netip.Prefix) {
+		for _, p := range list {
+			if p.Addr().Is4() {
+				out = append(out, p.Prefix)
+			}
 		}
-		a, err := netip.ParseAddr(s)
-		return err == nil && a == addr
-	})
+		slices.SortFunc(out, netip.Prefix.Compare)
+		return slices.Compact(out)
+	}
+	return api.Reach{Allow: ipv4(n.AllowPrivate), Block: ipv4(n.Block)}
 }
 
 // Cache is the policy for cached data. Repositories cannot change it.
@@ -527,21 +536,17 @@ func (c *Server) validate() error {
 			bad("warm.%s.count: must be between 0 and 100", name)
 		}
 	}
-	for i, p := range c.Network.AllowPrivate {
-		if _, err := netip.ParsePrefix(p); err != nil {
-			if _, err := netip.ParseAddr(p); err != nil {
-				bad("network.allow_private[%d]: %q is not an address or network", i, p)
-			}
-		}
-	}
 	if c.Network.Proxy != "" {
+		contains := func(list []Network, a netip.Addr) bool {
+			return slices.ContainsFunc(list, func(n Network) bool { return n.Contains(a) })
+		}
 		// The address may hold a password, so it is not repeated.
 		u, err := url.Parse(c.Network.Proxy)
 		if err != nil || u.Scheme != "http" && u.Scheme != "https" || u.Hostname() == "" || strings.Trim(u.Path, "/")+u.RawQuery+u.Fragment != "" {
 			bad("network.proxy: must look like http://proxy.example.com:3128")
 		} else if addr, _ := netip.ParseAddr(u.Hostname()); addr.IsLoopback() || u.Hostname() == "localhost" {
 			bad("network.proxy: jobs cannot reach a proxy on the machine itself")
-		} else if addr.IsPrivate() && !c.Network.allows(addr) {
+		} else if (addr.IsPrivate() || contains(c.Network.Block, addr)) && !contains(c.Network.AllowPrivate, addr) {
 			bad("network.proxy: jobs cannot reach %s, so name it in network.allow_private as well", addr)
 		}
 	}

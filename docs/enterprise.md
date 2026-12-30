@@ -115,7 +115,9 @@ In Kubernetes or elsewhere, the server also runs as a container: `ghcr.io/runher
 ## Networks
 
 - **Jobs** reach the internet and nothing private: not your network, not the machine they run on, not other VMs, no cloud
-  metadata. Allow exceptions, such as a registry or a test database, with `network.allow_private`.
+  metadata. Allow exceptions, such as a registry or a test database, with `network.allow_private`. If parts of your network
+  have public addresses, name them in `network.block`; only the networks that a machine itself is in are known to it. With
+  `block: [0.0.0.0/0]`, jobs reach nothing but the exceptions.
 - **Machines** need the server, and each other on port 7444 for copies of cached data; see the
   [table of ports](install.md#ports).
 - **Proxies**: if only a proxy leads to the internet, name it for the server (`proxy` in `server.yaml`), for jobs and image

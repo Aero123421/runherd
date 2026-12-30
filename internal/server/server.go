@@ -259,7 +259,7 @@ func (s *Server) forget(ctx context.Context) {
 // held.
 func (s *Server) settings(a *store.Agent) api.AgentSettings {
 	return api.AgentSettings{
-		AllowPrivate: s.cfg.Network.AllowPrivate, Proxy: s.cfg.Network.GuestProxy(),
+		Reach: s.cfg.Network.Reach(), Proxy: s.cfg.Network.GuestProxy(),
 		SigningKey: s.ca.SigningKey(), Images: s.images.specs(s, a),
 	}
 }

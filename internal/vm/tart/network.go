@@ -17,28 +17,25 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"runherd/internal/api"
+	"runherd/internal/vm"
 )
 
 // policy is what Softnet lets a guest do, in the language of its options --allow
 // and --block. Without a rule, a guest reaches the internet and every port of its
-// gateway, which is this Mac, but no private network. The gateway has another
-// address in the network of each VM. A rule for a port wins over one for an
-// address, a longer prefix over a shorter one, and otherwise a block.
+// gateway, which is this Mac. The gateway has another address in the network of each
+// VM. A rule for a port wins over one for an address, a longer prefix over a shorter
+// one, and otherwise a block.
 type policy struct {
 	Allow []string `json:"allow"`
 	Block []string `json:"block"`
 }
 
-var privateNetworks = []netip.Prefix{
-	netip.MustParsePrefix("10.0.0.0/8"),
-	netip.MustParsePrefix("172.16.0.0/12"),
-	netip.MustParsePrefix("192.168.0.0/16"),
-}
-
 // newPolicy lets guests reach the agent's port and the DNS server of macOS on
-// their gateway, the internet and the networks in private. own are the addresses
-// of this Mac.
-func newPolicy(port int, private []netip.Prefix, own []netip.Addr) policy {
+// their gateway, the internet and what is allowed. own are the addresses of this
+// Mac with their networks.
+func newPolicy(port int, r api.Reach, own []netip.Prefix) policy {
 	p := policy{
 		Allow: []string{
 			fmt.Sprintf("out proto tcp @host port %d", port),
@@ -48,21 +45,27 @@ func newPolicy(port int, private []netip.Prefix, own []netip.Addr) policy {
 		},
 		Block: []string{"out @host"},
 	}
-	for _, n := range private {
+	for _, n := range r.Allow {
 		p.Allow = append(p.Allow, "out "+n.String())
 	}
+	// Softnet knows most of the reserved networks, but not multicast. Those of this
+	// Mac need not be reserved: universities and older companies have public addresses.
+	closed := slices.Concat(vm.Reserved, r.Block)
 	for _, a := range own {
-		alone := netip.PrefixFrom(a, a.BitLen())
-		reachable := !slices.ContainsFunc(privateNetworks, func(n netip.Prefix) bool { return n.Contains(a) }) ||
-			slices.ContainsFunc(private, func(n netip.Prefix) bool { return n.Contains(a) })
-		if reachable && !slices.Contains(private, alone) {
+		closed = append(closed, a.Masked())
+		if alone := netip.PrefixFrom(a.Addr(), a.Addr().BitLen()); vm.Within(alone, r.Allow) && !slices.Contains(r.Allow, alone) {
 			p.Block = append(p.Block, "out "+alone.String())
+		}
+	}
+	for i, n := range closed {
+		if !vm.Within(n, r.Allow) && !vm.Within(n, closed[:i]) {
+			p.Block = append(p.Block, "out "+n.String())
 		}
 	}
 	// Not from everywhere: Softnet forgets idle connections after some minutes, and
 	// only without a rule for them it still passes what the other side sends then.
-	for _, n := range privateNetworks {
-		p.Block = append(p.Block, "in proto tcp "+n.String(), "in proto udp "+n.String())
+	for _, n := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"} {
+		p.Block = append(p.Block, "in proto tcp "+n, "in proto udp "+n)
 	}
 	return p
 }
@@ -89,17 +92,17 @@ func (b *Backend) policy() (policy, error) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return newPolicy(b.port, b.private, own), nil
+	return newPolicy(b.port, b.reach, own), nil
 }
 
-// ownAddresses returns the IPv4 addresses of this Mac, except in the networks of
-// its VMs.
-func ownAddresses() ([]netip.Addr, error) {
+// ownAddresses returns the IPv4 addresses of this Mac with their networks, except
+// in the networks of its VMs.
+func ownAddresses() ([]netip.Prefix, error) {
 	interfaces, err := net.Interfaces()
 	if err != nil {
 		return nil, err
 	}
-	var own []netip.Addr
+	var own []netip.Prefix
 	for _, i := range interfaces {
 		if i.Flags&net.FlagLoopback != 0 || vmBridge.MatchString(i.Name) {
 			continue
@@ -108,9 +111,7 @@ func ownAddresses() ([]netip.Addr, error) {
 		if err != nil {
 			return nil, err
 		}
-		for _, p := range all {
-			own = append(own, p.Addr())
-		}
+		own = append(own, all...)
 	}
 	return own, nil
 }
@@ -190,26 +191,12 @@ func (b *Backend) dropControl(name string) {
 	}
 }
 
-// Configure sets which private networks guests may reach. The agent calls it all
-// the time, so this also notices when the Mac gets another address. A VM that an
-// earlier agent started keeps the policy of that time until its job ends.
-func (b *Backend) Configure(_ context.Context, allowPrivate []string) error {
-	var private []netip.Prefix
-	var errs []error
-	for _, s := range allowPrivate {
-		n, err := netip.ParsePrefix(s)
-		if a, err2 := netip.ParseAddr(s); err != nil && err2 == nil {
-			n, err = a.Prefix(a.BitLen())
-		}
-		switch {
-		case err != nil:
-			errs = append(errs, fmt.Errorf("network.allow_private: %w", err))
-		case n.Addr().Is4(): // guests have no IPv6
-			private = append(private, n.Masked())
-		}
-	}
+// Configure sets which networks guests may reach. The agent calls it all the time,
+// so this also notices when the Mac gets another address. A VM that an earlier agent
+// started keeps the policy of that time until its job ends.
+func (b *Backend) Configure(_ context.Context, r api.Reach) error {
 	b.mu.Lock()
-	b.private = private
+	b.reach = r
 	controls := map[string]*control{}
 	for name, c := range b.controls {
 		controls[name] = c
@@ -217,8 +204,9 @@ func (b *Backend) Configure(_ context.Context, allowPrivate []string) error {
 	b.mu.Unlock()
 	p, err := b.policy()
 	if err != nil {
-		return errors.Join(append(errs, err)...) // the VMs keep the rules they have
+		return err // the VMs keep the rules they have
 	}
+	var errs []error
 	for name, c := range controls {
 		if err := c.set(p); err != nil {
 			b.dropControl(name)

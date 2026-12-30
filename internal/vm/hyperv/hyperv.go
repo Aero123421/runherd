@@ -87,7 +87,7 @@ type Backend struct {
 	vms      map[string]record
 	next     uint32 // which address a guest gets, see nth
 	port     int    // the guest port
-	private  []netip.Prefix
+	reach    api.Reach
 	enforced *policy // what all VMs have, nil when that is unknown
 	noNAT    error
 	listener *listener

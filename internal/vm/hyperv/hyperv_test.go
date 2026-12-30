@@ -203,7 +203,7 @@ func testSpec(t *testing.T, id string) vm.Spec {
 func TestStart(t *testing.T) {
 	b, m := testBackend(t)
 	withBase(t, b)
-	if err := b.Configure(t.Context(), []string{"10.1.0.0/16"}); err != nil {
+	if err := b.Configure(t.Context(), api.Reach{Allow: prefixes("10.1.0.0/16")}); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.Start(t.Context(), testSpec(t, "vm-1")); err != nil {
@@ -300,7 +300,7 @@ func TestStartFails(t *testing.T) {
 func TestUnprotected(t *testing.T) {
 	b, m := testBackend(t, func(o *Options) { o.Network.Unprotected, o.Nested = true, true })
 	withBase(t, b)
-	if err := errors.Join(b.Configure(t.Context(), []string{"10.0.0.0/8"}), b.Start(t.Context(), testSpec(t, "vm-1"))); err != nil {
+	if err := errors.Join(b.Configure(t.Context(), api.Reach{Allow: prefixes("10.0.0.0/8")}), b.Start(t.Context(), testSpec(t, "vm-1"))); err != nil {
 		t.Fatal(err)
 	}
 	var got machine
@@ -373,7 +373,7 @@ func TestDestroy(t *testing.T) {
 func TestRestart(t *testing.T) {
 	b, m := testBackend(t)
 	withBase(t, b)
-	if err := errors.Join(b.Configure(t.Context(), nil), b.Start(t.Context(), testSpec(t, "vm-1"))); err != nil {
+	if err := errors.Join(b.Configure(t.Context(), api.Reach{}), b.Start(t.Context(), testSpec(t, "vm-1"))); err != nil {
 		t.Fatal(err)
 	}
 	r, _ := b.record("vm-1")
@@ -394,7 +394,7 @@ func TestRestart(t *testing.T) {
 	}
 
 	// The list of networks may have changed in the meantime.
-	if err := b.Configure(t.Context(), nil); err != nil {
+	if err := b.Configure(t.Context(), api.Reach{}); err != nil {
 		t.Fatal(err)
 	}
 	if n := len(m.requests(t, "protect")); n != 1 {
@@ -405,7 +405,7 @@ func TestRestart(t *testing.T) {
 func TestConfigure(t *testing.T) {
 	b, m := testBackend(t)
 	withBase(t, b)
-	if err := errors.Join(b.Configure(t.Context(), nil), b.Start(t.Context(), testSpec(t, "vm-1"))); err != nil {
+	if err := errors.Join(b.Configure(t.Context(), api.Reach{}), b.Start(t.Context(), testSpec(t, "vm-1"))); err != nil {
 		t.Fatal(err)
 	}
 	rules := func() []rule {
@@ -424,7 +424,7 @@ func TestConfigure(t *testing.T) {
 	database := packet{outbound, "TCP", r.Address.String(), "10.9.8.7", 50000, 5432}
 
 	for range 3 {
-		if err := b.Configure(t.Context(), []string{"10.9.8.7", "fd00::/8"}); err != nil {
+		if err := b.Configure(t.Context(), api.Reach{Allow: prefixes("10.9.8.7/32")}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -435,30 +435,26 @@ func TestConfigure(t *testing.T) {
 	// What is not allowed any more must go, however often it takes.
 	m.answer(t, "protect", "!Hyper-V refused the rules")
 	for range 2 {
-		if err := b.Configure(t.Context(), nil); err == nil || !strings.Contains(err.Error(), "vm-1") {
+		if err := b.Configure(t.Context(), api.Reach{}); err == nil || !strings.Contains(err.Error(), "vm-1") {
 			t.Errorf("error is %v", err)
 		}
 	}
 	m.answer(t, "protect", "{}")
-	if err := b.Configure(t.Context(), nil); err != nil || verdict(t, rules(), database) {
+	if err := b.Configure(t.Context(), api.Reach{}); err != nil || verdict(t, rules(), database) {
 		t.Errorf("the VM keeps its access: %v", err)
 	}
 	n := len(m.requests(t, "protect"))
 
 	// Another network has other DNS servers, and none while there is no connection.
 	m.setAdapters(inner)
-	if err := b.Configure(t.Context(), nil); err != nil || len(m.requests(t, "protect")) != n {
+	if err := b.Configure(t.Context(), api.Reach{}); err != nil || len(m.requests(t, "protect")) != n {
 		t.Errorf("rules changed without a connection: %v", err)
 	}
 	wifi := lan
 	wifi.DNS = []netip.Addr{netip.MustParseAddr("172.20.0.1")}
 	m.setAdapters(wifi, inner)
-	if err := b.Configure(t.Context(), nil); err != nil || !verdict(t, rules(), packet{outbound, "UDP", r.Address.String(), "172.20.0.1", 50000, 53}) {
+	if err := b.Configure(t.Context(), api.Reach{}); err != nil || !verdict(t, rules(), packet{outbound, "UDP", r.Address.String(), "172.20.0.1", 50000, 53}) {
 		t.Errorf("the new DNS server is out of reach: %v", err)
-	}
-
-	if err := b.Configure(t.Context(), []string{"10.0.0.0/8 "}); err == nil {
-		t.Error("nonsense is accepted")
 	}
 }
 

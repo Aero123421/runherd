@@ -259,7 +259,7 @@ func (a *Agent) request(ctx context.Context) (api.SyncRequest, error) {
 
 // apply works towards what the server wants.
 func (a *Agent) apply(ctx context.Context, resp *api.SyncResponse) {
-	if err := a.Backend.Configure(ctx, resp.Settings.AllowPrivate); err != nil {
+	if err := a.Backend.Configure(ctx, resp.Settings.Reach); err != nil {
 		a.Log.Error("could not apply the network settings", "error", err)
 	}
 	a.Backend.Images().Want(resp.Settings)
