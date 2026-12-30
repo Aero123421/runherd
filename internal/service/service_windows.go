@@ -265,14 +265,14 @@ func lastWords(_ context.Context, r Role) string { return lastLine(LogFile(r)) }
 func Logs(r Role) string { return "Get-Content -Encoding UTF8 -Wait -Tail 50 '" + LogFile(r) + "'" }
 
 // Run runs fn, as a Windows service if the service manager started this process.
-func Run(r Role, fn func(context.Context) error) error {
+func Run(ctx context.Context, r Role, fn func(context.Context) error) error {
 	if service, err := svc.IsWindowsService(); err != nil {
 		return err
 	} else if service {
 		h := &handler{fn: fn}
 		return errors.Join(svc.Run(r.name(), h), h.err)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	return fn(ctx)
 }

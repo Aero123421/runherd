@@ -39,12 +39,12 @@ const asService = "service"
 func (c *cli) serverCommand() *cobra.Command {
 	var file string
 	var managed bool
-	cmd := command("server", "Run the server in the foreground", cobra.NoArgs, func(context.Context, []string) error {
+	cmd := command("server", "Run the server in the foreground", cobra.NoArgs, func(ctx context.Context, _ []string) error {
 		cfg, err := config.LoadServer(file)
 		if err != nil {
-			return refuse(service.Server, managed, err)
+			return refuse(ctx, service.Server, managed, err)
 		}
-		return run(service.Server, cfg.Log, managed, func(ctx context.Context, log *slog.Logger) error {
+		return run(ctx, service.Server, cfg.Log, managed, func(ctx context.Context, log *slog.Logger) error {
 			s, err := server.New(ctx, cfg, log)
 			if err != nil {
 				return err
@@ -59,12 +59,12 @@ func (c *cli) serverCommand() *cobra.Command {
 func (c *cli) agentCommand() *cobra.Command {
 	var file, token string
 	var managed bool
-	cmd := command("agent", "Run this machine's agent in the foreground", cobra.NoArgs, func(context.Context, []string) error {
+	cmd := command("agent", "Run this machine's agent in the foreground", cobra.NoArgs, func(ctx context.Context, _ []string) error {
 		cfg, err := config.LoadAgent(file)
 		if err != nil {
-			return refuse(service.Agent, managed, err)
+			return refuse(ctx, service.Agent, managed, err)
 		}
-		return run(service.Agent, cfg.Log, managed, func(ctx context.Context, log *slog.Logger) error {
+		return run(ctx, service.Agent, cfg.Log, managed, func(ctx context.Context, log *slog.Logger) error {
 			if _, err := agent.OpenLink(cfg.DataDir); token != "" && errors.Is(err, agent.ErrNotJoined) {
 				facts, _, err := host.Check(ctx, cfg)
 				if err != nil {
@@ -88,11 +88,11 @@ func (c *cli) agentCommand() *cobra.Command {
 
 // refuse ends a part whose configuration does not work. Nobody sees what a service
 // prints on Windows, so it says why in its usual log.
-func refuse(role service.Role, managed bool, err error) error {
+func refuse(ctx context.Context, role service.Role, managed bool, err error) error {
 	if !managed || service.LogFile(role) == "" {
 		return err
 	}
-	return run(role, config.Log{Level: "info"}, managed, func(context.Context, *slog.Logger) error { return err })
+	return run(ctx, role, config.Log{Level: "info"}, managed, func(context.Context, *slog.Logger) error { return err })
 }
 
 func runFlags(cmd *cobra.Command, role service.Role, file *string, managed *bool) {
@@ -101,7 +101,7 @@ func runFlags(cmd *cobra.Command, role service.Role, file *string, managed *bool
 	_ = cmd.Flags().MarkHidden(asService)
 }
 
-func run(role service.Role, l config.Log, managed bool, fn func(context.Context, *slog.Logger) error) error {
+func run(ctx context.Context, role service.Role, l config.Log, managed bool, fn func(context.Context, *slog.Logger) error) error {
 	usual := ""
 	if managed {
 		usual = service.LogFile(role)
@@ -118,8 +118,11 @@ func run(role service.Role, l config.Log, managed bool, fn func(context.Context,
 	if err != nil {
 		return err
 	}
-	return service.Run(role, func(ctx context.Context) error {
+	return service.Run(ctx, role, func(ctx context.Context) error {
 		err := fn(ctx, log)
+		if ctx.Err() != nil {
+			return nil // it was told to end, perhaps before it had really begun
+		}
 		if err != nil {
 			log.Error("ended", "error", err)
 		}
@@ -188,7 +191,8 @@ func (c *cli) ending(fn func(context.Context, service.Role) error, forGood bool)
 		}
 		ran, err := host.Clean(ctx, cfg, forGood)
 		if err != nil {
-			return fmt.Errorf("the agent does not run any more, but something of it is left: %w", err)
+			// Whoever stopped this command has to hear of it as well.
+			return fmt.Errorf("the agent does not run any more, but something of it is left: %v", err)
 		}
 		if ran > 0 {
 			c.line("%s ended.", count(ran, "virtual machine", "virtual machines"))
@@ -378,6 +382,9 @@ func (c *cli) setupCommand() *cobra.Command {
 			facts, most, err := host.Check(ctx, cfg)
 			if err == nil {
 				err = c.setupAgent(ctx, cfg, facts)
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
 			if err != nil {
 				c.line("This machine does not run jobs itself: %v", err)

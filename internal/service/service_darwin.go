@@ -273,12 +273,12 @@ func lastWords(_ context.Context, r Role) string {
 func Logs(r Role) string { return fmt.Sprintf("tail -f %q", LogFile(r)) }
 
 // Run runs fn. launchd stops it with a signal.
-func Run(r Role, fn func(context.Context) error) error {
+func Run(ctx context.Context, r Role, fn func(context.Context) error) error {
 	if p, err := where(r); err == nil {
 		out := filepath.Join(p.logs, string(r)+".out")
 		if st, err := os.Stat(out); err == nil && st.Size() > 20<<20 {
 			_ = os.Truncate(out, 0) // launchd only ever adds to it
 		}
 	}
-	return untilSignal(fn)
+	return untilSignal(ctx, fn)
 }

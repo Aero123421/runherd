@@ -288,6 +288,7 @@ func (c *cli) secret(ctx context.Context, arg string) (string, error) {
 	}()
 	select {
 	case <-ctx.Done():
+		return "", ctx.Err()
 	case text := <-line:
 		if text != "" {
 			return text, nil

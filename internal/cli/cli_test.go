@@ -89,6 +89,31 @@ func TestStopped(t *testing.T) {
 			t.Errorf("stopped: %v, %v", press, err)
 		}
 	}
+	in, w := io.Pipe()
+	defer w.Close()
+	if text, err := (&cli{in: in}).secret(ctx, "-"); !errors.Is(err, context.Canceled) {
+		t.Errorf("a question that nobody answers: %q, %v", text, err)
+	}
+}
+
+// A server that stands by is still waiting for its turn when it has to end. What it
+// says then is no trouble, whatever it is.
+func TestStoppedWhileStarting(t *testing.T) {
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	trouble := errors.New("connection closed")
+	for _, stopped := range []bool{false, true} {
+		err := run(ctx, service.Server, config.Log{Level: "error"}, false, func(ctx context.Context, _ *slog.Logger) error {
+			if stopped {
+				stop()
+				<-ctx.Done()
+			}
+			return trouble
+		})
+		if stopped && err != nil || !stopped && !errors.Is(err, trouble) {
+			t.Errorf("stopped: %v, %v", stopped, err)
+		}
+	}
 }
 
 // A place for the log that is gone or closed is no reason not to run.
@@ -98,7 +123,7 @@ func TestRunWithoutLogFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	ran := false
-	err := run(service.Server, config.Log{Level: "info", File: filepath.Join(file, "server.log")}, false, func(context.Context, *slog.Logger) error {
+	err := run(t.Context(), service.Server, config.Log{Level: "info", File: filepath.Join(file, "server.log")}, false, func(context.Context, *slog.Logger) error {
 		ran = true
 		return nil
 	})

@@ -390,4 +390,6 @@ func LogFile(Role) string { return "" }
 func Logs(r Role) string { return "journalctl -u " + r.name() }
 
 // Run runs fn. systemd stops it with a signal.
-func Run(_ Role, fn func(context.Context) error) error { return untilSignal(fn) }
+func Run(ctx context.Context, _ Role, fn func(context.Context) error) error {
+	return untilSignal(ctx, fn)
+}
