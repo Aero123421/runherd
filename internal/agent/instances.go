@@ -38,16 +38,15 @@ type record struct {
 	Spec      api.InstanceSpec   `json:"spec"` // without the assignment
 	TokenHash string             `json:"token_hash"`
 	Status    api.InstanceStatus `json:"status"`
-	// Limits count from these two. They are not in UTC, because that would drop the
+	// Limits count from these three. They are not in UTC, because that would drop the
 	// monotonic clock, and somebody who sets the clock would end VMs.
 	CreatedAt  time.Time `json:"created_at"`
-	HandedAt   time.Time `json:"handed_at,omitzero"` // when the guest first received its assignment
+	HandedAt   time.Time `json:"handed_at,omitzero"`  // when the guest first received its assignment
+	RefusedAt  time.Time `json:"refused_at,omitzero"` // when a job heard that it may not run
 	MaxSeconds int64     `json:"max_seconds,omitempty"`
 	// AllowForks is the policy for the job that is about to start.
 	AllowForks bool  `json:"allow_forks,omitempty"`
 	Waited     int64 `json:"waited,omitempty"`
-	// RefusedAt is when a job heard that it may not run.
-	RefusedAt time.Time `json:"refused_at,omitzero"`
 	// GitLab has no hook that runs before the job, so whatever this VM says about
 	// one comes from the job itself.
 	GitLab bool `json:"gitlab,omitempty"`
@@ -130,8 +129,10 @@ func (a *Agent) adopt(ctx context.Context) error {
 		}
 		// The clock may have been wrong when these were written.
 		r.CreatedAt = time.Now()
-		if !r.HandedAt.IsZero() {
-			r.HandedAt = r.CreatedAt
+		for _, at := range []*time.Time{&r.HandedAt, &r.RefusedAt} {
+			if !at.IsZero() {
+				*at = r.CreatedAt
+			}
 		}
 		i := a.newInstance(r)
 		if !running[r.Spec.ID] {
