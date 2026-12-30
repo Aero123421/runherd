@@ -72,6 +72,8 @@ sudo runherd join TOKEN --shared --cpu 4 --memory 8GiB
 
 どのコマンドも `--json` で JSON を返すので、スクリプトや AI エージェントからも使えます。
 
+![管理画面。実行中のジョブと 3 台のマシンが並び、1 台は持ち主が使っているので休んでいる](docs/overview.png)
+
 ## 各マシンで動くもの
 
 | マシン | 必要なもの | 動く VM |

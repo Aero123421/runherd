@@ -72,6 +72,8 @@ There is not much to do: results are where they always are, in the job's log at 
 
 Every command prints JSON with `--json`, for scripts and AI agents.
 
+![The web interface: running jobs, and three machines, one of which is in use by its owner](docs/overview.png)
+
 ## What each machine runs
 
 | Machine | Needs | Runs |
