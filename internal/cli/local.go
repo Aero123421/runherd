@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -385,23 +386,35 @@ func (c *cli) setupAgent(ctx context.Context, cfg config.Agent, facts api.Facts)
 	return c.join(ctx, cfg, facts, j.Join.Reveal())
 }
 
-// next tells what to write into a workflow.
+// next tells what is left to do.
 func (c *cli) next(ctx context.Context) {
+	var o api.Overview
+	var apps []api.App
 	var sizes []api.Size
-	if err := c.call(ctx, http.MethodGet, "sizes", nil, &sizes); err != nil {
+	for path, out := range map[string]any{"overview": &o, "apps": &apps, "sizes": &sizes} {
+		if err := c.call(ctx, http.MethodGet, path, nil, out); err != nil {
+			return
+		}
+	}
+	if len(o.Machines) == 0 {
+		c.line("\nNo machine runs jobs yet. `runherd machine add` shows how to add one.")
+	}
+	if len(apps) == 0 {
+		c.line("\nNothing sends jobs yet. `runherd github connect` connects GitHub, `runherd gitlab config` GitLab.")
+	}
+	sizes = slices.DeleteFunc(sizes, func(s api.Size) bool { return s.Machines == 0 })
+	if len(sizes) == 0 {
 		return
 	}
-	c.line("\nWrite one of these into a workflow of a connected repository:\n")
-	any := false
-	for _, s := range sizes {
-		if s.Machines > 0 {
-			any = true
+	if len(apps) > 0 {
+		c.line("\nWrite one of these into a workflow of a connected repository:\n")
+		for _, s := range sizes {
 			c.line("    runs-on: %-24s # %s, %d CPUs, %d GiB", s.Name, s.Platform, s.Resources.CPU, s.Resources.MemoryMiB>>10)
 		}
 	}
-	if !any {
-		c.line("    runs-on: runherd-linux")
-	}
 	c.line("\nThe first image is being built now, so the first job waits a few minutes. `runherd status` shows")
 	c.line("how it goes, and `runherd machine add` adds another machine.")
+	if slices.ContainsFunc(sizes, func(s api.Size) bool { return s.Platform.OS == api.Windows }) {
+		c.line("Windows jobs need an image that you make once; the documentation about images explains how.")
+	}
 }

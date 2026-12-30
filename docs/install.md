@@ -83,8 +83,8 @@ On the server:
 sudo runherd machine add
 ```
 
-It prints the command for the new machine, with a token that works once and for an hour. Options say how much the machine
-gives:
+It prints a command to run on the new machine, with a token that works once and for an hour. Add options to that command
+to say how much the machine gives:
 
 | | |
 |---|---|
