@@ -167,7 +167,7 @@ apt-get -qq purge --autoremove "${remove[@]}"
 
 say "Updating"
 # The kernel stays as it came, because a second one would only take up space.
-mapfile -t kernels < <(installed 'linux-image*' 'linux-modules*' 'linux-main-modules*')
+mapfile -t kernels < <(installed 'linux-image*' 'linux-modules*' 'linux-main-modules*' 'linux-headers*')
 apt-mark hold "${kernels[@]}"
 again apt-get -qq update --error-on=any
 again apt-get -qq dist-upgrade
