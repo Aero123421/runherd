@@ -833,6 +833,9 @@ func TestAdminRetention(t *testing.T) {
 		for range 3 {
 			adminCheck(t, adminDo(t, c, "POST", "resume", nil))
 		}
+		// Old enough, but they came after the last attempt to copy.
+		time.Sleep(5 * time.Millisecond)
+		adminCheck(t, s.admin.audit.tidy(t.Context(), s.Server))
 		if got := adminGet[api.AuditVerifyResponse](t, c, "audit/verify"); got.Checked != 3 || got.Problem != "" {
 			t.Errorf("verify = %+v", got)
 		}
