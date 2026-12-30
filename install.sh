@@ -12,65 +12,70 @@ fail() {
 	exit 1
 }
 
-case $(uname -s)/$(uname -m) in
-Linux/x86_64) file=runherd-linux-x64 ;;
-Linux/aarch64) file=runherd-linux-arm64 ;;
-Darwin/arm64) file=runherd-macos-arm64 ;;
-*) fail "There is no Runherd for $(uname -s) on $(uname -m)." ;;
-esac
+# Everything is in here, so that a download that breaks off does nothing.
+main() {
+	case $(uname -s)/$(uname -m) in
+	Linux/x86_64) file=runherd-linux-x64 ;;
+	Linux/aarch64) file=runherd-linux-arm64 ;;
+	Darwin/arm64) file=runherd-macos-arm64 ;;
+	*) fail "There is no Runherd for $(uname -s) on $(uname -m)." ;;
+	esac
 
-releases=https://github.com/runherd/runherd/releases
-if [ -n "${RUNHERD_VERSION:-}" ]; then
-	from=$releases/download/$RUNHERD_VERSION
-else
-	from=$releases/latest/download
-fi
-
-dir=${RUNHERD_DIR:-/usr/local/bin}
-sudo=
-if ! mkdir -p "$dir" 2>/dev/null || ! [ -w "$dir" ]; then
-	echo "Writing to $dir needs administrator rights."
-	sudo=sudo
-fi
-
-want=$(curl -fsSL "$from/SHA256SUMS" | awk -v file="$file" '$2 == file { print $1 }')
-[ -n "$want" ] || fail "This release has no $file."
-
-$sudo mkdir -p "$dir"
-$sudo curl -fL --progress-bar -o "$dir/runherd.new" "$from/$file"
-if command -v sha256sum >/dev/null; then
-	have=$(sha256sum "$dir/runherd.new")
-else
-	have=$(shasum -a 256 "$dir/runherd.new")
-fi
-[ "${have%% *}" = "$want" ] || fail "The download is damaged: $dir/runherd.new does not have the expected checksum."
-
-$sudo chmod 0755 "$dir/runherd.new"
-$sudo mv "$dir/runherd.new" "$dir/runherd"
-"$dir/runherd" version
-
-# Red Hat's sudo does not look into /usr/local/bin.
-if [ "$(uname -s)" = Linux ] && [ "$dir" = /usr/local/bin ] && command -v sudo >/dev/null &&
-	! sudo sh -c 'command -v runherd' >/dev/null; then
-	sudo ln -sf "$dir/runherd" /usr/bin/runherd || echo "With sudo, write $dir/runherd instead of runherd."
-fi
-
-# Parts that run already go on with the new version. Running jobs do not notice.
-for part in server agent; do
-	if [ "$(uname -s)" = Linux ]; then
-		if systemctl is-active --quiet "runherd-$part" 2>/dev/null; then
-			[ "$(id -u)" = 0 ] || sudo=sudo
-			$sudo "$dir/runherd" service restart $part
-		fi
-	elif launchctl print "gui/${SUDO_UID:-$(id -u)}/dev.runherd.$part" >/dev/null 2>&1; then
-		${SUDO_UID:+sudo -H -u "#$SUDO_UID"} "$dir/runherd" service restart $part
+	releases=https://github.com/runherd/runherd/releases
+	if [ -n "${RUNHERD_VERSION:-}" ]; then
+		from=$releases/download/$RUNHERD_VERSION
+	else
+		from=$releases/latest/download
 	fi
-done
 
-cat <<END
+	dir=${RUNHERD_DIR:-/usr/local/bin}
+	sudo=
+	if ! mkdir -p "$dir" 2>/dev/null || ! [ -w "$dir" ]; then
+		echo "Writing to $dir needs administrator rights."
+		sudo=sudo
+	fi
+
+	want=$(curl -fsSL "$from/SHA256SUMS" | awk -v file="$file" '$2 == file { print $1 }')
+	[ -n "$want" ] || fail "This release has no $file."
+
+	$sudo mkdir -p "$dir"
+	$sudo curl -fL --progress-bar -o "$dir/runherd.new" "$from/$file"
+	if command -v sha256sum >/dev/null; then
+		have=$(sha256sum "$dir/runherd.new")
+	else
+		have=$(shasum -a 256 "$dir/runherd.new")
+	fi
+	[ "${have%% *}" = "$want" ] || fail "The download is damaged: $dir/runherd.new does not have the expected checksum."
+
+	$sudo chmod 0755 "$dir/runherd.new"
+	$sudo mv "$dir/runherd.new" "$dir/runherd"
+	"$dir/runherd" version
+
+	# Red Hat's sudo does not look into /usr/local/bin.
+	if [ "$(uname -s)" = Linux ] && [ "$dir" = /usr/local/bin ] && command -v sudo >/dev/null &&
+		! sudo sh -c 'command -v runherd' >/dev/null; then
+		sudo ln -sf "$dir/runherd" /usr/bin/runherd || echo "With sudo, write $dir/runherd instead of runherd."
+	fi
+
+	# Parts that run already go on with the new version. Running jobs do not notice.
+	for part in server agent; do
+		if [ "$(uname -s)" = Linux ]; then
+			if systemctl is-active --quiet "runherd-$part" 2>/dev/null; then
+				[ "$(id -u)" = 0 ] || sudo=sudo
+				$sudo "$dir/runherd" service restart $part
+			fi
+		elif launchctl print "gui/${SUDO_UID:-$(id -u)}/dev.runherd.$part" >/dev/null 2>&1; then
+			${SUDO_UID:+sudo -H -u "#$SUDO_UID"} "$dir/runherd" service restart $part
+		fi
+	done
+
+	cat <<END
 
 Next:
   runherd setup          on the first machine
   runherd join TOKEN     on every other one
 On Linux both need sudo.
 END
+}
+
+main
