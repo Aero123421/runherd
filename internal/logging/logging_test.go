@@ -32,7 +32,7 @@ func TestOpen(t *testing.T) {
 		log.Warn("shown", "n", 1)
 	}
 	b, err := os.ReadFile(path)
-	if err != nil || strings.Count(string(b), `"msg":"shown","n":1}`) != 2 || strings.Contains(string(b), "hidden") {
+	if err != nil || strings.Count(string(b), `"msg":"shown","n":1}`) != 2 || strings.Contains(string(b), "hidden") || strings.Count(string(b), "crashed before") != 1 {
 		t.Errorf("got %s, %v", b, err)
 	}
 	if b, err := os.ReadFile(path + ".crash"); string(b) != "panic: why" {

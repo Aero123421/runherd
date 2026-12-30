@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"sync"
+	"time"
 
 	"runherd/internal/config"
 	"runherd/internal/private"
@@ -16,6 +17,7 @@ import (
 // Open returns the logger for a configuration.
 func Open(c config.Log) (*slog.Logger, error) {
 	var out io.Writer = os.Stderr
+	crashes, crashed := c.File+".crash", time.Time{}
 	if c.File != "" {
 		if err := private.Dir(filepath.Dir(c.File)); err != nil {
 			return nil, err
@@ -27,11 +29,12 @@ func Open(c config.Log) (*slog.Logger, error) {
 		out = f
 		// A service without a terminal would take the reason of a crash with it. It is
 		// started again at once, and that must not wipe the reason out.
-		name := c.File + ".crash"
-		if st, err := os.Stat(name); err == nil && st.Size() > maxSize {
-			_ = os.Rename(name, name+".old")
+		if st, err := os.Stat(crashes); err == nil && st.Size() > maxSize {
+			_ = os.Rename(crashes, crashes+".old")
+		} else if err == nil && st.Size() > 0 {
+			crashed = st.ModTime()
 		}
-		if crash, err := os.OpenFile(name, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+		if crash, err := os.OpenFile(crashes, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
 			_ = debug.SetCrashOutput(crash, debug.CrashOptions{})
 			crash.Close()
 		}
@@ -41,10 +44,14 @@ func Open(c config.Log) (*slog.Logger, error) {
 		return nil, err
 	}
 	o := &slog.HandlerOptions{Level: level}
+	log := slog.New(slog.NewTextHandler(out, o))
 	if c.Format == "json" {
-		return slog.New(slog.NewJSONHandler(out, o)), nil
+		log = slog.New(slog.NewJSONHandler(out, o))
 	}
-	return slog.New(slog.NewTextHandler(out, o)), nil
+	if !crashed.IsZero() {
+		log.Warn("it has crashed before, and this file says why", "file", crashes, "last", crashed)
+	}
+	return log, nil
 }
 
 const maxSize = 20 << 20
