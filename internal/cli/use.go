@@ -115,7 +115,11 @@ func (c *cli) machine(m api.Machine) {
 	f, s := m.Facts, m.State
 	c.line("%s: %s", m.Name, machineStatus(m))
 	c.line("  %s, %s, agent %s, %d CPUs, %s of memory", f.Platform, cmp.Or(f.OSVersion, "unknown version"), f.AgentVersion, f.CPUs, api.GiB(f.MemoryMiB))
-	c.line("  For jobs: %d CPUs (shared up to %s times), %s of memory, %d GiB of disk", s.Room.CPU, strconv.FormatFloat(s.CPURatio, 'g', 3, 64), api.GiB(s.Room.MemoryMiB), s.Room.DiskGiB)
+	shared := ""
+	if s.CPURatio > 1 {
+		shared = fmt.Sprintf(" (shared up to %s times)", strconv.FormatFloat(s.CPURatio, 'g', 3, 64))
+	}
+	c.line("  For jobs: %d CPUs%s, %s of memory, %d GiB of disk", s.Room.CPU, shared, api.GiB(s.Room.MemoryMiB), s.Room.DiskGiB)
 	busy := count(m.Instances, "VM", "VMs")
 	if s.Building.CPU > 0 {
 		busy += " and an image build"
