@@ -345,10 +345,11 @@ func (s *Store) Leftovers(ctx context.Context, scaleSetID string) ([]*Instance, 
 	return instances.list(ctx, s, s.db, "WHERE leftover = 1 AND scale_set_id = ? ORDER BY created_at, id", scaleSetID)
 }
 
-// Prune drops finished jobs and instances older than before.
+// Prune drops finished jobs and instances older than before, and what has expired.
 func (s *Store) Prune(ctx context.Context, before time.Time) error {
 	return s.tx(ctx, func(q querier) error {
-		if _, err := jobs.delete(ctx, s, q, "state = ? AND finished_at < ?", string(api.JobCompleted), ms(before)); err != nil {
+		// The index has no finished_at, but whatever was finished was queued before.
+		if _, err := jobs.delete(ctx, s, q, "state = ? AND queued_at < ? AND finished_at < ?", string(api.JobCompleted), ms(before), ms(before)); err != nil {
 			return err
 		}
 		if _, err := instances.delete(ctx, s, q, "state = ? AND created_at < ?", string(api.InstanceGone), ms(before)); err != nil {

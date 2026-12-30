@@ -136,9 +136,13 @@ func TestServerErrors(t *testing.T) {
 		"tiny":                  {"sizes: {big: {memory: 10MiB}}\n", "at least 1GiB"},
 		"ui over http":          {"ui: {url: 'http://runherd.lan'}\n", "ui.url"},
 		"ui on the network":     {"ui: {listen: '0.0.0.0:7480'}\n", "ui.listen"},
+		"ui below a path":       {"ui: {url: 'https://example.com/runherd'}\n", "without a path"},
 		"warm without size":     {"warm: {nope: {count: 1}}\n", "no size"},
 		"groups missing":        {"cache: {scope: group}\n", "cache.groups"},
 		"sso without roles":     {"auth: {oidc: {issuer: 'https://i', client_id: x}}\n", "auth.roles"},
+		"sso over http":         {"auth: {oidc: {issuer: 'http://i', client_id: x}}\n", "auth.oidc.issuer"},
+		"role for nothing":      {"auth: {roles: [{role: viewer, users: [a@b.c], targets: ['']}]}\n", "auth.roles[0].targets"},
+		"metrics without port":  {"metrics: {listen: localhost}\n", "metrics.listen"},
 		"gitlab role for users": {"auth: {roles: [{role: gitlab, users: [a]}]}\n", "auth.roles[0].role"},
 		"two documents":         {"data_dir: /a\n---\ndata_dir: /b\n", "one YAML document"},
 	} {

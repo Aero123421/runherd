@@ -215,11 +215,13 @@ type RoleRule struct {
 // Audit keeps a record of everything people do.
 type Audit struct {
 	Retention Duration `yaml:"retention,omitempty"`
-	// File gets a copy of every event as JSON lines, for a log collector.
+	// File gets a copy of every event as JSON lines, for a log collector. It begins
+	// with the first event after it was set.
 	File string `yaml:"file,omitempty"`
 }
 
-// Metrics serves Prometheus.
+// Metrics serves Prometheus at /metrics. There is no sign-in, and the numbers name
+// accounts, machines and sizes, so only Prometheus should reach the address.
 type Metrics struct {
 	Listen string `yaml:"listen,omitempty"` // default: off
 }
@@ -293,6 +295,9 @@ func (c *Server) Finish() error {
 	if c.UI.URL == "" {
 		_, port, _ := net.SplitHostPort(c.UI.Listen)
 		c.UI.URL = "http://localhost:" + port
+		if c.UI.Cert != "" {
+			c.UI.URL = "https://localhost:" + port
+		}
 	}
 	for i := range c.GitHub {
 		g := &c.GitHub[i]
@@ -441,8 +446,8 @@ func (c *Server) validate() error {
 	}
 	if c.UI.Listen != "off" {
 		u, err := url.Parse(c.UI.URL)
-		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-			bad("ui.url: %q is not an address", c.UI.URL)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || strings.Trim(u.Path, "/") != "" {
+			bad("ui.url: %q must look like https://ci.example.com, without a path", c.UI.URL)
 		} else if u.Scheme == "http" && !isLoopbackName(u.Hostname()) {
 			bad("ui.url: use https for anything but localhost, sign-in cookies would travel in the clear")
 		}
@@ -518,13 +523,23 @@ func (c *Server) validate() error {
 		if len(r.Users)+len(r.Groups) == 0 {
 			bad("auth.roles[%d]: name at least one user or group", i)
 		}
+		if slices.Contains(r.Targets, "") {
+			bad("auth.roles[%d].targets: must not contain empty names", i)
+		}
 	}
 	if o := c.Auth.OIDC; o != nil {
 		if o.Issuer == "" || o.ClientID == "" {
 			bad("auth.oidc: issuer and client_id are required")
+		} else if u, err := url.Parse(o.Issuer); err != nil || u.Scheme != "https" || u.Host == "" {
+			bad("auth.oidc.issuer: %q must start with https://", o.Issuer)
 		}
 		if len(c.Auth.Roles) == 0 {
 			bad("auth.roles: without a rule, nobody who signs in may do anything")
+		}
+	}
+	if l := c.Metrics.Listen; l != "" && l != "off" {
+		if _, _, err := net.SplitHostPort(l); err != nil {
+			bad("metrics.listen: %w", err)
 		}
 	}
 	return errors.Join(errs...)

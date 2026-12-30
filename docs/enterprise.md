@@ -137,5 +137,19 @@ Desktops of employees are fine for tests, less so for releases: whoever controls
 
 ## Metrics
 
-`metrics.listen` serves Prometheus: jobs by state, waiting and boot times, machines, cache hits, the age of images. There
-is no sign-in, so bind it to an address that only your monitoring reaches.
+`metrics.listen` serves Prometheus at `/metrics`. There is no sign-in, and the numbers name your accounts and machines, so
+bind it to an address that only your monitoring reaches.
+
+| Metric | |
+|---|---|
+| `runherd_jobs{state,target,size}` | jobs that wait or run |
+| `runherd_job_wait_seconds{size}`, `runherd_vm_boot_seconds{size}` | how long jobs waited, and VMs took to start |
+| `runherd_machine_online{machine}` | 1 or 0 |
+| `runherd_machine_room_…{machine}`, `runherd_machine_used_…{machine}` | with `cpus`, `memory_bytes` and `disk_bytes`: what VMs may take, and what they have |
+| `runherd_cache_entries`, `runherd_cache_bytes` | size of the cache |
+| `runherd_cache_hits_total`, `runherd_cache_misses_total` | since midnight UTC |
+| `runherd_image_created_timestamp_seconds{image}` | when the image in use was built |
+| `runherd_github_requests_total{code}` | answers of GitHub |
+| `runherd_database_up` | 1 or 0 |
+
+Worth an alert: `runherd_machine_online == 0`, a `runherd_job_wait_seconds` that grows, an image older than two weeks.

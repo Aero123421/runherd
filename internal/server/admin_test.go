@@ -107,8 +107,10 @@ func adminWorld(t *testing.T, edit ...func(*config.Server)) *testServer {
 
 	for n, repo := range []string{"acme/app", "acme/app", "me/site"} {
 		key := string(rune('a' + n))
-		e := &api.CacheEntry{Kind: api.CacheActions, Repo: repo, Scope: "refs/heads/main", Key: "deps-" + key, Version: "v"}
-		adminCheck(t, s.db.ReserveCache(ctx, key, "ins", e, false, now.Add(time.Hour)))
+		e := api.CacheEntry{Kind: api.CacheActions, Repo: repo, Scope: "refs/heads/main", Key: "deps-" + key, Version: "v"}
+		adminCheck(t, s.db.ReserveCache(ctx, &store.CacheUpload{
+			ID: key, Agent: "agt", Instance: "ins", RepoID: repo, Until: now.Add(time.Hour), Entry: e,
+		}))
 		_, err := s.db.CommitCache(ctx, key, "ins", "agt", "digest-"+key, 100)
 		adminCheck(t, err)
 	}

@@ -33,6 +33,8 @@ type testServer struct {
 	base string
 }
 
+// startServer runs a server until the end of the test. Tests that use it must not run
+// in parallel: another one could take the port in the moment when it is free.
 func startServer(t *testing.T, edit ...func(*config.Server)) *testServer {
 	t.Helper()
 	// Machines learn the address from the server, so it has to be known early.

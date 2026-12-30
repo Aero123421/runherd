@@ -184,10 +184,10 @@ auth:
 
 audit:
   retention: 400d
-  file: /var/log/runherd/audit.jsonl                    # example. A copy of every event for your log collector.
+  file: /var/log/runherd/audit.jsonl                    # example. A copy of every new event for your log collector.
 
 metrics:
-  listen: 127.0.0.1:9464            # example. Prometheus, without sign-in. Default: off.
+  listen: 127.0.0.1:9464            # example. Prometheus, at /metrics and without sign-in. Default: off.
 ```
 
 ## Agent

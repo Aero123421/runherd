@@ -211,6 +211,7 @@ func (s *Server) serve(ctx context.Context) error {
 		return nil
 	})
 	g.Go(func() error { s.fleet.Run(ctx); return nil })
+	g.Go(func() error { s.forget(ctx); return nil })
 	for _, p := range s.parts() {
 		g.Go(func() error {
 			if err := p.run(ctx, s); ctx.Err() == nil {
@@ -226,6 +227,25 @@ func (s *Server) serve(ctx context.Context) error {
 		return nil
 	})
 	return g.Wait()
+}
+
+// remembered is how long finished jobs and their VMs stay in the database.
+const remembered = 30 * 24 * time.Hour
+
+// forget removes what is long over, and tries every hour.
+func (s *Server) forget(ctx context.Context) {
+	t := time.NewTicker(time.Hour)
+	defer t.Stop()
+	for {
+		if err := s.db.Prune(ctx, time.Now().Add(-remembered)); err != nil && ctx.Err() == nil {
+			s.log.Error("could not remove old jobs", "error", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
 }
 
 // settings is what every machine should know. The fleet calls it with its lock

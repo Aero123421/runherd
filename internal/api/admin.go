@@ -217,7 +217,7 @@ type CreateJoinResponse struct {
 
 // UpdateMachineRequest changes what is set. Labels replaces all labels.
 type UpdateMachineRequest struct {
-	Labels  map[string]string `json:"labels,omitempty"`
+	Labels  map[string]string `json:"labels,omitzero"` // empty but not nil removes all
 	Drained *bool             `json:"drained,omitempty"`
 	Reason  string            `json:"reason,omitempty"`
 }
