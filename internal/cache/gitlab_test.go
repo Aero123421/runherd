@@ -125,6 +125,11 @@ func TestObjectTrouble(t *testing.T) {
 	want("a wrong signature", 403, "AccessDenied", http.MethodGet, address+signed, nil)
 	want("a wrong signature", 403, "AccessDenied", http.MethodPut, address+signed, strings.NewReader("content"))
 
+	eventually(t, "the last request to end", func() bool { // its answer comes a little before
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return len(m.busy) == 0
+	})
 	for range maxRequests {
 		if !m.enter("127.0.0.1") {
 			t.Fatal("refused too early")
