@@ -27,6 +27,7 @@ nav a { padding: 4px 10px; border-radius: 6px; color: var(--soft); text-decorati
 nav a:hover { color: var(--text); }
 nav a[aria-current] { background: var(--back); color: var(--text); }
 #who { margin-left: auto; color: var(--soft); }
+#who form { display: inline; }
 #who button { margin-left: 12px; }
 
 #notice { margin: 0; padding: 10px 24px; background: light-dark(#fdf1d8, #3a2f16); color: var(--text); }
@@ -87,7 +88,6 @@ dialog label { display: block; color: var(--soft); font-size: 0.9rem; }
 dialog input { display: block; width: 100%; margin-top: 4px; color: var(--text); }
 .buttons { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
 
-.signin { max-width: 420px; margin: 12vh auto 0; }
 
 @media (max-width: 640px) {
   header, main, #notice { padding-left: 14px; padding-right: 14px; }

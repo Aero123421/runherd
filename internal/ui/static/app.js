@@ -22,13 +22,18 @@ class Failure extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
 
+// What the page asks for by itself does not keep a session alive, so an open page
+// that nobody uses ends up signed out.
+let used = Date.now();
+for (const kind of ['pointerdown', 'keydown']) addEventListener(kind, () => { used = Date.now(); }, true);
+
 async function api(method, path, body) {
+  const headers = {};
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (Date.now() - used > 60_000) headers['X-Runherd-Background'] = '1';
   let resp;
   try {
-    resp = await fetch('/api/v1/' + path, {
-      method, body: body === undefined ? undefined : JSON.stringify(body),
-      headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
-    });
+    resp = await fetch('/api/v1/' + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
   } catch {
     throw new Failure(0, 'The server does not answer.');
   }
@@ -374,12 +379,10 @@ async function banner() {
   }
 }
 
+/** signIn leaves for the page of the server that signs people in. */
 function signIn() {
   shown = null;
-  $('nav').replaceChildren();
-  $('who').replaceChildren();
-  $('main').replaceChildren(h('div', { class: 'signin' }, h('h1', null, 'Sign in'),
-    h('p', null, 'Run ', h('code', null, 'runherd ui'), ' on the server, or on a computer that is signed in to it. It opens this page for you.')));
+  location.replace('/auth/login');
 }
 
 async function start() {
@@ -392,7 +395,8 @@ async function start() {
   }
   say();
   $('nav').replaceChildren(...nav.filter(([, , role]) => may(role)).map(([to, text]) => h('a', { href: `#/${to}` }, text)));
-  $('who').replaceChildren(`${me.name} (${me.role})`);
+  $('who').replaceChildren(`${me.name} (${me.role})`,
+    h('form', { method: 'post', action: '/auth/logout' }, h('button', null, 'Sign out')));
   await refresh();
 }
 
