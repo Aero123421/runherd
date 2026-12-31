@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -61,7 +62,11 @@ func TestAdoptLiteralVMDirAndReadDirFailure(t *testing.T) {
 	}
 
 	t.Run("glob metacharacters in VMDir are literal", func(t *testing.T) {
-		for _, name := range []string{"box", "[box]", "a*b?"} {
+		names := []string{"box", "[box]", "unclosed["}
+		if runtime.GOOS != "windows" { // Windows reserves * and ? in file names.
+			names = append(names, "a*b?")
+		}
+		for _, name := range names {
 			t.Run(name, func(t *testing.T) {
 				dir, b := writeRunning(t, name)
 				a := &Agent{
