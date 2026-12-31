@@ -28,32 +28,81 @@ func (p printable) Write(b []byte) (int, error) {
 		}
 		rest = rest[n:]
 	}
-	_, err := p.w.Write(clean)
+	n, err := p.w.Write(clean)
+	if err == nil && n != len(clean) {
+		err = io.ErrShortWrite
+	}
 	return len(b), err
+}
+
+func (c *cli) setWriteErr(err error) {
+	if c.writeErr == nil && err != nil {
+		c.writeErr = err
+	}
+}
+
+func (c *cli) warn(format string, args ...any) {
+	if c.errOut != nil {
+		_, _ = fmt.Fprintf(c.errOut, format+"\n", args...)
+	}
+}
+
+// noteOut returns where human-only interactive prompts should go without
+// corrupting stdout in --json mode.
+func (c *cli) noteOut() io.Writer {
+	if c.json {
+		if c.errOut != nil {
+			return c.errOut
+		}
+		return io.Discard
+	}
+	return c.out
 }
 
 // print writes v as JSON if that is asked for, and calls human otherwise.
 func (c *cli) print(v any, human func()) error {
 	if !c.json {
-		human()
-		return nil
+		if human != nil {
+			human()
+		}
+		return c.writeErr
+	}
+	if c.writeErr != nil {
+		return c.writeErr
 	}
 	e := json.NewEncoder(c.out)
 	e.SetIndent("", "  ")
 	e.SetEscapeHTML(false)
-	return e.Encode(v)
+	if err := e.Encode(v); err != nil {
+		c.setWriteErr(err)
+		return err
+	}
+	return nil
 }
 
-func (c *cli) line(format string, args ...any) { fmt.Fprintf(c.out, format+"\n", args...) }
+func (c *cli) line(format string, args ...any) {
+	if c.writeErr != nil {
+		return
+	}
+	if _, err := fmt.Fprintf(c.out, format+"\n", args...); err != nil {
+		c.setWriteErr(err)
+	}
+}
 
 // table prints rows in columns.
 func (c *cli) table(header string, rows [][]string) {
+	if c.writeErr != nil {
+		return
+	}
 	if len(rows) == 0 {
 		c.line("None.")
 		return
 	}
 	w := tabwriter.NewWriter(c.out, 0, 0, 3, ' ', 0)
-	fmt.Fprintln(w, strings.Join(strings.Fields(header), "\t"))
+	if _, err := fmt.Fprintln(w, strings.Join(strings.Fields(header), "\t")); err != nil {
+		c.setWriteErr(err)
+		return
+	}
 	for _, r := range rows {
 		for i := range r {
 			if r[i] == "" {
@@ -66,9 +115,14 @@ func (c *cli) table(header string, rows [][]string) {
 				return r
 			}, r[i])
 		}
-		fmt.Fprintln(w, strings.Join(r, "\t"))
+		if _, err := fmt.Fprintln(w, strings.Join(r, "\t")); err != nil {
+			c.setWriteErr(err)
+			return
+		}
 	}
-	w.Flush()
+	if err := w.Flush(); err != nil {
+		c.setWriteErr(err)
+	}
 }
 
 // span is a length of time in the two units that matter.

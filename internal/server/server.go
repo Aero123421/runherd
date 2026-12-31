@@ -124,7 +124,53 @@ func outbound(cfg config.Server) (*http.Client, error) {
 		}
 		c.Proxy = func(*http.Request) (*url.URL, error) { return u, nil }
 	}
-	return scaleset.NewHTTPClient(c), nil
+	client := scaleset.NewHTTPClient(c)
+	normalizedHost := func(u *url.URL) string {
+		host, port := u.Hostname(), u.Port()
+		if (strings.EqualFold(u.Scheme, "https") && port == "443") || (strings.EqualFold(u.Scheme, "http") && port == "80") {
+			port = ""
+		}
+		if port == "" {
+			return host
+		}
+		return net.JoinHostPort(host, port)
+	}
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		if req.URL.User != nil {
+			return errors.New("refusing redirect with userinfo")
+		}
+		if !strings.EqualFold(req.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "http") {
+			return fmt.Errorf("refusing redirect to scheme %q", req.URL.Scheme)
+		}
+		same := true
+		for _, prev := range via {
+			if strings.EqualFold(prev.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+				req.Header.Del("Authorization")
+				req.Header.Del("Proxy-Authorization")
+				req.Header.Del("Cookie")
+				return fmt.Errorf("refusing redirect from https to %s", req.URL.Scheme)
+			}
+			if !strings.EqualFold(prev.URL.Scheme, req.URL.Scheme) ||
+				!strings.EqualFold(normalizedHost(prev.URL), normalizedHost(req.URL)) {
+				same = false
+			}
+		}
+		if !same {
+			// Strip credentials across origins while still allowing safe GET/HEAD
+			// redirects such as GitHub archive downloads to signed storage.
+			req.Header.Del("Authorization")
+			req.Header.Del("Proxy-Authorization")
+			req.Header.Del("Cookie")
+			if req.Method != http.MethodGet && req.Method != http.MethodHead {
+				return fmt.Errorf("refusing cross-origin redirect for %s", req.Method)
+			}
+		}
+		return nil
+	}
+	return client, nil
 }
 
 // Run serves until ctx ends or another server takes over. It returns nil only

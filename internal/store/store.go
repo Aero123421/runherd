@@ -71,13 +71,29 @@ type Store struct {
 	lead     atomic.Pointer[leadState] // set only after PostgreSQL Lead succeeds
 }
 
+type openMode int
+
+const (
+	openCreate openMode = iota
+	openRecovery
+	openManaged
+)
+
 // Open connects to a postgres:// address, or to the SQLite file at path when
 // address is empty, and brings the schema up to date.
 func Open(ctx context.Context, address, path string) (*Store, error) {
-	return openStore(ctx, address, path, false)
+	return openStore(ctx, address, path, openCreate)
 }
 
-func openStore(ctx context.Context, address, path string, existing bool) (*Store, error) {
+// OpenManaged connects to a postgres:// address like Open, or opens an
+// already-initialized SQLite database at path in mode=rw without creating a
+// new file. Unlike OpenExisting, it applies normal schema migrations and
+// switches SQLite to WAL mode after verifying the existing schema.
+func OpenManaged(ctx context.Context, address, path string) (*Store, error) {
+	return openStore(ctx, address, path, openManaged)
+}
+
+func openStore(ctx context.Context, address, path string, mode openMode) (*Store, error) {
 	s := &Store{now: func() time.Time { return time.Now().UTC() }}
 	var err error
 	if address != "" {
@@ -91,10 +107,15 @@ func openStore(ctx context.Context, address, path string, existing bool) (*Store
 			s.db.SetConnMaxIdleTime(5 * time.Minute)
 		}
 	} else {
+		existing := mode == openRecovery || mode == openManaged
+		label := "database"
+		if mode == openRecovery {
+			label = "recovery database"
+		}
 		if existing {
 			s.path, err = resolveExistingPath(path)
 			if err != nil {
-				return nil, fmt.Errorf("recovery database %s is missing or unreadable: %w", path, err)
+				return nil, fmt.Errorf("%s %s is missing or unreadable: %w", label, path, err)
 			}
 		} else if _, err = os.Lstat(path); err == nil {
 			// Derive the leadership lock and the SQLite sidecars from the same
@@ -111,10 +132,10 @@ func openStore(ctx context.Context, address, path string, existing bool) (*Store
 		if existing {
 			info, err := os.Stat(s.path)
 			if err != nil {
-				return nil, fmt.Errorf("recovery database %s is missing or unreadable: %w", s.path, err)
+				return nil, fmt.Errorf("%s %s is missing or unreadable: %w", label, s.path, err)
 			}
 			if !info.Mode().IsRegular() || info.Size() == 0 {
-				return nil, fmt.Errorf("recovery database %s is empty or not a regular file", s.path)
+				return nil, fmt.Errorf("%s %s is empty or not a regular file", label, s.path)
 			}
 			q = url.Values{"mode": {"rw"}, "_pragma": {"busy_timeout(10000)", "foreign_keys(1)"}}
 		}
@@ -132,7 +153,28 @@ func openStore(ctx context.Context, address, path string, existing bool) (*Store
 		s.db.Close()
 		return nil, fmt.Errorf("open database: %w", err)
 	}
-	if existing {
+	if !s.postgres && mode == openManaged {
+		// Verify the existing schema before switching journal mode or running
+		// migrations so uninitialized or damaged files are left untouched.
+		if err := s.checkManagedSchema(ctx); err != nil {
+			s.db.Close()
+			return nil, err
+		}
+		if err := s.db.Close(); err != nil {
+			return nil, fmt.Errorf("open database: %w", err)
+		}
+		q := url.Values{"mode": {"rw"}, "_pragma": {"busy_timeout(10000)", "journal_mode(WAL)", "synchronous(FULL)", "foreign_keys(1)"}, "_txlock": {"immediate"}}
+		s.db, err = sql.Open("sqlite", uri(s.path, q.Encode()))
+		if err != nil {
+			return nil, fmt.Errorf("open database: %w", err)
+		}
+		s.db.SetMaxOpenConns(1)
+		if err := s.db.PingContext(ctx); err != nil {
+			s.db.Close()
+			return nil, fmt.Errorf("open database: %w", err)
+		}
+	}
+	if mode == openRecovery {
 		err = s.checkRecoverySchema(ctx)
 	} else {
 		err = s.migrate(ctx)
@@ -141,7 +183,7 @@ func openStore(ctx context.Context, address, path string, existing bool) (*Store
 		s.db.Close()
 		return nil, err
 	}
-	if !s.postgres && !existing {
+	if !s.postgres && mode != openRecovery {
 		var mode string
 		if err := s.db.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode); err == nil {
 			s.wal = strings.EqualFold(mode, "wal")

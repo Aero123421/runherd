@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -66,26 +67,55 @@ func requiredRecoveryTables(version int) []schemaTable {
 // without creating a file, changing the SQLite journal mode, or running
 // migrations. It is intended for explicit recovery mode.
 func OpenExisting(ctx context.Context, address, path string) (*Store, error) {
-	return openStore(ctx, address, path, true)
+	return openStore(ctx, address, path, openRecovery)
+}
+
+func (s *Store) readSchemaVersion(ctx context.Context, label string) (int, error) {
+	var have int
+	if err := s.db.QueryRowContext(ctx, "SELECT COALESCE(MAX(version), 0) FROM schema_version").Scan(&have); err != nil {
+		return 0, fmt.Errorf("%s is not an initialized Runherd database: %w", label, err)
+	}
+	return have, nil
 }
 
 func (s *Store) checkRecoverySchema(ctx context.Context) error {
-	var have int
-	if err := s.db.QueryRowContext(ctx, "SELECT COALESCE(MAX(version), 0) FROM schema_version").Scan(&have); err != nil {
-		return fmt.Errorf("recovery database is not an initialized Runherd database: %w", err)
+	have, err := s.readSchemaVersion(ctx, "recovery database")
+	if err != nil {
+		return err
 	}
 	if have < 1 || have > len(migrations) || have > len(recoverySchemas) {
 		return fmt.Errorf("recovery database schema version %d is incompatible (expected 1..%d)", have, len(migrations))
 	}
-	for _, tbl := range requiredRecoveryTables(have) {
-		if err := s.checkRecoveryTable(ctx, tbl); err != nil {
+	return s.checkSchemaTables(ctx, "recovery database", have)
+}
+
+func (s *Store) checkManagedSchema(ctx context.Context) error {
+	have, err := s.readSchemaVersion(ctx, "database")
+	if err != nil {
+		return err
+	}
+	if have < 1 {
+		return fmt.Errorf("database %s is not an initialized Runherd database (schema version %d)", s.path, have)
+	}
+	if have > len(migrations) {
+		return errors.New("the database was written by a newer version of Runherd")
+	}
+	if have > len(recoverySchemas) {
+		return fmt.Errorf("database %s schema version %d cannot be verified (expected 1..%d)", s.path, have, len(recoverySchemas))
+	}
+	return s.checkSchemaTables(ctx, "database", have)
+}
+
+func (s *Store) checkSchemaTables(ctx context.Context, label string, version int) error {
+	for _, tbl := range requiredRecoveryTables(version) {
+		if err := s.checkSchemaTable(ctx, label, tbl); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *Store) checkRecoveryTable(ctx context.Context, tbl schemaTable) error {
+func (s *Store) checkSchemaTable(ctx context.Context, label string, tbl schemaTable) error {
 	rows, err := s.db.QueryContext(ctx, "SELECT "+strings.Join(tbl.columns, ", ")+" FROM "+tbl.name+" LIMIT 0")
 	if err == nil {
 		return rows.Close()
@@ -98,7 +128,7 @@ func (s *Store) checkRecoveryTable(ctx context.Context, tbl schemaTable) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return fmt.Errorf("recovery database is missing table %s: %w", tbl.name, err)
+		return fmt.Errorf("%s is missing table %s: %w", label, tbl.name, err)
 	}
 	_ = trows.Close()
 	for _, col := range tbl.columns {
@@ -107,9 +137,9 @@ func (s *Store) checkRecoveryTable(ctx context.Context, tbl schemaTable) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return fmt.Errorf("recovery database table %s is missing column %s: %w", tbl.name, col, cerr)
+			return fmt.Errorf("%s table %s is missing column %s: %w", label, tbl.name, col, cerr)
 		}
 		_ = crows.Close()
 	}
-	return fmt.Errorf("recovery database table %s schema check failed: %w", tbl.name, err)
+	return fmt.Errorf("%s table %s schema check failed: %w", label, tbl.name, err)
 }

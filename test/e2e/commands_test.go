@@ -92,7 +92,10 @@ func TestCommands(t *testing.T) {
 	run(`new disk`, "machine", "show", "one")
 	run(`one `, "machine", "resume", "one")
 	refuse(`nothing|two`, "machine", "show", "two")
-	run(`runherd join rhj1\.`, "machine", "add", "--label", "team=web")
+	instructions := run(`(?s)runherd join -.*rhj1\.`, "machine", "add", "--label", "team=web")
+	if strings.Contains(instructions, "join rhj1.") {
+		t.Fatal("join instructions expose the token in command arguments")
+	}
 
 	jobs := run(`(?s)present.*past`, "job", "list")
 	past := first(`job-[a-z0-9]+`, first(`job-[^\n]*past`, jobs))

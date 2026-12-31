@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -44,8 +43,12 @@ func (c *cli) machineCommand() *cobra.Command {
 		if err := c.call(ctx, http.MethodDelete, "machines/"+seg(args[0]), nil, nil); err != nil {
 			return err
 		}
-		c.line("%s is removed. Run `runherd service remove agent` on it to clean up there.", args[0])
-		return nil
+		return c.print(struct {
+			Name    string `json:"name"`
+			Removed bool   `json:"removed"`
+		}{args[0], true}, func() {
+			c.line("%s is removed. Run `runherd service remove agent` on it to clean up there.", args[0])
+		})
 	})
 	return group("machine", "The machines that run jobs", list, details, c.addMachineCommand(), drain, resume, label, remove)
 }
@@ -59,26 +62,26 @@ func (c *cli) updateMachine(ctx context.Context, name string, req api.UpdateMach
 }
 
 func (c *cli) labelMachine(ctx context.Context, args []string) error {
-	var m api.Machine
-	if err := c.call(ctx, http.MethodGet, "machines/"+seg(args[0]), nil, &m); err != nil {
-		return err
-	}
-	set := maps.Clone(m.Labels)
-	if set == nil {
-		set = map[string]string{}
-	}
+	changes := make(map[string]*string, len(args)-1)
 	for _, a := range args[1:] {
 		if k, ok := strings.CutSuffix(a, "-"); ok && !strings.Contains(a, "=") {
-			delete(set, k)
+			if k == "" {
+				return fmt.Errorf("%q is neither KEY=VALUE nor KEY-", a)
+			}
+			changes[k] = nil
 			continue
 		}
 		k, v, ok := strings.Cut(a, "=")
 		if !ok || k == "" {
 			return fmt.Errorf("%q is neither KEY=VALUE nor KEY-", a)
 		}
-		set[k] = v
+		changes[k] = new(v)
 	}
-	return c.updateMachine(ctx, args[0], api.UpdateMachineRequest{Labels: set}, "has the labels: "+cmp.Or(labels(set), "none"))
+	var m api.Machine
+	if err := c.call(ctx, http.MethodPatch, "machines/"+seg(args[0]), api.UpdateMachineRequest{LabelChanges: changes}, &m); err != nil {
+		return err
+	}
+	return c.print(m, func() { c.line("%s has the labels: %s.", m.Name, cmp.Or(labels(m.Labels), "none")) })
 }
 
 func (c *cli) addMachineCommand() *cobra.Command {
@@ -97,10 +100,12 @@ func (c *cli) addMachineCommand() *cobra.Command {
 		return c.print(j, func() {
 			token := j.Join.Reveal()
 			c.line("Install Runherd on the new machine and run this there:\n")
-			c.line("  Linux      sudo runherd join %s", token)
-			c.line("  Mac        runherd join %s", token)
-			c.line("  Windows    runherd join %s", token)
+			c.line("  Linux      sudo runherd join -")
+			c.line("  Mac        runherd join -")
+			c.line("  Windows    runherd join -")
 			c.line("             (in a terminal opened with \"Run as administrator\")\n")
+			c.line("Then paste this join token and press Enter (so it does not appear in process lists):\n")
+			c.line("  %s\n", token)
 			c.line("Add --shared on a PC that somebody works on: it then only takes jobs while nobody uses it.")
 			c.line("The command works for %s until %s.", count(uses, "machine", "machines"), j.ExpiresAt.Local().Format("Mon 2 Jan 15:04"))
 		})
@@ -185,8 +190,10 @@ func (c *cli) act(ctx context.Context, path, reason, done string) error {
 	if err := c.call(ctx, http.MethodPost, path, api.ReasonRequest{Reason: reason}, nil); err != nil {
 		return err
 	}
-	c.line("%s", done)
-	return nil
+	return c.print(struct {
+		OK      bool   `json:"ok"`
+		Message string `json:"message"`
+	}{true, done}, func() { c.line("%s", done) })
 }
 
 // jobTime says how long a job has been in its state, or how long it took.
@@ -333,15 +340,28 @@ func (c *cli) cacheCommand() *cobra.Command {
 			}
 		})
 	})
+	var limit int
 	list := command("list REPOSITORY", "List what a repository has cached", cobra.ExactArgs(1), func(ctx context.Context, args []string) error {
-		return show(ctx, c, "cache/entries?"+url.Values{"repo": {args[0]}}.Encode(), func(list []api.CacheEntry) {
+		if limit < 1 || limit > 1000 {
+			return errors.New("--limit: a number from 1 to 1000, please")
+		}
+		q := url.Values{"repo": {args[0]}, "limit": {strconv.Itoa(limit)}}
+		return show(ctx, c, "cache/entries?"+q.Encode(), func(list []api.CacheEntry) {
 			rows := make([][]string, 0, len(list))
 			for _, e := range list {
 				rows = append(rows, []string{e.Key, size(e.Size), e.Scope, ago(e.CreatedAt), ago(e.UsedAt)})
 			}
 			c.table("KEY SIZE BRANCH SAVED USED", rows)
+			if len(list) == limit {
+				if limit < 1000 {
+					c.line("\nShowing the first %d entries. Pass --limit N (up to 1000) to see more.", limit)
+				} else {
+					c.line("\nShowing the first %d entries (the maximum per request).", limit)
+				}
+			}
 		})
 	})
+	list.Flags().IntVar(&limit, "limit", 100, "how many entries to show (1 to 1000)")
 	var prefix string
 	var all bool
 	clear := command("clear [REPOSITORY]", "Delete cached data", cobra.MaximumNArgs(1), func(ctx context.Context, args []string) error {

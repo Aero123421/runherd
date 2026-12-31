@@ -21,27 +21,34 @@ import (
 
 // cli is what all commands share.
 type cli struct {
-	in   io.Reader
-	out  io.Writer
-	json bool
-	open func() (*client.Client, error)
+	in       io.Reader
+	out      io.Writer
+	errOut   io.Writer
+	json     bool
+	open     func() (*client.Client, error)
+	writeErr error
 }
 
 // Run executes a command line and returns the exit code.
 func Run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer) int {
-	c := &cli{in: in, out: printable{out}, open: client.Open}
+	pe := printable{errOut}
+	c := &cli{in: in, out: printable{out}, errOut: pe, open: client.Open}
 	root := c.root()
 	root.SetArgs(args)
 	root.SetIn(in)
 	root.SetOut(out)
 	root.SetErr(errOut)
-	switch err := root.ExecuteContext(ctx); {
+	err := root.ExecuteContext(ctx)
+	if err == nil {
+		err = c.writeErr
+	}
+	switch {
 	case err == nil:
 		return 0
 	case errors.Is(err, errStopped):
 		return 130 // as shells have it
 	default:
-		fmt.Fprintln(printable{errOut}, "runherd:", err)
+		_, _ = fmt.Fprintln(pe, "runherd:", err)
 		return 1
 	}
 }

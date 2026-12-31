@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -59,9 +60,12 @@ func (c *cli) serverCommand() *cobra.Command {
 				s   *server.Server
 				err error
 			)
-			if recovery {
+			switch {
+			case recovery:
 				s, err = server.NewRecovery(ctx, cfg, log)
-			} else {
+			case managed:
+				s, err = server.NewManaged(ctx, cfg, log)
+			default:
 				s, err = server.New(ctx, cfg, log)
 			}
 			if err != nil {
@@ -78,7 +82,11 @@ func (c *cli) serverCommand() *cobra.Command {
 func (c *cli) agentCommand() *cobra.Command {
 	var file, token string
 	var managed bool
-	cmd := command("agent", "Run this machine's agent in the foreground", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+	var cmd *cobra.Command
+	cmd = command("agent", "Run this machine's agent in the foreground", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+		if token != "" && token != "-" {
+			warnJoinTokenArg(cmd, "--join -")
+		}
 		cfg, err := config.LoadAgent(file)
 		if err != nil {
 			return refuse(ctx, service.Agent, managed, err)
@@ -97,12 +105,26 @@ func (c *cli) agentCommand() *cobra.Command {
 					return err
 				}
 			}
+			if _, err := agent.OpenLink(cfg.DataDir); err == nil {
+				vmDir, err := effectiveVMDir(cfg, log)
+				if err != nil {
+					return err
+				}
+				cfg.VMDir = vmDir
+			}
 			return host.Run(ctx, cfg, log)
 		})
 	})
 	runFlags(cmd, service.Agent, &file, &managed)
-	cmd.Flags().StringVar(&token, "join", "", "join a server with this token first, unless that has happened already; - reads it from the standard input")
+	cmd.Flags().StringVar(&token, "join", "", "join a server with this token first, unless that has happened already; prefer - to read it from the standard input (passing a token as an argument exposes it to other users)")
 	return cmd
+}
+
+func warnJoinTokenArg(cmd *cobra.Command, preferred string) {
+	if cmd == nil {
+		return
+	}
+	fmt.Fprintf(cmd.ErrOrStderr(), "warning: passing the join token as an argument exposes it to other users on this machine; use %s to read it from standard input\n", preferred)
 }
 
 // refuse ends a part whose configuration does not work. Nobody sees what a service
@@ -158,8 +180,11 @@ func define(role service.Role) (service.Definition, error) {
 	file := config.DefaultFile(string(role))
 	d := service.Definition{Role: role, Args: []string{"--" + asService, "--config", file}}
 	if role == service.Agent {
-		_, err := config.LoadAgent(file)
-		return d, err
+		cfg, err := config.LoadAgent(file)
+		if err != nil {
+			return d, err
+		}
+		return d, validateServiceAgentPaths(file, cfg)
 	}
 	cfg, err := config.LoadServer(file)
 	if err != nil {
@@ -197,33 +222,114 @@ func restart(ctx context.Context, role service.Role) error {
 	return service.Restart(ctx, d)
 }
 
-// ending makes the VMs of an agent end with it when it is stopped or removed, because
-// nobody else would ever end them. A restart leaves them alone.
-func (c *cli) ending(fn func(context.Context, service.Role) error, forGood bool) func(context.Context, service.Role) error {
-	return func(ctx context.Context, role service.Role) error {
-		if err := fn(ctx, role); err != nil || role == service.Server {
-			return err
-		}
-		cfg, err := config.LoadAgent(config.DefaultFile(string(role)))
-		if err != nil {
-			return fmt.Errorf("the agent does not run any more, but its virtual machines may: %w", err)
-		}
-		ran, err := host.Clean(ctx, cfg, forGood)
-		if err != nil {
-			// Whoever stopped this command has to hear of it as well.
-			return fmt.Errorf("the agent does not run any more, but something of it is left: %v", err)
-		}
-		if ran > 0 {
-			c.line("%s ended.", count(ran, "virtual machine", "virtual machines"))
-		}
-		return nil
+// checkTimeout bounds read-only status/doctor/post-join HTTP calls so a hung
+// server cannot stall the CLI indefinitely.
+var checkTimeout = 15 * time.Second
+
+func withCheckTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, checkTimeout)
+}
+
+type serviceOps struct {
+	status     func(context.Context, service.Role) (service.State, error)
+	stop       func(context.Context, service.Role) error
+	remove     func(context.Context, service.Role) error
+	loadAgent  func(string) (config.Agent, error)
+	cleanAgent func(context.Context, config.Agent, bool) (int, error)
+}
+
+func defaultServiceOps() serviceOps {
+	return serviceOps{
+		status:     service.Status,
+		stop:       service.Stop,
+		remove:     service.Remove,
+		loadAgent:  config.LoadAgent,
+		cleanAgent: host.Clean,
 	}
+}
+
+func (c *cli) stopRole(ctx context.Context, role service.Role, ops serviceOps) error {
+	if err := ops.stop(ctx, role); err != nil || role == service.Server {
+		return err
+	}
+	return c.cleanAgent(ctx, role, false, ops)
+}
+
+// removeRole stops an agent, cleans its virtual machines (and network), and
+// only then removes the service registration so failures remain retryable.
+func (c *cli) removeRole(ctx context.Context, role service.Role, ops serviceOps) error {
+	if role == service.Server {
+		return ops.remove(ctx, role)
+	}
+	st, err := ops.status(ctx, role)
+	if err != nil {
+		return err
+	}
+	if !st.Installed {
+		return service.ErrNotInstalled
+	}
+	if err := ops.stop(ctx, role); err != nil {
+		return err
+	}
+	if err := c.cleanAgent(ctx, role, true, ops); err != nil {
+		return err
+	}
+	return ops.remove(ctx, role)
+}
+
+func (c *cli) cleanAgent(ctx context.Context, role service.Role, forGood bool, ops serviceOps) error {
+	cfg, err := ops.loadAgent(config.DefaultFile(string(role)))
+	if err != nil {
+		return fmt.Errorf("the agent does not run any more, but its virtual machines may: %w", err)
+	}
+	ran, err := cleanAgentVMDirs(ctx, cfg, forGood, ops.cleanAgent)
+	if ran > 0 {
+		c.line("%s ended.", count(ran, "virtual machine", "virtual machines"))
+	}
+	if err != nil {
+		// Whoever stopped this command has to hear of it as well.
+		return fmt.Errorf("the agent does not run any more, but something of it is left: %w", err)
+	}
+	return nil
+}
+
+// serviceLogs returns how to view the log for role, preferring a configured
+// log.file over the platform default.
+func serviceLogs(r service.Role) string {
+	return serviceLogsFor(r, configuredLogFile(r))
+}
+
+func serviceLogsFor(r service.Role, file string) string {
+	if file == "" || file == service.LogFile(r) {
+		return service.Logs(r)
+	}
+	if runtime.GOOS == "windows" {
+		return "Get-Content -Encoding UTF8 -Wait -Tail 50 '" + strings.ReplaceAll(file, "'", "''") + "'"
+	}
+	return fmt.Sprintf("tail -f %q", file)
+}
+
+func configuredLogFile(r service.Role) string {
+	file := config.DefaultFile(string(r))
+	switch r {
+	case service.Server:
+		if cfg, err := config.LoadServer(file); err == nil {
+			return cfg.Log.File
+		}
+	case service.Agent:
+		if cfg, err := config.LoadAgent(file); err == nil {
+			return cfg.Log.File
+		}
+	}
+	return ""
 }
 
 // answers asks the server on this machine whether it works. One that stands by
 // says client.ErrStandby.
 func answers(ctx context.Context) error {
-	return client.Local(filepath.Join(client.ServerDir(), client.SocketName)).Do(ctx, http.MethodGet, "whoami", nil, nil)
+	checkCtx, cancel := withCheckTimeout(ctx)
+	defer cancel()
+	return client.Local(filepath.Join(client.ServerDir(), client.SocketName)).Do(checkCtx, http.MethodGet, "whoami", nil, nil)
 }
 
 func (c *cli) serviceCommand() *cobra.Command {
@@ -258,16 +364,21 @@ func (c *cli) serviceCommand() *cobra.Command {
 				if r == service.Server && errors.Is(answers(ctx), client.ErrStandby) {
 					s.Detail += ", stands by because another server leads"
 				}
-				c.line("%s: %s (log: %s)", r, s.Detail, service.Logs(r))
+				c.line("%s: %s (log: %s)", r, s.Detail, serviceLogs(r))
 			}
 		}
 		return nil
 	})
+	ops := defaultServiceOps()
 	return group("service", "The background services on this machine", status,
 		do("install", "Run it in the background, now and after every start of the machine", "runs in the background", install),
-		do("remove", "Stop it for good; its data stays, but an agent's jobs end", "is removed, its data stays", c.ending(service.Remove, true)),
+		do("remove", "Stop it for good; its data stays, but an agent's jobs end", "is removed, its data stays", func(ctx context.Context, r service.Role) error {
+			return c.removeRole(ctx, r, ops)
+		}),
 		do("start", "Start it", "runs", service.Start),
-		do("stop", "Stop it until the next start of the machine; an agent's jobs end", "is stopped", c.ending(service.Stop, false)),
+		do("stop", "Stop it until the next start of the machine; an agent's jobs end", "is stopped", func(ctx context.Context, r service.Role) error {
+			return c.stopRole(ctx, r, ops)
+		}),
 		do("restart", "Restart it, for example after a change of its configuration; jobs go on", "runs again", restart))
 }
 
@@ -331,7 +442,11 @@ func (s *share) config() (config.Agent, error) {
 
 func (c *cli) joinCommand() *cobra.Command {
 	var s share
-	cmd := command("join TOKEN", "Add this machine to a server", cobra.ExactArgs(1), func(ctx context.Context, args []string) error {
+	var cmd *cobra.Command
+	cmd = command("join TOKEN", "Add this machine to a server", cobra.ExactArgs(1), func(ctx context.Context, args []string) error {
+		if args[0] != "-" {
+			warnJoinTokenArg(cmd, "`runherd join -`")
+		}
 		if err := service.Allowed(); err != nil {
 			return err
 		}
@@ -356,8 +471,8 @@ func (c *cli) joinCommand() *cobra.Command {
 		return nil
 	})
 	cmd.Long = "Adds this machine to a server and keeps it running in the background. `runherd machine add` on the\n" +
-		"server prints the whole command. With - instead of the token, it is read from the standard input, where\n" +
-		"other users of this machine cannot see it."
+		"server prints the command. Prefer - instead of the token so it is read from the standard input, where\n" +
+		"other users of this machine cannot see it in process listings."
 	s.flags(cmd)
 	return cmd
 }
@@ -383,12 +498,19 @@ func (c *cli) setupCommand() *cobra.Command {
 	var o github.ConnectOptions
 	var serverOnly, noGitHub bool
 	cmd := command("setup", "Set up everything on this machine in one go", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+		if serverOnly && s != (share{}) {
+			return errors.New("--name, --shared, --hours, --cpu and --memory cannot be used with --server-only")
+		}
 		if err := service.Allowed(); err != nil {
 			return err
 		}
-		cfg, err := s.config()
-		if err != nil {
-			return err
+		var cfg config.Agent
+		if !serverOnly {
+			var err error
+			cfg, err = s.config()
+			if err != nil {
+				return err
+			}
 		}
 		if err := c.setupServer(ctx); errors.Is(err, client.ErrStandby) {
 			c.line(standsBy + "\nOn the one that leads, `runherd machine add` adds machines, and `runherd github connect` connects GitHub.")
@@ -456,6 +578,17 @@ func (c *cli) setupServer(ctx context.Context) error {
 	} else if errors.Is(err, client.ErrStandby) {
 		return err
 	}
+	if cfg.Database == "" {
+		st, err := service.Status(ctx, service.Server)
+		if err != nil {
+			return err
+		}
+		if !st.Installed {
+			if err := server.PrepareSetup(ctx, cfg); err != nil {
+				return err
+			}
+		}
+	}
 	if err := install(ctx, service.Server); err != nil {
 		return err
 	}
@@ -480,12 +613,22 @@ func (c *cli) setupServer(ctx context.Context) error {
 }
 
 func (c *cli) setupAgent(ctx context.Context, cfg config.Agent, facts api.Facts) error {
-	if l, err := agent.OpenLink(cfg.DataDir); err == nil {
+	l, err := agent.OpenLink(cfg.DataDir)
+	if err == nil {
 		var m api.Machine
-		if c.call(ctx, http.MethodGet, "machines/"+seg(l.AgentID()), nil, &m) == nil {
-			c.line("This machine has joined already as %s.", m.Name)
-			return install(ctx, service.Agent)
+		checkCtx, cancel := withCheckTimeout(ctx)
+		err := c.call(checkCtx, http.MethodGet, "machines/"+seg(l.AgentID()), nil, &m)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("this machine is already joined (agent %s), but this server could not confirm it: %w; "+
+				"leaving its enrollment unchanged (to join this server instead, remove %s or use `runherd join -`)",
+				l.AgentID(), err, filepath.Join(cfg.DataDir, "identity.json"))
 		}
+		c.line("This machine has joined already as %s.", m.Name)
+		return install(ctx, service.Agent)
+	}
+	if !errors.Is(err, agent.ErrNotJoined) {
+		return fmt.Errorf("could not read the existing enrollment in %s: %w", cfg.DataDir, err)
 	}
 	var j api.CreateJoinResponse
 	if err := c.call(ctx, http.MethodPost, "join", api.CreateJoinRequest{TTLSeconds: 600, Uses: 1}, &j); err != nil {
@@ -531,8 +674,10 @@ func (c *cli) offer(ctx context.Context, cfg config.Agent, facts api.Facts, most
 // fitting asks the server for its sizes and returns those that this machine can run
 // and, with the reason, those that do not fit on it.
 func fitting(ctx context.Context, l *agent.Link, facts api.Facts, most api.Resources) (fit, others []api.Size, err error) {
+	checkCtx, cancel := withCheckTimeout(ctx)
+	defer cancel()
 	var who api.WhoAmI
-	if _, err := l.Do(ctx, http.MethodGet, "/agent/v1/whoami", nil, &who); err != nil {
+	if _, err := l.Do(checkCtx, http.MethodGet, "/agent/v1/whoami", nil, &who); err != nil {
 		return nil, nil, err
 	}
 	most.DiskGiB = max(most.DiskGiB, who.Room.DiskGiB) // only the agent knows what its cache would give back
@@ -570,10 +715,12 @@ func split(facts api.Facts, most api.Resources, sizes []api.Size) (fit, others [
 
 // next tells what is left to do.
 func (c *cli) next(ctx context.Context) {
+	checkCtx, cancel := withCheckTimeout(ctx)
+	defer cancel()
 	var o api.Overview
 	var apps []api.App
 	for path, out := range map[string]any{"overview": &o, "apps": &apps} {
-		if err := c.call(ctx, http.MethodGet, path, nil, out); err != nil {
+		if err := c.call(checkCtx, http.MethodGet, path, nil, out); err != nil {
 			return
 		}
 	}

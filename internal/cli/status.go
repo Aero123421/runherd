@@ -19,7 +19,7 @@ func (c *cli) statusCommand() *cobra.Command {
 		err := show(ctx, c, "overview", c.overview)
 		if errors.Is(err, client.ErrStandby) && !c.json {
 			c.line(standsBy)
-			return nil
+			return c.writeErr
 		}
 		return err
 	})
