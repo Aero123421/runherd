@@ -232,12 +232,15 @@ ui:
 
 auth:
   session: 12h                      # then people sign in again
+  trusted_proxies: [127.0.0.1/32]   # example. Leave empty for direct connections.
   oidc:                             # example
     issuer: https://login.example.com
     client_id: runherd
     client_secret_file: /etc/runherd/oidc-secret
     groups_claim: groups
     scopes: [openid, email, profile]
+    revalidate_every: 15m
+    trusted_jwks_origins: [https://keys.example.com]
   roles:                            # example. The highest role that matches counts; nobody else gets in.
     - role: admin                   # viewer, operator, admin
       groups: [platform]
@@ -252,6 +255,14 @@ audit:
 metrics:
   listen: 127.0.0.1:9464            # example. Prometheus, at /metrics and without sign-in. Default: off.
 ```
+
+Runherd ignores `X-Forwarded-For` by default. Set `auth.trusted_proxies` to the addresses or networks of reverse
+proxies that supply the client address. Include loopback only when a trusted proxy runs on the server itself.
+
+For OpenID Connect, Runherd accepts a signing key URL on the issuer's origin. If your provider serves keys on another
+origin, list that HTTPS origin in `trusted_jwks_origins`. Leave the list empty otherwise. Runherd checks sessions
+against the provider's UserInfo endpoint every 15 minutes by default when the session supports it. A temporary
+provider outage delays that check. The session lifetime still applies.
 
 ## Agent
 

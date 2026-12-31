@@ -2,7 +2,6 @@ package auth
 
 import (
 	"slices"
-	"strings"
 
 	"github.com/Aero123421/runherd/internal/api"
 	"github.com/Aero123421/runherd/internal/config"
@@ -33,6 +32,23 @@ func assign(rules []config.RoleRule, email string, groups []string) (role api.Ro
 	return role, targets, role != ""
 }
 
-// sameEmail ignores case. EqualFold also takes letters for the same that only
-// look alike, such as the long s, but those have more bytes.
-func sameEmail(a, b string) bool { return len(a) == len(b) && strings.EqualFold(a, b) }
+// sameEmail compares addresses ignoring ASCII case only, so no Unicode
+// case-folding or confusable letters can ever match a different mailbox.
+func sameEmail(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range len(a) {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}

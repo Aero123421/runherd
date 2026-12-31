@@ -391,18 +391,21 @@ type Cache struct {
 
 // Auth decides who may use the web interface and the API.
 type Auth struct {
-	OIDC    *OIDC      `yaml:"oidc,omitempty"`
-	Roles   []RoleRule `yaml:"roles,omitempty"`
-	Session Duration   `yaml:"session,omitempty"`
+	OIDC           *OIDC      `yaml:"oidc,omitempty"`
+	Roles          []RoleRule `yaml:"roles,omitempty"`
+	Session        Duration   `yaml:"session,omitempty"`
+	TrustedProxies []Network  `yaml:"trusted_proxies,omitempty"`
 }
 
 // OIDC is the company's sign-in service.
 type OIDC struct {
-	Issuer           string   `yaml:"issuer"`
-	ClientID         string   `yaml:"client_id"`
-	ClientSecretFile string   `yaml:"client_secret_file,omitempty"`
-	GroupsClaim      string   `yaml:"groups_claim,omitempty"`
-	Scopes           []string `yaml:"scopes,omitempty"`
+	Issuer             string   `yaml:"issuer"`
+	ClientID           string   `yaml:"client_id"`
+	ClientSecretFile   string   `yaml:"client_secret_file,omitempty"`
+	GroupsClaim        string   `yaml:"groups_claim,omitempty"`
+	Scopes             []string `yaml:"scopes,omitempty"`
+	TrustedJWKSOrigins []string `yaml:"trusted_jwks_origins,omitempty"`
+	RevalidateEvery    Duration `yaml:"revalidate_every,omitempty"`
 }
 
 // RoleRule gives a role to users or groups. The highest matching role wins.
@@ -568,6 +571,9 @@ func (c *Server) Finish() error {
 		}
 		if o.Scopes == nil {
 			o.Scopes = []string{"openid", "email", "profile"}
+		}
+		if o.RevalidateEvery == 0 {
+			o.RevalidateEvery = Duration(15 * time.Minute)
 		}
 	}
 	if c.Audit.Retention == 0 {
@@ -886,6 +892,11 @@ func (c *Server) validate() error {
 	if c.Auth.Session <= 0 || c.Auth.Session > maxDuration {
 		bad("auth.session: must be positive and at most 36500d")
 	}
+	for i, p := range c.Auth.TrustedProxies {
+		if !p.IsValid() {
+			bad("auth.trusted_proxies[%d]: is not an address or network", i)
+		}
+	}
 	for i, r := range c.Auth.Roles {
 		if !r.Role.Valid() || r.Role == api.RoleGitLab {
 			bad("auth.roles[%d].role: must be viewer, operator or admin", i)
@@ -914,6 +925,14 @@ func (c *Server) validate() error {
 			if _, err := parsePort(u.Port(), strings.HasSuffix(u.Host, ":"), false); err != nil {
 				bad("auth.oidc.issuer: %v", err)
 			}
+		}
+		for i, origin := range o.TrustedJWKSOrigins {
+			if _, err := parseOriginURL(origin, false); err != nil {
+				bad("auth.oidc.trusted_jwks_origins[%d]: %q must look like https://keys.example.com, without a path (%v)", i, origin, err)
+			}
+		}
+		if o.RevalidateEvery < 0 || o.RevalidateEvery > maxDuration {
+			bad("auth.oidc.revalidate_every: must be positive and at most 36500d")
 		}
 		if len(c.Auth.Roles) == 0 {
 			bad("auth.roles: without a rule, nobody who signs in may do anything")

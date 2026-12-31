@@ -84,6 +84,9 @@ var deadLink = text{"This link does not work any more. It is good for five minut
 // showLink asks for a click, because programs that show a preview of a link open
 // it too.
 func (w *Web) showLink(rw http.ResponseWriter, r *http.Request) {
+	if !w.mayEnter(rw, r) {
+		return
+	}
 	token := r.URL.Query().Get("token")
 	l, ok := w.links.find(token, false)
 	if !ok {

@@ -10,7 +10,9 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -40,13 +42,22 @@ type Config struct {
 // makes sure that no other web page can act for them.
 type Web struct {
 	Config
-	url      *url.URL
-	secure   bool // browsers use https
-	origin   *http.CrossOriginProtection
-	tries    limiter
-	failures *rate.Limiter // that go to the audit log
-	links    links
-	idp      provider
+	url            *url.URL
+	secure         bool // browsers use https
+	origin         *http.CrossOriginProtection
+	trustedProxies []netip.Prefix
+	trustedJWKS    []*url.URL
+	tries          limiter
+	entries        limiter
+	logouts        limiter
+	refusalAudit   limiter
+	failures       *rate.Limiter // global cap for signin.refused audit events
+	logLimit       *rate.Limiter // throttles repetitive unauthenticated error logs
+	links          links
+	flows          flowStore
+	sessions       sessionRegistry
+	logoutJTIs     jtiStore
+	idp            provider
 }
 
 const (
@@ -59,8 +70,8 @@ const (
 	// refresh what it shows. They do not keep a session alive.
 	Background = "X-Runherd-Background"
 
-	policy = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; " +
-		"form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+	policy            = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+	permissionsPolicy = "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
 )
 
 // NewWeb prepares the way in. It asks nobody yet.
@@ -70,7 +81,33 @@ func NewWeb(c Config) (*Web, error) {
 		return nil, fmt.Errorf("ui.url: %q must look like https://runherd.example.com", c.URL)
 	}
 	c.URL = u.Scheme + "://" + u.Host
-	w := &Web{Config: c, url: u, secure: u.Scheme == "https", origin: http.NewCrossOriginProtection(), failures: rate.NewLimiter(rate.Every(time.Minute), 100)}
+	w := &Web{
+		Config:       c,
+		url:          u,
+		secure:       u.Scheme == "https",
+		origin:       http.NewCrossOriginProtection(),
+		tries:        limiter{burst: triesAtOnce, every: triesEvery},
+		entries:      limiter{burst: entryAtOnce, every: entryEvery},
+		logouts:      limiter{burst: 120, every: 500 * time.Millisecond},
+		refusalAudit: limiter{burst: refusalAuditAtOnce, every: refusalAuditEvery},
+		failures:     rate.NewLimiter(rate.Every(time.Minute), 100),
+		logLimit:     rate.NewLimiter(rate.Every(5*time.Second), 5),
+	}
+	for i, p := range c.Auth.TrustedProxies {
+		if !p.IsValid() {
+			return nil, fmt.Errorf("auth.trusted_proxies[%d]: is not an address or network", i)
+		}
+		w.trustedProxies = append(w.trustedProxies, p.Prefix)
+	}
+	if c.Auth.OIDC != nil {
+		for i, raw := range c.Auth.OIDC.TrustedJWKSOrigins {
+			ju, err := url.Parse(raw)
+			if err != nil || !strings.EqualFold(ju.Scheme, "https") || ju.Opaque != "" || ju.Host == "" || ju.Hostname() == "" || ju.User != nil {
+				return nil, fmt.Errorf("auth.oidc.trusted_jwks_origins[%d]: %q must be an https origin", i, raw)
+			}
+			w.trustedJWKS = append(w.trustedJWKS, ju)
+		}
+	}
 	w.links.open = map[string]link{}
 	// A proxy in front may change the Host header, but this address is ours.
 	if err := w.origin.AddTrustedOrigin(c.URL); err != nil {
@@ -80,6 +117,22 @@ func NewWeb(c Config) (*Web, error) {
 		httpjson.WriteError(w.Log, rw, r, httpjson.Errorf(api.CodeForbidden, "this request comes from another web site"))
 	}))
 	return w, nil
+}
+
+func isSafeMethod(method string) bool {
+	return method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
+}
+
+// requireOriginMetadata closes CrossOriginProtection's fail-open behavior on
+// state-changing requests when both Sec-Fetch-Site and Origin are missing.
+func (w *Web) requireOriginMetadata(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		if !isSafeMethod(r.Method) && r.Header.Get("Sec-Fetch-Site") == "" && r.Header.Get("Origin") == "" {
+			httpjson.WriteError(w.Log, rw, r, httpjson.Errorf(api.CodeForbidden, "this request is missing origin information"))
+			return
+		}
+		next.ServeHTTP(rw, r)
+	})
 }
 
 // Handler serves everything that a browser may ask for: files to everybody, the
@@ -101,11 +154,20 @@ func (w *Web) Handler(admin, files http.Handler) http.Handler {
 		rw.Header().Set("Content-Type", "text/css; charset=utf-8")
 		_, _ = rw.Write(style)
 	})
-	guarded := w.origin.Handler(mux)
+	guarded := w.requireOriginMetadata(w.origin.Handler(mux))
+
+	// Server-to-server OIDC Back-Channel Logout carries a signed logout_token
+	// instead of browser Origin/Sec-Fetch-Site headers.
+	outer := http.NewServeMux()
+	outer.HandleFunc("POST /auth/backchannel-logout", w.backchannelLogout)
+	outer.Handle("/", guarded)
+
 	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		h := rw.Header()
 		h.Set("Content-Security-Policy", policy)
 		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Permissions-Policy", permissionsPolicy)
 		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("Cross-Origin-Opener-Policy", "same-origin")
 		h.Set("Cross-Origin-Resource-Policy", "same-origin")
@@ -119,7 +181,7 @@ func (w *Web) Handler(admin, files http.Handler) http.Handler {
 			http.Error(rw, "This server does not go by that name. If it should, set ui.url in its configuration to the address you want to use.", http.StatusMisdirectedRequest)
 			return
 		}
-		guarded.ServeHTTP(rw, r)
+		outer.ServeHTTP(rw, r)
 	})
 }
 
@@ -145,9 +207,25 @@ func (w *Web) cookie(name, value string, site http.SameSite, age time.Duration) 
 	return &http.Cookie{Name: w.cookieName(name), Value: value, Path: "/", MaxAge: int(age / time.Second), HttpOnly: true, Secure: w.secure, SameSite: site}
 }
 
+func (w *Web) address(r *http.Request) netip.Addr {
+	return address(r, w.trustedProxies...)
+}
+
+func (w *Web) errorThrottled(msg string, args ...any) {
+	if w.Log != nil && (w.logLimit == nil || w.logLimit.Allow()) {
+		w.Log.Error(msg, args...)
+	}
+}
+
+func (w *Web) warnThrottled(msg string, args ...any) {
+	if w.Log != nil && (w.logLimit == nil || w.logLimit.Allow()) {
+		w.Log.Warn(msg, args...)
+	}
+}
+
 // mayTry slows down whoever tries to sign in again and again.
 func (w *Web) mayTry(rw http.ResponseWriter, r *http.Request) bool {
-	if w.tries.allow(address(r)) {
+	if w.tries.allow(w.address(r)) {
 		return true
 	}
 	rw.Header().Set("Retry-After", "60")
@@ -156,9 +234,36 @@ func (w *Web) mayTry(rw http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
+// mayEnter rate-limits GET entry routes (/auth/start, /auth/callback, /auth/link).
+func (w *Web) mayEnter(rw http.ResponseWriter, r *http.Request) bool {
+	if w.entries.allow(w.address(r)) {
+		return true
+	}
+	rw.Header().Set("Retry-After", "60")
+	w.show(rw, r, http.StatusTooManyRequests, page{Text: text{"There were too many attempts to sign in from your address. Wait a minute.",
+		"このアドレスからのサインインの試行が多すぎます。1 分ほど待ってください。"}})
+	return false
+}
+
+// mayLogout rate-limits back-channel logout notifications.
+func (w *Web) mayLogout(rw http.ResponseWriter, r *http.Request) bool {
+	if w.logouts.allow(w.address(r)) {
+		return true
+	}
+	rw.Header().Set("Retry-After", "60")
+	rw.Header().Set("Content-Type", "application/json")
+	rw.WriteHeader(http.StatusTooManyRequests)
+	_, _ = rw.Write([]byte(`{"code":"rate_limited","message":"too many back-channel logout requests"}` + "\n"))
+	return false
+}
+
 // signIn starts a session.
 func (w *Web) signIn(rw http.ResponseWriter, r *http.Request, s store.Session, detail map[string]any) {
-	detail["address"] = address(r).String()
+	w.signInWithBinding(rw, r, s, detail, nil)
+}
+
+func (w *Web) signInWithBinding(rw http.ResponseWriter, r *http.Request, s store.Session, detail map[string]any, binding *sessionBinding) {
+	detail["address"] = w.address(r).String()
 	if err := w.Audit(r.Context(), Identity{Name: s.Name}, "signin", "", detail); err != nil {
 		w.fail(rw, r, err)
 		return
@@ -174,17 +279,22 @@ func (w *Web) signIn(rw http.ResponseWriter, r *http.Request, s store.Session, d
 		w.fail(rw, r, err)
 		return
 	}
+	if binding != nil {
+		binding.sessionID, binding.expiresAt = s.ID, s.ExpiresAt
+		w.sessions.put(binding)
+	}
 	http.SetCookie(rw, w.cookie(sessionCookie, secret, http.SameSiteStrictMode, 0))
 	http.Redirect(rw, r, "/", http.StatusSeeOther)
 }
 
 // refuse turns somebody away who tried to sign in.
 func (w *Web) refuse(rw http.ResponseWriter, r *http.Request, who Identity, status int, why string, say text) {
-	from := address(r).String()
-	if !w.failures.Allow() {
-		// Strangers must not be able to fill the database.
-		w.Log.Warn("sign-in refused, and too many others to put it into the audit log", "who", who.Name, "why", why, "address", from)
-	} else if err := w.Audit(r.Context(), who, "signin.refused", "", map[string]any{"why": why, "address": from}); err != nil {
+	addr := w.address(r)
+	from := addr.String()
+	if !w.refusalAudit.allow(addr) || !w.failures.Allow() {
+		// Strangers must not be able to fill the database or starve other addresses.
+		w.warnThrottled("sign-in refused, and too many others to put it into the audit log", "who", printable(who.Name, 255), "why", printable(why, 300), "address", from)
+	} else if err := w.Audit(r.Context(), who, "signin.refused", "", map[string]any{"why": printable(why, 300), "address": from}); err != nil {
 		w.fail(rw, r, err)
 		return
 	}
@@ -196,6 +306,7 @@ func (w *Web) logout(rw http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		if err = w.Audit(r.Context(), Identity{Name: s.Name}, "signout", "", nil); err == nil {
 			err = w.DB.DeleteSession(r.Context(), s.ID)
+			w.sessions.remove(s.ID)
 		}
 	}
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
@@ -218,6 +329,7 @@ func (w *Web) session(r *http.Request) (*store.Session, error) {
 	}
 	idle := time.Since(s.SeenAt)
 	if idle >= idleFor {
+		w.sessions.remove(s.ID)
 		return nil, errors.Join(store.ErrNotFound, w.DB.DeleteSession(r.Context(), s.ID))
 	}
 	if idle >= seenEvery && r.Header.Get(Background) == "" {
@@ -243,7 +355,24 @@ func (w *Web) signedIn(next http.Handler) http.Handler {
 		if s.Link {
 			ok, err = w.stands(r.Context(), s)
 		} else {
-			who.Role, who.Targets, ok = assign(w.Auth.Roles, s.Email, s.Groups)
+			email, groups := s.Email, s.Groups
+			if b := w.sessions.get(s.ID); b != nil {
+				var valid bool
+				email, groups, valid, err = w.revalidateSession(r.Context(), s, b)
+				if err == nil && !valid {
+					_ = w.DB.DeleteSession(r.Context(), s.ID)
+					w.sessions.remove(s.ID)
+					httpjson.WriteError(w.Log, rw, r, httpjson.Errorf(api.CodeUnauthorized, "sign in first"))
+					return
+				}
+			}
+			if err == nil {
+				who.Role, who.Targets, ok = assign(w.Auth.Roles, email, groups)
+				if !ok {
+					_ = w.DB.DeleteSession(r.Context(), s.ID)
+					w.sessions.remove(s.ID)
+				}
+			}
 		}
 		if err == nil && !ok {
 			err = httpjson.Errorf(api.CodeUnauthorized, "you do not have a role any more")
@@ -276,7 +405,84 @@ func japanese(r *http.Request) bool {
 	if c, err := r.Cookie("runherd-lang"); err == nil && (c.Value == "ja" || c.Value == "en") {
 		return c.Value == "ja"
 	}
-	return strings.HasPrefix(strings.ToLower(r.Header.Get("Accept-Language")), "ja")
+	return prefersJapanese(r.Header.Values("Accept-Language"))
+}
+
+// prefersJapanese parses RFC 9110 Accept-Language headers honoring q-values.
+func prefersJapanese(values []string) bool {
+	jaQ, enQ := -1.0, -1.0
+	for _, header := range values {
+		for part := range strings.SplitSeq(header, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			segments := strings.Split(part, ";")
+			tag := strings.ToLower(strings.TrimSpace(segments[0]))
+			if tag == "" {
+				continue
+			}
+			q := 1.0
+			valid := true
+			for _, param := range segments[1:] {
+				k, v, ok := strings.Cut(param, "=")
+				if !ok || !strings.EqualFold(strings.TrimSpace(k), "q") {
+					continue
+				}
+				qv, err := parseQValue(strings.TrimSpace(v))
+				if err != nil {
+					valid = false
+					break
+				}
+				q = qv
+			}
+			if !valid {
+				continue
+			}
+			switch {
+			case tag == "ja" || strings.HasPrefix(tag, "ja-"):
+				if q > jaQ {
+					jaQ = q
+				}
+			case tag == "en" || strings.HasPrefix(tag, "en-"):
+				if q > enQ {
+					enQ = q
+				}
+			}
+		}
+	}
+	return jaQ > 0 && jaQ > enQ
+}
+
+// parseQValue parses an RFC 9110 qvalue: 0 (with up to 3 decimals) or 1 (with up to 3 zeros).
+func parseQValue(s string) (float64, error) {
+	if s == "" {
+		return 0, errors.New("empty qvalue")
+	}
+	if intPart, fracPart, hasDot := strings.Cut(s, "."); hasDot {
+		if len(fracPart) > 3 || len(intPart) != 1 {
+			return 0, errors.New("invalid qvalue")
+		}
+		if intPart == "1" {
+			for i := range len(fracPart) {
+				if fracPart[i] != '0' {
+					return 0, errors.New("qvalue > 1")
+				}
+			}
+			return 1, nil
+		}
+		if intPart != "0" {
+			return 0, errors.New("invalid qvalue")
+		}
+		for i := range len(fracPart) {
+			if fracPart[i] < '0' || fracPart[i] > '9' {
+				return 0, errors.New("invalid qvalue")
+			}
+		}
+	} else if s != "0" && s != "1" {
+		return 0, errors.New("invalid qvalue")
+	}
+	return strconv.ParseFloat(s, 64)
 }
 
 // Say is what the template shows as Text.

@@ -108,22 +108,35 @@ func TestLimiter(t *testing.T) {
 }
 
 func TestAddress(t *testing.T) {
-	for _, tt := range []struct{ remote, forwarded, want string }{
-		{"192.0.2.1:1234", "", "192.0.2.1"},
-		{"192.0.2.1:1234", "198.51.100.1", "192.0.2.1"}, // anybody can write that
-		{"127.0.0.1:1234", "", "127.0.0.1"},
-		{"127.0.0.1:1234", "10.0.0.1, 198.51.100.1", "198.51.100.1"},
-		{"[::1]:1234", "2001:db8::1", "2001:db8::1"},
-		{"127.0.0.1:1234", "unknown", "127.0.0.1"},
-		{"[::ffff:192.0.2.1]:1234", "", "192.0.2.1"},
+	loopback := []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32"), netip.MustParsePrefix("::1/128")}
+	corpProxy := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}
+	for _, tt := range []struct {
+		name      string
+		trusted   []netip.Prefix
+		remote    string
+		forwarded string
+		want      string
+	}{
+		{"direct", nil, "192.0.2.1:1234", "", "192.0.2.1"},
+		{"untrusted remote xff", nil, "192.0.2.1:1234", "198.51.100.1", "192.0.2.1"},
+		{"untrusted loopback ignores xff", nil, "127.0.0.1:1234", "198.51.100.1", "127.0.0.1"},
+		{"untrusted ipv6 loopback ignores xff", nil, "[::1]:1234", "2001:db8::1", "::1"},
+		{"trusted loopback empty xff", loopback, "127.0.0.1:1234", "", "127.0.0.1"},
+		{"trusted loopback xff", loopback, "127.0.0.1:1234", "10.0.0.1, 198.51.100.1", "198.51.100.1"},
+		{"trusted ipv6 loopback xff", loopback, "[::1]:1234", "2001:db8::1", "2001:db8::1"},
+		{"trusted multi-hop peels trusted", corpProxy, "10.1.2.3:1234", "203.0.113.9, 198.51.100.1, 10.9.8.7", "198.51.100.1"},
+		{"trusted bad xff", loopback, "127.0.0.1:1234", "unknown", "127.0.0.1"},
+		{"mapped ipv4", nil, "[::ffff:192.0.2.1]:1234", "", "192.0.2.1"},
 	} {
-		r := &http.Request{RemoteAddr: tt.remote, Header: http.Header{}}
-		if tt.forwarded != "" {
-			r.Header.Set("X-Forwarded-For", tt.forwarded)
-		}
-		if got := address(r).String(); got != tt.want {
-			t.Errorf("%s for %q = %s, want %s", tt.remote, tt.forwarded, got, tt.want)
-		}
+		t.Run(tt.name, func(t *testing.T) {
+			r := &http.Request{RemoteAddr: tt.remote, Header: http.Header{}}
+			if tt.forwarded != "" {
+				r.Header.Set("X-Forwarded-For", tt.forwarded)
+			}
+			if got := address(r, tt.trusted...).String(); got != tt.want {
+				t.Errorf("%s for %q = %s, want %s", tt.remote, tt.forwarded, got, tt.want)
+			}
+		})
 	}
 }
 
@@ -188,18 +201,37 @@ func TestLinks(t *testing.T) {
 	}
 }
 
-// TestRefuse is a stranger who wants to fill the database.
+// TestRefuse ensures one noisy address cannot fill the database or starve other
+// addresses from recording refusal audit events.
 func TestRefuse(t *testing.T) {
 	w, audited := testWeb(t)
 	for range 1000 {
+		r := httptest.NewRequest("POST", "/auth/link", nil)
+		r.RemoteAddr = "198.51.100.1:1234"
 		rec := httptest.NewRecorder()
-		w.refuse(rec, httptest.NewRequest("POST", "/auth/link", nil), Identity{Name: "unknown"}, http.StatusForbidden, "why", text{en: "Not you."})
+		w.refuse(rec, r, Identity{Name: "unknown"}, http.StatusForbidden, "why", text{en: "Not you."})
 		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "Not you.") {
 			t.Fatalf("%d %s", rec.Code, rec.Body)
 		}
 	}
+	if *audited != refusalAuditAtOnce {
+		t.Errorf("single address recorded %d events, want %d", *audited, refusalAuditAtOnce)
+	}
+	// Another address still gets audited.
+	r2 := httptest.NewRequest("POST", "/auth/link", nil)
+	r2.RemoteAddr = "198.51.100.2:1234"
+	w.refuse(httptest.NewRecorder(), r2, Identity{Name: "unknown"}, http.StatusForbidden, "why", text{en: "Not you."})
+	if *audited != refusalAuditAtOnce+1 {
+		t.Errorf("second address was starved: got %d events, want %d", *audited, refusalAuditAtOnce+1)
+	}
+	// Global cap still holds across many distinct addresses.
+	for i := range 200 {
+		ri := httptest.NewRequest("POST", "/auth/link", nil)
+		ri.RemoteAddr = fmt.Sprintf("203.0.113.%d:1234", i%250)
+		w.refuse(httptest.NewRecorder(), ri, Identity{Name: "unknown"}, http.StatusForbidden, "why", text{en: "Not you."})
+	}
 	if *audited < 100 || *audited > 105 {
-		t.Errorf("%d events", *audited)
+		t.Errorf("global cap failed: %d events", *audited)
 	}
 }
 
@@ -236,16 +268,17 @@ func TestFlow(t *testing.T) {
 func TestDiscover(t *testing.T) {
 	w, _ := testWeb(t)
 	down, asked := true, 0
-	p := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+	p := httptest.NewTLSServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		asked++
 		if down {
 			http.Error(rw, "closed", http.StatusServiceUnavailable)
 			return
 		}
 		rw.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(rw, `{"issuer":"http://%s","authorization_endpoint":"a","token_endpoint":"t","jwks_uri":"k"}`, r.Host)
+		fmt.Fprintf(rw, `{"issuer":"https://%s","authorization_endpoint":"https://%s/a","token_endpoint":"https://%s/t","jwks_uri":"https://%s/k"}`, r.Host, r.Host, r.Host, r.Host)
 	}))
 	defer p.Close()
+	w.HTTP = p.Client()
 	w.Auth.OIDC = &config.OIDC{Issuer: p.URL}
 	for _, step := range []struct {
 		name  string

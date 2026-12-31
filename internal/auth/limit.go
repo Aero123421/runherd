@@ -1,7 +1,7 @@
 package auth
 
 import (
-	"maps"
+	"container/list"
 	"net/http"
 	"net/netip"
 	"strings"
@@ -16,14 +16,36 @@ const (
 	// Nothing that can be tried here is short enough to be guessed anyway.
 	triesAtOnce = 30
 	triesEvery  = 2 * time.Second
+	// Entry GET routes allow a higher burst while still capping per-IP floods.
+	entryAtOnce = 60
+	entryEvery  = time.Second
+	// Per-address cap for signin.refused audit events so one noisy address cannot
+	// exhaust the global audit budget (100) and hide other addresses, while still
+	// leaving headroom for shared office NAT addresses.
+	refusalAuditAtOnce = 20
+	refusalAuditEvery  = time.Minute
 	// maxAddresses bounds the memory that strangers can make us use.
 	maxAddresses = 10000
 )
 
-// limiter allows every address some attempts to sign in per minute.
+type limitEntry struct {
+	key      netip.Prefix
+	limiter  *rate.Limiter
+	lastSeen time.Time
+}
+
+// limiter allows every address some attempts within a window, using O(1)
+// LRU/TTL eviction so flooding new addresses never resets active buckets.
 type limiter struct {
 	mu        sync.Mutex
-	addresses map[netip.Prefix]*rate.Limiter
+	burst     int
+	every     time.Duration
+	ttl       time.Duration
+	max       int
+	now       func() time.Time
+	addresses map[netip.Prefix]*list.Element
+	order     list.List // front = most recently used, back = least recently used
+	overflow  *rate.Limiter
 }
 
 func (l *limiter) allow(a netip.Addr) bool {
@@ -37,34 +59,101 @@ func (l *limiter) allow(a netip.Addr) bool {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.addresses) >= maxAddresses {
-		maps.DeleteFunc(l.addresses, func(_ netip.Prefix, r *rate.Limiter) bool { return r.Tokens() >= triesAtOnce })
+	burst, every, maxEntries := l.burst, l.every, l.max
+	if burst <= 0 {
+		burst = triesAtOnce
 	}
-	if len(l.addresses) >= maxAddresses {
-		clear(l.addresses)
+	if every <= 0 {
+		every = triesEvery
 	}
-	r := l.addresses[key]
-	if r == nil {
-		if l.addresses == nil {
-			l.addresses = map[netip.Prefix]*rate.Limiter{}
+	if maxEntries <= 0 {
+		maxEntries = maxAddresses
+	}
+	ttl := l.ttl
+	if ttl <= 0 {
+		ttl = time.Duration(burst) * every
+	}
+	nowFn := l.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
+
+	if l.addresses == nil {
+		l.addresses = map[netip.Prefix]*list.Element{}
+		l.order.Init()
+	}
+	if elem, ok := l.addresses[key]; ok {
+		entry := elem.Value.(*limitEntry)
+		entry.lastSeen = now
+		l.order.MoveToFront(elem)
+		return entry.limiter.AllowN(now, 1)
+	}
+	if len(l.addresses) >= maxEntries {
+		// Evict only the single least-recently-used entry if it is past TTL.
+		// Never clear all active buckets or evict active attacker buckets.
+		back := l.order.Back()
+		if back == nil || now.Sub(back.Value.(*limitEntry).lastSeen) < ttl {
+			if l.overflow == nil {
+				l.overflow = rate.NewLimiter(rate.Every(every), burst)
+			}
+			return l.overflow.AllowN(now, 1)
 		}
-		r = rate.NewLimiter(rate.Every(triesEvery), triesAtOnce)
-		l.addresses[key] = r
+		evicted := back.Value.(*limitEntry)
+		delete(l.addresses, evicted.key)
+		l.order.Remove(back)
 	}
-	return r.Allow()
+	r := rate.NewLimiter(rate.Every(every), burst)
+	entry := &limitEntry{key: key, limiter: r, lastSeen: now}
+	l.addresses[key] = l.order.PushFront(entry)
+	return r.AllowN(now, 1)
 }
 
-// address is where a request comes from. A proxy on this machine says for whom
-// it asks.
-func address(r *http.Request) netip.Addr {
-	from, _ := netip.ParseAddrPort(r.RemoteAddr)
-	a := from.Addr().Unmap()
-	if a.IsLoopback() {
-		all := strings.Join(r.Header.Values("X-Forwarded-For"), ",")
-		last := strings.TrimSpace(all[strings.LastIndex(all, ",")+1:])
-		if other, err := netip.ParseAddr(last); err == nil {
-			return other.Unmap()
+func isTrustedProxy(addr netip.Addr, trusted []netip.Prefix) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	for _, p := range trusted {
+		if p.Contains(addr) {
+			return true
 		}
 	}
-	return a
+	return false
+}
+
+// address is where a request comes from. X-Forwarded-For is only trusted when
+// the connecting peer matches an explicitly configured trusted_proxies CIDR,
+// peeling trusted hops right-to-left.
+func address(r *http.Request, trusted ...netip.Prefix) netip.Addr {
+	from, err := netip.ParseAddrPort(r.RemoteAddr)
+	if err != nil {
+		return netip.Addr{}
+	}
+	peer := from.Addr().Unmap()
+	if len(trusted) == 0 || !isTrustedProxy(peer, trusted) {
+		return peer
+	}
+	values := r.Header.Values("X-Forwarded-For")
+	if len(values) == 0 {
+		return peer
+	}
+	all := strings.Join(values, ",")
+	parts := strings.Split(all, ",")
+	lastValid := peer
+	for i := len(parts) - 1; i >= 0; i-- {
+		raw := strings.TrimSpace(parts[i])
+		if raw == "" {
+			continue
+		}
+		hop, err := netip.ParseAddr(raw)
+		if err != nil {
+			return lastValid
+		}
+		hop = hop.Unmap()
+		lastValid = hop
+		if !isTrustedProxy(hop, trusted) {
+			return hop
+		}
+	}
+	return lastValid
 }
