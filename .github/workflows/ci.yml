@@ -47,12 +47,16 @@ jobs:
         shell: bash
         run: |
           go build ./cmd/runherd
-          ./runherd setup --server-only --no-github
-          ./runherd machine add
-          ./runherd service restart server
-          ./runherd status
-          ./runherd service remove server
-          ./runherd service status | grep 'server: not installed'
+          step() {
+            echo "Testing runherd $*" >&2
+            timeout --kill-after=15s 3m ./runherd "$@"
+          }
+          step setup --server-only --no-github
+          step machine add >/dev/null
+          step service restart server
+          step status
+          step service remove server
+          step service status | grep 'server: not installed'
 
   # What needs Linux: the race detector everywhere, PostgreSQL, and what needs root.
   thorough:
@@ -60,7 +64,7 @@ jobs:
     timeout-minutes: 45
     services:
       postgres:
-        image: postgres:18
+        image: postgres:18@sha256:6ffe8a1f493d046f17c6ba72238347d9b9c63bf90d1dd385ecee394942eaf8bc
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
         ports: [5432:5432]
@@ -95,7 +99,12 @@ jobs:
       - run: |
           sudo apt-get update
           sudo apt-get install -y erofs-utils genisoimage iptables nftables qemu-system-x86 qemu-utils
-          curl -fsSLo "$RUNNER_TEMP/ubuntu.img" https://cloud-images.ubuntu.com/minimal/releases/noble/release/ubuntu-24.04-minimal-cloudimg-amd64.img
+          base=https://cloud-images.ubuntu.com/minimal/releases/noble/release
+          image=ubuntu-24.04-minimal-cloudimg-amd64.img
+          curl --retry 3 -fsSLo "$RUNNER_TEMP/SHA256SUMS" "$base/SHA256SUMS"
+          curl --retry 3 -fsSLo "$RUNNER_TEMP/$image" "$base/$image"
+          (cd "$RUNNER_TEMP" && awk -v file="*$image" '$2 == file' SHA256SUMS | sha256sum --check --strict)
+          mv "$RUNNER_TEMP/$image" "$RUNNER_TEMP/ubuntu.img"
           sudo env "PATH=$PATH" "HOME=$HOME" RUNHERD_TEST_VM=1 "RUNHERD_TEST_IMAGE=$RUNNER_TEMP/ubuntu.img" \
             go test -v -timeout 30m ./internal/vm/qemu ./internal/guest ./internal/disk
 
@@ -110,12 +119,16 @@ jobs:
         with:
           go-version-file: go.mod
       - run: make release
-      - name: Install the package, set up a server, update it and remove it
+      - name: Verify both Linux architectures and the shell installer
         run: |
           sudo apt-get update
+          sudo apt-get install -y rpm cpio
+          bash scripts/check-packages.sh
+      - name: Install the package, set up a server, update it and remove it
+        run: |
           sudo apt-get install -y ./dist/release/runherd-linux-x64.deb
           sudo runherd setup --server-only --no-github
-          sudo runherd machine add
+          sudo runherd machine add >/dev/null
           sudo apt-get install -y --reinstall ./dist/release/runherd-linux-x64.deb
           sudo runherd service status
           sudo runherd status
