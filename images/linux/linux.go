@@ -9,6 +9,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/Aero123421/runherd/internal/api"
@@ -24,12 +25,27 @@ var userData []byte
 // SeedLabel is how cloud-init and provision.sh find the disk with the seed.
 const SeedLabel = "cidata"
 
+var validID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
+// ValidID reports whether id is safe to embed in cloud-init meta-data and match
+// on the build console.
+func ValidID(id string) bool {
+	return validID.MatchString(id)
+}
+
+func cleanID(id string) string {
+	if ValidID(id) {
+		return id
+	}
+	return ""
+}
+
 // Seed returns the files for the disk that prepares an image. The ID of the build
 // marks the result on the console.
 func Seed(b api.ImageBuild) []iso.File {
 	files := []iso.File{
 		iso.Bytes("user-data", userData),
-		iso.Bytes("meta-data", fmt.Appendf(nil, "instance-id: %s\nlocal-hostname: runherd\n", b.ID)),
+		iso.Bytes("meta-data", fmt.Appendf(nil, "instance-id: %s\nlocal-hostname: runherd\n", cleanID(b.ID))),
 		iso.Bytes("provision.sh", provision),
 	}
 	if strings.TrimSpace(b.Provision) != "" {
@@ -47,6 +63,9 @@ func Seed(b api.ImageBuild) []iso.File {
 // Result looks for the line that says how the preparation went, and returns the
 // versions of what was installed, by name. Without such a line it failed.
 func Result(console []byte, id string) (map[string]string, error) {
+	if !ValidID(id) {
+		return nil, errors.New("the build has an invalid ID")
+	}
 	for line := range strings.Lines(string(console)) {
 		// Something else may have written into the same line before.
 		_, rest, ok := strings.Cut(line, "runherd-image "+id+" ")

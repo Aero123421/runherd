@@ -594,7 +594,7 @@ func TestBuildFails(t *testing.T) {
 	}{
 		"no hypervisor":  {want: []string{"no hypervisor"}},
 		"small machine":  {builder: works, change: func(x *machine, _ *api.ImageBuild) { x.room.MemoryMiB = 1536 }, want: []string{"at least 2 CPUs and 2GiB", "only use 16 and 1.5GiB"}},
-		"full disk":      {builder: works, change: func(x *machine, _ *api.ImageBuild) { x.free.Store(30 << 30) }, want: []string{"this takes 20GiB, and 10GiB are left"}},
+		"full disk":      {builder: works, change: func(x *machine, _ *api.ImageBuild) { x.free.Store(30 << 30) }, want: []string{"this takes 36GiB, and 10GiB are left"}},
 		"VM":             {builder: builder(func(context.Context, vm.Build) error { return errors.New("KVM is busy") }), want: []string{"KVM is busy", "shows nothing"}},
 		"script":         {builder: console("starting\nrunherd-image img-1 failed at \"Updating\", line 7\nbye"), want: []string{`the installation failed at "Updating", line 7`, "starting", "bye"}},
 		"crash":          {builder: console(strings.Repeat("noise\n", 20_000) + "kernel panic"), want: []string{"before everything was installed", "kernel panic"}},

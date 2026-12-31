@@ -36,7 +36,7 @@ unwanted=(
 )
 
 medium=$(dirname "$(readlink -f "$0")")
-build=$(sed -n 's/^instance-id: //p' "$medium/meta-data")
+build=$(sed -n 's/^instance-id: //p' "$medium/meta-data" | head -n 1)
 
 # say PART starts a part of the installation. If something fails, this is what people
 # are told, together with the last lines before it.
@@ -89,21 +89,34 @@ again() {
 # fetch ADDRESS [FILE] gets a file, or prints it. It is not printed before it is
 # complete, because another attempt would begin at the start again.
 fetch() {
-	local file=${2:-/tmp/fetched}
-	curl -fsSL --connect-timeout 20 --max-time 900 --retry 5 --retry-all-errors -o "$file" "$1" || {
+	local file=${2:-} rc=0
+	if [ -z "$file" ]; then
+		file=$(mktemp)
+	fi
+	if ! curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 20 --max-time 900 --retry 5 --retry-all-errors -o "$file" "$1"; then
+		rm -f "$file"
 		echo "$1 could not be downloaded" >&2
 		return 1
-	}
-	[ -n "${2:-}" ] || { cat "$file" && rm "$file"; }
+	fi
+	if [ -z "${2:-}" ]; then
+		cat "$file" || rc=$?
+		rm -f "$file"
+	fi
+	return "$rc"
 }
 
 # download ADDRESS SHA256 FILE
 download() {
-	fetch "$1" "$3"
-	sha256sum --check --quiet <<< "$2  $3" || {
-		echo "$1 is not what its publisher's checksum says (${2:-there is none})" >&2
+	if ! [[ "$2" =~ ^[0-9a-fA-F]{64}$ ]]; then
+		echo "$1 has no valid SHA-256 checksum (${2:-missing})" >&2
 		return 1
-	}
+	fi
+	fetch "$1" "$3"
+	if ! sha256sum --check --quiet <<< "${2,,}  $3"; then
+		rm -f "$3"
+		echo "$1 is not what its publisher's checksum says ($2)" >&2
+		return 1
+	fi
 }
 
 # installed NAME... prints which of the packages are there.
@@ -111,11 +124,63 @@ installed() {
 	dpkg-query --show --showformat '${db:Status-Status} ${Package}\n' "$@" 2> /dev/null | sed -n 's/^installed //p'
 }
 
-# repository NAME KEY ADDRESS SUITE COMPONENT
+# verify_key FILE FINGERPRINT... checks that FILE contains at least one primary
+# OpenPGP key and that every primary key fingerprint is in the allowlist.
+verify_key() {
+	local file=$1 gnupghome out count=0 in_pub=0 fpr allowed ok
+	shift
+	gnupghome=$(mktemp -d)
+	chmod 700 "$gnupghome"
+	if ! out=$(GNUPGHOME="$gnupghome" gpg --batch --no-options --show-keys --with-colons "$file"); then
+		rm -rf "$gnupghome"
+		return 1
+	fi
+	rm -rf "$gnupghome"
+	while IFS=: read -r type _ _ _ _ _ _ _ _ field _; do
+		case $type in
+			pub) in_pub=1 ;;
+			sub) in_pub=0 ;;
+			fpr)
+				[ "$in_pub" -eq 1 ] || continue
+				in_pub=0
+				fpr=${field^^}
+				[[ "$fpr" =~ ^[0-9A-F]{40}$ ]] || return 1
+				ok=0
+				for allowed in "$@"; do
+					if [ "$fpr" = "${allowed^^}" ]; then
+						ok=1
+						break
+					fi
+				done
+				if [ "$ok" -ne 1 ]; then
+					echo "unexpected GPG key fingerprint: $fpr" >&2
+					return 1
+				fi
+				count=$((count + 1))
+				;;
+		esac
+	done <<< "$out"
+	[ "$count" -gt 0 ]
+}
+
+# repository NAME KEY ADDRESS SUITE COMPONENT FINGERPRINT...
 repository() {
-	fetch "$2" "/etc/apt/keyrings/$1"
-	printf 'Types: deb\nURIs: %s\nSuites: %s\nComponents: %s\nSigned-By: /etc/apt/keyrings/%s\n' "$3" "$4" "$5" "$1" \
-		> "/etc/apt/sources.list.d/runherd-${1%.*}.sources"
+	local name=$1 key=$2 address=$3 suite=$4 component=$5 tmp keyring="/etc/apt/keyrings/$1"
+	shift 5
+	tmp=$(mktemp)
+	if ! fetch "$key" "$tmp"; then
+		rm -f "$tmp"
+		return 1
+	fi
+	if ! verify_key "$tmp" "$@"; then
+		rm -f "$tmp"
+		echo "$key does not match the expected GPG fingerprint(s)" >&2
+		return 1
+	fi
+	install -m 644 "$tmp" "$keyring"
+	rm -f "$tmp"
+	printf 'Types: deb\nURIs: %s\nSuites: %s\nComponents: %s\nSigned-By: %s\n' "$address" "$suite" "$component" "$keyring" \
+		> "/etc/apt/sources.list.d/runherd-${name%.*}.sources"
 }
 
 if [ -e "$medium/ca" ]; then
@@ -183,8 +248,14 @@ again apt-get -qq install --no-install-recommends "${packages[@]}"
 apt-get clean
 
 say "Installing Docker and GitHub's command line"
-repository docker.asc "https://download.docker.com/linux/$ID/gpg" "https://download.docker.com/linux/$ID" "$VERSION_CODENAME" stable
-repository gh.gpg https://cli.github.com/packages/githubcli-archive-keyring.gpg https://cli.github.com/packages stable main
+# Primary key fingerprints published by each vendor:
+# - Docker CE deb (Ubuntu/Debian): 9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88
+# - GitHub CLI APT keyring: 2C61 0620 1985 B60E 6C7A C873 23F3 D4EA 7571 6059 (previous)
+#   and 7F38 BBB5 9D06 4DBC B3D8 4D72 5612 B364 6231 3325 (rotated 2026)
+repository docker.asc "https://download.docker.com/linux/$ID/gpg" "https://download.docker.com/linux/$ID" "$VERSION_CODENAME" stable \
+	9DC858229FC7DD38854AE2D88D81803C0EBFCD88
+repository gh.gpg https://cli.github.com/packages/githubcli-archive-keyring.gpg https://cli.github.com/packages stable main \
+	2C6106201985B60E6C7AC87323F3D4EA75716059 7F38BBB59D064DBCB3D84D725612B36462313325
 again apt-get -qq update --error-on=any
 again apt-get -qq install --no-install-recommends \
 	containerd.io docker-buildx-plugin docker-ce docker-ce-cli docker-compose-plugin gh
@@ -193,15 +264,37 @@ apt-get clean
 say "Installing Node.js and yq"
 node=$(fetch https://nodejs.org/dist/index.json |
 	jq -r 'map(select(.lts)) | max_by(.version[1:] | split(".") | map(tonumber)) | .version')
+[[ "$node" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+	echo "unexpected Node.js version: $node" >&2
+	exit 1
+}
 file=node-$node-linux-$arch.tar.xz
 sum=$(fetch "https://nodejs.org/dist/$node/SHASUMS256.txt" | awk -v file="$file" '$2 == file { print $1 }')
 download "https://nodejs.org/dist/$node/$file" "$sum" /tmp/node.tar.xz
 tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 --no-same-owner --exclude='*.md' --exclude=LICENSE
-npm install --global --cache /tmp/npm --no-fund --no-audit --no-update-notifier yarn
+rm -f /tmp/node.tar.xz
+# yarn 1.22.22 tarball pinned to npm registry dist.integrity
+yarn_version=1.22.22
+yarn_integrity=sha512-prL3kGtyG7o9Z9Sv8IPfBNrWTDmXB4Qbes8A9rEzt6wkJV8mUvoirjU0Mp3GGAU06Y0XQyA3/2/RQFVuK7MTfg==
+fetch "https://registry.npmjs.org/yarn/-/yarn-$yarn_version.tgz" /tmp/yarn.tgz
+if ! node -e '
+const fs = require("fs"), crypto = require("crypto");
+const got = "sha512-" + crypto.createHash("sha512").update(fs.readFileSync(process.argv[1])).digest("base64");
+if (got !== process.argv[2]) {
+	console.error("yarn integrity mismatch: " + got);
+	process.exit(1);
+}
+' /tmp/yarn.tgz "$yarn_integrity"; then
+	rm -f /tmp/yarn.tgz
+	exit 1
+fi
+npm install --global --cache /tmp/npm --no-fund --no-audit --no-update-notifier --ignore-scripts /tmp/yarn.tgz
+rm -f /tmp/yarn.tgz
 yq=https://github.com/mikefarah/yq/releases/latest/download
 sum=$(fetch "$yq/checksums-bsd" | sed -n "s/^SHA256 (yq_linux_$deb) = //p")
 download "$yq/yq_linux_$deb" "$sum" /tmp/yq
 install -m 755 /tmp/yq /usr/local/bin/yq
+rm -f /tmp/yq
 
 say "Making the user that jobs run as"
 # The number is the one on GitHub's machines. Some containers rely on it.
@@ -230,10 +323,15 @@ git config --system --add safe.directory '*'
 say "Installing GitHub's runner"
 release=$(fetch https://api.github.com/repos/actions/runner/releases/latest)
 runner=$(jq -r '.tag_name | ltrimstr("v")' <<< "$release")
+[[ "$runner" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+	echo "unexpected actions/runner version: $runner" >&2
+	exit 1
+}
 file=actions-runner-linux-$arch-$runner.tar.gz
 sum=$(jq -r --arg file "$file" '.assets[] | select(.name == $file) | .digest // "" | ltrimstr("sha256:")' <<< "$release")
 download "https://github.com/actions/runner/releases/download/v$runner/$file" "$sum" /tmp/runner.tar.gz
 sudo -u runner tar -xzf /tmp/runner.tar.gz -C /opt/runherd/runner
+rm -f /tmp/runner.tar.gz
 again /opt/runherd/runner/bin/installdependencies.sh
 sudo -u runner cp /etc/environment /opt/runherd/runner/.env
 sudo -u runner tee /opt/runherd/runner/runherd-version <<< "$runner"
@@ -243,6 +341,7 @@ gitlab=https://gitlab-runner-downloads.s3.amazonaws.com/latest
 sum=$(fetch "$gitlab/release.sha256" | awk -v file="binaries/gitlab-runner-linux-$deb" '$2 == file { print $1 }')
 download "$gitlab/binaries/gitlab-runner-linux-$deb" "$sum" /tmp/gitlab-runner
 install -m 755 /tmp/gitlab-runner /usr/local/bin/gitlab-runner
+rm -f /tmp/gitlab-runner
 
 say "Setting up what happens at boot"
 # Nothing starts by itself but what is listed here. Docker starts when somebody uses
@@ -378,7 +477,7 @@ if [ -e "$medium/custom" ]; then
 	if [ "$(head -c 2 /tmp/custom)" = '#!' ]; then
 		/tmp/custom
 	else
-		bash -e /tmp/custom # like a step of a workflow
+		bash -eo pipefail /tmp/custom # like a step of a workflow
 	fi
 	systemctl stop docker.socket docker.service containerd.service
 fi

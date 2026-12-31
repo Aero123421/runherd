@@ -36,9 +36,15 @@ const (
 	// use, so this costs nothing.
 	diskGiB     = 64
 	maxDownload = 20 << 30 // far more than any cloud image has
-	// workSpace is what a build needs on this machine's disk, with some to spare:
-	// what the VM installs, and that once more when it is packed.
-	workSpace = 20 << 30
+	// workSpace is what a build needs on this machine's disk before it starts,
+	// with some to spare: converting a large raw cloud image to QCOW2 holds both
+	// files at once (32+ GiB for a 16 GiB raw image), and packing writes the result again.
+	workSpace = 36 << 30
+	// installSpace is the free space needed before booting the build VM for
+	// installing packages and temporary build output.
+	installSpace = 16 << 30
+	// spaceOverhead leaves room for QCOW2 metadata, seed ISO, and console output.
+	spaceOverhead = 64 << 20
 )
 
 // build makes an image and keeps the result for the server. A build that is
@@ -85,12 +91,18 @@ func (m *Manager) make(ctx context.Context, spec api.ImageSpec) (man *api.ImageM
 	if spec.Platform.OS != api.Linux {
 		return nil, nil, fmt.Errorf("this machine cannot build images for %s", spec.Platform)
 	}
+	if spec.Build == nil || !linux.ValidID(spec.Build.ID) {
+		return nil, nil, errors.New("the build has an invalid ID")
+	}
 	room := m.room()
 	if !api.CanBuild(room) {
 		return nil, nil, fmt.Errorf("it takes a VM with at least 2 CPUs and 2GiB of memory, but on this machine VMs may only use %d and %s (see limits in agent.yaml)",
 			room.CPU, config.Bytes(room.MemoryMiB)*config.MiB)
 	}
-	if err := m.fit(func() error { return enough(m.o.Blobs.Space, m.o.Dir, workSpace) }); err != nil {
+	checkSpace := func(need int64) error {
+		return m.fit(func() error { return enough(m.o.Blobs.Space, m.o.Dir, need) })
+	}
+	if err := checkSpace(workSpace); err != nil {
 		return nil, nil, err
 	}
 	size := api.Resources{CPU: min(4, room.CPU), MemoryMiB: min(4<<10, room.MemoryMiB), DiskGiB: diskGiB}
@@ -110,8 +122,19 @@ func (m *Manager) make(ctx context.Context, spec api.ImageSpec) (man *api.ImageM
 	if err != nil {
 		return nil, nil, fmt.Errorf("cannot download %s: %w", spec.Build.Source, err)
 	}
-	if _, err := standalone(source); err != nil {
+	info, err := standalone(source)
+	if err != nil {
 		return nil, nil, fmt.Errorf("%s: %w", spec.Build.Source, err)
+	}
+	if info.Size <= 0 || info.Size > diskGiB<<30 {
+		return nil, nil, fmt.Errorf("%s: the disk image is %s, which must be positive and at most %d GiB", spec.Build.Source, config.Bytes(info.Size), diskGiB)
+	}
+	srcInfo, err := os.Stat(source)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := checkSpace(srcInfo.Size() + spaceOverhead); err != nil {
+		return nil, nil, err
 	}
 	if err := disk.Convert(ctx, root, disk.QCOW2, source); err != nil {
 		return nil, nil, err
@@ -120,6 +143,9 @@ func (m *Manager) make(ctx context.Context, spec api.ImageSpec) (man *api.ImageM
 		return nil, nil, fmt.Errorf("cannot give the image %d GiB: %w", diskGiB, err)
 	}
 	_ = os.Remove(source)
+	if err := checkSpace(installSpace); err != nil {
+		return nil, nil, err
+	}
 
 	say("installing software in a VM")
 	seed, console := filepath.Join(dir, "seed.iso"), filepath.Join(dir, "console.log")
@@ -138,10 +164,20 @@ func (m *Manager) make(ctx context.Context, spec api.ImageSpec) (man *api.ImageM
 	m.o.Log.Info("installed in the image", "image", spec.Name, "versions", installed)
 
 	say("packing")
+	rootInfo, err := os.Stat(root)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := checkSpace(rootInfo.Size() + spaceOverhead); err != nil {
+		return nil, nil, err
+	}
 	packed := filepath.Join(dir, "packed.qcow2")
 	if err := disk.Convert(ctx, packed, disk.QCOW2, root); err != nil {
 		return nil, nil, err
 	}
+	_ = os.Remove(root)
+	_ = os.Remove(seed)
+	_ = os.Remove(console)
 	b, release, err := m.store(ctx, packed)
 	if err != nil {
 		return nil, nil, err
@@ -255,17 +291,37 @@ func (m *Manager) checksum(ctx context.Context, u *url.URL) (string, hash.Hash, 
 			errs = append(errs, err)
 			continue
 		}
-		defer body.Close()
-		for lines := bufio.NewScanner(io.LimitReader(body, 1<<20)); lines.Scan(); {
+		lines := bufio.NewScanner(io.LimitReader(body, 1<<20))
+		for lines.Scan() {
 			// "<sum> *<name>" or "<sum>  <name>"
 			sum, name, _ := strings.Cut(lines.Text(), " ")
-			if strings.TrimLeft(name, " *") == path.Base(u.Path) && len(sum) == 2*list.h.Size() {
+			if strings.TrimLeft(name, " *") == path.Base(u.Path) && isHex(sum, list.h.Size()) {
+				body.Close()
 				return strings.ToLower(sum), list.h, nil
 			}
 		}
-		errs = append(errs, fmt.Errorf("%s does not list %s", next.String(), path.Base(u.Path)))
+		scanErr := lines.Err()
+		body.Close()
+		if scanErr != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", next.String(), scanErr))
+		} else {
+			errs = append(errs, fmt.Errorf("%s does not list %s", next.String(), path.Base(u.Path)))
+		}
 	}
 	return "", nil, fmt.Errorf("there is no checksum for it, neither in SHA256SUMS nor in SHA512SUMS next to it: %w", errors.Join(errs...))
+}
+
+func isHex(s string, digestBytes int) bool {
+	if len(s) != 2*digestBytes {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *Manager) open(ctx context.Context, address string) (io.ReadCloser, error) {
@@ -273,7 +329,21 @@ func (m *Manager) open(ctx context.Context, address string) (io.ReadCloser, erro
 	if err != nil {
 		return nil, err
 	}
-	resp, err := m.o.HTTP.Do(req)
+	client := *m.o.HTTP
+	prev := client.CheckRedirect
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if req.URL.Scheme != "https" {
+			return fmt.Errorf("%s leads to %s, which is not https", address, req.URL)
+		}
+		if prev != nil {
+			return prev(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
