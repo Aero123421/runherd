@@ -7,6 +7,15 @@ import path from 'node:path'
 import {afterEach, describe, it} from 'node:test'
 import zlib from 'node:zlib'
 import {restoreCache, saveCache} from '../dist/cache.js'
+import {
+  buildAllowedRoots,
+  buildCreateTarPlan,
+  classifyTarVersion,
+  createTar,
+  extractTar,
+  resolveArchiveMember,
+  sanitizeManifestEntry,
+} from '../src/safe-tar.js'
 import {MAX_VOLUMES, restoreVolume, saveVolume, volumePaths} from '../src/volumes.js'
 
 const tempDirs = []
@@ -1818,5 +1827,713 @@ describe('B-M42 lookup-only metadata header & B-M28 scope-aware priority', () =>
     assert.deepEqual(v1Same.state.volumes, {})
     assert.equal(v1Same.state.restKey, 'k-2')
     assert.equal(v1Same.outputs['cache-hit'], 'true')
+  })
+})
+
+describe('Cache archive and restore policies', () => {
+  const readJSON = req =>
+    new Promise(resolve => {
+      const chunks = []
+      req.on('data', c => chunks.push(c))
+      req.on('end', () => resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {}))
+    })
+
+  const makeFakeJwt = ac => {
+    const b64 = obj => Buffer.from(JSON.stringify(obj)).toString('base64url')
+    return `${b64({alg: 'RS256'})}.${b64({ac: JSON.stringify(ac)})}.sig`
+  }
+
+  const runRestoreAction = async ({env, handler, wsSetup}) => {
+    const server = http.createServer(handler)
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const {port} = server.address()
+      const root = makeTemp()
+      const ws = path.join(root, 'ws')
+      const tmp = path.join(root, 'tmp')
+      fs.mkdirSync(ws)
+      fs.mkdirSync(tmp)
+      wsSetup?.(ws, root)
+      const outFile = path.join(tmp, 'out')
+      const stateFile = path.join(tmp, 'state')
+      fs.writeFileSync(outFile, '')
+      fs.writeFileSync(stateFile, '')
+      const res = await runAction('dist/restore.js', {
+        ACTIONS_RUNTIME_TOKEN: 'tok',
+        GITHUB_WORKSPACE: ws,
+        RUNNER_TEMP: tmp,
+        GITHUB_OUTPUT: outFile,
+        GITHUB_STATE: stateFile,
+        ...env(port),
+      }, ws)
+      assert.equal(res.status, 0, res.stderr + res.stdout)
+      return {
+        res,
+        outputs: parseOutputFile(outFile),
+        state: JSON.parse(parseOutputFile(stateFile).found),
+        ws,
+      }
+    } finally {
+      server.closeAllConnections?.()
+      await new Promise(resolve => server.close(resolve))
+    }
+  }
+
+  it('restricts glob ancestor matching to directories and enforces brace patterns', async () => {
+    const root = makeTemp()
+    const ws = path.join(root, 'ws')
+    const tmp = path.join(root, 'tmp')
+    fs.mkdirSync(ws)
+    fs.mkdirSync(tmp)
+    const bin = noZstdPath(tmp)
+
+    // Ordinary control: **/package.json restores matching files and needed ancestors only.
+    const validStarStar = buildTarGzBytes([
+      {name: 'empty-dir/', type: '5', mode: 0o000},
+      {name: 'a/', type: '5', mode: 0o755},
+      {name: 'a/b/', type: '5', mode: 0o555},
+      {name: 'a/b/package.json', content: '{"ok":true}', mode: 0o644},
+      {name: 'package.json', content: '{"root":true}', mode: 0o644},
+    ])
+    const hit1 = await runV1Restore(validStarStar, ['**/package.json'], {
+      GITHUB_WORKSPACE: ws,
+      RUNNER_TEMP: tmp,
+      PATH: bin,
+    })
+    assert.equal(hit1, 'k-1')
+    assert.equal(fs.readFileSync(path.join(ws, 'package.json'), 'utf8'), '{"root":true}')
+    assert.equal(fs.readFileSync(path.join(ws, 'a/b/package.json'), 'utf8'), '{"ok":true}')
+    assert.equal(fs.statSync(path.join(ws, 'a/b')).mode & 0o777, 0o555)
+    assert.equal(fs.existsSync(path.join(ws, 'empty-dir')), false, 'ancestor-only empty dir must not be created')
+    fs.chmodSync(path.join(ws, 'a/b'), 0o755)
+
+    // Ordinary control: pre-existing dir matching ancestor-only is not chmodded.
+    fs.mkdirSync(path.join(ws, 'keep-dir'), {mode: 0o755})
+    const chmodAttempt = buildTarGzBytes([
+      {name: 'keep-dir/', type: '5', mode: 0o000},
+      {name: 'a/b/package.json', content: '{"ok":true}'},
+    ])
+    const hitChmod = await runV1Restore(chmodAttempt, ['**/package.json'], {
+      GITHUB_WORKSPACE: ws,
+      RUNNER_TEMP: tmp,
+      PATH: bin,
+    })
+    assert.equal(hitChmod, 'k-1')
+    assert.equal(fs.statSync(path.join(ws, 'keep-dir')).mode & 0o777, 0o755)
+
+    // Ordinary control: balanced brace expansion and literal single braces.
+    const validBrace = buildTarGzBytes([
+      {name: 'dist/cjs/', type: '5', mode: 0o755},
+      {name: 'dist/cjs/index.js', content: 'cjs'},
+      {name: 'dist/esm/index.js', content: 'esm'},
+      {name: 'src/a/out.txt', content: 'sa'},
+      {name: 'src/c/out.txt', content: 'sc'},
+      {name: 'lit/{name}.txt', content: 'literal'},
+    ])
+    const hit2 = await runV1Restore(validBrace, ['dist/{cjs,esm}/*.js', 'src/{a,{b,c}}/out.txt', 'lit/{name}.txt'], {
+      GITHUB_WORKSPACE: ws,
+      RUNNER_TEMP: tmp,
+      PATH: bin,
+    })
+    assert.equal(hit2, 'k-1')
+    assert.equal(fs.readFileSync(path.join(ws, 'dist/cjs/index.js'), 'utf8'), 'cjs')
+    assert.equal(fs.readFileSync(path.join(ws, 'dist/esm/index.js'), 'utf8'), 'esm')
+    assert.equal(fs.readFileSync(path.join(ws, 'src/a/out.txt'), 'utf8'), 'sa')
+    assert.equal(fs.readFileSync(path.join(ws, 'src/c/out.txt'), 'utf8'), 'sc')
+    assert.equal(fs.readFileSync(path.join(ws, 'lit/{name}.txt'), 'utf8'), 'literal')
+
+    // Negative cases: files, symlinks, hardlinks outside glob match and malformed/overflow braces.
+    const bigBrace = 'dist/' + '{a,b}'.repeat(9) + '.js' // 512 > 256
+    const badCases = [
+      {label: 'leading ** non-matching root file', declared: ['**/package.json'], entries: [{name: 'evil.txt', content: 'no'}]},
+      {label: 'leading ** non-matching nested file', declared: ['**/package.json'], entries: [{name: '.github/workflows/ci.yml', content: 'no'}]},
+      {label: 'leading ** non-matching symlink', declared: ['**/package.json'], entries: [{name: 'a/sym', type: '2', linkname: 'package.json'}]},
+      {
+        label: 'leading ** non-matching hardlink',
+        declared: ['**/package.json'],
+        entries: [
+          {name: 'a/package.json', content: '{}'},
+          {name: 'a/hl', type: '1', linkname: 'a/package.json'},
+        ],
+      },
+      {label: 'brace wrong dir', declared: ['dist/{cjs,esm}/*.js'], entries: [{name: 'dist/other/index.js', content: 'no'}]},
+      {label: 'brace wrong ext', declared: ['dist/{cjs,esm}/*.js'], entries: [{name: 'dist/cjs/index.txt', content: 'no'}]},
+      {label: 'unclosed brace', declared: ['dist/{cjs,esm/*.js'], entries: [{name: 'dist/cjs/index.js', content: 'no'}]},
+      {label: 'stray closing brace', declared: ['dist/cjs}.js'], entries: [{name: 'dist/cjs}.js', content: 'no'}]},
+      {label: 'brace expansion overflow', declared: [bigBrace], entries: [{name: 'dist/' + 'a'.repeat(9) + '.js', content: 'no'}]},
+      {label: 'brace with dotdot branch', declared: ['src/{../other,ok}.txt'], entries: [{name: 'src/ok.txt', content: 'no'}]},
+    ]
+    for (const c of badCases) {
+      const archive = buildTarGzBytes(c.entries)
+      const hit = await runV1Restore(archive, c.declared, {
+        GITHUB_WORKSPACE: ws,
+        RUNNER_TEMP: tmp,
+        PATH: bin,
+      })
+      assert.equal(hit, undefined, `${c.label} should be rejected`)
+    }
+    assert.equal(fs.existsSync(path.join(ws, 'evil.txt')), false)
+    assert.equal(fs.existsSync(path.join(ws, '.github/workflows/ci.yml')), false)
+    assert.equal(fs.existsSync(path.join(ws, 'dist/other/index.js')), false)
+  })
+
+  it('uses NUL-delimited verbatim manifests and prefixes leading dashes across GNU/BSD plans', async () => {
+    assert.equal(sanitizeManifestEntry('node_modules'), 'node_modules')
+    assert.equal(sanitizeManifestEntry('--help'), './--help')
+    assert.equal(sanitizeManifestEntry('-C'), './-C')
+    assert.equal(sanitizeManifestEntry('a\nb'), 'a\nb')
+    assert.throws(() => sanitizeManifestEntry(''), /empty/)
+    assert.throws(() => sanitizeManifestEntry('bad\0name'), /NUL/)
+
+    const gnuLinux = buildCreateTarPlan({type: 'gnu'}, 'gzip', ['ok', '--help', 'line1\nline2'], '/ws', 'cache.tgz', {
+      isWindows: false,
+      platform: 'linux',
+    })
+    assert.equal(gnuLinux.bsdTarZstd, false)
+    assert.equal(gnuLinux.manifest, 'ok\0./--help\0line1\nline2\0')
+    assert.ok(gnuLinux.args.indexOf('--verbatim-files-from') >= 0)
+    assert.ok(gnuLinux.args.indexOf('--verbatim-files-from') < gnuLinux.args.indexOf('--files-from'))
+    assert.ok(gnuLinux.args.indexOf('--null') >= 0)
+    assert.ok(gnuLinux.args.indexOf('--null') < gnuLinux.args.indexOf('--files-from'))
+
+    const gnuWin = buildCreateTarPlan({type: 'gnu'}, 'gzip', ['-dash'], 'C:\\ws', 'cache.tgz', {
+      isWindows: true,
+      platform: 'win32',
+    })
+    assert.equal(gnuWin.manifest, './-dash\0')
+    assert.ok(gnuWin.args.includes('--verbatim-files-from'))
+    assert.ok(gnuWin.args.includes('--force-local'))
+    assert.ok(gnuWin.args.includes('--null'))
+
+    const bsdMac = buildCreateTarPlan({type: 'bsd'}, 'gzip', ['-dash', 'a\nb'], '/ws', 'cache.tgz', {
+      isWindows: false,
+      platform: 'darwin',
+    })
+    assert.equal(bsdMac.manifest, './-dash\0a\nb\0')
+    assert.equal(bsdMac.args.includes('--verbatim-files-from'), false)
+    assert.ok(bsdMac.args.indexOf('--null') < bsdMac.args.indexOf('--files-from'))
+
+    const bsdWinZstd = buildCreateTarPlan({type: 'bsd'}, 'zstd', ['-dash', 'a\nb'], 'C:\\ws', 'cache.tzst', {
+      isWindows: true,
+      platform: 'win32',
+    })
+    assert.equal(bsdWinZstd.bsdTarZstd, true)
+    assert.equal(bsdWinZstd.manifest, './-dash\0a\nb\0')
+    assert.equal(bsdWinZstd.args.includes('--verbatim-files-from'), false)
+    assert.ok(bsdWinZstd.args.indexOf('--null') < bsdWinZstd.args.indexOf('--files-from'))
+
+    // Real GNU tar round-trip with ordinary file, leading-dash filename, and newline filename.
+    const root = makeTemp()
+    const ws = path.join(root, 'ws')
+    const archiveDir = path.join(root, 'archive')
+    const dstWs = path.join(root, 'dst')
+    const tmp = path.join(root, 'tmp')
+    fs.mkdirSync(path.join(ws, 'dir'), {recursive: true})
+    fs.mkdirSync(archiveDir, {recursive: true})
+    fs.mkdirSync(dstWs, {recursive: true})
+    fs.mkdirSync(tmp, {recursive: true})
+    fs.writeFileSync(path.join(ws, 'dir/normal.txt'), 'normal')
+    fs.writeFileSync(path.join(ws, '--flag-like.txt'), 'flag')
+    fs.writeFileSync(path.join(ws, 'line1\nline2.txt'), 'newline')
+
+    await withEnv({GITHUB_WORKSPACE: ws, RUNNER_TEMP: tmp}, () =>
+      createTar(archiveDir, ['dir', '--flag-like.txt', 'line1\nline2.txt'], 'gzip'),
+    )
+    const archiveBytes = fs.readFileSync(path.join(archiveDir, 'cache.tgz'))
+    const hit = await runV1Restore(archiveBytes, ['dir', '--flag-like.txt', 'line1\nline2.txt'], {
+      GITHUB_WORKSPACE: dstWs,
+      RUNNER_TEMP: tmp,
+      PATH: noZstdPath(tmp),
+    })
+    assert.equal(hit, 'k-1')
+    assert.equal(fs.readFileSync(path.join(dstWs, 'dir/normal.txt'), 'utf8'), 'normal')
+    assert.equal(fs.readFileSync(path.join(dstWs, '--flag-like.txt'), 'utf8'), 'flag')
+    assert.equal(fs.readFileSync(path.join(dstWs, 'line1\nline2.txt'), 'utf8'), 'newline')
+
+    // Passing a flag-shaped nonexistent name like "--help" must be treated as a literal path, not an option.
+    const errDir = path.join(root, 'err-archive')
+    fs.mkdirSync(errDir, {recursive: true})
+    await withEnv({GITHUB_WORKSPACE: ws, RUNNER_TEMP: tmp}, async () => {
+      await assert.rejects(() => createTar(errDir, ['--help'], 'gzip'), /Cannot stat|No such file/)
+    })
+
+    // Confirm dist/cache.js includes the bundled hardening markers.
+    const bundled = fs.readFileSync(path.resolve(import.meta.dirname, '../dist/cache.js'), 'utf8')
+    assert.ok(bundled.includes('--verbatim-files-from'), 'dist/cache.js should include --verbatim-files-from')
+    assert.ok(bundled.includes('"--null"') || bundled.includes("'--null'"), 'dist/cache.js should include --null')
+  })
+
+  it('detects tar flavor and avoids GNU-only --verbatim-files-from for bsdtar/older GNU tar on Linux', async () => {
+    assert.deepEqual(classifyTarVersion('tar (GNU tar) 1.35\nCopyright'), {type: 'gnu', verbatimFilesFrom: true})
+    assert.deepEqual(classifyTarVersion('tar (GNU tar) 1.29\nCopyright'), {type: 'gnu', verbatimFilesFrom: true})
+    assert.deepEqual(classifyTarVersion('tar (GNU tar) 1.28\nCopyright'), {type: 'gnu', verbatimFilesFrom: false})
+    assert.deepEqual(classifyTarVersion('tar (GNU tar)\n'), {type: 'gnu', verbatimFilesFrom: false})
+    assert.deepEqual(classifyTarVersion('bsdtar 3.7.4 - libarchive 3.7.4\n'), {type: 'bsd', verbatimFilesFrom: false})
+    assert.deepEqual(classifyTarVersion('busybox tar'), {type: 'bsd', verbatimFilesFrom: false})
+    assert.deepEqual(classifyTarVersion(''), {type: 'bsd', verbatimFilesFrom: false})
+
+    const bsdLinux = buildCreateTarPlan({type: 'bsd', verbatimFilesFrom: false}, 'gzip', ['ok', '--help', 'a\nb'], '/ws', 'cache.tgz', {
+      isWindows: false,
+      platform: 'linux',
+    })
+    assert.equal(bsdLinux.bsdTarZstd, false)
+    assert.equal(bsdLinux.manifest, 'ok\0./--help\0a\nb\0')
+    assert.equal(bsdLinux.args.includes('--verbatim-files-from'), false)
+    assert.ok(bsdLinux.args.indexOf('--null') >= 0)
+    assert.ok(bsdLinux.args.indexOf('--null') < bsdLinux.args.indexOf('--files-from'))
+
+    const oldGnuLinux = buildCreateTarPlan({type: 'gnu', verbatimFilesFrom: false}, 'gzip', ['-x'], '/ws', 'cache.tgz', {
+      isWindows: false,
+      platform: 'linux',
+    })
+    assert.equal(oldGnuLinux.manifest, './-x\0')
+    assert.equal(oldGnuLinux.args.includes('--verbatim-files-from'), false)
+    assert.ok(oldGnuLinux.args.indexOf('--null') < oldGnuLinux.args.indexOf('--files-from'))
+
+    const newGnuLinux = buildCreateTarPlan({type: 'gnu', verbatimFilesFrom: true}, 'gzip', ['-x'], '/ws', 'cache.tgz', {
+      isWindows: false,
+      platform: 'linux',
+    })
+    assert.ok(newGnuLinux.args.indexOf('--verbatim-files-from') >= 0)
+    assert.ok(newGnuLinux.args.indexOf('--verbatim-files-from') < newGnuLinux.args.indexOf('--files-from'))
+
+    // Simulated bsdtar on Linux: rejects --verbatim-files-from, delegates otherwise to real tar.
+    if (process.platform === 'linux') {
+      const root = makeTemp()
+      const fakeBin = path.join(root, 'bin')
+      const ws = path.join(root, 'ws')
+      const archiveDir = path.join(root, 'archive')
+      const dstWs = path.join(root, 'dst')
+      const tmp = path.join(root, 'tmp')
+      for (const d of [fakeBin, ws, archiveDir, dstWs, tmp]) fs.mkdirSync(d, {recursive: true})
+      fs.writeFileSync(path.join(ws, '--dash.txt'), 'dash')
+      fs.writeFileSync(path.join(ws, 'two\nlines.txt'), 'lines')
+      const realTar = spawnSync('which', ['tar'], {encoding: 'utf8'}).stdout.trim()
+      const wrapper = path.join(fakeBin, 'tar')
+      fs.writeFileSync(
+        wrapper,
+        `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "bsdtar 3.7.4 - libarchive 3.7.4"
+  exit 0
+fi
+for arg in "$@"; do
+  if [ "$arg" = "--verbatim-files-from" ]; then
+    echo "tar: Option --verbatim-files-from is not supported" >&2
+    exit 1
+  fi
+done
+exec ${JSON.stringify(realTar)} "$@"
+`,
+        {mode: 0o755},
+      )
+      await withEnv({GITHUB_WORKSPACE: ws, RUNNER_TEMP: tmp, PATH: `${fakeBin}:${process.env.PATH}`}, () =>
+        createTar(archiveDir, ['--dash.txt', 'two\nlines.txt'], 'gzip'),
+      )
+      const hit = await runV1Restore(fs.readFileSync(path.join(archiveDir, 'cache.tgz')), ['--dash.txt', 'two\nlines.txt'], {
+        GITHUB_WORKSPACE: dstWs,
+        RUNNER_TEMP: tmp,
+        PATH: noZstdPath(tmp),
+      })
+      assert.equal(hit, 'k-1')
+      assert.equal(fs.readFileSync(path.join(dstWs, '--dash.txt'), 'utf8'), 'dash')
+      assert.equal(fs.readFileSync(path.join(dstWs, 'two\nlines.txt'), 'utf8'), 'lines')
+    }
+  })
+
+  it('prefers genuine matches over ancestor-only hits and preserves shared ancestor metadata across overlapping globs', async () => {
+    const root = makeTemp()
+    const ws = path.join(root, 'ws')
+    const home = path.join(root, 'home')
+    const tmp = path.join(root, 'tmp')
+    fs.mkdirSync(ws, {recursive: true})
+    fs.mkdirSync(home, {recursive: true})
+    fs.mkdirSync(tmp, {recursive: true})
+
+    // matchCandidateAgainstRoots prefers genuine match on 'a' over earlier ancestor-only hit on 'a/b/**/package.json'.
+    const roots1 = buildAllowedRoots(['a/b/**/package.json', 'a'], {workspace: ws, home, marker: ''})
+    const m1 = resolveArchiveMember('a/b/sub/', roots1, {isDir: true})
+    assert.equal(m1.ancestorOnly, false)
+    assert.equal(m1.root.pattern, '')
+
+    // matchHomeRelSuffix prefers genuine match on '~/.cache' over earlier ancestor-only hit on '~/.cache/foo/**/bar.txt'.
+    const roots2 = buildAllowedRoots(['~/.cache/foo/**/bar.txt', '~/.cache'], {workspace: ws, home, marker: ''})
+    const m2 = resolveArchiveMember('../../../.cache/foo/sub/', roots2, {isDir: true})
+    assert.equal(m2.ancestorOnly, false)
+    assert.equal(m2.root.pattern, '')
+
+    // Empty dir under 'a/b/empty-ok/' is restored because 'a' genuinely matches it.
+    const bin = noZstdPath(tmp)
+    const emptyOkArchive = buildTarGzBytes([
+      {name: 'a/b/empty-ok/', type: '5', mode: 0o755},
+    ])
+    const hit1 = await runV1Restore(emptyOkArchive, ['a/b/**/package.json', 'a'], {
+      GITHUB_WORKSPACE: ws,
+      RUNNER_TEMP: tmp,
+      PATH: bin,
+    })
+    assert.equal(hit1, 'k-1')
+    assert.equal(fs.statSync(path.join(ws, 'a/b/empty-ok')).isDirectory(), true)
+
+    // Overlapping globs: ancestor-only dir matched under 'a/b/**/package.json' retains mode/mtime
+    // when a real descendant matched under 'a/**/other.txt' is restored at the same destination path.
+    const wantMtime = 1700001234
+    const overlapArchive = buildTarGzBytes([
+      {name: 'a/b/shared/', type: '5', mode: 0o555, mtime: wantMtime},
+      {name: 'a/b/shared/other.txt', content: 'descendant', mode: 0o644},
+      {name: 'a/b/unmatched-empty/', type: '5', mode: 0o000, mtime: wantMtime},
+    ])
+    const hit2 = await runV1Restore(overlapArchive, ['a/b/**/package.json', 'a/**/other.txt'], {
+      GITHUB_WORKSPACE: ws,
+      RUNNER_TEMP: tmp,
+      PATH: bin,
+    })
+    assert.equal(hit2, 'k-1')
+    assert.equal(fs.readFileSync(path.join(ws, 'a/b/shared/other.txt'), 'utf8'), 'descendant')
+    const sharedStat = fs.statSync(path.join(ws, 'a/b/shared'))
+    assert.equal(sharedStat.mode & 0o777, 0o555)
+    assert.equal(Math.floor(sharedStat.mtimeMs / 1000), wantMtime)
+    assert.equal(fs.existsSync(path.join(ws, 'a/b/unmatched-empty')), false)
+    fs.chmodSync(path.join(ws, 'a/b/shared'), 0o755)
+  })
+
+  it('rejects archive symlinks traversing pre-existing symlinks inside a declared root', async () => {
+    const root = makeTemp()
+    const ws = path.join(root, 'ws')
+    const tmp = path.join(root, 'tmp')
+    const outside = path.join(root, 'outside')
+    fs.mkdirSync(path.join(ws, 'node_modules', 'sub'), {recursive: true})
+    fs.mkdirSync(outside, {recursive: true})
+    fs.mkdirSync(tmp, {recursive: true})
+    fs.writeFileSync(path.join(outside, 'secret.txt'), 'secret')
+    fs.symlinkSync(outside, path.join(ws, 'node_modules', 'existing-link'))
+    fs.symlinkSync(outside, path.join(ws, 'node_modules', 'sub', 'nested-link'))
+    const bin = noZstdPath(tmp)
+
+    // Ordinary control: chained symlink inside archive (with non-existent intermediate parent on disk) still succeeds.
+    const okArchive = buildTarGzBytes([
+      {name: 'node_modules/real.txt', content: 'ok'},
+      {name: 'node_modules/newdir/inner', type: '2', linkname: '../real.txt'},
+      {name: 'node_modules/outer', type: '2', linkname: 'newdir/inner'},
+    ])
+    const okHit = await runV1Restore(okArchive, ['node_modules'], {
+      GITHUB_WORKSPACE: ws,
+      RUNNER_TEMP: tmp,
+      PATH: bin,
+    })
+    assert.equal(okHit, 'k-1')
+    assert.equal(fs.readFileSync(path.join(ws, 'node_modules/outer'), 'utf8'), 'ok')
+
+    // Negative cases: targeting or traversing pre-existing symlinks on disk.
+    const badCases = [
+      {label: 'direct pre-existing symlink', entries: [{name: 'node_modules/evil1', type: '2', linkname: 'existing-link'}]},
+      {label: 'through pre-existing symlink', entries: [{name: 'node_modules/evil2', type: '2', linkname: 'existing-link/secret.txt'}]},
+      {label: 'through nested pre-existing symlink', entries: [{name: 'node_modules/evil3', type: '2', linkname: 'sub/nested-link/secret.txt'}]},
+      {
+        label: 'dir entry colliding with pre-existing symlink',
+        entries: [
+          {name: 'node_modules/existing-link/', type: '5'},
+          {name: 'node_modules/evil4', type: '2', linkname: 'existing-link/secret.txt'},
+        ],
+      },
+      {
+        label: 'chained archive symlink into pre-existing symlink',
+        entries: [
+          {name: 'node_modules/hop', type: '2', linkname: 'existing-link/secret.txt'},
+          {name: 'node_modules/evil5', type: '2', linkname: 'hop'},
+        ],
+      },
+    ]
+    for (const c of badCases) {
+      const archive = buildTarGzBytes(c.entries)
+      const hit = await runV1Restore(archive, ['node_modules'], {
+        GITHUB_WORKSPACE: ws,
+        RUNNER_TEMP: tmp,
+        PATH: bin,
+      })
+      assert.equal(hit, undefined, `${c.label} should be rejected`)
+    }
+    assert.equal(fs.existsSync(path.join(ws, 'node_modules/evil1')), false)
+    assert.equal(fs.existsSync(path.join(ws, 'node_modules/evil2')), false)
+    assert.equal(fs.existsSync(path.join(ws, 'node_modules/evil3')), false)
+    assert.equal(fs.existsSync(path.join(ws, 'node_modules/evil4')), false)
+    assert.equal(fs.existsSync(path.join(ws, 'node_modules/evil5')), false)
+  })
+
+  it('walks raw symlink components before .. collapse and treats regular-file ENOTDIR as missing', async () => {
+    const root = makeTemp()
+    const ws = path.join(root, 'ws')
+    const tmp = path.join(root, 'tmp')
+    const outside = path.join(root, 'outside')
+    fs.mkdirSync(path.join(ws, 'node_modules', 'sub'), {recursive: true})
+    fs.mkdirSync(path.join(ws, 'node_modules', 'realdir'), {recursive: true})
+    fs.mkdirSync(path.join(ws, 'other', 'sub'), {recursive: true})
+    fs.mkdirSync(outside, {recursive: true})
+    fs.mkdirSync(tmp, {recursive: true})
+    fs.writeFileSync(path.join(outside, 'secret.txt'), 'secret')
+    fs.writeFileSync(path.join(ws, 'node_modules', 'real.txt'), 'real')
+    fs.writeFileSync(path.join(ws, 'node_modules', 'plain-file'), 'plain')
+    fs.symlinkSync(outside, path.join(ws, 'node_modules', 'existing-link'))
+    fs.symlinkSync(outside, path.join(ws, 'node_modules', 'sub', 'nested-link'))
+    fs.symlinkSync(path.join(outside, 'secret.txt'), path.join(ws, 'node_modules', 'existing-file-link'))
+    fs.symlinkSync(outside, path.join(ws, 'other', 'sub', 'target-link'))
+    const bin = noZstdPath(tmp)
+
+    // Ordinary controls: .. through real dirs and benign archived symlink inside root succeed.
+    const okArchive = buildTarGzBytes([
+      {name: 'node_modules/newdir/safe-hop', type: '2', linkname: '../realdir'},
+      {name: 'node_modules/ok1', type: '2', linkname: 'newdir/safe-hop/../real.txt'},
+      {name: 'node_modules/ok2', type: '2', linkname: 'newdir/../real.txt'},
+      {name: 'node_modules/ok3', type: '2', linkname: 'sub/../real.txt'},
+    ])
+    const okHit = await runV1Restore(okArchive, ['node_modules'], {
+      GITHUB_WORKSPACE: ws,
+      RUNNER_TEMP: tmp,
+      PATH: bin,
+    })
+    assert.equal(okHit, 'k-1')
+    assert.equal(fs.lstatSync(path.join(ws, 'node_modules/ok1')).isSymbolicLink(), true)
+    assert.equal(fs.lstatSync(path.join(ws, 'node_modules/ok2')).isSymbolicLink(), true)
+    assert.equal(fs.lstatSync(path.join(ws, 'node_modules/ok3')).isSymbolicLink(), true)
+
+    // ENOTDIR control: existing regular file on disk in symlink target path (both kept and replaced) must not fail.
+    const enotdirArchive = buildTarGzBytes([
+      {name: 'node_modules/plain-file', content: 'replaced'},
+      {name: 'node_modules/to-plain-child', type: '2', linkname: 'plain-file/sub'},
+    ])
+    const enotdirHit = await runV1Restore(enotdirArchive, ['node_modules'], {
+      GITHUB_WORKSPACE: ws,
+      RUNNER_TEMP: tmp,
+      PATH: bin,
+    })
+    assert.equal(enotdirHit, 'k-1')
+    assert.equal(fs.readFileSync(path.join(ws, 'node_modules/plain-file'), 'utf8'), 'replaced')
+    assert.equal(fs.lstatSync(path.join(ws, 'node_modules/to-plain-child')).isSymbolicLink(), true)
+
+    // Unreplaced existing regular file on disk also succeeds for dangling link target plain-file/sub.
+    const enotdirArchive2 = buildTarGzBytes([
+      {name: 'node_modules/to-plain-child2', type: '2', linkname: 'plain-file/sub'},
+    ])
+    const enotdirHit2 = await runV1Restore(enotdirArchive2, ['node_modules'], {
+      GITHUB_WORKSPACE: ws,
+      RUNNER_TEMP: tmp,
+      PATH: bin,
+    })
+    assert.equal(enotdirHit2, 'k-1')
+    assert.equal(fs.lstatSync(path.join(ws, 'node_modules/to-plain-child2')).isSymbolicLink(), true)
+
+    // Negative cases: raw component check catches symlinks discarded by lexical ".." normalization.
+    const badCases = [
+      {label: 'pre-existing symlink before ..', declared: ['node_modules'], entries: [{name: 'node_modules/bad1', type: '2', linkname: 'existing-link/../real.txt'}]},
+      {label: 'nested pre-existing symlink before ..', declared: ['node_modules'], entries: [{name: 'node_modules/bad2', type: '2', linkname: 'sub/nested-link/../real.txt'}]},
+      {
+        label: 'archived escaping symlink before ..',
+        declared: ['node_modules'],
+        entries: [
+          {name: 'node_modules/hop', type: '2', linkname: '../../outside'},
+          {name: 'node_modules/bad3', type: '2', linkname: 'hop/../real.txt'},
+        ],
+      },
+      {
+        label: 'archived symlink to pre-existing symlink before ..',
+        declared: ['node_modules'],
+        entries: [
+          {name: 'node_modules/hop', type: '2', linkname: 'existing-link'},
+          {name: 'node_modules/bad4', type: '2', linkname: 'hop/../real.txt'},
+        ],
+      },
+      {label: 'missing dir then .. does not hide sibling symlink', declared: ['node_modules'], entries: [{name: 'node_modules/bad5', type: '2', linkname: 'sub/missing/../nested-link/secret.txt'}]},
+      {label: 'regular file then .. does not hide sibling symlink', declared: ['node_modules'], entries: [{name: 'node_modules/bad6', type: '2', linkname: 'plain-file/../existing-link'}]},
+      {label: 'pre-existing symlink to regular file before child', declared: ['node_modules'], entries: [{name: 'node_modules/bad7', type: '2', linkname: 'existing-file-link/sub'}]},
+      {label: 'absolute target with pre-existing symlink before ..', declared: ['node_modules'], entries: [{name: 'node_modules/bad8', type: '2', linkname: `${ws}/node_modules/existing-link/../real.txt`}]},
+      {label: 'absolute target detouring outside root and back', declared: ['node_modules'], entries: [{name: 'node_modules/bad9', type: '2', linkname: `${ws}/other/../node_modules/real.txt`}]},
+      {label: 'absolute target stepping above root with ..', declared: ['node_modules'], entries: [{name: 'node_modules/bad10', type: '2', linkname: `${ws}/node_modules/../node_modules/real.txt`}]},
+      {label: 'relative target detouring outside root and back', declared: ['node_modules'], entries: [{name: 'node_modules/bad11', type: '2', linkname: '../outside/../node_modules/real.txt'}]},
+      {label: 'cross-root target with pre-existing symlink before ..', declared: ['node_modules', 'other'], entries: [{name: 'node_modules/bad12', type: '2', linkname: '../other/sub/target-link/../x'}]},
+    ]
+    for (const c of badCases) {
+      const archive = buildTarGzBytes(c.entries)
+      const hit = await runV1Restore(archive, c.declared, {
+        GITHUB_WORKSPACE: ws,
+        RUNNER_TEMP: tmp,
+        PATH: bin,
+      })
+      assert.equal(hit, undefined, `${c.label} should be rejected`)
+    }
+    for (let i = 1; i <= 12; i++) {
+      assert.equal(fs.existsSync(path.join(ws, `node_modules/bad${i}`)), false, `bad${i} must not be created`)
+    }
+  })
+
+  it('lookup-only applies restore target eligibility checks matching real restore', async () => {
+    // Non-empty directory and regular file must both be skipped from volume lookup and land in unfit/rest.
+    for (const setup of [
+      {label: 'non-empty directory', fn: ws => { fs.mkdirSync(path.join(ws, 'populated')); fs.writeFileSync(path.join(ws, 'populated/f'), 'x') }},
+      {label: 'regular file', fn: ws => { fs.writeFileSync(path.join(ws, 'populated'), 'file') }},
+    ]) {
+      let volCalls = 0
+      const normCalls = []
+      const {outputs, state} = await runRestoreAction({
+        wsSetup: setup.fn,
+        env: port => ({
+          RUNHERD_URL: `http://127.0.0.1:${port}`,
+          ACTIONS_CACHE_SERVICE_V2: 'true',
+          ACTIONS_RESULTS_URL: `http://127.0.0.1:${port}/`,
+          INPUT_KEY: 'k-1',
+          INPUT_PATH: 'populated',
+          'INPUT_LOOKUP-ONLY': 'true',
+        }),
+        handler: async (req, res) => {
+          await readJSON(req)
+          if (req.url === '/_runherd/volumes/restore') {
+            volCalls++
+            res.writeHead(200, {'Content-Type': 'application/json'})
+            res.end(JSON.stringify({hit: true, matched_key: 'k-1', scope: 'refs/heads/main'}))
+            return
+          }
+          normCalls.push(req.headers['x-runherd-lookup-only'])
+          res.writeHead(200, {'Content-Type': 'application/json'})
+          res.end('{"ok":false}')
+        },
+      })
+      assert.equal(volCalls, 0, setup.label)
+      assert.deepEqual(normCalls, ['1'], setup.label)
+      assert.deepEqual(state.unfit, ['populated'], setup.label)
+      assert.deepEqual(state.rest, ['populated'], setup.label)
+      assert.equal(outputs['cache-hit'], undefined, setup.label)
+    }
+
+    // Ordinary control: empty directory still qualifies for volume lookup-only.
+    let volCalls = 0
+    const {outputs, state} = await runRestoreAction({
+      wsSetup: ws => fs.mkdirSync(path.join(ws, 'empty-dir')),
+      env: port => ({
+        RUNHERD_URL: `http://127.0.0.1:${port}`,
+        ACTIONS_CACHE_SERVICE_V2: 'true',
+        ACTIONS_RESULTS_URL: `http://127.0.0.1:${port}/`,
+        INPUT_KEY: 'k-1',
+        INPUT_PATH: 'empty-dir',
+        'INPUT_LOOKUP-ONLY': 'true',
+      }),
+      handler: async (req, res) => {
+        await readJSON(req)
+        volCalls++
+        res.writeHead(200, {'Content-Type': 'application/json'})
+        res.end(JSON.stringify({hit: true, matched_key: 'k-1', scope: 'refs/heads/main'}))
+      },
+    })
+    assert.equal(volCalls, 1)
+    assert.deepEqual(state.unfit, [])
+    assert.deepEqual(state.volumes, {'empty-dir': 'k-1'})
+    assert.equal(outputs['cache-hit'], 'true')
+  })
+
+  it('compares multiple read-only scopes using ACTIONS_RUNTIME_TOKEN readable order', async () => {
+    const token = makeFakeJwt([
+      {Scope: 'refs/heads/release', Permission: 1},
+      {Scope: 'refs/heads/main', Permission: 1},
+      {Scope: 'refs/heads/feature', Permission: 3},
+    ])
+    const cases = [
+      {
+        name: 'earlier read-only scope volume prefix beats later read-only scope exact normal',
+        volScope: 'refs/heads/release',
+        normScope: 'refs/heads/main',
+        wantVolume: true,
+        wantHit: 'false',
+      },
+      {
+        name: 'earlier read-only scope exact normal beats later read-only scope volume prefix',
+        volScope: 'refs/heads/main',
+        normScope: 'refs/heads/release',
+        wantVolume: false,
+        wantHit: 'true',
+      },
+      {
+        name: 'writable scope beats earlier-listed read-only scope',
+        volScope: 'refs/heads/release',
+        normScope: 'refs/heads/feature',
+        wantVolume: false,
+        wantHit: 'true',
+      },
+      {
+        name: 'writable scope volume prefix beats read-only exact normal',
+        volScope: 'refs/heads/feature',
+        normScope: 'refs/heads/release',
+        wantVolume: true,
+        wantHit: 'false',
+      },
+      {
+        name: 'read-only exact normal beats shared empty volume prefix',
+        volScope: '',
+        normScope: 'refs/heads/main',
+        wantVolume: false,
+        wantHit: 'true',
+      },
+      {
+        name: 'read-only volume prefix beats shared empty exact normal',
+        volScope: 'refs/heads/main',
+        normScope: '',
+        wantVolume: true,
+        wantHit: 'false',
+      },
+    ]
+    for (const tc of cases) {
+      const {outputs, state} = await runRestoreAction({
+        env: port => ({
+          RUNHERD_URL: `http://127.0.0.1:${port}`,
+          ACTIONS_CACHE_SERVICE_V2: 'true',
+          ACTIONS_RESULTS_URL: `http://127.0.0.1:${port}/`,
+          ACTIONS_RUNTIME_TOKEN: token,
+          GITHUB_REF: 'refs/heads/unrelated',
+          GITHUB_BASE_REF: '',
+          INPUT_KEY: 'deps-v2',
+          'INPUT_RESTORE-KEYS': 'deps-',
+          INPUT_PATH: 'node_modules',
+          'INPUT_LOOKUP-ONLY': 'true',
+        }),
+        handler: async (req, res) => {
+          await readJSON(req)
+          res.writeHead(200, {'Content-Type': 'application/json'})
+          if (req.url === '/_runherd/volumes/restore') {
+            res.end(JSON.stringify({hit: true, matched_key: 'deps-v1', scope: tc.volScope}))
+            return
+          }
+          res.end(JSON.stringify({ok: true, matched_key: 'deps-v2', scope: tc.normScope}))
+        },
+      })
+      assert.equal(Object.hasOwn(state.volumes, 'node_modules'), tc.wantVolume, tc.name)
+      assert.equal(outputs['cache-hit'], tc.wantHit, tc.name)
+    }
+
+    // Mixed prefix volumes keep `every(...)` so version hash stays aligned with the checked path list.
+    const seenVersions = []
+    const mixed = await runRestoreAction({
+      env: port => ({
+        RUNHERD_URL: `http://127.0.0.1:${port}`,
+        ACTIONS_CACHE_SERVICE_V2: 'true',
+        ACTIONS_RESULTS_URL: `http://127.0.0.1:${port}/`,
+        ACTIONS_RUNTIME_TOKEN: token,
+        GITHUB_REF: 'refs/heads/unrelated',
+        INPUT_KEY: 'deps-v2',
+        'INPUT_RESTORE-KEYS': 'deps-',
+        INPUT_PATH: 'a\nb',
+        'INPUT_LOOKUP-ONLY': 'true',
+      }),
+      handler: async (req, res) => {
+        const body = await readJSON(req)
+        res.writeHead(200, {'Content-Type': 'application/json'})
+        if (req.url === '/_runherd/volumes/restore') {
+          const isA = body.path.endsWith('/a')
+          res.end(JSON.stringify({hit: true, matched_key: 'deps-v1', scope: isA ? 'refs/heads/main' : 'refs/heads/release'}))
+          return
+        }
+        seenVersions.push(body.version)
+        res.end(JSON.stringify({ok: true, matched_key: 'deps-v2', scope: 'refs/heads/main'}))
+      },
+    })
+    assert.equal(seenVersions.length, 1)
+    assert.deepEqual(mixed.state.volumes, {a: 'deps-v1', b: 'deps-v1'})
+    assert.equal(mixed.outputs['cache-hit'], 'false')
   })
 })

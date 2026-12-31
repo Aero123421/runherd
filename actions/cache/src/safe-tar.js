@@ -19,6 +19,7 @@ const SystemTarPathOnWindows = 'C:\\Windows\\System32\\tar.exe'
 const GnuTarPathOnWindows = 'C:\\Program Files\\Git\\usr\\bin\\tar.exe'
 const MAX_META_BYTES = 16 * 1024 * 1024
 const MAX_SYMLINK_DEPTH = 40
+const MAX_BRACE_EXPANSIONS = 256
 const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0
 const IS_WINDOWS = process.platform === 'win32'
 
@@ -175,26 +176,108 @@ function matchGlobSegments(pathSegs, patSegs, pi, gi) {
   return matchGlobSegments(pathSegs, patSegs, pi + 1, gi + 1)
 }
 
-function matchGlobOrDescendant(relPath, pattern) {
-  if (!pattern || /[{}]/.test(pattern)) return true
-  if (relPath === '') return true
+function hasDotDotSegment(pattern) {
+  return pattern.split(/[\\/]/).includes('..')
+}
+
+// Expands balanced brace expressions containing top-level commas (e.g.
+// "dist/{cjs,esm}/*.js") with a strict expansion cap. Returns null on
+// unbalanced braces, expansion overflow, or any ".." segment.
+function expandBraces(pattern, max = MAX_BRACE_EXPANSIONS) {
+  const results = []
+  const work = [pattern]
+  while (work.length > 0) {
+    const cur = work.pop()
+    let open = -1
+    let close = -1
+    let depth = 0
+    let commas = []
+    let escaped = false
+    for (let i = 0; i < cur.length; i++) {
+      const ch = cur[i]
+      if (escaped) {
+        escaped = false
+        continue
+      }
+      if (ch === '\\') {
+        escaped = true
+        continue
+      }
+      if (ch === '{') {
+        if (depth === 0) {
+          open = i
+          commas = []
+        }
+        depth++
+      } else if (ch === '}') {
+        if (depth === 0) return null
+        depth--
+        if (depth === 0) {
+          close = i
+          break
+        }
+      } else if (ch === ',' && depth === 1) {
+        commas.push(i)
+      }
+    }
+    if (depth !== 0) return null
+    if (open === -1) {
+      if (hasDotDotSegment(cur)) return null
+      results.push(cur)
+      if (results.length > max) return null
+      continue
+    }
+    if (commas.length === 0) {
+      work.push(
+        cur.slice(0, open) +
+          '\\' +
+          cur[open] +
+          cur.slice(open + 1, close) +
+          '\\' +
+          cur[close] +
+          cur.slice(close + 1),
+      )
+      continue
+    }
+    const prefix = cur.slice(0, open)
+    const suffix = cur.slice(close + 1)
+    const cuts = [open, ...commas, close]
+    if (results.length + work.length + (cuts.length - 1) > max) return null
+    for (let k = cuts.length - 2; k >= 0; k--) {
+      const part = cur.slice(cuts[k] + 1, cuts[k + 1])
+      work.push(prefix + part + suffix)
+    }
+  }
+  return results
+}
+
+// Classifies how relPath matches a glob pattern:
+// - 'match': exact match or descendant of a matched directory
+// - 'ancestor': directory entry that may be an ancestor of a future match
+// - null: no match
+// Only directory entries may satisfy 'ancestor'; non-directory entries must
+// actually match an expanded pattern.
+function classifyGlobMatch(relPath, pattern, {isDir = false} = {}) {
+  if (!pattern) return 'match'
+  const expanded = expandBraces(pattern)
+  if (!expanded) return null
+  if (relPath === '') return isDir ? 'match' : null
   const pathSegs = relPath.split(path.sep).filter(Boolean)
-  const patSegs = pattern.split('/').filter(Boolean)
-  if (patSegs.length === 0) return true
-  // Also allow intermediate ancestor directories needed to reach a matched path
-  // (e.g., tar emits "a/" before "a/b/package.json" for "**/package.json").
-  if (matchGlobSegments(pathSegs, patSegs, 0, 0)) return true
-  return isPossibleGlobAncestor(pathSegs, patSegs, 0, 0)
+  const patSegLists = expanded.map(p => p.split('/').filter(Boolean))
+  if (patSegLists.some(ps => ps.length === 0 || matchGlobSegments(pathSegs, ps, 0, 0))) {
+    return 'match'
+  }
+  if (isDir && patSegLists.some(ps => isPossibleGlobAncestor(pathSegs, ps, 0, 0))) {
+    return 'ancestor'
+  }
+  return null
 }
 
 function matchGlobExactOrDescendant(relPath, pattern) {
   if (!pattern) return true
   if (/[{}]/.test(pattern)) return false
   if (relPath === '') return false
-  const pathSegs = relPath.split(path.sep).filter(Boolean)
-  const patSegs = pattern.split('/').filter(Boolean)
-  if (patSegs.length === 0) return true
-  return matchGlobSegments(pathSegs, patSegs, 0, 0)
+  return classifyGlobMatch(relPath, pattern, {isDir: false}) === 'match'
 }
 
 function isPossibleGlobAncestor(pathSegs, patSegs, pi, gi) {
@@ -297,23 +380,27 @@ function normalizeArchiveName(rawName) {
   return {normalized: normalized.replace(/\/+$/, ''), isAbs}
 }
 
-function matchCandidateAgainstRoots(candidate, roots, {requireExternal = false} = {}) {
+function matchCandidateAgainstRoots(candidate, roots, {requireExternal = false, isDir = false} = {}) {
+  let firstAncestor = null
   for (let i = 0; i < roots.length; i++) {
     const root = roots[i]
     if (requireExternal && !root.external) continue
     if (root.kind === 'file') {
       if (normCase(candidate) === normCase(root.logical) || normCase(candidate) === normCase(root.real)) {
-        return {rootIndex: i, root, rel: path.basename(root.real), isRootSelf: true}
+        return {rootIndex: i, root, rel: path.basename(root.real), isRootSelf: true, ancestorOnly: false}
       }
       continue
     }
     const rel = relativeIfInside(candidate, root.logical) ?? relativeIfInside(candidate, root.real)
     if (rel === null) continue
     if (rel.split(path.sep).includes('..')) continue
-    if (root.pattern && !matchGlobOrDescendant(rel, root.pattern)) continue
-    return {rootIndex: i, root, rel, isRootSelf: rel === ''}
+    const globMatch = root.pattern ? classifyGlobMatch(rel, root.pattern, {isDir}) : 'match'
+    if (!globMatch) continue
+    const match = {rootIndex: i, root, rel, isRootSelf: rel === '', ancestorOnly: globMatch === 'ancestor'}
+    if (!match.ancestorOnly) return match
+    if (!firstAncestor) firstAncestor = match
   }
-  return null
+  return firstAncestor
 }
 
 // Extracts candidate home-relative segment slices from a normalized tail after
@@ -338,8 +425,9 @@ function homeSuffixCandidates(tail) {
   return candidates
 }
 
-function matchHomeRelSuffix(tailPosix, roots) {
+function matchHomeRelSuffix(tailPosix, roots, {isDir = false} = {}) {
   const tailCmp = normCase(tailPosix)
+  let firstAncestor = null
   for (let i = 0; i < roots.length; i++) {
     const root = roots[i]
     if (!root.homeRel) continue
@@ -348,20 +436,23 @@ function matchHomeRelSuffix(tailPosix, roots) {
     if (tailCmp === prefixCmp || tailCmp.startsWith(prefixCmp + '/')) {
       const relPosix = tailCmp === prefixCmp ? '' : tailPosix.slice(prefix.length + 1)
       const rel = relPosix ? relPosix.split('/').join(path.sep) : ''
-      if (!root.pattern || matchGlobOrDescendant(rel, root.pattern)) {
-        return {rootIndex: i, root, rel, isRootSelf: rel === ''}
+      const globMatch = root.pattern ? classifyGlobMatch(rel, root.pattern, {isDir}) : 'match'
+      if (globMatch) {
+        const match = {rootIndex: i, root, rel, isRootSelf: rel === '', ancestorOnly: globMatch === 'ancestor'}
+        if (!match.ancestorOnly) return match
+        if (!firstAncestor) firstAncestor = match
       }
     }
   }
-  return null
+  return firstAncestor
 }
 
 // Safely maps an archive member name to a declared destination root.
-export function resolveArchiveMember(rawName, rootSet) {
+export function resolveArchiveMember(rawName, rootSet, {isDir = false} = {}) {
   const {ws, roots} = rootSet
   const {normalized, isAbs} = normalizeArchiveName(rawName)
   if (normalized === '.') {
-    const match = matchCandidateAgainstRoots(ws, roots)
+    const match = matchCandidateAgainstRoots(ws, roots, {isDir})
     if (!match) throw new Error(`Archive member escapes declared cache paths: ${rawName}`)
     return match
   }
@@ -370,7 +461,7 @@ export function resolveArchiveMember(rawName, rootSet) {
     // Only allow absolute archive members when they land inside an explicitly
     // declared external root (e.g. ~/.npm or /opt/cache) or exact marker file.
     const candidate = path.resolve(normalized)
-    const match = matchCandidateAgainstRoots(candidate, roots, {requireExternal: true})
+    const match = matchCandidateAgainstRoots(candidate, roots, {requireExternal: true, isDir})
     if (!match) {
       throw new Error(`Archive member uses absolute path outside declared locations: ${rawName}`)
     }
@@ -380,7 +471,7 @@ export function resolveArchiveMember(rawName, rootSet) {
   // Relative member resolved against the workspace (handles normal relative paths,
   // same-depth ../../.npm home paths, and exact marker paths).
   const candidate = path.resolve(ws, normalized)
-  const direct = matchCandidateAgainstRoots(candidate, roots)
+  const direct = matchCandidateAgainstRoots(candidate, roots, {isDir})
   if (direct) return direct
 
   // Safe cross-depth mapping for explicitly declared home (~/) roots: if the
@@ -394,10 +485,14 @@ export function resolveArchiveMember(rawName, rootSet) {
   if (leadUp > 0) {
     const tail = segs.slice(leadUp)
     if (tail.length > 0 && !tail.includes('..') && !tail.includes('.')) {
+      let firstHomeAncestor = null
       for (const suffix of homeSuffixCandidates(tail)) {
-        const homeMatch = matchHomeRelSuffix(suffix.join('/'), roots)
-        if (homeMatch) return homeMatch
+        const homeMatch = matchHomeRelSuffix(suffix.join('/'), roots, {isDir})
+        if (!homeMatch) continue
+        if (!homeMatch.ancestorOnly) return homeMatch
+        if (!firstHomeAncestor) firstHomeAncestor = homeMatch
       }
+      if (firstHomeAncestor) return firstHomeAncestor
     }
   }
 
@@ -582,6 +677,64 @@ function findCrossRootTarget(resolved, currentRootIndex, rootSet) {
   return best
 }
 
+function isEligibleCrossRoot(root, currentRootIndex, rootIndex, rootSet) {
+  if (rootIndex === currentRootIndex) return false
+  if (root.isMarker || root.kind === 'file') return false
+  if (isWorkspaceRoot(root, rootSet)) return false
+  if (root.pattern && /[{}]/.test(root.pattern)) return false
+  if (isPreExistingSymlinkAtRoot(root, rootSet)) return false
+  return true
+}
+
+function findRootContainingPath(absPath, currentRootIndex, rootSet, {mustCrossRoot = false, allowCurrentRoot = true} = {}) {
+  for (let i = 0; i < rootSet.roots.length; i++) {
+    const root = rootSet.roots[i]
+    if (i === currentRootIndex) {
+      if (!allowCurrentRoot || mustCrossRoot) continue
+    } else if (!isEligibleCrossRoot(root, currentRootIndex, i, rootSet)) {
+      continue
+    }
+    const rel = relativeIfInside(absPath, root.logical) ?? relativeIfInside(absPath, root.real)
+    if (rel === null || rel.split(path.sep).includes('..')) continue
+    return {rootIndex: i, root, rel}
+  }
+  return null
+}
+
+function isStrictAncestorOfAllowedRoot(absPath, currentRootIndex, rootSet, {mustCrossRoot = false, allowCurrentRoot = true} = {}) {
+  const cmp = normCase(absPath)
+  for (let i = 0; i < rootSet.roots.length; i++) {
+    const root = rootSet.roots[i]
+    if (i === currentRootIndex) {
+      if (!allowCurrentRoot || mustCrossRoot) continue
+    } else if (!isEligibleCrossRoot(root, currentRootIndex, i, rootSet)) {
+      continue
+    }
+    if (
+      (isInsideOrEqual(root.logical, absPath) && normCase(root.logical) !== cmp) ||
+      (isInsideOrEqual(root.real, absPath) && normCase(root.real) !== cmp)
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+function findArchivedEntryAt(entries, rootSet, absPath, walkRootIndex, prefixRel) {
+  const primary = entries.get(entryKey(walkRootIndex, prefixRel))
+  if (primary) return {entry: primary, rootIndex: walkRootIndex, rel: prefixRel}
+  for (let i = 0; i < rootSet.roots.length; i++) {
+    if (i === walkRootIndex) continue
+    const root = rootSet.roots[i]
+    if (root.kind === 'file') continue
+    const rel = relativeIfInside(absPath, root.logical) ?? relativeIfInside(absPath, root.real)
+    if (rel === null || rel.split(path.sep).includes('..')) continue
+    const entry = entries.get(entryKey(i, rel))
+    if (entry) return {entry, rootIndex: i, rel}
+  }
+  return null
+}
+
 function checkSymlinkTarget(origin, currentRootIndex, entries, rootSet, currentRel, linkname, depth) {
   if (depth > MAX_SYMLINK_DEPTH) {
     throw new Error(`Archive symlink chain too deep: ${origin.rel}`)
@@ -592,50 +745,186 @@ function checkSymlinkTarget(origin, currentRootIndex, entries, rootSet, currentR
   }
   const currentRoot = rootSet.roots[currentRootIndex]
   const isAbsTarget = slashTarget.startsWith('/') || (IS_WINDOWS && /^[A-Za-z]:\//.test(slashTarget))
-  const baseDir = path.dirname(path.join(currentRoot.logical, currentRel))
-  const resolved = isAbsTarget ? path.resolve(slashTarget) : path.resolve(baseDir, slashTarget)
-
-  let targetRootIndex = currentRootIndex
-  let rel = null
-
-  // A top-level symlink at a cache root must point to another explicitly
-  // allowed root via a relative path.
   const mustCrossRoot = depth === 0 && origin.rel === ''
-  if (!mustCrossRoot) {
-    rel = relativeIfInside(resolved, currentRoot.logical) ?? relativeIfInside(resolved, currentRoot.real)
+  const label = origin.rel || currentRoot.logical
+
+  if (isAbsTarget && mustCrossRoot) {
+    throw new Error(`Archive symlink escapes declared cache root: ${label} -> ${linkname}`)
   }
 
-  if (rel === null) {
-    if (isAbsTarget) {
-      throw new Error(`Archive symlink escapes declared cache root: ${origin.rel || currentRoot.logical} -> ${linkname}`)
+  let curPath
+  let parts
+  let walkRootIndex = -1
+  let relParts = []
+  let nonDirDepth = Infinity
+  let descendedOutside = false
+
+  if (isAbsTarget) {
+    const parsed = path.parse(slashTarget.replace(/\//g, path.sep))
+    curPath = parsed.root
+    parts = slashTarget.slice(parsed.root.length).split('/').filter(s => s && s !== '.')
+  } else {
+    if (currentRel === '') {
+      curPath = path.dirname(currentRoot.logical)
+      walkRootIndex = -1
+      relParts = []
+    } else {
+      const initDir = path.dirname(currentRel)
+      relParts = initDir === '.' || initDir === '' ? [] : initDir.split(path.sep).filter(Boolean)
+      curPath = relParts.length ? path.join(currentRoot.logical, ...relParts) : currentRoot.logical
+      walkRootIndex = currentRootIndex
     }
-    const cross = findCrossRootTarget(resolved, currentRootIndex, rootSet)
-    if (!cross) {
-      throw new Error(`Archive symlink escapes declared cache root: ${origin.rel || currentRoot.logical} -> ${linkname}`)
+    parts = slashTarget.split('/').filter(s => s && s !== '.')
+  }
+
+  const checkEnteredRootSymlink = (enteredRootIndex, remainderParts) => {
+    const rootNext = entries.get(entryKey(enteredRootIndex, ''))
+    if (rootNext && rootNext.type === 'symlink' && !(enteredRootIndex === currentRootIndex && currentRel === '')) {
+      const remainder = remainderParts.join('/')
+      const combined = remainder ? `${rootNext.linkname}/${remainder}` : rootNext.linkname
+      checkSymlinkTarget(origin, enteredRootIndex, entries, rootSet, '', combined, depth + 1)
+      return true
     }
-    targetRootIndex = cross.rootIndex
-    rel = cross.rel
+    return false
   }
 
-  // Follow a top-level symlink at the target root if it is itself archived as a symlink.
-  const rootNext = entries.get(entryKey(targetRootIndex, ''))
-  if (rootNext && rootNext.type === 'symlink' && !(targetRootIndex === currentRootIndex && currentRel === '')) {
-    const combined = rel ? `${rootNext.linkname}/${rel.split(path.sep).join('/')}` : rootNext.linkname
-    checkSymlinkTarget(origin, targetRootIndex, entries, rootSet, '', combined, depth + 1)
-    return
+  const checkComponent = (componentPath, prefixRel, relDepth, remainderParts) => {
+    const archived = findArchivedEntryAt(entries, rootSet, componentPath, walkRootIndex, prefixRel)
+    if (archived && archived.entry.type === 'symlink') {
+      const remainder = remainderParts.join('/')
+      const combined = remainder ? `${archived.entry.linkname}/${remainder}` : archived.entry.linkname
+      checkSymlinkTarget(origin, archived.rootIndex, entries, rootSet, archived.rel, combined, depth + 1)
+      return true
+    }
+    if (archived && archived.entry.type !== 'dir') {
+      // Archived regular file/hardlink replaces any prior entry before symlinks
+      // are placed, so descendants cannot exist on disk after commit.
+      nonDirDepth = Math.min(nonDirDepth, relDepth)
+      return false
+    }
+    if (relDepth <= nonDirDepth) {
+      const walkRoot = rootSet.roots[walkRootIndex]
+      const diskPath = path.join(walkRoot.real, prefixRel)
+      let st
+      try {
+        st = fs.lstatSync(diskPath, {throwIfNoEntry: false})
+      } catch (error) {
+        if (error?.code === 'ENOTDIR') {
+          nonDirDepth = Math.min(nonDirDepth, relDepth - 1)
+          return false
+        }
+        throw new Error(`Archive symlink target cannot be inspected safely: ${label} -> ${linkname}`)
+      }
+      if (!st) {
+        nonDirDepth = relDepth
+      } else if (st.isSymbolicLink()) {
+        throw new Error(`Archive symlink traverses pre-existing symlink: ${label} -> ${linkname}`)
+      } else if (!st.isDirectory()) {
+        nonDirDepth = Math.min(nonDirDepth, relDepth)
+      }
+    }
+    return false
   }
-  if (rel === '') return
 
-  // Follow any symlink along the resolved path within the archive to catch chained escapes.
-  const parts = rel.split(path.sep).filter(Boolean)
-  for (let i = 1; i <= parts.length; i++) {
-    const prefixRel = parts.slice(0, i).join(path.sep)
-    const next = entries.get(entryKey(targetRootIndex, prefixRel))
-    if (next && next.type === 'symlink') {
-      const remainder = parts.slice(i).join('/')
-      const combined = remainder ? `${next.linkname}/${remainder}` : next.linkname
-      checkSymlinkTarget(origin, targetRootIndex, entries, rootSet, prefixRel, combined, depth + 1)
+  // Walk the raw link target components left-to-right BEFORE any lexical ".."
+  // collapse can discard an archived or pre-existing symlink component.
+  for (let idx = 0; idx < parts.length; idx++) {
+    const seg = parts[idx]
+    if (seg === '..') {
+      if (walkRootIndex === -1) {
+        if (isAbsTarget || descendedOutside) {
+          throw new Error(`Archive symlink escapes declared cache root: ${label} -> ${linkname}`)
+        }
+        const parent = path.dirname(curPath)
+        if (parent === curPath) {
+          throw new Error(`Archive symlink escapes declared cache root: ${label} -> ${linkname}`)
+        }
+        curPath = parent
+        continue
+      }
+      if (relParts.length > 0) {
+        relParts.pop()
+        curPath = path.dirname(curPath)
+        if (relParts.length < nonDirDepth) {
+          nonDirDepth = Infinity
+        }
+        continue
+      }
+      if (isAbsTarget) {
+        throw new Error(`Archive symlink escapes declared cache root: ${label} -> ${linkname}`)
+      }
+      walkRootIndex = -1
+      nonDirDepth = Infinity
+      curPath = path.dirname(curPath)
+      continue
+    }
+
+    if (walkRootIndex === -1) {
+      curPath = path.join(curPath, seg)
+      const entered = isAbsTarget
+        ? (() => {
+            const rel = relativeIfInside(curPath, currentRoot.logical) ?? relativeIfInside(curPath, currentRoot.real)
+            return rel !== null && !rel.split(path.sep).includes('..')
+              ? {rootIndex: currentRootIndex, root: currentRoot, rel}
+              : null
+          })()
+        : findRootContainingPath(curPath, currentRootIndex, rootSet, {mustCrossRoot})
+      if (entered) {
+        walkRootIndex = entered.rootIndex
+        const enteredParts = entered.rel ? entered.rel.split(path.sep).filter(Boolean) : []
+        const restParts = parts.slice(idx + 1)
+        relParts = []
+        nonDirDepth = Infinity
+        if (checkEnteredRootSymlink(walkRootIndex, [...enteredParts, ...restParts])) {
+          return
+        }
+        const enteredBase = isInsideOrEqual(curPath, entered.root.real) && !isInsideOrEqual(curPath, entered.root.logical)
+          ? entered.root.real
+          : entered.root.logical
+        for (let j = 0; j < enteredParts.length; j++) {
+          relParts.push(enteredParts[j])
+          const prefixRel = relParts.join(path.sep)
+          const componentPath = path.join(enteredBase, prefixRel)
+          if (checkComponent(componentPath, prefixRel, relParts.length, [...enteredParts.slice(j + 1), ...restParts])) {
+            return
+          }
+        }
+        continue
+      }
+      const isPrefix = isAbsTarget
+        ? (isInsideOrEqual(currentRoot.logical, curPath) && normCase(currentRoot.logical) !== normCase(curPath)) ||
+          (isInsideOrEqual(currentRoot.real, curPath) && normCase(currentRoot.real) !== normCase(curPath))
+        : isStrictAncestorOfAllowedRoot(curPath, currentRootIndex, rootSet, {mustCrossRoot})
+      if (!isPrefix) {
+        throw new Error(`Archive symlink escapes declared cache root: ${label} -> ${linkname}`)
+      }
+      descendedOutside = true
+      continue
+    }
+
+    curPath = path.join(curPath, seg)
+    relParts.push(seg)
+    if (checkComponent(curPath, relParts.join(path.sep), relParts.length, parts.slice(idx + 1))) {
       return
+    }
+  }
+
+  if (walkRootIndex === -1) {
+    throw new Error(`Archive symlink escapes declared cache root: ${label} -> ${linkname}`)
+  }
+
+  // Final containment check: if the target left currentRoot (or must cross roots),
+  // enforce full cross-root eligibility including glob patterns and ambiguity.
+  const finalRelInCurrent = mustCrossRoot
+    ? null
+    : relativeIfInside(curPath, currentRoot.logical) ?? relativeIfInside(curPath, currentRoot.real)
+  if (finalRelInCurrent === null || finalRelInCurrent.split(path.sep).includes('..')) {
+    if (isAbsTarget) {
+      throw new Error(`Archive symlink escapes declared cache root: ${label} -> ${linkname}`)
+    }
+    const cross = findCrossRootTarget(curPath, currentRootIndex, rootSet)
+    if (!cross) {
+      throw new Error(`Archive symlink escapes declared cache root: ${label} -> ${linkname}`)
     }
   }
 }
@@ -745,6 +1034,23 @@ function copyFileNoFollow(src, dst, mode, mtime) {
   }
 }
 
+function destPathForEntry(root, rel) {
+  if (root.kind === 'file' || rel === '') return root.real
+  return path.join(root.real, rel)
+}
+
+function ancestorDestKeys(root, rel) {
+  const keys = []
+  let cur = destPathForEntry(root, rel)
+  while (true) {
+    const parent = path.dirname(cur)
+    if (parent === cur) break
+    keys.push(normCase(parent))
+    cur = parent
+  }
+  return keys
+}
+
 function commitStaged(stageDir, entries, rootSet) {
   const touchedRoots = new Set()
   for (const entry of entries.values()) {
@@ -774,19 +1080,34 @@ function commitStaged(stageDir, entries, rootSet) {
     }
   }
 
+  const matchedParents = new Set()
+  for (const entry of entries.values()) {
+    if (entry.type === 'dir' && entry.ancestorOnly) continue
+    const root = rootSet.roots[entry.rootIndex]
+    for (const k of ancestorDestKeys(root, entry.rel)) {
+      matchedParents.add(k)
+    }
+  }
+
   const dirs = []
   const files = []
   const hardlinks = []
   const symlinks = []
   for (const entry of entries.values()) {
-    if (entry.type === 'dir') dirs.push(entry)
-    else if (entry.type === 'file') files.push(entry)
+    if (entry.type === 'dir') {
+      const root = rootSet.roots[entry.rootIndex]
+      if (entry.ancestorOnly && !matchedParents.has(normCase(destPathForEntry(root, entry.rel)))) {
+        continue
+      }
+      dirs.push(entry)
+    } else if (entry.type === 'file') files.push(entry)
     else if (entry.type === 'hardlink') hardlinks.push(entry)
     else if (entry.type === 'symlink') symlinks.push(entry)
   }
 
   // Create directories first (with owner rwx so files can be written into read-only caches).
-  dirs.sort((a, b) => a.rel.length - b.rel.length)
+  const dirDestLen = d => destPathForEntry(rootSet.roots[d.rootIndex], d.rel).length
+  dirs.sort((a, b) => dirDestLen(a) - dirDestLen(b))
   for (const d of dirs) {
     const root = rootSet.roots[d.rootIndex]
     if (!d.rel) continue
@@ -853,7 +1174,7 @@ function commitStaged(stageDir, entries, rootSet) {
 
   // Restore final directory permissions bottom-up (handles 0555 dirs like Go module cache).
   if (!IS_WINDOWS) {
-    dirs.sort((a, b) => b.rel.length - a.rel.length)
+    dirs.sort((a, b) => dirDestLen(b) - dirDestLen(a))
     for (const d of dirs) {
       if (!d.rel) continue
       const root = rootSet.roots[d.rootIndex]
@@ -965,7 +1286,7 @@ async function unpackAndValidateTarStream(stream, stageDir, rootSet) {
         gnuLongName = null
         gnuLongLink = null
 
-        const mapped = resolveArchiveMember(fullName, rootSet)
+        const mapped = resolveArchiveMember(fullName, rootSet, {isDir: typeChar === '5'})
         const key = entryKey(mapped.rootIndex, mapped.rel)
 
         if (typeChar === '5') {
@@ -976,7 +1297,16 @@ async function unpackAndValidateTarStream(stream, stageDir, rootSet) {
             throw new Error(`Archive directory collides with existing entry: ${fullName}`)
           }
           if (!existing) {
-            entries.set(key, {type: 'dir', rootIndex: mapped.rootIndex, rel: mapped.rel, mode, mtime})
+            entries.set(key, {
+              type: 'dir',
+              rootIndex: mapped.rootIndex,
+              rel: mapped.rel,
+              mode,
+              mtime,
+              ancestorOnly: Boolean(mapped.ancestorOnly),
+            })
+          } else {
+            existing.ancestorOnly = existing.ancestorOnly && Boolean(mapped.ancestorOnly)
           }
           recordParentDirs(dirSet, mapped.rootIndex, mapped.rel)
           dirSet.add(key)
@@ -1194,23 +1524,49 @@ function runProcess(command, args, opts = {}) {
   })
 }
 
+export function classifyTarVersion(versionOutput) {
+  const text = String(versionOutput || '')
+  if (/gnu tar/i.test(text)) {
+    const m = text.match(/gnu tar\)\s*(\d+)\.(\d+)/i)
+    const verbatimFilesFrom = m
+      ? Number(m[1]) > 1 || (Number(m[1]) === 1 && Number(m[2]) >= 29)
+      : false
+    return {type: 'gnu', verbatimFilesFrom}
+  }
+  return {type: 'bsd', verbatimFilesFrom: false}
+}
+
+async function probeTarType(tarPath) {
+  try {
+    const {stdout, stderr} = await runProcess(tarPath, ['--version'])
+    return classifyTarVersion(`${stdout}\n${stderr}`)
+  } catch {
+    return {type: 'bsd', verbatimFilesFrom: false}
+  }
+}
+
 async function getTarInfo() {
   if (process.platform === 'win32') {
-    if (fs.existsSync(GnuTarPathOnWindows)) return {path: GnuTarPathOnWindows, type: 'gnu'}
+    if (fs.existsSync(GnuTarPathOnWindows)) {
+      return {path: GnuTarPathOnWindows, ...(await probeTarType(GnuTarPathOnWindows))}
+    }
     try {
-      const {stdout} = await runProcess('tar', ['--version'])
-      if (stdout.toLowerCase().includes('gnu tar')) {
-        return {path: await io.which('tar', true), type: 'gnu'}
-      }
+      const tarPath = await io.which('tar', true)
+      const probed = await probeTarType(tarPath)
+      if (probed.type === 'gnu') return {path: tarPath, ...probed}
     } catch {}
-    if (fs.existsSync(SystemTarPathOnWindows)) return {path: SystemTarPathOnWindows, type: 'bsd'}
+    if (fs.existsSync(SystemTarPathOnWindows)) {
+      return {path: SystemTarPathOnWindows, type: 'bsd', verbatimFilesFrom: false}
+    }
   }
   if (process.platform === 'darwin') {
     const gnuTar = await io.which('gtar', false)
-    if (gnuTar) return {path: gnuTar, type: 'gnu'}
-    return {path: await io.which('tar', true), type: 'bsd'}
+    if (gnuTar) return {path: gnuTar, ...(await probeTarType(gnuTar))}
+    const tarPath = await io.which('tar', true)
+    return {path: tarPath, ...(await probeTarType(tarPath))}
   }
-  return {path: await io.which('tar', true), type: 'gnu'}
+  const tarPath = await io.which('tar', true)
+  return {path: tarPath, ...(await probeTarType(tarPath))}
 }
 
 function getCompressionArgs(tarInfo, compressionMethod) {
@@ -1331,24 +1687,31 @@ export async function extractTar(archivePath, compressionMethod, declaredPathsOv
   }
 }
 
-export async function createTar(archiveFolder, sourceDirectories, compressionMethod) {
-  const tarInfo = await getTarInfo()
-  const workingDirectory = getWorkingDirectory()
-  const cacheFileName = getCacheFileName(compressionMethod)
-  fs.writeFileSync(path.join(archiveFolder, ManifestFilename), sourceDirectories.join('\n'))
-
-  const BSD_TAR_ZSTD = tarInfo.type === 'bsd' && compressionMethod !== CompressionMethod.Gzip && IS_WINDOWS
-  const absFlag = needsAbsoluteFlag(sourceDirectories) ? ['-P'] : []
-  if (BSD_TAR_ZSTD) {
-    const tarArgs = ['--posix', '-cf', TarFilename, '--exclude', TarFilename, ...absFlag, '-C', workingDirectory, '--files-from', ManifestFilename]
-    await runProcess(tarInfo.path, tarArgs, {cwd: archiveFolder})
-    const zArgs = compressionMethod === CompressionMethod.Zstd
-      ? ['-T0', '--long=30', '--force', '-o', cacheFileName, TarFilename]
-      : ['-T0', '--force', '-o', cacheFileName, TarFilename]
-    await runProcess('zstd', zArgs, {cwd: archiveFolder})
-    return
+export function sanitizeManifestEntry(entry) {
+  if (typeof entry !== 'string' || entry.length === 0) {
+    throw new Error('Cache manifest entry is empty')
   }
+  if (entry.includes('\0')) {
+    throw new Error(`Cache manifest entry contains NUL byte: ${JSON.stringify(entry)}`)
+  }
+  if (entry.startsWith('-')) {
+    return `./${entry}`
+  }
+  return entry
+}
 
+export function buildCreateTarPlan(tarInfo, compressionMethod, sourceDirectories, workingDirectory, cacheFileName, {isWindows = IS_WINDOWS, platform = process.platform} = {}) {
+  const manifestEntries = sourceDirectories.map(sanitizeManifestEntry)
+  const manifest = manifestEntries.length > 0 ? manifestEntries.join('\0') + '\0' : ''
+  const bsdTarZstd = tarInfo.type === 'bsd' && compressionMethod !== CompressionMethod.Gzip && isWindows
+  const absFlag = needsAbsoluteFlag(sourceDirectories) ? ['-P'] : []
+  if (bsdTarZstd) {
+    return {
+      bsdTarZstd: true,
+      manifest,
+      args: ['--posix', '-cf', TarFilename, '--exclude', TarFilename, ...absFlag, '-C', workingDirectory, '--null', '--files-from', ManifestFilename],
+    }
+  }
   const args = [
     '--posix',
     '-cf',
@@ -1358,13 +1721,32 @@ export async function createTar(archiveFolder, sourceDirectories, compressionMet
     ...absFlag,
     '-C',
     workingDirectory,
-    '--files-from',
-    ManifestFilename,
   ]
   if (tarInfo.type === 'gnu') {
-    if (IS_WINDOWS) args.push('--force-local')
-    else if (process.platform === 'darwin') args.push('--delay-directory-restore')
+    if (tarInfo.verbatimFilesFrom !== false) args.push('--verbatim-files-from')
+    if (isWindows) args.push('--force-local')
+    else if (platform === 'darwin') args.push('--delay-directory-restore')
   }
+  args.push('--null', '--files-from', ManifestFilename)
   args.push(...getCompressionArgs(tarInfo, compressionMethod))
-  await runProcess(tarInfo.path, args, {cwd: archiveFolder})
+  return {bsdTarZstd: false, manifest, args}
+}
+
+export async function createTar(archiveFolder, sourceDirectories, compressionMethod) {
+  const tarInfo = await getTarInfo()
+  const workingDirectory = getWorkingDirectory()
+  const cacheFileName = getCacheFileName(compressionMethod)
+  const plan = buildCreateTarPlan(tarInfo, compressionMethod, sourceDirectories, workingDirectory, cacheFileName)
+  fs.writeFileSync(path.join(archiveFolder, ManifestFilename), plan.manifest)
+
+  if (plan.bsdTarZstd) {
+    await runProcess(tarInfo.path, plan.args, {cwd: archiveFolder})
+    const zArgs = compressionMethod === CompressionMethod.Zstd
+      ? ['-T0', '--long=30', '--force', '-o', cacheFileName, TarFilename]
+      : ['-T0', '--force', '-o', cacheFileName, TarFilename]
+    await runProcess('zstd', zArgs, {cwd: archiveFolder})
+    return
+  }
+
+  await runProcess(tarInfo.path, plan.args, {cwd: archiveFolder})
 }

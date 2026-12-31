@@ -682,11 +682,46 @@ var isUnsupported = (error2) => error2.code === "unsupported";
 
 // src/restore.js
 restore().catch((error2) => setFailed(error2.message)).finally(end);
+function readableScopeRank() {
+  const token = process.env.ACTIONS_RUNTIME_TOKEN;
+  if (typeof token !== "string") return null;
+  const parts = token.split(".");
+  if (parts.length !== 3 || !parts[1]) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+    if (!payload || typeof payload.ac !== "string") return null;
+    const grants = JSON.parse(payload.ac);
+    if (!Array.isArray(grants)) return null;
+    const own = [];
+    const others = [];
+    for (const g of grants) {
+      if (!g || typeof g.Scope !== "string" || !g.Scope || typeof g.Permission !== "number") continue;
+      if ((g.Permission & 1) === 0) continue;
+      if ((g.Permission & 2) !== 0) own.push(g.Scope);
+      else others.push(g.Scope);
+    }
+    const ranks = /* @__PURE__ */ new Map();
+    for (const scope of own.concat(others)) {
+      if (!ranks.has(scope)) ranks.set(scope, ranks.size);
+    }
+    return ranks.size > 0 ? ranks : null;
+  } catch {
+    return null;
+  }
+}
 function normalBeatsVolumePrefix(volumeScope, normalScope) {
   if (typeof volumeScope !== "string" || typeof normalScope !== "string") return false;
   if (volumeScope === normalScope) return true;
   if (normalScope === "") return false;
   if (volumeScope === "") return true;
+  const ranks = readableScopeRank();
+  if (ranks) {
+    const normalRank = ranks.get(normalScope);
+    const volumeRank = ranks.get(volumeScope);
+    if (normalRank !== void 0 && volumeRank !== void 0) {
+      return normalRank <= volumeRank;
+    }
+  }
   const currentRef = process.env.GITHUB_REF || "";
   if (currentRef && normalScope === currentRef) return true;
   if (currentRef && volumeScope === currentRef) return false;
@@ -706,7 +741,7 @@ async function restore() {
   let reusedRestKey;
   let reusedRestLen;
   if (isAllowed("read")) {
-    const { volumes: candidates, skipped } = classifyVolumePaths(paths, { restoring: !lookupOnly });
+    const { volumes: candidates, skipped } = classifyVolumePaths(paths, { restoring: true });
     for (const s of skipped) {
       unfit.push(s.path);
       info(`${s.path}: using the normal cache, because ${s.reason}`);

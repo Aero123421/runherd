@@ -68793,6 +68793,7 @@ var SystemTarPathOnWindows2 = "C:\\Windows\\System32\\tar.exe";
 var GnuTarPathOnWindows2 = "C:\\Program Files\\Git\\usr\\bin\\tar.exe";
 var MAX_META_BYTES = 16 * 1024 * 1024;
 var MAX_SYMLINK_DEPTH = 40;
+var MAX_BRACE_EXPANSIONS = 256;
 var O_NOFOLLOW = fs7.constants.O_NOFOLLOW ?? 0;
 var IS_WINDOWS8 = process.platform === "win32";
 function normCase(p) {
@@ -68923,23 +68924,90 @@ function matchGlobSegments(pathSegs, patSegs, pi, gi) {
   if (!globSegmentToRegex(patSegs[gi]).test(pathSegs[pi])) return false;
   return matchGlobSegments(pathSegs, patSegs, pi + 1, gi + 1);
 }
-function matchGlobOrDescendant(relPath, pattern) {
-  if (!pattern || /[{}]/.test(pattern)) return true;
-  if (relPath === "") return true;
+function hasDotDotSegment(pattern) {
+  return pattern.split(/[\\/]/).includes("..");
+}
+function expandBraces(pattern, max = MAX_BRACE_EXPANSIONS) {
+  const results = [];
+  const work = [pattern];
+  while (work.length > 0) {
+    const cur = work.pop();
+    let open2 = -1;
+    let close = -1;
+    let depth = 0;
+    let commas = [];
+    let escaped = false;
+    for (let i = 0; i < cur.length; i++) {
+      const ch = cur[i];
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        escaped = true;
+        continue;
+      }
+      if (ch === "{") {
+        if (depth === 0) {
+          open2 = i;
+          commas = [];
+        }
+        depth++;
+      } else if (ch === "}") {
+        if (depth === 0) return null;
+        depth--;
+        if (depth === 0) {
+          close = i;
+          break;
+        }
+      } else if (ch === "," && depth === 1) {
+        commas.push(i);
+      }
+    }
+    if (depth !== 0) return null;
+    if (open2 === -1) {
+      if (hasDotDotSegment(cur)) return null;
+      results.push(cur);
+      if (results.length > max) return null;
+      continue;
+    }
+    if (commas.length === 0) {
+      work.push(
+        cur.slice(0, open2) + "\\" + cur[open2] + cur.slice(open2 + 1, close) + "\\" + cur[close] + cur.slice(close + 1)
+      );
+      continue;
+    }
+    const prefix2 = cur.slice(0, open2);
+    const suffix = cur.slice(close + 1);
+    const cuts = [open2, ...commas, close];
+    if (results.length + work.length + (cuts.length - 1) > max) return null;
+    for (let k = cuts.length - 2; k >= 0; k--) {
+      const part = cur.slice(cuts[k] + 1, cuts[k + 1]);
+      work.push(prefix2 + part + suffix);
+    }
+  }
+  return results;
+}
+function classifyGlobMatch(relPath, pattern, { isDir = false } = {}) {
+  if (!pattern) return "match";
+  const expanded = expandBraces(pattern);
+  if (!expanded) return null;
+  if (relPath === "") return isDir ? "match" : null;
   const pathSegs = relPath.split(path10.sep).filter(Boolean);
-  const patSegs = pattern.split("/").filter(Boolean);
-  if (patSegs.length === 0) return true;
-  if (matchGlobSegments(pathSegs, patSegs, 0, 0)) return true;
-  return isPossibleGlobAncestor(pathSegs, patSegs, 0, 0);
+  const patSegLists = expanded.map((p) => p.split("/").filter(Boolean));
+  if (patSegLists.some((ps) => ps.length === 0 || matchGlobSegments(pathSegs, ps, 0, 0))) {
+    return "match";
+  }
+  if (isDir && patSegLists.some((ps) => isPossibleGlobAncestor(pathSegs, ps, 0, 0))) {
+    return "ancestor";
+  }
+  return null;
 }
 function matchGlobExactOrDescendant(relPath, pattern) {
   if (!pattern) return true;
   if (/[{}]/.test(pattern)) return false;
   if (relPath === "") return false;
-  const pathSegs = relPath.split(path10.sep).filter(Boolean);
-  const patSegs = pattern.split("/").filter(Boolean);
-  if (patSegs.length === 0) return true;
-  return matchGlobSegments(pathSegs, patSegs, 0, 0);
+  return classifyGlobMatch(relPath, pattern, { isDir: false }) === "match";
 }
 function isPossibleGlobAncestor(pathSegs, patSegs, pi, gi) {
   if (pi === pathSegs.length) return true;
@@ -69030,23 +69098,27 @@ function normalizeArchiveName(rawName) {
   if (normalized === "." || normalized === "./") return { normalized: ".", isAbs: false };
   return { normalized: normalized.replace(/\/+$/, ""), isAbs };
 }
-function matchCandidateAgainstRoots(candidate, roots, { requireExternal = false } = {}) {
+function matchCandidateAgainstRoots(candidate, roots, { requireExternal = false, isDir = false } = {}) {
+  let firstAncestor = null;
   for (let i = 0; i < roots.length; i++) {
     const root = roots[i];
     if (requireExternal && !root.external) continue;
     if (root.kind === "file") {
       if (normCase(candidate) === normCase(root.logical) || normCase(candidate) === normCase(root.real)) {
-        return { rootIndex: i, root, rel: path10.basename(root.real), isRootSelf: true };
+        return { rootIndex: i, root, rel: path10.basename(root.real), isRootSelf: true, ancestorOnly: false };
       }
       continue;
     }
     const rel = relativeIfInside(candidate, root.logical) ?? relativeIfInside(candidate, root.real);
     if (rel === null) continue;
     if (rel.split(path10.sep).includes("..")) continue;
-    if (root.pattern && !matchGlobOrDescendant(rel, root.pattern)) continue;
-    return { rootIndex: i, root, rel, isRootSelf: rel === "" };
+    const globMatch = root.pattern ? classifyGlobMatch(rel, root.pattern, { isDir }) : "match";
+    if (!globMatch) continue;
+    const match3 = { rootIndex: i, root, rel, isRootSelf: rel === "", ancestorOnly: globMatch === "ancestor" };
+    if (!match3.ancestorOnly) return match3;
+    if (!firstAncestor) firstAncestor = match3;
   }
-  return null;
+  return firstAncestor;
 }
 function homeSuffixCandidates(tail) {
   const candidates = [tail];
@@ -69066,8 +69138,9 @@ function homeSuffixCandidates(tail) {
   }
   return candidates;
 }
-function matchHomeRelSuffix(tailPosix, roots) {
+function matchHomeRelSuffix(tailPosix, roots, { isDir = false } = {}) {
   const tailCmp = normCase(tailPosix);
+  let firstAncestor = null;
   for (let i = 0; i < roots.length; i++) {
     const root = roots[i];
     if (!root.homeRel) continue;
@@ -69076,31 +69149,34 @@ function matchHomeRelSuffix(tailPosix, roots) {
     if (tailCmp === prefixCmp || tailCmp.startsWith(prefixCmp + "/")) {
       const relPosix = tailCmp === prefixCmp ? "" : tailPosix.slice(prefix2.length + 1);
       const rel = relPosix ? relPosix.split("/").join(path10.sep) : "";
-      if (!root.pattern || matchGlobOrDescendant(rel, root.pattern)) {
-        return { rootIndex: i, root, rel, isRootSelf: rel === "" };
+      const globMatch = root.pattern ? classifyGlobMatch(rel, root.pattern, { isDir }) : "match";
+      if (globMatch) {
+        const match3 = { rootIndex: i, root, rel, isRootSelf: rel === "", ancestorOnly: globMatch === "ancestor" };
+        if (!match3.ancestorOnly) return match3;
+        if (!firstAncestor) firstAncestor = match3;
       }
     }
   }
-  return null;
+  return firstAncestor;
 }
-function resolveArchiveMember(rawName, rootSet) {
+function resolveArchiveMember(rawName, rootSet, { isDir = false } = {}) {
   const { ws, roots } = rootSet;
   const { normalized, isAbs } = normalizeArchiveName(rawName);
   if (normalized === ".") {
-    const match3 = matchCandidateAgainstRoots(ws, roots);
+    const match3 = matchCandidateAgainstRoots(ws, roots, { isDir });
     if (!match3) throw new Error(`Archive member escapes declared cache paths: ${rawName}`);
     return match3;
   }
   if (isAbs) {
     const candidate2 = path10.resolve(normalized);
-    const match3 = matchCandidateAgainstRoots(candidate2, roots, { requireExternal: true });
+    const match3 = matchCandidateAgainstRoots(candidate2, roots, { requireExternal: true, isDir });
     if (!match3) {
       throw new Error(`Archive member uses absolute path outside declared locations: ${rawName}`);
     }
     return match3;
   }
   const candidate = path10.resolve(ws, normalized);
-  const direct = matchCandidateAgainstRoots(candidate, roots);
+  const direct = matchCandidateAgainstRoots(candidate, roots, { isDir });
   if (direct) return direct;
   const segs = normalized.split("/");
   let leadUp = 0;
@@ -69108,10 +69184,14 @@ function resolveArchiveMember(rawName, rootSet) {
   if (leadUp > 0) {
     const tail = segs.slice(leadUp);
     if (tail.length > 0 && !tail.includes("..") && !tail.includes(".")) {
+      let firstHomeAncestor = null;
       for (const suffix of homeSuffixCandidates(tail)) {
-        const homeMatch = matchHomeRelSuffix(suffix.join("/"), roots);
-        if (homeMatch) return homeMatch;
+        const homeMatch = matchHomeRelSuffix(suffix.join("/"), roots, { isDir });
+        if (!homeMatch) continue;
+        if (!homeMatch.ancestorOnly) return homeMatch;
+        if (!firstHomeAncestor) firstHomeAncestor = homeMatch;
       }
+      if (firstHomeAncestor) return firstHomeAncestor;
     }
   }
   throw new Error(`Archive member escapes declared cache paths: ${rawName}`);
@@ -69272,6 +69352,57 @@ function findCrossRootTarget(resolved, currentRootIndex, rootSet) {
   }
   return best;
 }
+function isEligibleCrossRoot(root, currentRootIndex, rootIndex, rootSet) {
+  if (rootIndex === currentRootIndex) return false;
+  if (root.isMarker || root.kind === "file") return false;
+  if (isWorkspaceRoot(root, rootSet)) return false;
+  if (root.pattern && /[{}]/.test(root.pattern)) return false;
+  if (isPreExistingSymlinkAtRoot(root, rootSet)) return false;
+  return true;
+}
+function findRootContainingPath(absPath, currentRootIndex, rootSet, { mustCrossRoot = false, allowCurrentRoot = true } = {}) {
+  for (let i = 0; i < rootSet.roots.length; i++) {
+    const root = rootSet.roots[i];
+    if (i === currentRootIndex) {
+      if (!allowCurrentRoot || mustCrossRoot) continue;
+    } else if (!isEligibleCrossRoot(root, currentRootIndex, i, rootSet)) {
+      continue;
+    }
+    const rel = relativeIfInside(absPath, root.logical) ?? relativeIfInside(absPath, root.real);
+    if (rel === null || rel.split(path10.sep).includes("..")) continue;
+    return { rootIndex: i, root, rel };
+  }
+  return null;
+}
+function isStrictAncestorOfAllowedRoot(absPath, currentRootIndex, rootSet, { mustCrossRoot = false, allowCurrentRoot = true } = {}) {
+  const cmp = normCase(absPath);
+  for (let i = 0; i < rootSet.roots.length; i++) {
+    const root = rootSet.roots[i];
+    if (i === currentRootIndex) {
+      if (!allowCurrentRoot || mustCrossRoot) continue;
+    } else if (!isEligibleCrossRoot(root, currentRootIndex, i, rootSet)) {
+      continue;
+    }
+    if (isInsideOrEqual(root.logical, absPath) && normCase(root.logical) !== cmp || isInsideOrEqual(root.real, absPath) && normCase(root.real) !== cmp) {
+      return true;
+    }
+  }
+  return false;
+}
+function findArchivedEntryAt(entries, rootSet, absPath, walkRootIndex, prefixRel) {
+  const primary = entries.get(entryKey(walkRootIndex, prefixRel));
+  if (primary) return { entry: primary, rootIndex: walkRootIndex, rel: prefixRel };
+  for (let i = 0; i < rootSet.roots.length; i++) {
+    if (i === walkRootIndex) continue;
+    const root = rootSet.roots[i];
+    if (root.kind === "file") continue;
+    const rel = relativeIfInside(absPath, root.logical) ?? relativeIfInside(absPath, root.real);
+    if (rel === null || rel.split(path10.sep).includes("..")) continue;
+    const entry = entries.get(entryKey(i, rel));
+    if (entry) return { entry, rootIndex: i, rel };
+  }
+  return null;
+}
 function checkSymlinkTarget(origin, currentRootIndex, entries, rootSet, currentRel, linkname, depth) {
   if (depth > MAX_SYMLINK_DEPTH) {
     throw new Error(`Archive symlink chain too deep: ${origin.rel}`);
@@ -69282,41 +69413,159 @@ function checkSymlinkTarget(origin, currentRootIndex, entries, rootSet, currentR
   }
   const currentRoot = rootSet.roots[currentRootIndex];
   const isAbsTarget = slashTarget.startsWith("/") || IS_WINDOWS8 && /^[A-Za-z]:\//.test(slashTarget);
-  const baseDir = path10.dirname(path10.join(currentRoot.logical, currentRel));
-  const resolved = isAbsTarget ? path10.resolve(slashTarget) : path10.resolve(baseDir, slashTarget);
-  let targetRootIndex = currentRootIndex;
-  let rel = null;
   const mustCrossRoot = depth === 0 && origin.rel === "";
-  if (!mustCrossRoot) {
-    rel = relativeIfInside(resolved, currentRoot.logical) ?? relativeIfInside(resolved, currentRoot.real);
+  const label = origin.rel || currentRoot.logical;
+  if (isAbsTarget && mustCrossRoot) {
+    throw new Error(`Archive symlink escapes declared cache root: ${label} -> ${linkname}`);
   }
-  if (rel === null) {
-    if (isAbsTarget) {
-      throw new Error(`Archive symlink escapes declared cache root: ${origin.rel || currentRoot.logical} -> ${linkname}`);
+  let curPath;
+  let parts;
+  let walkRootIndex = -1;
+  let relParts = [];
+  let nonDirDepth = Infinity;
+  let descendedOutside = false;
+  if (isAbsTarget) {
+    const parsed = path10.parse(slashTarget.replace(/\//g, path10.sep));
+    curPath = parsed.root;
+    parts = slashTarget.slice(parsed.root.length).split("/").filter((s) => s && s !== ".");
+  } else {
+    if (currentRel === "") {
+      curPath = path10.dirname(currentRoot.logical);
+      walkRootIndex = -1;
+      relParts = [];
+    } else {
+      const initDir = path10.dirname(currentRel);
+      relParts = initDir === "." || initDir === "" ? [] : initDir.split(path10.sep).filter(Boolean);
+      curPath = relParts.length ? path10.join(currentRoot.logical, ...relParts) : currentRoot.logical;
+      walkRootIndex = currentRootIndex;
     }
-    const cross = findCrossRootTarget(resolved, currentRootIndex, rootSet);
-    if (!cross) {
-      throw new Error(`Archive symlink escapes declared cache root: ${origin.rel || currentRoot.logical} -> ${linkname}`);
+    parts = slashTarget.split("/").filter((s) => s && s !== ".");
+  }
+  const checkEnteredRootSymlink = (enteredRootIndex, remainderParts) => {
+    const rootNext = entries.get(entryKey(enteredRootIndex, ""));
+    if (rootNext && rootNext.type === "symlink" && !(enteredRootIndex === currentRootIndex && currentRel === "")) {
+      const remainder = remainderParts.join("/");
+      const combined = remainder ? `${rootNext.linkname}/${remainder}` : rootNext.linkname;
+      checkSymlinkTarget(origin, enteredRootIndex, entries, rootSet, "", combined, depth + 1);
+      return true;
     }
-    targetRootIndex = cross.rootIndex;
-    rel = cross.rel;
-  }
-  const rootNext = entries.get(entryKey(targetRootIndex, ""));
-  if (rootNext && rootNext.type === "symlink" && !(targetRootIndex === currentRootIndex && currentRel === "")) {
-    const combined = rel ? `${rootNext.linkname}/${rel.split(path10.sep).join("/")}` : rootNext.linkname;
-    checkSymlinkTarget(origin, targetRootIndex, entries, rootSet, "", combined, depth + 1);
-    return;
-  }
-  if (rel === "") return;
-  const parts = rel.split(path10.sep).filter(Boolean);
-  for (let i = 1; i <= parts.length; i++) {
-    const prefixRel = parts.slice(0, i).join(path10.sep);
-    const next = entries.get(entryKey(targetRootIndex, prefixRel));
-    if (next && next.type === "symlink") {
-      const remainder = parts.slice(i).join("/");
-      const combined = remainder ? `${next.linkname}/${remainder}` : next.linkname;
-      checkSymlinkTarget(origin, targetRootIndex, entries, rootSet, prefixRel, combined, depth + 1);
+    return false;
+  };
+  const checkComponent = (componentPath, prefixRel, relDepth, remainderParts) => {
+    const archived = findArchivedEntryAt(entries, rootSet, componentPath, walkRootIndex, prefixRel);
+    if (archived && archived.entry.type === "symlink") {
+      const remainder = remainderParts.join("/");
+      const combined = remainder ? `${archived.entry.linkname}/${remainder}` : archived.entry.linkname;
+      checkSymlinkTarget(origin, archived.rootIndex, entries, rootSet, archived.rel, combined, depth + 1);
+      return true;
+    }
+    if (archived && archived.entry.type !== "dir") {
+      nonDirDepth = Math.min(nonDirDepth, relDepth);
+      return false;
+    }
+    if (relDepth <= nonDirDepth) {
+      const walkRoot = rootSet.roots[walkRootIndex];
+      const diskPath = path10.join(walkRoot.real, prefixRel);
+      let st;
+      try {
+        st = fs7.lstatSync(diskPath, { throwIfNoEntry: false });
+      } catch (error2) {
+        if (error2?.code === "ENOTDIR") {
+          nonDirDepth = Math.min(nonDirDepth, relDepth - 1);
+          return false;
+        }
+        throw new Error(`Archive symlink target cannot be inspected safely: ${label} -> ${linkname}`);
+      }
+      if (!st) {
+        nonDirDepth = relDepth;
+      } else if (st.isSymbolicLink()) {
+        throw new Error(`Archive symlink traverses pre-existing symlink: ${label} -> ${linkname}`);
+      } else if (!st.isDirectory()) {
+        nonDirDepth = Math.min(nonDirDepth, relDepth);
+      }
+    }
+    return false;
+  };
+  for (let idx = 0; idx < parts.length; idx++) {
+    const seg = parts[idx];
+    if (seg === "..") {
+      if (walkRootIndex === -1) {
+        if (isAbsTarget || descendedOutside) {
+          throw new Error(`Archive symlink escapes declared cache root: ${label} -> ${linkname}`);
+        }
+        const parent = path10.dirname(curPath);
+        if (parent === curPath) {
+          throw new Error(`Archive symlink escapes declared cache root: ${label} -> ${linkname}`);
+        }
+        curPath = parent;
+        continue;
+      }
+      if (relParts.length > 0) {
+        relParts.pop();
+        curPath = path10.dirname(curPath);
+        if (relParts.length < nonDirDepth) {
+          nonDirDepth = Infinity;
+        }
+        continue;
+      }
+      if (isAbsTarget) {
+        throw new Error(`Archive symlink escapes declared cache root: ${label} -> ${linkname}`);
+      }
+      walkRootIndex = -1;
+      nonDirDepth = Infinity;
+      curPath = path10.dirname(curPath);
+      continue;
+    }
+    if (walkRootIndex === -1) {
+      curPath = path10.join(curPath, seg);
+      const entered = isAbsTarget ? (() => {
+        const rel = relativeIfInside(curPath, currentRoot.logical) ?? relativeIfInside(curPath, currentRoot.real);
+        return rel !== null && !rel.split(path10.sep).includes("..") ? { rootIndex: currentRootIndex, root: currentRoot, rel } : null;
+      })() : findRootContainingPath(curPath, currentRootIndex, rootSet, { mustCrossRoot });
+      if (entered) {
+        walkRootIndex = entered.rootIndex;
+        const enteredParts = entered.rel ? entered.rel.split(path10.sep).filter(Boolean) : [];
+        const restParts = parts.slice(idx + 1);
+        relParts = [];
+        nonDirDepth = Infinity;
+        if (checkEnteredRootSymlink(walkRootIndex, [...enteredParts, ...restParts])) {
+          return;
+        }
+        const enteredBase = isInsideOrEqual(curPath, entered.root.real) && !isInsideOrEqual(curPath, entered.root.logical) ? entered.root.real : entered.root.logical;
+        for (let j = 0; j < enteredParts.length; j++) {
+          relParts.push(enteredParts[j]);
+          const prefixRel = relParts.join(path10.sep);
+          const componentPath = path10.join(enteredBase, prefixRel);
+          if (checkComponent(componentPath, prefixRel, relParts.length, [...enteredParts.slice(j + 1), ...restParts])) {
+            return;
+          }
+        }
+        continue;
+      }
+      const isPrefix = isAbsTarget ? isInsideOrEqual(currentRoot.logical, curPath) && normCase(currentRoot.logical) !== normCase(curPath) || isInsideOrEqual(currentRoot.real, curPath) && normCase(currentRoot.real) !== normCase(curPath) : isStrictAncestorOfAllowedRoot(curPath, currentRootIndex, rootSet, { mustCrossRoot });
+      if (!isPrefix) {
+        throw new Error(`Archive symlink escapes declared cache root: ${label} -> ${linkname}`);
+      }
+      descendedOutside = true;
+      continue;
+    }
+    curPath = path10.join(curPath, seg);
+    relParts.push(seg);
+    if (checkComponent(curPath, relParts.join(path10.sep), relParts.length, parts.slice(idx + 1))) {
       return;
+    }
+  }
+  if (walkRootIndex === -1) {
+    throw new Error(`Archive symlink escapes declared cache root: ${label} -> ${linkname}`);
+  }
+  const finalRelInCurrent = mustCrossRoot ? null : relativeIfInside(curPath, currentRoot.logical) ?? relativeIfInside(curPath, currentRoot.real);
+  if (finalRelInCurrent === null || finalRelInCurrent.split(path10.sep).includes("..")) {
+    if (isAbsTarget) {
+      throw new Error(`Archive symlink escapes declared cache root: ${label} -> ${linkname}`);
+    }
+    const cross = findCrossRootTarget(curPath, currentRootIndex, rootSet);
+    if (!cross) {
+      throw new Error(`Archive symlink escapes declared cache root: ${label} -> ${linkname}`);
     }
   }
 }
@@ -69417,6 +69666,21 @@ function copyFileNoFollow(src, dst, mode, mtime) {
     fs7.closeSync(inFd);
   }
 }
+function destPathForEntry(root, rel) {
+  if (root.kind === "file" || rel === "") return root.real;
+  return path10.join(root.real, rel);
+}
+function ancestorDestKeys(root, rel) {
+  const keys = [];
+  let cur = destPathForEntry(root, rel);
+  while (true) {
+    const parent = path10.dirname(cur);
+    if (parent === cur) break;
+    keys.push(normCase(parent));
+    cur = parent;
+  }
+  return keys;
+}
 function commitStaged(stageDir, entries, rootSet) {
   const touchedRoots = /* @__PURE__ */ new Set();
   for (const entry of entries.values()) {
@@ -69444,17 +69708,31 @@ function commitStaged(stageDir, entries, rootSet) {
       ensureDirNoSymlink(root.kind === "file" ? path10.dirname(root.real) : root.real, safeBase);
     }
   }
+  const matchedParents = /* @__PURE__ */ new Set();
+  for (const entry of entries.values()) {
+    if (entry.type === "dir" && entry.ancestorOnly) continue;
+    const root = rootSet.roots[entry.rootIndex];
+    for (const k of ancestorDestKeys(root, entry.rel)) {
+      matchedParents.add(k);
+    }
+  }
   const dirs = [];
   const files = [];
   const hardlinks = [];
   const symlinks = [];
   for (const entry of entries.values()) {
-    if (entry.type === "dir") dirs.push(entry);
-    else if (entry.type === "file") files.push(entry);
+    if (entry.type === "dir") {
+      const root = rootSet.roots[entry.rootIndex];
+      if (entry.ancestorOnly && !matchedParents.has(normCase(destPathForEntry(root, entry.rel)))) {
+        continue;
+      }
+      dirs.push(entry);
+    } else if (entry.type === "file") files.push(entry);
     else if (entry.type === "hardlink") hardlinks.push(entry);
     else if (entry.type === "symlink") symlinks.push(entry);
   }
-  dirs.sort((a, b) => a.rel.length - b.rel.length);
+  const dirDestLen = (d) => destPathForEntry(rootSet.roots[d.rootIndex], d.rel).length;
+  dirs.sort((a, b) => dirDestLen(a) - dirDestLen(b));
   for (const d of dirs) {
     const root = rootSet.roots[d.rootIndex];
     if (!d.rel) continue;
@@ -69514,7 +69792,7 @@ function commitStaged(stageDir, entries, rootSet) {
     fs7.symlinkSync(s.linkname, dest);
   }
   if (!IS_WINDOWS8) {
-    dirs.sort((a, b) => b.rel.length - a.rel.length);
+    dirs.sort((a, b) => dirDestLen(b) - dirDestLen(a));
     for (const d of dirs) {
       if (!d.rel) continue;
       const root = rootSet.roots[d.rootIndex];
@@ -69602,7 +69880,7 @@ async function unpackAndValidateTarStream(stream2, stageDir, rootSet) {
         paxNext = /* @__PURE__ */ Object.create(null);
         gnuLongName = null;
         gnuLongLink = null;
-        const mapped = resolveArchiveMember(fullName, rootSet);
+        const mapped = resolveArchiveMember(fullName, rootSet, { isDir: typeChar === "5" });
         const key = entryKey(mapped.rootIndex, mapped.rel);
         if (typeChar === "5") {
           if (size !== 0) throw new Error(`Directory entry has non-zero size: ${fullName}`);
@@ -69612,7 +69890,16 @@ async function unpackAndValidateTarStream(stream2, stageDir, rootSet) {
             throw new Error(`Archive directory collides with existing entry: ${fullName}`);
           }
           if (!existing) {
-            entries.set(key, { type: "dir", rootIndex: mapped.rootIndex, rel: mapped.rel, mode, mtime });
+            entries.set(key, {
+              type: "dir",
+              rootIndex: mapped.rootIndex,
+              rel: mapped.rel,
+              mode,
+              mtime,
+              ancestorOnly: Boolean(mapped.ancestorOnly)
+            });
+          } else {
+            existing.ancestorOnly = existing.ancestorOnly && Boolean(mapped.ancestorOnly);
           }
           recordParentDirs(dirSet, mapped.rootIndex, mapped.rel);
           dirSet.add(key);
@@ -69817,24 +70104,47 @@ function runProcess(command, args, opts = {}) {
     });
   });
 }
+function classifyTarVersion(versionOutput) {
+  const text = String(versionOutput || "");
+  if (/gnu tar/i.test(text)) {
+    const m = text.match(/gnu tar\)\s*(\d+)\.(\d+)/i);
+    const verbatimFilesFrom = m ? Number(m[1]) > 1 || Number(m[1]) === 1 && Number(m[2]) >= 29 : false;
+    return { type: "gnu", verbatimFilesFrom };
+  }
+  return { type: "bsd", verbatimFilesFrom: false };
+}
+async function probeTarType(tarPath) {
+  try {
+    const { stdout, stderr } = await runProcess(tarPath, ["--version"]);
+    return classifyTarVersion(`${stdout}
+${stderr}`);
+  } catch {
+    return { type: "bsd", verbatimFilesFrom: false };
+  }
+}
 async function getTarInfo() {
   if (process.platform === "win32") {
-    if (fs7.existsSync(GnuTarPathOnWindows2)) return { path: GnuTarPathOnWindows2, type: "gnu" };
+    if (fs7.existsSync(GnuTarPathOnWindows2)) {
+      return { path: GnuTarPathOnWindows2, ...await probeTarType(GnuTarPathOnWindows2) };
+    }
     try {
-      const { stdout } = await runProcess("tar", ["--version"]);
-      if (stdout.toLowerCase().includes("gnu tar")) {
-        return { path: await which("tar", true), type: "gnu" };
-      }
+      const tarPath2 = await which("tar", true);
+      const probed = await probeTarType(tarPath2);
+      if (probed.type === "gnu") return { path: tarPath2, ...probed };
     } catch {
     }
-    if (fs7.existsSync(SystemTarPathOnWindows2)) return { path: SystemTarPathOnWindows2, type: "bsd" };
+    if (fs7.existsSync(SystemTarPathOnWindows2)) {
+      return { path: SystemTarPathOnWindows2, type: "bsd", verbatimFilesFrom: false };
+    }
   }
   if (process.platform === "darwin") {
     const gnuTar = await which("gtar", false);
-    if (gnuTar) return { path: gnuTar, type: "gnu" };
-    return { path: await which("tar", true), type: "bsd" };
+    if (gnuTar) return { path: gnuTar, ...await probeTarType(gnuTar) };
+    const tarPath2 = await which("tar", true);
+    return { path: tarPath2, ...await probeTarType(tarPath2) };
   }
-  return { path: await which("tar", true), type: "gnu" };
+  const tarPath = await which("tar", true);
+  return { path: tarPath, ...await probeTarType(tarPath) };
 }
 function getCompressionArgs(tarInfo, compressionMethod) {
   if (compressionMethod === CompressionMethod2.Zstd) {
@@ -69938,19 +70248,29 @@ async function extractTar(archivePath, compressionMethod, declaredPathsOverride)
     fs7.rmSync(stageDir, { recursive: true, force: true });
   }
 }
-async function createTar(archiveFolder, sourceDirectories, compressionMethod) {
-  const tarInfo = await getTarInfo();
-  const workingDirectory = getWorkingDirectory();
-  const cacheFileName = getCacheFileName2(compressionMethod);
-  fs7.writeFileSync(path10.join(archiveFolder, ManifestFilename), sourceDirectories.join("\n"));
-  const BSD_TAR_ZSTD = tarInfo.type === "bsd" && compressionMethod !== CompressionMethod2.Gzip && IS_WINDOWS8;
+function sanitizeManifestEntry(entry) {
+  if (typeof entry !== "string" || entry.length === 0) {
+    throw new Error("Cache manifest entry is empty");
+  }
+  if (entry.includes("\0")) {
+    throw new Error(`Cache manifest entry contains NUL byte: ${JSON.stringify(entry)}`);
+  }
+  if (entry.startsWith("-")) {
+    return `./${entry}`;
+  }
+  return entry;
+}
+function buildCreateTarPlan(tarInfo, compressionMethod, sourceDirectories, workingDirectory, cacheFileName, { isWindows = IS_WINDOWS8, platform: platform2 = process.platform } = {}) {
+  const manifestEntries = sourceDirectories.map(sanitizeManifestEntry);
+  const manifest = manifestEntries.length > 0 ? manifestEntries.join("\0") + "\0" : "";
+  const bsdTarZstd = tarInfo.type === "bsd" && compressionMethod !== CompressionMethod2.Gzip && isWindows;
   const absFlag = needsAbsoluteFlag(sourceDirectories) ? ["-P"] : [];
-  if (BSD_TAR_ZSTD) {
-    const tarArgs = ["--posix", "-cf", TarFilename, "--exclude", TarFilename, ...absFlag, "-C", workingDirectory, "--files-from", ManifestFilename];
-    await runProcess(tarInfo.path, tarArgs, { cwd: archiveFolder });
-    const zArgs = compressionMethod === CompressionMethod2.Zstd ? ["-T0", "--long=30", "--force", "-o", cacheFileName, TarFilename] : ["-T0", "--force", "-o", cacheFileName, TarFilename];
-    await runProcess("zstd", zArgs, { cwd: archiveFolder });
-    return;
+  if (bsdTarZstd) {
+    return {
+      bsdTarZstd: true,
+      manifest,
+      args: ["--posix", "-cf", TarFilename, "--exclude", TarFilename, ...absFlag, "-C", workingDirectory, "--null", "--files-from", ManifestFilename]
+    };
   }
   const args = [
     "--posix",
@@ -69960,16 +70280,30 @@ async function createTar(archiveFolder, sourceDirectories, compressionMethod) {
     cacheFileName,
     ...absFlag,
     "-C",
-    workingDirectory,
-    "--files-from",
-    ManifestFilename
+    workingDirectory
   ];
   if (tarInfo.type === "gnu") {
-    if (IS_WINDOWS8) args.push("--force-local");
-    else if (process.platform === "darwin") args.push("--delay-directory-restore");
+    if (tarInfo.verbatimFilesFrom !== false) args.push("--verbatim-files-from");
+    if (isWindows) args.push("--force-local");
+    else if (platform2 === "darwin") args.push("--delay-directory-restore");
   }
+  args.push("--null", "--files-from", ManifestFilename);
   args.push(...getCompressionArgs(tarInfo, compressionMethod));
-  await runProcess(tarInfo.path, args, { cwd: archiveFolder });
+  return { bsdTarZstd: false, manifest, args };
+}
+async function createTar(archiveFolder, sourceDirectories, compressionMethod) {
+  const tarInfo = await getTarInfo();
+  const workingDirectory = getWorkingDirectory();
+  const cacheFileName = getCacheFileName2(compressionMethod);
+  const plan = buildCreateTarPlan(tarInfo, compressionMethod, sourceDirectories, workingDirectory, cacheFileName);
+  fs7.writeFileSync(path10.join(archiveFolder, ManifestFilename), plan.manifest);
+  if (plan.bsdTarZstd) {
+    await runProcess(tarInfo.path, plan.args, { cwd: archiveFolder });
+    const zArgs = compressionMethod === CompressionMethod2.Zstd ? ["-T0", "--long=30", "--force", "-o", cacheFileName, TarFilename] : ["-T0", "--force", "-o", cacheFileName, TarFilename];
+    await runProcess("zstd", zArgs, { cwd: archiveFolder });
+    return;
+  }
+  await runProcess(tarInfo.path, plan.args, { cwd: archiveFolder });
 }
 
 // node_modules/@actions/cache/lib/cache.js
