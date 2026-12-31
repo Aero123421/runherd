@@ -1381,6 +1381,54 @@ func TestProtectPinnedWithFallbackWriteOwner(t *testing.T) {
 	})
 }
 
+func TestSettingsDirServerLookup(t *testing.T) {
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		t.Skip("needs administrator rights")
+	}
+	server := virtualServiceSID(adminsServerService)
+	if server == nil {
+		t.Fatal("missing server SID")
+	}
+	dir := filepath.Join(t.TempDir(), "Runherd")
+	for _, phase := range []string{"create", "upgrade", "repeat"} {
+		if phase == "upgrade" {
+			// Earlier releases restricted the root to SYSTEM and Administrators.
+			setProtectedDACL(t, dir, admins)
+		}
+		if err := SettingsDir(dir); err != nil {
+			t.Fatal(phase, err)
+		}
+		acl, _, err := securityDescriptor(t, dir).DACL()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var grants int
+		for i := uint32(0); i < uint32(acl.AceCount); i++ {
+			var ace *windows.ACCESS_ALLOWED_ACE
+			if err := windows.GetAce(acl, i, &ace); err != nil {
+				t.Fatal(err)
+			}
+			if sid, ok := aceSID(ace); ok && sid.Equals(server) {
+				grants++
+				const want = windows.FILE_LIST_DIRECTORY | windows.FILE_READ_ATTRIBUTES | windows.FILE_TRAVERSE | windows.SYNCHRONIZE
+				if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE || ace.Mask != want || ace.Header.AceFlags != 0 {
+					t.Fatalf("%s: unexpected lookup rights: %s", phase, rights(t, dir))
+				}
+			}
+		}
+		if grants != 1 || acl.AceCount != 3 {
+			t.Fatalf("%s: unexpected grants: %s", phase, rights(t, dir))
+		}
+		file := filepath.Join(dir, "agent.yaml")
+		if err := os.WriteFile(file, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(rights(t, file), server.String()) {
+			t.Fatalf("%s: server lookup permission inherited by agent configuration", phase)
+		}
+	}
+}
+
 func TestAdmins(t *testing.T) {
 	if !windows.GetCurrentProcessToken().IsElevated() {
 		t.Skip("needs administrator rights")

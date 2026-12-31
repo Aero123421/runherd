@@ -549,7 +549,7 @@ func ownHandleFor(h windows.Handle, path string, me *windows.SID, allowed []*win
 		return untrustedOwnerError(path, owner)
 	}
 	needOwner := elevated && !owner.IsWellKnown(windows.WinLocalSystemSid) && !owner.IsWellKnown(windows.WinBuiltinAdministratorsSid)
-	ok, err := daclMatches(sd, allowed)
+	ok, err := daclMatches(sd, allowed, nil)
 	if err != nil {
 		return &os.PathError{Op: "inspect", Path: path, Err: err}
 	}
@@ -816,7 +816,12 @@ func aceSID(ace *windows.ACCESS_ALLOWED_ACE) (*windows.SID, bool) {
 	return sid, true
 }
 
-func daclMatches(sd *windows.SECURITY_DESCRIPTOR, allowed []*windows.SID) (bool, error) {
+// The virtual server account checks the attributes of every ancestor and
+// resolves the SQLite path with FindFirstFile. It needs to enumerate this
+// directory, but must not inherit any rights on the files or agent directory.
+const settingsLookup = windows.FILE_LIST_DIRECTORY | windows.FILE_TRAVERSE | windows.FILE_READ_ATTRIBUTES | windows.SYNCHRONIZE
+
+func daclMatches(sd *windows.SECURITY_DESCRIPTOR, allowed []*windows.SID, lookup *windows.SID) (bool, error) {
 	control, _, err := sd.Control()
 	if err != nil {
 		return false, err
@@ -831,7 +836,11 @@ func daclMatches(sd *windows.SECURITY_DESCRIPTOR, allowed []*windows.SID) (bool,
 	if err != nil {
 		return false, err
 	}
-	if dacl == nil || int(dacl.AceCount) != len(allowed) {
+	wantCount := len(allowed)
+	if lookup != nil {
+		wantCount++
+	}
+	if dacl == nil || int(dacl.AceCount) != wantCount {
 		return false, nil
 	}
 	const wantFlags = windows.OBJECT_INHERIT_ACE | windows.CONTAINER_INHERIT_ACE
@@ -841,11 +850,21 @@ func daclMatches(sd *windows.SECURITY_DESCRIPTOR, allowed []*windows.SID) (bool,
 		if err := windows.GetAce(dacl, i, &ace); err != nil {
 			return false, err
 		}
-		if ace == nil || ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE || ace.Header.AceFlags != wantFlags || ace.Mask != fileAllAccess {
+		if ace == nil || ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
 			return false, nil
 		}
 		sid, ok := aceSID(ace)
 		if !ok {
+			return false, nil
+		}
+		if lookup != nil && sid.Equals(lookup) {
+			if ace.Header.AceFlags != 0 || ace.Mask != settingsLookup {
+				return false, nil
+			}
+			lookup = nil
+			continue
+		}
+		if ace.Header.AceFlags != wantFlags || ace.Mask != fileAllAccess {
 			return false, nil
 		}
 		matched := false
@@ -870,6 +889,24 @@ func daclMatches(sd *windows.SECURITY_DESCRIPTOR, allowed []*windows.SID) (bool,
 // use, or turns one that exists into that. Everybody may make files and directories
 // below ProgramData, so it fails when others have put something there before.
 func Admins(path string) error {
+	return adminsDir(path, nil)
+}
+
+// SettingsDir protects the Runherd settings tree like Admins and permits
+// only the server's virtual account to look up child names at its root.
+func SettingsDir(path string) error {
+	server := virtualServiceSID(adminsServerService)
+	if server == nil {
+		return errors.New("cannot identify the Runherd server account")
+	}
+	return adminsDir(path, server)
+}
+
+func adminsDir(path string, lookup *windows.SID) error {
+	rights := admins
+	if lookup != nil {
+		rights += fmt.Sprintf("(A;;0x%x;;;%s)", settingsLookup, lookup.String())
+	}
 	parentH, _, leaf, target, err := walkAdminsParentsPinned(path)
 	if err != nil {
 		return err
@@ -880,7 +917,7 @@ func Admins(path string) error {
 	if err != nil {
 		return err
 	}
-	rootH, created, canList, rootAccess, err := createOrOpenAdminsRoot(parentH, leaf, target)
+	rootH, created, canList, rootAccess, err := createOrOpenAdminsRoot(parentH, leaf, target, rights)
 	if err != nil {
 		return err
 	}
@@ -909,12 +946,12 @@ func Admins(path string) error {
 	if err != nil {
 		return err
 	}
-	daclOK, err := daclMatches(sd, []*windows.SID{sy, ba})
+	daclOK, err := daclMatches(sd, []*windows.SID{sy, ba}, lookup)
 	if err != nil {
 		return &os.PathError{Op: "inspect", Path: target, Err: err}
 	}
 	if !daclOK || needOwner {
-		if err := protectPinnedHandle(rootH, parentH, leaf, target, admins, !daclOK, needOwner, rootAccess, true, me.User.Sid, nil); err != nil {
+		if err := protectPinnedHandle(rootH, parentH, leaf, target, rights, !daclOK, needOwner, rootAccess, true, me.User.Sid, nil); err != nil {
 			return err
 		}
 	}
@@ -1426,8 +1463,8 @@ func walkAdminsParentsPinned(path string) (parentH windows.Handle, parentPath, l
 	return curH, curPath, leaf, joinWindows(curPath, leaf), nil
 }
 
-func createOrOpenAdminsRoot(parentH windows.Handle, leaf, target string) (h windows.Handle, created, canList bool, access uint32, err error) {
-	sd, err := windows.SecurityDescriptorFromString("O:BA" + admins)
+func createOrOpenAdminsRoot(parentH windows.Handle, leaf, target, rights string) (h windows.Handle, created, canList bool, access uint32, err error) {
+	sd, err := windows.SecurityDescriptorFromString("O:BA" + rights)
 	if err != nil {
 		return 0, false, false, 0, err
 	}

@@ -59,7 +59,10 @@ func adminListenPlatform(ctx context.Context, dir, name string) (net.Listener, e
 	if err != nil {
 		return nil, fmt.Errorf("inspect current token: %w", err)
 	}
-	elevated := tok.IsElevated()
+	elevated, err := adminWindowsCanAssignOwner(tok)
+	if err != nil {
+		return nil, fmt.Errorf("inspect socket owner groups: %w", err)
+	}
 	serviceSIDs := adminWindowsServiceSIDs(adminWindowsServiceName)
 	if err := adminWindowsCheckDir(dir, me.User.Sid, serviceSIDs); err != nil {
 		return nil, err
@@ -306,7 +309,11 @@ func adminWindowsVerifySocketACL(path string, want windows.ByHandleFileInformati
 	if !adminWindowsHasFileID(want) {
 		return fmt.Errorf("missing pinned identity for %s", path)
 	}
-	ownOwners, err := adminWindowsSocketAllowedSIDs(me, windows.GetCurrentProcessToken().IsElevated())
+	elevated, err := adminWindowsCanAssignOwner(windows.GetCurrentProcessToken())
+	if err != nil {
+		return fmt.Errorf("inspect socket owner groups: %w", err)
+	}
+	ownOwners, err := adminWindowsSocketAllowedSIDs(me, elevated)
 	if err != nil {
 		return err
 	}
@@ -508,6 +515,15 @@ func adminWindowsPeerPID(c net.Conn) (uint32, error) {
 		return 0, errors.New("local peer pid was unavailable")
 	}
 	return pid, nil
+}
+
+// A virtual service account cannot assign a socket to Administrators just
+// because its token is elevated. The group must also be enabled.
+func adminWindowsCanAssignOwner(tok windows.Token) (bool, error) {
+	if !tok.IsElevated() {
+		return false, nil
+	}
+	return adminWindowsHasEnabledAdmin(tok)
 }
 
 func adminWindowsHasEnabledAdmin(tok windows.Token) (bool, error) {

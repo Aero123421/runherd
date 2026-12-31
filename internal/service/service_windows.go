@@ -144,7 +144,7 @@ func Allowed() error {
 	if !windows.GetCurrentProcessToken().IsElevated() {
 		return errElevate
 	}
-	return private.Admins(config.DefaultDir(""))
+	return private.SettingsDir(config.DefaultDir(""))
 }
 
 var errElevate = errors.New("this needs administrator rights: open the terminal with \"Run as administrator\"")
