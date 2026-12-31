@@ -4,8 +4,11 @@ package netiso
 
 import (
 	"context"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"os/exec"
 	"slices"
@@ -177,6 +180,7 @@ func (n *Network) scriptWithProxy() (string, netip.AddrPort, error) {
 func (n *Network) load() error {
 	n.listing = ""
 	n.loadedProxy = netip.AddrPort{}
+	n.gen++
 	script, proxy, err := n.scriptWithProxy()
 	if err != nil {
 		return err
@@ -188,6 +192,7 @@ func (n *Network) load() error {
 		return errors.New("cannot read the firewall rules for guests, although nft has just set them")
 	}
 	n.loadedProxy = proxy
+	n.gen++
 	return nil
 }
 
@@ -208,7 +213,343 @@ func (n *Network) updateSets() error {
 		return err
 	}
 	n.loadedProxy = proxy
+	n.gen++
 	return nil
+}
+
+// guestElements rebuilds both inet and arp guests sets in place.
+func (n *Network) guestElements() string {
+	var s strings.Builder
+	s.WriteString("flush set inet runherd guests\nflush set arp runherd guests\n")
+	for number := range n.guests {
+		s.WriteString(n.element("add", number))
+	}
+	return s.String()
+}
+
+func (n *Network) reconcileSets(drift []string) error {
+	needPolicy := slices.ContainsFunc(drift, func(s string) bool {
+		return s == "closed" || s == "allowed" || s == "proxy"
+	})
+	needGuests := slices.ContainsFunc(drift, func(s string) bool {
+		return s == "inet:guests" || s == "arp:guests"
+	})
+	if needPolicy {
+		if err := n.updateSets(); err != nil {
+			return err
+		}
+	}
+	if needGuests {
+		if err := n.change(n.guestElements()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type ipv4Range struct{ start, end uint32 }
+
+type guestElem struct {
+	iface, mac, ip string
+}
+
+func compareGuestElem(a, b guestElem) int {
+	if c := strings.Compare(a.iface, b.iface); c != 0 {
+		return c
+	}
+	if c := strings.Compare(a.mac, b.mac); c != 0 {
+		return c
+	}
+	return strings.Compare(a.ip, b.ip)
+}
+
+type policySets struct {
+	closed     []ipv4Range
+	allowed    []ipv4Range
+	proxy      []netip.AddrPort
+	inetGuests []guestElem
+	arpGuests  []guestElem
+}
+
+func (n *Network) policySets() policySets {
+	var proxy []netip.AddrPort
+	if ap := n.allowedProxy(); ap.IsValid() {
+		proxy = []netip.AddrPort{ap}
+	}
+	guests := make([]guestElem, 0, len(n.guests))
+	for number := range n.guests {
+		guests = append(guests, guestElem{
+			iface: LinkName(number),
+			mac:   strings.ToLower(n.mac(number).String()),
+			ip:    n.address(number).String(),
+		})
+	}
+	slices.SortFunc(guests, compareGuestElem)
+	return policySets{
+		closed:     prefixesToRanges(n.closed()),
+		allowed:    prefixesToRanges(n.reach.Allow),
+		proxy:      proxy,
+		inetGuests: guests,
+		arpGuests:  slices.Clone(guests),
+	}
+}
+
+func comparePolicySets(want, have policySets) []string {
+	var drift []string
+	if !slices.Equal(want.closed, have.closed) {
+		drift = append(drift, "closed")
+	}
+	if !slices.Equal(want.allowed, have.allowed) {
+		drift = append(drift, "allowed")
+	}
+	if !slices.Equal(want.proxy, have.proxy) {
+		drift = append(drift, "proxy")
+	}
+	if !slices.Equal(want.inetGuests, have.inetGuests) {
+		drift = append(drift, "inet:guests")
+	}
+	if !slices.Equal(want.arpGuests, have.arpGuests) {
+		drift = append(drift, "arp:guests")
+	}
+	return drift
+}
+
+func addrToUint32(a netip.Addr) uint32 {
+	b := a.As4()
+	return binary.BigEndian.Uint32(b[:])
+}
+
+func prefixesToRanges(prefixes []netip.Prefix) []ipv4Range {
+	if len(prefixes) == 0 {
+		return nil
+	}
+	ranges := make([]ipv4Range, 0, len(prefixes))
+	for _, p := range prefixes {
+		p = p.Masked()
+		if !p.IsValid() || !p.Addr().Is4() {
+			continue
+		}
+		mask := ^uint32(0) << (32 - p.Bits())
+		start := addrToUint32(p.Addr()) & mask
+		end := start | ^mask
+		ranges = append(ranges, ipv4Range{start: start, end: end})
+	}
+	return mergeRanges(ranges)
+}
+
+func mergeRanges(ranges []ipv4Range) []ipv4Range {
+	if len(ranges) == 0 {
+		return nil
+	}
+	slices.SortFunc(ranges, func(a, b ipv4Range) int {
+		if a.start != b.start {
+			if a.start < b.start {
+				return -1
+			}
+			return 1
+		}
+		if a.end != b.end {
+			if a.end < b.end {
+				return -1
+			}
+			return 1
+		}
+		return 0
+	})
+	out := ranges[:1]
+	for _, r := range ranges[1:] {
+		last := &out[len(out)-1]
+		if last.end == math.MaxUint32 || r.start <= last.end+1 {
+			if r.end > last.end {
+				last.end = r.end
+			}
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+func listPolicySets() (policySets, error) {
+	var ps policySets
+	var err error
+	if ps.closed, err = readIntervalSet("inet", "closed"); err != nil {
+		return policySets{}, err
+	}
+	if ps.allowed, err = readIntervalSet("inet", "allowed"); err != nil {
+		return policySets{}, err
+	}
+	if ps.proxy, err = readProxySet(); err != nil {
+		return policySets{}, err
+	}
+	if ps.inetGuests, err = readGuestSet("inet"); err != nil {
+		return policySets{}, err
+	}
+	if ps.arpGuests, err = readGuestSet("arp"); err != nil {
+		return policySets{}, err
+	}
+	return ps, nil
+}
+
+func readSetElems(family, set string) ([]json.RawMessage, error) {
+	out, err := run("", "nft", "-j", "list", "set", family, "runherd", set)
+	if err != nil {
+		return nil, fmt.Errorf("list set %s %s: %w", family, set, err)
+	}
+	return parseSetElems(out, family, set)
+}
+
+func parseSetElems(out, family, set string) ([]json.RawMessage, error) {
+	var doc struct {
+		Nftables []struct {
+			Set *struct {
+				Family string            `json:"family"`
+				Table  string            `json:"table"`
+				Name   string            `json:"name"`
+				Elem   []json.RawMessage `json:"elem"`
+			} `json:"set"`
+		} `json:"nftables"`
+	}
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		return nil, fmt.Errorf("parse set %s %s: %w", family, set, err)
+	}
+	for _, entry := range doc.Nftables {
+		if s := entry.Set; s != nil && s.Family == family && s.Table == "runherd" && s.Name == set {
+			return s.Elem, nil
+		}
+	}
+	return nil, fmt.Errorf("set %s %s missing from nft output", family, set)
+}
+
+func readIntervalSet(family, set string) ([]ipv4Range, error) {
+	elems, err := readSetElems(family, set)
+	if err != nil {
+		return nil, err
+	}
+	return parseIntervalElems(elems)
+}
+
+func parseIntervalElems(elems []json.RawMessage) ([]ipv4Range, error) {
+	var ranges []ipv4Range
+	for _, raw := range elems {
+		var addrStr string
+		if json.Unmarshal(raw, &addrStr) == nil {
+			a, err := netip.ParseAddr(addrStr)
+			if err != nil || !a.Is4() {
+				return nil, fmt.Errorf("invalid IPv4 set element %q", addrStr)
+			}
+			v := addrToUint32(a)
+			ranges = append(ranges, ipv4Range{start: v, end: v})
+			continue
+		}
+		var obj struct {
+			Prefix *struct {
+				Addr string `json:"addr"`
+				Len  int    `json:"len"`
+			} `json:"prefix"`
+			Range []string `json:"range"`
+		}
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			return nil, fmt.Errorf("invalid interval set element %s: %w", raw, err)
+		}
+		switch {
+		case obj.Prefix != nil:
+			a, err := netip.ParseAddr(obj.Prefix.Addr)
+			if err != nil || !a.Is4() || obj.Prefix.Len < 0 || obj.Prefix.Len > 32 {
+				return nil, fmt.Errorf("invalid prefix set element %s", raw)
+			}
+			mask := ^uint32(0) << (32 - obj.Prefix.Len)
+			start := addrToUint32(a) & mask
+			ranges = append(ranges, ipv4Range{start: start, end: start | ^mask})
+		case len(obj.Range) == 2:
+			startA, err1 := netip.ParseAddr(obj.Range[0])
+			endA, err2 := netip.ParseAddr(obj.Range[1])
+			if err1 != nil || err2 != nil || !startA.Is4() || !endA.Is4() {
+				return nil, fmt.Errorf("invalid range set element %s", raw)
+			}
+			start, end := addrToUint32(startA), addrToUint32(endA)
+			if start > end {
+				return nil, fmt.Errorf("inverted range set element %s", raw)
+			}
+			ranges = append(ranges, ipv4Range{start: start, end: end})
+		default:
+			return nil, fmt.Errorf("unsupported interval set element %s", raw)
+		}
+	}
+	return mergeRanges(ranges), nil
+}
+
+func readProxySet() ([]netip.AddrPort, error) {
+	elems, err := readSetElems("inet", "proxy")
+	if err != nil {
+		return nil, err
+	}
+	return parseProxyElems(elems)
+}
+
+func parseProxyElems(elems []json.RawMessage) ([]netip.AddrPort, error) {
+	var out []netip.AddrPort
+	for _, raw := range elems {
+		var obj struct {
+			Concat []json.RawMessage `json:"concat"`
+		}
+		if err := json.Unmarshal(raw, &obj); err != nil || len(obj.Concat) != 2 {
+			return nil, fmt.Errorf("invalid proxy set element %s", raw)
+		}
+		var addrStr string
+		var port uint16
+		if err := json.Unmarshal(obj.Concat[0], &addrStr); err != nil {
+			return nil, fmt.Errorf("invalid proxy address %s", raw)
+		}
+		if err := json.Unmarshal(obj.Concat[1], &port); err != nil {
+			return nil, fmt.Errorf("invalid proxy port %s", raw)
+		}
+		a, err := netip.ParseAddr(addrStr)
+		if err != nil || !a.Is4() {
+			return nil, fmt.Errorf("invalid proxy IPv4 address %q", addrStr)
+		}
+		out = append(out, netip.AddrPortFrom(a, port))
+	}
+	slices.SortFunc(out, func(a, b netip.AddrPort) int {
+		if c := a.Addr().Compare(b.Addr()); c != 0 {
+			return c
+		}
+		if a.Port() < b.Port() {
+			return -1
+		}
+		if a.Port() > b.Port() {
+			return 1
+		}
+		return 0
+	})
+	return out, nil
+}
+
+func readGuestSet(family string) ([]guestElem, error) {
+	elems, err := readSetElems(family, "guests")
+	if err != nil {
+		return nil, err
+	}
+	return parseGuestElems(elems)
+}
+
+func parseGuestElems(elems []json.RawMessage) ([]guestElem, error) {
+	var out []guestElem
+	for _, raw := range elems {
+		var obj struct {
+			Concat []string `json:"concat"`
+		}
+		if err := json.Unmarshal(raw, &obj); err != nil || len(obj.Concat) != 3 {
+			return nil, fmt.Errorf("invalid guest set element %s", raw)
+		}
+		out = append(out, guestElem{
+			iface: obj.Concat[0],
+			mac:   strings.ToLower(obj.Concat[1]),
+			ip:    obj.Concat[2],
+		})
+	}
+	slices.SortFunc(out, compareGuestElem)
+	return out, nil
 }
 
 // sets fills the sets of networks and proxy anew.

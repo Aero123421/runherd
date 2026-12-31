@@ -9,9 +9,11 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"os"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -30,7 +32,13 @@ const (
 	maxPacket  = 1232 // bytes of an answer over UDP, which fits through everything
 )
 
-var globalIPv6 = netip.MustParsePrefix("2000::/3")
+var (
+	globalIPv6 = netip.MustParsePrefix("2000::/3")
+
+	// Injectable hooks for unit tests.
+	activateDNSServer = func(s *dns.Server) error { return s.ActivateAndServe() }
+	dnsRestartBackoff = 250 * time.Millisecond
+)
 
 const (
 	resolvConfPath        = "/etc/resolv.conf"
@@ -46,14 +54,17 @@ type resolver struct {
 	servers  func() []string         // host and port, in configured order
 	fallback func([]string) []string // used only when all systemd-resolved stubs are unreachable
 	isStub   func(string) bool       // defaults to isSystemdStub
+	stamp    func() string           // detects host resolv.conf changes
 	exchange func(context.Context, string, string, *dns.Msg) (*dns.Msg, error)
 	hidden   func(netip.Addr) bool // addresses that guests are not told
 
 	complain rate.Sometimes // a guest can make every query fail
 
-	mu    sync.Mutex
-	busy  map[netip.Addr]int // queries by guest
-	cache map[question]answer
+	mu        sync.Mutex
+	busy      map[netip.Addr]int // queries by guest
+	cache     map[question]answer
+	cacheGen  uint64
+	lastStamp string
 }
 
 type question struct {
@@ -77,38 +88,132 @@ func (a answer) age() (time.Duration, bool) {
 // They are not 53, which another DNS server of this machine may have taken for all
 // addresses; a firewall rule leads guests to them.
 func (n *Network) serveDNS(ctx context.Context) (udp, tcp int, err error) {
+	udp, tcp, stop, err := n.serveDNSWithCancel(ctx)
+	if err == nil {
+		if prev := n.stopDNS.Swap(&stop); prev != nil {
+			(*prev)()
+		}
+	}
+	return udp, tcp, err
+}
+
+func (n *Network) serveDNSWithCancel(ctx context.Context) (udp, tcp int, stop context.CancelFunc, err error) {
 	at := netip.AddrPortFrom(n.host, 0).String()
 	packets, err := net.ListenPacket("udp4", at)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, nil, err
 	}
 	listener, err := net.Listen("tcp4", at)
 	if err != nil {
 		packets.Close()
-		return 0, 0, err
+		return 0, 0, nil, err
 	}
+	udp = packets.LocalAddr().(*net.UDPAddr).Port
+	tcp = listener.Addr().(*net.TCPAddr).Port
+	udpAddr := netip.AddrPortFrom(n.host, uint16(udp)).String()
+	tcpAddr := netip.AddrPortFrom(n.host, uint16(tcp)).String()
+
+	dnsCtx, stopDNS := context.WithCancel(ctx)
 	r := &resolver{
-		ctx: ctx, log: n.log, host: n.host, hidden: n.hidden, complain: rate.Sometimes{Interval: time.Minute},
+		ctx: dnsCtx, log: n.log, host: n.host, hidden: n.hidden, complain: rate.Sometimes{Interval: time.Minute},
 		busy: map[netip.Addr]int{}, cache: map[question]answer{},
 	}
 	r.servers = func() []string { return n.servers }
 	if len(n.servers) == 0 {
 		r.servers = systemServers
 		r.fallback = systemdFallback
+		r.stamp = resolvFilesStamp
 	}
-	for _, s := range []*dns.Server{{PacketConn: packets, Handler: r, UDPSize: dns.MaxMsgSize}, {Listener: listener, Handler: r}} {
+
+	startServer := func(proto string, initial *dns.Server, rebind func() (*dns.Server, error)) error {
 		started := make(chan struct{})
-		s.NotifyStartedFunc = sync.OnceFunc(func() { close(started) })
+		failed := make(chan error, 1)
+		var didStart atomic.Bool
+		var curStarted atomic.Bool
+		initial.NotifyStartedFunc = sync.OnceFunc(func() {
+			didStart.Store(true)
+			curStarted.Store(true)
+			close(started)
+		})
 		go func() {
-			defer s.NotifyStartedFunc() // it may fail before it says so
-			if err := s.ActivateAndServe(); err != nil && ctx.Err() == nil {
-				n.log.Error("guests get no more answers from DNS", "error", err)
+			cur := initial
+			startedCur := &curStarted
+			backoff := dnsRestartBackoff
+			for {
+				stopShutdown := context.AfterFunc(dnsCtx, func() { _ = cur.Shutdown() })
+				runErr := activateDNSServer(cur)
+				stopShutdown()
+				if !didStart.Load() {
+					if runErr == nil {
+						runErr = errors.New("DNS server exited before starting")
+					}
+					failed <- runErr
+					return
+				}
+				if dnsCtx.Err() != nil {
+					return
+				}
+				if startedCur.Load() {
+					backoff = dnsRestartBackoff
+				} else {
+					backoff = min(backoff*2, 2*time.Second)
+				}
+				n.log.Error("guest DNS server stopped unexpectedly, restarting", "protocol", proto, "error", runErr)
+				for dnsCtx.Err() == nil {
+					pause(dnsCtx, backoff)
+					if dnsCtx.Err() != nil {
+						return
+					}
+					next, berr := rebind()
+					if berr != nil {
+						n.log.Error("could not restart guest DNS server", "protocol", proto, "error", berr)
+						backoff = min(backoff*2, 2*time.Second)
+						continue
+					}
+					var nextStarted atomic.Bool
+					next.NotifyStartedFunc = sync.OnceFunc(func() { nextStarted.Store(true) })
+					cur = next
+					startedCur = &nextStarted
+					break
+				}
 			}
 		}()
-		<-started
-		context.AfterFunc(ctx, func() { _ = s.Shutdown() })
+		select {
+		case <-started:
+			return nil
+		case err := <-failed:
+			return fmt.Errorf("cannot start guest DNS server (%s): %w", proto, err)
+		}
 	}
-	return packets.LocalAddr().(*net.UDPAddr).Port, listener.Addr().(*net.TCPAddr).Port, nil
+
+	rebindUDP := func() (*dns.Server, error) {
+		p, err := net.ListenPacket("udp4", udpAddr)
+		if err != nil {
+			return nil, err
+		}
+		return &dns.Server{PacketConn: p, Handler: r, UDPSize: dns.MaxMsgSize}, nil
+	}
+	rebindTCP := func() (*dns.Server, error) {
+		l, err := net.Listen("tcp4", tcpAddr)
+		if err != nil {
+			return nil, err
+		}
+		return &dns.Server{Listener: l, Handler: r}, nil
+	}
+
+	if err := startServer("udp", &dns.Server{PacketConn: packets, Handler: r, UDPSize: dns.MaxMsgSize}, rebindUDP); err != nil {
+		stopDNS()
+		_ = packets.Close()
+		_ = listener.Close()
+		return 0, 0, nil, err
+	}
+	if err := startServer("tcp", &dns.Server{Listener: listener, Handler: r}, rebindTCP); err != nil {
+		stopDNS()
+		_ = listener.Close()
+		return 0, 0, nil, err
+	}
+	n.dnsRes.Store(r)
+	return udp, tcp, stopDNS, nil
 }
 
 // hidden reports whether a guest may not reach an address anyway. Telling it
@@ -120,9 +225,29 @@ func (n *Network) hidden(a netip.Addr) bool {
 		return !globalIPv6.Contains(a)
 	}
 	p := netip.PrefixFrom(a, a.BitLen())
+	if pol := n.policy.Load(); pol != nil {
+		return vm.Within(p, pol.closed) && !vm.Within(p, pol.allow)
+	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	return vm.Within(p, n.closed()) && !vm.Within(p, n.reach.Allow)
+}
+
+func resolvFilesStamp() string {
+	var b strings.Builder
+	for _, p := range []string{resolvConfPath, systemdResolvConfPath} {
+		fi, err := os.Stat(p)
+		if err != nil {
+			fmt.Fprintf(&b, "%s:err=%t;", p, errors.Is(err, os.ErrNotExist))
+			continue
+		}
+		var dev, ino uint64
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+			dev, ino = uint64(st.Dev), uint64(st.Ino)
+		}
+		fmt.Fprintf(&b, "%s:%d:%d:%d:%d:%d;", p, dev, ino, fi.Mode(), fi.Size(), fi.ModTime().UnixNano())
+	}
+	return b.String()
 }
 
 // systemServers are those of this machine. They are read again for every query,
@@ -225,8 +350,10 @@ func (r *resolver) answer(q *dns.Msg) *dns.Msg {
 		}
 		return a
 	}
+	r.syncCacheStamp()
 	a := r.cached(key)
 	if a == nil {
+		gen := r.cacheGeneration()
 		var err error
 		var fromFallback bool
 		if a, fromFallback, err = r.forward(key, o != nil); err != nil {
@@ -236,26 +363,74 @@ func (r *resolver) answer(q *dns.Msg) *dns.Msg {
 		if fromFallback {
 			zeroTTL(a)
 		} else {
-			r.keep(key, a)
+			r.keepGen(key, a, gen)
 		}
 	}
 	a.Id, a.Question = q.Id, q.Question
-	tell := func(rr dns.RR) bool {
-		var ip net.IP
+	hide := func(rr dns.RR) bool {
 		switch rr := rr.(type) {
 		case *dns.A:
-			ip = rr.A
+			return r.hiddenIP(rr.A)
 		case *dns.AAAA:
-			ip = rr.AAAA
-		default:
-			return true
+			return r.hiddenIP(rr.AAAA)
+		case *dns.SVCB:
+			rr.Value = r.filterSVCBHints(rr.Value)
+		case *dns.HTTPS:
+			rr.Value = r.filterSVCBHints(rr.Value)
 		}
-		addr, ok := netip.AddrFromSlice(ip)
-		return ok && !r.hidden(addr)
+		return false
 	}
-	hide := func(rr dns.RR) bool { return !tell(rr) }
-	a.Answer, a.Extra = slices.DeleteFunc(a.Answer, hide), slices.DeleteFunc(a.Extra, hide)
+	a.Answer = slices.DeleteFunc(a.Answer, hide)
+	a.Ns = slices.DeleteFunc(a.Ns, hide)
+	a.Extra = slices.DeleteFunc(a.Extra, hide)
 	return a
+}
+
+func (r *resolver) hiddenIP(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	return !ok || r.hidden(addr)
+}
+
+func (r *resolver) filterSVCBHints(kv []dns.SVCBKeyValue) []dns.SVCBKeyValue {
+	return slices.DeleteFunc(kv, func(opt dns.SVCBKeyValue) bool {
+		switch h := opt.(type) {
+		case *dns.SVCBIPv4Hint:
+			h.Hint = slices.DeleteFunc(h.Hint, r.hiddenIP)
+			return len(h.Hint) == 0
+		case *dns.SVCBIPv6Hint:
+			h.Hint = slices.DeleteFunc(h.Hint, r.hiddenIP)
+			return len(h.Hint) == 0
+		default:
+			return false
+		}
+	})
+}
+
+func (r *resolver) clearCache() {
+	r.mu.Lock()
+	r.cacheGen++
+	clear(r.cache)
+	r.mu.Unlock()
+}
+
+func (r *resolver) cacheGeneration() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.cacheGen
+}
+
+func (r *resolver) syncCacheStamp() {
+	if r.stamp == nil {
+		return
+	}
+	cur := r.stamp()
+	r.mu.Lock()
+	if r.lastStamp != "" && cur != r.lastStamp {
+		r.cacheGen++
+		clear(r.cache)
+	}
+	r.lastStamp = cur
+	r.mu.Unlock()
 }
 
 // zeroTTL prevents guest resolvers from caching fallback responses (such as
@@ -360,12 +535,19 @@ func (r *resolver) cached(q question) *dns.Msg {
 }
 
 func (r *resolver) keep(q question, a *dns.Msg) {
+	r.keepGen(q, a, r.cacheGeneration())
+}
+
+func (r *resolver) keepGen(q question, a *dns.Msg, gen uint64) {
 	ttl := lifetime(q.Qtype, a)
 	if ttl == 0 || a.Len() > maxAnswer {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.cacheGen != gen {
+		return
+	}
 	if len(r.cache) >= maxCached {
 		for k, e := range r.cache {
 			if _, ok := e.age(); !ok {

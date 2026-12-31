@@ -6,6 +6,7 @@
 package netiso
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -19,7 +20,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -31,6 +34,28 @@ import (
 	"github.com/Aero123421/runherd/internal/config"
 	"github.com/Aero123421/runherd/internal/vm"
 )
+
+var (
+	privateIPv4 = []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("192.168.0.0/16"),
+	}
+	allIPv4 = netip.MustParsePrefix("0.0.0.0/0")
+
+	// Injectable netlink hooks for unit tests without root/host networking.
+	linkByName      = netlink.LinkByName
+	linkAdd         = netlink.LinkAdd
+	linkDel         = netlink.LinkDel
+	linkSetMTU      = netlink.LinkSetMTU
+	conntrackDelete = netlink.ConntrackDeleteFilters
+	connectGuest    = (*Network).connect
+)
+
+type dnsPolicy struct {
+	closed []netip.Prefix
+	allow  []netip.Prefix
+}
 
 // Network is the guests' side of this machine.
 //
@@ -45,8 +70,14 @@ type Network struct {
 
 	repairMu sync.Mutex // serializes repair with Leave and Listen
 
+	policy         atomic.Pointer[dnsPolicy]
+	dnsRes         atomic.Pointer[resolver]
+	stopDNS        atomic.Pointer[context.CancelFunc]
+	firewalldAdded atomic.Bool
+
 	mu     sync.Mutex
 	left   bool         // Leave has been called and Listen has not started again
+	gen    uint64       // incremented when guests, policy, near/local, or listing changes
 	guests map[int]bool // numbers that may send
 	reach  api.Reach
 	kept   bool           // whether reach is in the file as well
@@ -69,22 +100,39 @@ func New(c config.AgentNetwork, file string, log *slog.Logger) (*Network, error)
 	if err != nil {
 		return nil, fmt.Errorf("network.subnet: %w", err)
 	}
+	if !subnet.Addr().Is4() || subnet != subnet.Masked() || subnet.Bits() > 24 || !vm.Within(subnet, privateIPv4) {
+		return nil, fmt.Errorf("network.subnet: %q must be a private IPv4 network within RFC 1918 space of at least /24, such as 10.213.0.0/16", c.Subnet)
+	}
 	n := &Network{log: log, subnet: subnet, host: subnet.Addr().Next(), saved: file, guests: map[int]bool{}}
 	for _, s := range c.DNS {
 		n.servers = append(n.servers, net.JoinHostPort(s, "53"))
 	}
-	b, err := os.ReadFile(file)
+	b, _, err := readRegularFile(file)
 	if err == nil {
-		err = json.Unmarshal(b, &n.reach)
+		if trimmed := bytes.TrimSpace(b); len(trimmed) == 0 || trimmed[0] != '{' {
+			err = errors.New("reach file must contain a JSON object")
+		} else {
+			err = json.Unmarshal(trimmed, &n.reach)
+		}
 		if err == nil {
 			n.kept = true
 		}
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		log.Warn("cannot read which networks guests may reach; until the server says it again, that is the internet only", "error", err)
-		n.reach = api.Reach{}
+		log.Warn("cannot read which networks guests may reach; blocking guest egress until the server sends the policy again", "error", err)
+		// Fail closed: a corrupt or unreadable policy file may have contained Block rules.
+		n.reach = api.Reach{Block: []netip.Prefix{allIPv4}}
 	}
+	n.publishPolicy()
 	return n, nil
+}
+
+// publishPolicy atomically swaps the DNS filter snapshot. Callers hold n.mu (or run in New).
+func (n *Network) publishPolicy() {
+	n.policy.Store(&dnsPolicy{
+		closed: n.closed(),
+		allow:  slices.Clone(n.reach.Allow),
+	})
 }
 
 // Max is the highest number a guest can have.
@@ -121,15 +169,22 @@ func (n *Network) Listen(ctx context.Context, port int) (net.Listener, error) {
 		return nil, fmt.Errorf("cannot open the port for guests; is another agent running on this machine? %w", err)
 	}
 	n.ports.Guest = l.Addr().(*net.TCPAddr).Port
-	n.ports.DNSUDP, n.ports.DNSTCP, err = n.serveDNS(ctx)
+	var stopDNS context.CancelFunc
+	n.ports.DNSUDP, n.ports.DNSTCP, stopDNS, err = n.serveDNSWithCancel(ctx)
 	if err == nil {
 		err = n.load()
 	}
 	if err != nil {
+		if stopDNS != nil {
+			stopDNS()
+		}
 		l.Close()
 		return nil, err
 	}
-	coexist(n.log)
+	if prev := n.stopDNS.Swap(&stopDNS); prev != nil {
+		(*prev)()
+	}
+	n.coexist()
 	go n.watch(ctx)
 	return l, nil
 }
@@ -141,12 +196,20 @@ func (n *Network) up() error {
 	if err != nil {
 		return fmt.Errorf("cannot find out which networks this machine is in: %w", err)
 	}
-	moved := !slices.Equal(near, n.near)
+	nearMoved := !slices.Equal(near, n.near)
+	netMoved := nearMoved || !slices.Equal(local, n.local)
 	n.near, n.local = near, local
+	if netMoved {
+		n.gen++
+		n.publishPolicy()
+		if r := n.dnsRes.Load(); r != nil {
+			r.clearCache()
+		}
+	}
 	proxyChanged := n.allowedProxy() != n.loadedProxy
 	if n.listing == "" {
 		err = n.load()
-	} else if moved || proxyChanged {
+	} else if nearMoved || proxyChanged {
 		err = n.updateSets()
 	}
 	if err != nil {
@@ -437,6 +500,8 @@ func (n *Network) Set(r api.Reach) error {
 	}
 	prev, wasKept := n.reach, n.kept
 	n.reach = cloneReach(r)
+	n.gen++
+	n.publishPolicy()
 	b, err := json.Marshal(n.reach)
 	var renamed bool
 	if err == nil {
@@ -475,32 +540,50 @@ func (n *Network) InUse(number int) bool {
 // of the interface; it goes away when nobody has one of them open any more.
 func (n *Network) Open(number, uid, queues int) ([]*os.File, error) {
 	n.mu.Lock()
-	defer n.mu.Unlock()
 	if err := n.up(); err != nil {
+		n.mu.Unlock()
 		return nil, err
 	}
+	name := LinkName(number)
+	if _, err := linkByName(name); err == nil {
+		n.mu.Unlock()
+		return nil, fmt.Errorf("cannot set up the network interface %s: interface already exists", name)
+	}
 	tap := &netlink.Tuntap{
-		LinkAttrs: netlink.LinkAttrs{Name: LinkName(number)}, Mode: netlink.TUNTAP_MODE_TAP,
+		LinkAttrs: netlink.LinkAttrs{Name: name}, Mode: netlink.TUNTAP_MODE_TAP,
 		Flags: netlink.TUNTAP_MULTI_QUEUE_DEFAULTS | netlink.TUNTAP_VNET_HDR, Queues: queues, NonPersist: true,
 		Owner: uint32(uid), Group: uint32(uid),
 	}
-	err := netlink.LinkAdd(tap)
+	err := linkAdd(tap)
+	if err != nil {
+		n.mu.Unlock()
+		for _, f := range tap.Fds {
+			f.Close()
+		}
+		return nil, fmt.Errorf("cannot set up the network interface %s: %w", tap.Name, err)
+	}
+	createdIndex := tap.Attrs().Index
+	n.guests[number] = true
+	n.gen++
+	err = n.change(n.element("add", number))
 	if err == nil {
-		n.guests[number] = true
-		err = n.change(n.element("add", number))
+		err = linkSetMTU(tap, uplinkMTU())
 	}
 	if err == nil {
-		err = netlink.LinkSetMTU(tap, uplinkMTU())
-	}
-	if err == nil {
-		err = n.connect(tap, number)
+		err = connectGuest(n, tap, number)
 	}
 	if err != nil {
 		for _, f := range tap.Fds {
 			f.Close()
 		}
-		return nil, errors.Join(fmt.Errorf("cannot set up the network interface %s: %w", tap.Name, err), n.remove(number))
+		addr, flush, rbErr := n.rollbackTapLocked(number, createdIndex)
+		n.mu.Unlock()
+		if flush {
+			n.flushConntrack(addr)
+		}
+		return nil, errors.Join(fmt.Errorf("cannot set up the network interface %s: %w", tap.Name, err), rbErr)
 	}
+	n.mu.Unlock()
 	return tap.Fds, nil
 }
 
@@ -552,38 +635,69 @@ func (n *Network) Restore(number int) {
 	defer n.mu.Unlock()
 	n.guests[number] = true
 	n.listing = ""
+	n.gen++
 }
 
 // Close removes everything about a guest's link. It does not matter whether the
 // link was opened by this process, or whether it is still there.
 func (n *Network) Close(number int) error {
 	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.remove(number)
+	addr, linkRemoved, err := n.removeLocked(number)
+	n.mu.Unlock()
+	if linkRemoved {
+		n.flushConntrack(addr)
+	}
+	return err
 }
 
-func (n *Network) remove(number int) error {
+func (n *Network) removeLocked(number int) (addr netip.Addr, linkRemoved bool, err error) {
 	var gone netlink.LinkNotFoundError
-	link, err := netlink.LinkByName(LinkName(number))
-	if err == nil {
-		err = netlink.LinkDel(link)
+	link, lerr := linkByName(LinkName(number))
+	if lerr == nil {
+		lerr = linkDel(link)
 	}
-	if err != nil && !errors.As(err, &gone) {
-		return fmt.Errorf("cannot remove the network interface %s: %w", LinkName(number), err)
+	if lerr != nil && !errors.As(lerr, &gone) && !errors.Is(lerr, syscall.ENODEV) {
+		return netip.Addr{}, false, fmt.Errorf("cannot remove the network interface %s: %w", LinkName(number), lerr)
 	}
 	if n.guests[number] {
 		delete(n.guests, number)
-		if err := n.change(n.element("delete", number)); err != nil {
-			return err
+		n.gen++
+		if cerr := n.change(n.element("delete", number)); cerr != nil {
+			return n.address(number), true, cerr
 		}
 	}
+	return n.address(number), true, nil
+}
+
+// rollbackTapLocked rolls back only the TAP created by Open, matching its ifindex
+// so a concurrent or pre-existing interface with the same name is never deleted.
+func (n *Network) rollbackTapLocked(number, createdIndex int) (addr netip.Addr, flush bool, err error) {
+	var gone netlink.LinkNotFoundError
+	if createdIndex > 0 {
+		lerr := linkDel(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: createdIndex}})
+		if lerr != nil && !errors.As(lerr, &gone) && !errors.Is(lerr, syscall.ENODEV) {
+			err = fmt.Errorf("cannot remove the network interface %s: %w", LinkName(number), lerr)
+		} else {
+			flush = true
+		}
+	}
+	if n.guests[number] {
+		delete(n.guests, number)
+		n.gen++
+		err = errors.Join(err, n.change(n.element("delete", number)))
+	}
+	return n.address(number), flush, err
+}
+
+// flushConntrack removes stale kernel connection tracking entries for addr.
+// Callers must not hold n.mu so slow conntrack dumps never block DNS or other guests.
+func (n *Network) flushConntrack(addr netip.Addr) {
 	// The kernel remembers open connections for days. Its table would fill up, and
 	// stray packets would reach the next guest with this address.
-	ip := connectionsOf(n.address(number).AsSlice())
-	if _, err := netlink.ConntrackDeleteFilters(netlink.ConntrackTable, unix.AF_INET, ip); err != nil {
+	ip := connectionsOf(addr.AsSlice())
+	if _, err := conntrackDelete(netlink.ConntrackTable, unix.AF_INET, ip); err != nil {
 		n.log.Warn("could not forget the connections of a guest that is gone", "address", net.IP(ip), "error", err)
 	}
-	return nil
 }
 
 // connectionsOf matches connections from and to one address.
@@ -604,7 +718,11 @@ func (n *Network) Dial(ctx context.Context, number, port int) (net.Conn, error) 
 func (n *Network) Leave() error {
 	n.mu.Lock()
 	n.left = true
+	n.gen++
 	n.mu.Unlock()
+	if stop := n.stopDNS.Swap(nil); stop != nil {
+		(*stop)()
+	}
 	n.repairMu.Lock()
 	defer n.repairMu.Unlock()
 	n.mu.Lock()
@@ -612,8 +730,13 @@ func (n *Network) Leave() error {
 	n.left = true
 	n.listing = ""
 	n.loadedProxy = netip.AddrPort{}
+	n.gen++
 	_, err := run(noRules, "nft", "-f", "-")
-	return errors.Join(err, removeHost(), leaveOthers())
+	iptErr, fwErr := leaveOthersWith(n.firewalldAdded.Load())
+	if fwErr == nil {
+		n.firewalldAdded.Store(false)
+	}
+	return errors.Join(err, removeHost(), iptErr, fwErr)
 }
 
 // watch calls repair when a rule or an address of this machine has changed, and
@@ -676,15 +799,22 @@ func (n *Network) repairWith(ctx context.Context) {
 	if left || ctx.Err() != nil {
 		return
 	}
-	coexist(n.log)
+	n.coexist()
 	n.mu.Lock()
 	left = n.left
 	want := n.listing
+	wantGen := n.gen
+	wantSets := n.policySets()
 	n.mu.Unlock()
 	if left || ctx.Err() != nil {
 		return
 	}
 	have := list() // it takes a while, and new guests should not have to wait
+	var haveSets policySets
+	var setsErr error
+	if have == want && want != "" {
+		haveSets, setsErr = listPolicySets()
+	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.left || ctx.Err() != nil {
@@ -693,6 +823,20 @@ func (n *Network) repairWith(ctx context.Context) {
 	if have != want && want == n.listing {
 		n.log.Warn("somebody has changed the firewall rules for guests, restoring them")
 		n.listing = ""
+		n.gen++
+	} else if have == want && want != "" && wantGen == n.gen {
+		if setsErr != nil {
+			n.log.Warn("somebody has changed the firewall rules for guests, restoring them", "error", setsErr)
+			n.listing = ""
+			n.gen++
+		} else if drift := comparePolicySets(wantSets, haveSets); drift != nil {
+			n.log.Warn("somebody has changed the firewall rules for guests, restoring them", "sets", strings.Join(drift, ","))
+			if err := n.reconcileSets(drift); err != nil {
+				n.log.Error("could not restore firewall sets for guests, reloading all rules", "error", err)
+				n.listing = ""
+				n.gen++
+			}
+		}
 	}
 	if err := n.up(); err != nil {
 		n.log.Error("could not repair the network of guests, trying again", "error", err)

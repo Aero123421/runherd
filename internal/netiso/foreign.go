@@ -9,9 +9,11 @@ import (
 	"log/slog"
 	"net/netip"
 	"os"
+	"os/exec"
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -24,9 +26,17 @@ import (
 // ours is what tells our rules for iptables from others.
 const ours = "-m comment --comment runherd "
 
+func (n *Network) coexist() {
+	coexistWith(n.log, &n.firewalldAdded)
+}
+
 // coexist lets guests through the firewalls that can be told to: iptables, which
 // Docker and ufw use, and firewalld. Both forget it when they are reloaded.
 func coexist(log *slog.Logger) {
+	coexistWith(log, nil)
+}
+
+func coexistWith(log *slog.Logger, firewalldAdded *atomic.Bool) {
 	const (
 		from  = "-i rh+ " + ours + "-j ACCEPT"
 		to    = "-o rh+ " + ours + "-j ACCEPT"
@@ -44,42 +54,63 @@ func coexist(log *slog.Logger) {
 		{"DOCKER-USER", []string{from, reply}},
 	} {
 		have, err := run("", "iptables", "-w", "5", "-S", c.name)
-		if err != nil || have == "-P "+c.name+" ACCEPT\n" {
+		if err != nil || have == "-P "+c.name+" ACCEPT\n" || have == "-N "+c.name+"\n" {
 			continue // no iptables, no such chain, or nothing in it that stops anybody
 		}
-		// Not all versions print a rule in the same way, and a rule that we do not
-		// recognize would be added again and again.
-		if strings.Count(have, ours) >= len(c.rules) {
-			continue
-		}
 		for _, rule := range c.rules {
-			if _, err := run("", "iptables", append([]string{"-w", "5", "-I", c.name}, strings.Fields(rule)...)...); err != nil {
+			fields := strings.Fields(rule)
+			_, cerr := run("", "iptables", append([]string{"-w", "5", "-C", c.name}, fields...)...)
+			if cerr == nil {
+				continue
+			}
+			var exitErr *exec.ExitError
+			if !errors.As(cerr, &exitErr) || exitErr.ExitCode() != 1 {
+				log.Error("could not check the other firewall on this machine", "chain", c.name, "error", cerr)
+				continue
+			}
+			if _, err := run("", "iptables", append([]string{"-w", "5", "-I", c.name}, fields...)...); err != nil {
 				log.Error("could not let guests through the other firewall on this machine", "chain", c.name, "error", err)
 			}
 		}
 	}
 	// Here rh+ also stands for all interfaces whose names begin with rh.
-	if table, err := run("", "nft", "list", "table", "inet", "firewalld"); err == nil && !strings.Contains(table, `"rh*"`) {
-		if _, err := run("", "firewall-cmd", "--zone=trusted", "--add-interface=rh+"); err != nil {
-			log.Error("could not let guests through firewalld", "error", err)
+	if table, err := run("", "nft", "list", "table", "inet", "firewalld"); err == nil {
+		if _, qerr := run("", "firewall-cmd", "--zone=trusted", "--query-interface=rh+"); qerr == nil {
+			// Already trusted; leave ownership flag unchanged so Leave does not remove pre-existing config.
+			return
+		}
+		if !strings.Contains(table, `"rh*"`) {
+			if _, err := run("", "firewall-cmd", "--zone=trusted", "--add-interface=rh+"); err != nil {
+				log.Error("could not let guests through firewalld", "error", err)
+			} else if firewalldAdded != nil {
+				firewalldAdded.Store(true)
+			}
 		}
 	}
 }
 
 // leaveOthers takes back what coexist has added.
-func leaveOthers() (err error) {
+func leaveOthers() error {
+	iptErr, fwErr := leaveOthersWith(false)
+	return errors.Join(iptErr, fwErr)
+}
+
+func leaveOthersWith(removeFirewalld bool) (iptErr, fwErr error) {
 	have, _ := run("", "iptables", "-w", "5", "-S") // fails without iptables
 	for line := range strings.Lines(have) {
 		if rule, ok := strings.CutPrefix(line, "-A "); ok && strings.Contains(rule, ours) {
 			_, e := run("", "iptables", append([]string{"-w", "5", "-D"}, strings.Fields(rule)...)...)
-			err = errors.Join(err, e)
+			iptErr = errors.Join(iptErr, e)
 		}
 	}
-	if table, e := run("", "nft", "list", "table", "inet", "firewalld"); e == nil && strings.Contains(table, `"rh*"`) {
-		_, e := run("", "firewall-cmd", "--zone=trusted", "--remove-interface=rh+")
-		err = errors.Join(err, e)
+	if removeFirewalld {
+		if _, e := run("", "nft", "list", "table", "inet", "firewalld"); e == nil {
+			if _, e := run("", "firewall-cmd", "--zone=trusted", "--query-interface=rh+"); e == nil {
+				_, fwErr = run("", "firewall-cmd", "--zone=trusted", "--remove-interface=rh+")
+			}
+		}
 	}
-	return err
+	return iptErr, fwErr
 }
 
 // Check says what keeps this machine from giving guests a network, one sentence

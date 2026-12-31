@@ -113,11 +113,11 @@ func (l lease) answer(frame []byte) []byte {
 		return nil
 	}
 	ihl := int(frame[ethernet]&0xf) * 4
-	if len(frame) < ethernet+ihl+8+fixed+len(cookie) {
+	if ihl < 20 || len(frame) < ethernet+ihl+8+fixed+len(cookie) {
 		return nil
 	}
 	in := frame[ethernet+ihl+8:]
-	if in[0] != 1 || !bytes.Equal(in[28:34], l.mac) || !bytes.Equal(in[fixed:fixed+4], cookie) {
+	if in[0] != 1 || in[1] != 1 || in[2] != 6 || !bytes.Equal(in[28:34], l.mac) || !bytes.Equal(in[fixed:fixed+4], cookie) {
 		return nil
 	}
 	options := map[byte][]byte{}
@@ -140,6 +140,9 @@ func (l lease) answer(frame []byte) []byte {
 	case k[0] == discover:
 		kind = offer
 	case k[0] == request:
+		if sid, ok := options[54]; ok && !bytes.Equal(sid, host[:]) {
+			return nil
+		}
 		kind = ack
 		want := options[50]
 		if want == nil {
