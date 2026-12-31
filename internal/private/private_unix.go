@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -251,16 +252,16 @@ func openAllowedRootAlias(rootFD int, seg string, euid uint32) (privFD, targetFD
 	return privFD, targetFD, nil
 }
 
-// openDirNoSymlink walks path from "/" using openat with O_NOFOLLOW, checking
-// that every component is a real directory owned by the current user or root
-// (except conventional macOS /var -> /private/var and /tmp -> /private/tmp).
-// When create is true, missing intermediate directories are created with mode
-// 0755 and the target directory with leafMode (via fchmod on the open fd).
 func isSymlinkAt(parentFD int, seg string) bool {
 	var st unix.Stat_t
 	return unix.Fstatat(parentFD, seg, &st, unix.AT_SYMLINK_NOFOLLOW) == nil && st.Mode&unix.S_IFMT == unix.S_IFLNK
 }
 
+// openDirNoSymlink walks path from "/" using openat with O_NOFOLLOW, checking
+// that every component is a real directory owned by the current user or root
+// (except conventional macOS /var -> /private/var and /tmp -> /private/tmp).
+// When create is true, missing intermediate directories are created with mode
+// 0755 and the target directory with leafMode (via fchmod on the open fd).
 func openDirNoSymlink(path string, create bool, leafMode uint32, allowRootOwner bool) (fd int, err error) {
 	parts, err := splitRawPath(path)
 	if err != nil {
@@ -312,11 +313,11 @@ func openDirNoSymlink(path string, create bool, leafMode uint32, allowRootOwner 
 			return -1, &os.PathError{Op: "open", Path: nextPath, Err: errors.New("symlink is not allowed")}
 		}
 		if errors.Is(openErr, unix.ENOENT) {
+			if slices.Contains(parts[i+1:], "..") {
+				return -1, &os.PathError{Op: "protect", Path: path, Err: errors.New("parent directory traversal (..) through a missing directory is not allowed")}
+			}
 			if !create {
 				return -1, &os.PathError{Op: "open", Path: nextPath, Err: fs.ErrNotExist}
-			}
-			if !isLast && parts[i+1] == ".." {
-				return -1, &os.PathError{Op: "protect", Path: path, Err: errors.New("parent directory traversal (..) through a missing directory is not allowed")}
 			}
 			mode := uint32(0o755)
 			if isLast {
@@ -364,6 +365,20 @@ func openDirNoSymlink(path string, create bool, leafMode uint32, allowRootOwner 
 	leaf := stack[len(stack)-1].fd
 	closeStack(stack[:len(stack)-1])
 	return leaf, nil
+}
+
+// CheckDirCreation verifies the existing components with the same ownership
+// and link checks as Dir, without creating missing directories. Dir rechecks
+// the path when it actually creates it.
+func CheckDirCreation(path string) error {
+	fd, err := openDirNoSymlink(path, false, 0, true)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return unix.Close(fd)
 }
 
 // Dir makes a directory for the current user only, unless it exists. If those above

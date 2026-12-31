@@ -199,6 +199,31 @@ func TestRejectSymlinks(t *testing.T) {
 	}
 }
 
+func TestCheckDirCreation(t *testing.T) {
+	base := t.TempDir()
+	missing := filepath.Join(base, "missing")
+	for _, dir := range []string{base, filepath.Join(missing, "child")} {
+		if err := CheckDirCreation(dir); err != nil {
+			t.Fatalf("check %s: %v", dir, err)
+		}
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(base, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{filepath.Join(link, "child"), missing + "/child/../sibling"} {
+		if err := CheckDirCreation(dir); err == nil {
+			t.Fatalf("accepted %s", dir)
+		}
+		if err := Dir(dir); err == nil {
+			t.Fatalf("created %s", dir)
+		}
+	}
+	if _, err := os.Lstat(missing); !os.IsNotExist(err) {
+		t.Fatalf("expected no partial directory, got %v", err)
+	}
+}
+
 func TestDirAndOwnRejectMissingDotDot(t *testing.T) {
 	base := t.TempDir()
 	missing := filepath.Join(base, "does-not-exist")

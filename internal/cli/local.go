@@ -175,52 +175,99 @@ func run(ctx context.Context, role service.Role, l config.Log, managed bool, fn 
 	})
 }
 
-// agentServiceWritable returns the deduplicated absolute directories that the
-// Linux agent service needs write access to under ProtectSystem=strict.
-func agentServiceWritable(cfg config.Agent) ([]string, error) {
+// agentServicePaths returns deduplicated absolute paths for a Linux agent
+// service: writable contains every directory needed in ReadWritePaths
+// (including any previously recorded vm_dir), and active contains only the
+// currently configured directories that must exist before systemd starts the
+// unit under ProtectSystem=strict.
+func agentServicePaths(cfg config.Agent) (writable, active []string, err error) {
 	last, err := readLastVMDir(cfg.DataDir)
 	if err != nil {
-		return nil, fmt.Errorf("cannot read previous vm_dir state: %w", err)
+		return nil, nil, fmt.Errorf("cannot read previous vm_dir state: %w", err)
 	}
-	var dirs []string
-	seen := map[string]bool{}
-	add := func(dir string) error {
+	seenW, seenA := map[string]bool{}, map[string]bool{}
+	add := func(dir string, isActive bool) error {
 		clean := filepath.Clean(dir)
 		if err := service.ValidateWritableDir(clean); err != nil {
 			return err
 		}
-		if !seen[clean] {
-			seen[clean] = true
-			dirs = append(dirs, clean)
+		if !seenW[clean] {
+			seenW[clean] = true
+			writable = append(writable, clean)
+		}
+		// Preserve traversal components for the same checks as private.Dir.
+		if isActive && !seenA[dir] {
+			seenA[dir] = true
+			active = append(active, dir)
 		}
 		return nil
 	}
-	if err := add(cfg.DataDir); err != nil {
-		return nil, err
+	if err := add(cfg.DataDir, true); err != nil {
+		return nil, nil, err
 	}
-	if err := add(cfg.VMDir); err != nil {
-		return nil, err
+	if err := add(cfg.VMDir, true); err != nil {
+		return nil, nil, err
 	}
 	if last != "" {
-		if err := add(last); err != nil {
-			return nil, err
+		if err := add(last, false); err != nil {
+			return nil, nil, err
 		}
 	}
 	for _, t := range cfg.Cache.Tiers {
-		if err := add(t.Path); err != nil {
-			return nil, err
+		if err := add(t.Path, true); err != nil {
+			return nil, nil, err
 		}
 	}
 	if cfg.Log.File != "" {
 		logDir := filepath.Dir(cfg.Log.File)
-		if err := service.ValidateWritableDir(logDir); err != nil {
-			return nil, fmt.Errorf("log.file %s: %w", cfg.Log.File, err)
-		}
-		if err := add(logDir); err != nil {
-			return nil, err
+		if err := add(logDir, true); err != nil {
+			return nil, nil, fmt.Errorf("log.file %s: %w", cfg.Log.File, err)
 		}
 	}
-	return dirs, nil
+	return writable, active, nil
+}
+
+func defineAgent(file string, cfg config.Agent, goos string) (service.Definition, []string, error) {
+	d := service.Definition{Role: service.Agent, Args: []string{"--" + asService, "--config", file}}
+	if err := validateServiceAgentPaths(file, cfg); err != nil {
+		return d, nil, err
+	}
+	if goos == "linux" {
+		writable, active, err := agentServicePaths(cfg)
+		if err != nil {
+			return d, nil, fmt.Errorf("%s: %w", file, err)
+		}
+		if err := validateAgentDirs(active); err != nil {
+			return d, nil, fmt.Errorf("%s: %w", file, err)
+		}
+		d.Writable = writable
+		return d, active, nil
+	}
+	return d, nil, nil
+}
+
+func preflightLinuxAgentService(file string, cfg config.Agent) error {
+	_, _, err := defineAgent(file, cfg, "linux")
+	return err
+}
+
+func prepareLinuxAgent(file string, loadAgent func(string) (config.Agent, error), ensureDir func(string) error) (service.Definition, error) {
+	cfg, err := loadAgent(file)
+	if err != nil {
+		return service.Definition{}, err
+	}
+	d, active, err := defineAgent(file, cfg, "linux")
+	if err != nil {
+		return d, err
+	}
+	// systemd ignores absent ReadWritePaths entries when setting up the
+	// mount namespace. Create them while their parents are still writable.
+	for _, dir := range active {
+		if err := ensureDir(dir); err != nil {
+			return d, err
+		}
+	}
+	return d, nil
 }
 
 // define returns how a role runs in the background with its present settings.
@@ -232,17 +279,8 @@ func define(role service.Role) (service.Definition, error) {
 		if err != nil {
 			return d, err
 		}
-		if err := validateServiceAgentPaths(file, cfg); err != nil {
-			return d, err
-		}
-		if runtime.GOOS == "linux" {
-			writable, err := agentServiceWritable(cfg)
-			if err != nil {
-				return d, fmt.Errorf("%s: %w", file, err)
-			}
-			d.Writable = writable
-		}
-		return d, nil
+		d, _, err = defineAgent(file, cfg, runtime.GOOS)
+		return d, err
 	}
 	cfg, err := config.LoadServer(file)
 	if err != nil {
@@ -296,6 +334,13 @@ func installRole(ctx context.Context, role service.Role, ops installOps) error {
 	if err := ops.allowed(); err != nil {
 		return err
 	}
+	if role == service.Agent && ops.goos == "linux" {
+		d, err := prepareLinuxAgent(config.DefaultFile(string(service.Agent)), ops.loadAgent, ops.ensureDir)
+		if err != nil {
+			return err
+		}
+		return ops.installSvc(ctx, d)
+	}
 	d, err := ops.define(role)
 	if err != nil {
 		return err
@@ -308,43 +353,77 @@ func installRole(ctx context.Context, role service.Role, ops installOps) error {
 		if err := ops.checkServer(cfg); err != nil {
 			return err
 		}
-	} else if ops.goos == "linux" {
-		if err := ensureAgentLogDir(config.DefaultFile(string(service.Agent)), ops.loadAgent, ops.ensureDir); err != nil {
-			return err
-		}
 	}
 	return ops.installSvc(ctx, d)
 }
 
-func ensureAgentLogDir(file string, loadAgent func(string) (config.Agent, error), ensureDir func(string) error) error {
-	cfg, err := loadAgent(file)
-	if err != nil || cfg.Log.File == "" {
-		return err
+type startOps struct {
+	allowed    func() error
+	status     func(context.Context, service.Role) (service.State, error)
+	define     func(service.Role) (service.Definition, error)
+	loadAgent  func(string) (config.Agent, error)
+	ensureDir  func(string) error
+	startSvc   func(context.Context, service.Role) error
+	restartSvc func(context.Context, service.Definition) error
+	goos       string
+}
+
+func defaultStartOps() startOps {
+	return startOps{
+		allowed:    service.Allowed,
+		status:     service.Status,
+		define:     define,
+		loadAgent:  config.LoadAgent,
+		ensureDir:  private.Dir,
+		startSvc:   service.Start,
+		restartSvc: service.Restart,
+		goos:       runtime.GOOS,
 	}
-	return ensureDir(filepath.Dir(cfg.Log.File))
+}
+
+func (ops startOps) installedAgent(ctx context.Context) (service.Definition, error) {
+	if err := ops.allowed(); err != nil {
+		return service.Definition{}, err
+	}
+	st, err := ops.status(ctx, service.Agent)
+	if err != nil {
+		return service.Definition{}, err
+	}
+	if !st.Installed {
+		return service.Definition{}, service.ErrNotInstalled
+	}
+	return prepareLinuxAgent(config.DefaultFile(string(service.Agent)), ops.loadAgent, ops.ensureDir)
 }
 
 func restart(ctx context.Context, role service.Role) error {
-	d, err := define(role)
+	return restartRole(ctx, role, defaultStartOps())
+}
+
+func restartRole(ctx context.Context, role service.Role, ops startOps) error {
+	var d service.Definition
+	var err error
+	if role == service.Agent && ops.goos == "linux" {
+		d, err = ops.installedAgent(ctx)
+	} else {
+		d, err = ops.define(role)
+	}
 	if err != nil {
 		return err
 	}
-	if role == service.Agent && runtime.GOOS == "linux" {
-		if err := service.Allowed(); err != nil {
-			return err
-		}
-		st, err := service.Status(ctx, role)
-		if err != nil {
-			return err
-		}
-		if !st.Installed {
-			return service.ErrNotInstalled
-		}
-		if err := ensureAgentLogDir(config.DefaultFile(string(service.Agent)), config.LoadAgent, private.Dir); err != nil {
+	return ops.restartSvc(ctx, d)
+}
+
+func start(ctx context.Context, role service.Role) error {
+	return startRole(ctx, role, defaultStartOps())
+}
+
+func startRole(ctx context.Context, role service.Role, ops startOps) error {
+	if role == service.Agent && ops.goos == "linux" {
+		if _, err := ops.installedAgent(ctx); err != nil {
 			return err
 		}
 	}
-	return service.Restart(ctx, d)
+	return ops.startSvc(ctx, role)
 }
 
 // checkTimeout bounds read-only status/doctor/post-join HTTP calls so a hung
@@ -500,7 +579,7 @@ func (c *cli) serviceCommand() *cobra.Command {
 		do("remove", "Stop it for good; its data stays, but an agent's jobs end", "is removed, its data stays", func(ctx context.Context, r service.Role) error {
 			return c.removeRole(ctx, r, ops)
 		}),
-		do("start", "Start it", "runs", service.Start),
+		do("start", "Start it", "runs", start),
 		do("stop", "Stop it until the next start of the machine; an agent's jobs end", "is stopped", func(ctx context.Context, r service.Role) error {
 			return c.stopRole(ctx, r, ops)
 		}),
@@ -579,6 +658,11 @@ func (c *cli) joinCommand() *cobra.Command {
 		if err != nil {
 			return err
 		}
+		if runtime.GOOS == "linux" {
+			if err := preflightLinuxAgentService(config.DefaultFile(string(service.Agent)), cfg); err != nil {
+				return err
+			}
+		}
 		facts, most, err := host.Check(ctx, cfg)
 		if err != nil {
 			return fmt.Errorf("this machine cannot run virtual machines yet: %w", err)
@@ -603,6 +687,11 @@ func (c *cli) joinCommand() *cobra.Command {
 }
 
 func (c *cli) join(ctx context.Context, cfg config.Agent, facts api.Facts, token string) error {
+	if runtime.GOOS == "linux" {
+		if err := preflightLinuxAgentService(config.DefaultFile(string(service.Agent)), cfg); err != nil {
+			return err
+		}
+	}
 	if err := agent.Join(ctx, cfg.DataDir, token, cfg.Name, facts); err != nil {
 		return err
 	}
@@ -770,6 +859,11 @@ func (c *cli) setupAgent(ctx context.Context, cfg config.Agent, facts api.Facts)
 	}
 	if !errors.Is(err, agent.ErrNotJoined) {
 		return fmt.Errorf("could not read the existing enrollment in %s: %w", cfg.DataDir, err)
+	}
+	if runtime.GOOS == "linux" {
+		if err := preflightLinuxAgentService(config.DefaultFile(string(service.Agent)), cfg); err != nil {
+			return err
+		}
 	}
 	var j api.CreateJoinResponse
 	if err := c.call(ctx, http.MethodPost, "join", api.CreateJoinRequest{TTLSeconds: 600, Uses: 1}, &j); err != nil {
