@@ -239,9 +239,13 @@ func (s *Server) open(ctx context.Context) (err error) {
 		}
 	}
 	s.admin.metrics.open()
+	if err := s.images.seedDiskGiB(ctx, s); err != nil {
+		return err
+	}
 	if s.fleet, err = fleet.Open(ctx, s.db, s.box, fleet.Config{
 		Sizes: s.cfg.Sizes, Warm: s.cfg.Warm, Jobs: s.cfg.Jobs,
-		MinJobs: minJobs, MinVMs: s.cfg.GitLab.MinVMs, Settings: s.settings,
+		MinJobs: minJobs, MinVMs: s.cfg.GitLab.MinVMs,
+		ImageDiskGiB: s.images.diskGiB, Settings: s.settings,
 		Saved: s.admin.metrics.observeInstance,
 	}, s.log); err != nil {
 		return err

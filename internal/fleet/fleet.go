@@ -65,6 +65,11 @@ type Config struct {
 	MinJobs map[string]int
 	// MinVMs sets an opt-in non-preemptive scheduling floor for the GitLab pool.
 	MinVMs int
+	// ImageDiskGiB returns the virtual disk size (in GiB) of the active build
+	// of the named image, or 0 when unknown (for example, macOS images built
+	// locally on each Mac or images without an active manifest yet). It runs
+	// under the fleet's lock, so it must not call back into the fleet or do I/O.
+	ImageDiskGiB func(name string) int64
 	// Settings returns what an agent should know apart from its VMs. It must not
 	// call back into the fleet.
 	Settings func(a *store.Agent) api.AgentSettings
@@ -429,7 +434,7 @@ func (f *Fleet) Launch(ctx context.Context, l Launch) (store.Instance, error) {
 	}
 	i := &store.Instance{
 		ID: id.New("ins"), Purpose: l.Purpose, Size: l.Size,
-		Platform: size.Platform(), Resources: size.Resources(), Image: size.Image,
+		Platform: size.Platform(), Resources: f.sizeResources(size), Image: size.Image,
 		Machines: l.Machines, TargetID: l.TargetID, ScaleSetID: l.ScaleSetID, App: l.App, Group: l.Group,
 		SSHKey: l.SSHKey, Max: l.Max, State: api.InstancePending, CreatedAt: f.now(),
 	}
@@ -457,9 +462,12 @@ func (f *Fleet) Launch(ctx context.Context, l Launch) (store.Instance, error) {
 	return *i, err
 }
 
-// sameSpec reports whether two instances ask for the same size definition.
-func sameSpec(a, b *store.Instance) bool {
-	return a.Size == b.Size && a.Platform == b.Platform && a.Resources == b.Resources && a.Image == b.Image
+// sameSpec reports whether two instances ask for the same effective size
+// definition.
+func (f *Fleet) sameSpec(a, b *store.Instance) bool {
+	return a.Size == b.Size && a.Platform == b.Platform &&
+		f.floorResources(a.Resources, a.Image) == f.floorResources(b.Resources, b.Image) &&
+		a.Image == b.Image
 }
 
 // staleWarm reports whether an idle warm VM no longer matches the configured
@@ -475,7 +483,7 @@ func (f *Fleet) staleWarm(i *store.Instance) (string, bool) {
 	if !ok {
 		return "its size is no longer configured", true
 	}
-	if i.Platform != size.Platform() || i.Resources != size.Resources() || i.Image != size.Image {
+	if i.Platform != size.Platform() || i.Resources != f.sizeResources(size) || i.Image != size.Image {
 		return "its size changed", true
 	}
 	if w, ok := f.cfg.Warm[i.Size]; ok {
@@ -501,7 +509,7 @@ func (f *Fleet) warmExcluding(pending *store.Instance, skip map[string]bool) *st
 	now := f.now()
 	var best *store.Instance
 	for _, i := range f.live {
-		if i.Purpose != api.PurposeWarm || i.HadJob() || i.Runner != "" || !sameSpec(i, pending) || (i.State != api.InstanceReady && i.State != api.InstanceBooting) {
+		if i.Purpose != api.PurposeWarm || i.HadJob() || i.Runner != "" || !f.sameSpec(i, pending) || (i.State != api.InstanceReady && i.State != api.InstanceBooting) {
 			continue
 		}
 		if skip[i.AgentID] {
@@ -633,7 +641,7 @@ func (f *Fleet) warmContended(w *store.Instance, has share) bool {
 		if m == nil {
 			m = f.machineFor(now, a, false)
 		}
-		if m.Could(now, request(p)) {
+		if m.Could(now, f.request(p)) {
 			return true
 		}
 	}
@@ -641,8 +649,9 @@ func (f *Fleet) warmContended(w *store.Instance, has share) bool {
 }
 
 // alike reports whether two VMs need the same of a machine.
-func alike(a, b *store.Instance) bool {
-	return a.Purpose == b.Purpose && a.Size == b.Size && a.Platform == b.Platform && a.Resources == b.Resources &&
+func (f *Fleet) alike(a, b *store.Instance) bool {
+	return a.Purpose == b.Purpose && a.Size == b.Size && a.Platform == b.Platform &&
+		f.floorResources(a.Resources, a.Image) == f.floorResources(b.Resources, b.Image) &&
 		a.Image == b.Image && maps.Equal(a.Machines, b.Machines)
 }
 
@@ -655,8 +664,39 @@ func hasLabels(have, want map[string]string) bool {
 	return true
 }
 
-func request(i *store.Instance) scheduler.Request {
-	return scheduler.Request{Platform: i.Platform, Resources: i.Resources, Image: i.Image, Labels: i.Machines}
+func (f *Fleet) imageDiskGiB(name string) int64 {
+	if name == "" || f.cfg.ImageDiskGiB == nil {
+		return 0
+	}
+	return max(0, f.cfg.ImageDiskGiB(name))
+}
+
+func (f *Fleet) floorResources(r api.Resources, image string) api.Resources {
+	if floor := f.imageDiskGiB(image); floor > r.DiskGiB {
+		r.DiskGiB = floor
+	}
+	return r
+}
+
+func (f *Fleet) sizeResources(s config.Size) api.Resources {
+	return f.floorResources(s.Resources(), s.Image)
+}
+
+// EffectiveResources returns s's resources with DiskGiB floored to the active
+// virtual disk size of s.Image, preserving larger configured values.
+func (f *Fleet) EffectiveResources(s config.Size) api.Resources {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.sizeResources(s)
+}
+
+func (f *Fleet) request(i *store.Instance) scheduler.Request {
+	return scheduler.Request{
+		Platform:  i.Platform,
+		Resources: f.floorResources(i.Resources, i.Image),
+		Image:     i.Image,
+		Labels:    i.Machines,
+	}
 }
 
 func (f *Fleet) machineFor(now time.Time, a *agent, withUsed bool) *scheduler.Machine {
@@ -692,7 +732,7 @@ func (f *Fleet) machineFor(now time.Time, a *agent, withUsed bool) *scheduler.Ma
 			m.Reserve(scheduler.Request{Resources: b})
 		}
 		for _, i := range f.byAgent[a.row.ID] {
-			m.Reserve(request(i))
+			m.Reserve(f.request(i))
 		}
 	}
 	return m
@@ -863,7 +903,7 @@ func (f *Fleet) placeWith(ctx context.Context, requested *store.Instance, prefer
 			// Existing gitlab-runner VMs already have their ID and cannot use another.
 			canWarm := i.Purpose == api.PurposeGitHub || (i == requested && i.Purpose != api.PurposeWarm)
 			aged := now.Sub(i.CreatedAt) > holdAfter
-			if idx := slices.IndexFunc(nowhere, func(v *miss) bool { return alike(v.sample, i) }); idx >= 0 {
+			if idx := slices.IndexFunc(nowhere, func(v *miss) bool { return f.alike(v.sample, i) }); idx >= 0 {
 				v := nowhere[idx]
 				if canWarm && !v.warmTried {
 					ok, err := tryWarm(i)
@@ -881,7 +921,7 @@ func (f *Fleet) placeWith(ctx context.Context, requested *store.Instance, prefer
 				wantHold := !inFloorPass && !v.heldTried && aged
 				wantFloorRoom := inFloorPass && needFloorRoom(i) && (!v.roomTried || aged && !v.holdExhausted)
 				if wantHold || wantFloorRoom {
-					possible, hold, err := ensureRoom(i, request(i))
+					possible, hold, err := ensureRoom(i, f.request(i))
 					if err != nil {
 						return claimed, err
 					}
@@ -911,7 +951,7 @@ func (f *Fleet) placeWith(ctx context.Context, requested *store.Instance, prefer
 					continue
 				}
 			}
-			r, from := request(i), machines
+			r, from := f.request(i), machines
 			if i.Purpose == api.PurposeWarm && len(wanted) > 0 {
 				from = slices.DeleteFunc(slices.Clone(machines), func(m *scheduler.Machine) bool { return wanted[m.ID] })
 			}
@@ -940,6 +980,7 @@ func (f *Fleet) placeWith(ctx context.Context, requested *store.Instance, prefer
 			m.Reserve(r)
 			if err := f.save(ctx, i, func(i *store.Instance) {
 				i.AgentID, i.State, i.PlacedAt = m.ID, api.InstanceBooting, f.now()
+				i.Resources = r.Resources
 			}); err != nil {
 				return claimed, err
 			}
@@ -955,7 +996,7 @@ func (f *Fleet) placeWith(ctx context.Context, requested *store.Instance, prefer
 // a job of another size give way. If that is not enough, a machine is kept free
 // for it after a while. Otherwise smaller jobs could go on filling every gap.
 func (f *Fleet) makeRoom(ctx context.Context, now time.Time, machines []*scheduler.Machine, i *store.Instance, ending, idle map[string][]*store.Instance) (*scheduler.Machine, error) {
-	r := request(i)
+	r := f.request(i)
 	var hold *scheduler.Machine
 	var give []*store.Instance // the fewest that are enough
 	readyCount := func(list []*store.Instance) int {
@@ -974,7 +1015,7 @@ func (f *Fleet) makeRoom(ctx context.Context, now time.Time, machines []*schedul
 		}
 		plan := m.Clone()
 		for _, v := range ending[m.ID] {
-			plan.Release(request(v))
+			plan.Release(f.request(v))
 		}
 		idleOn := slices.Clone(idle[m.ID])
 		slices.SortFunc(idleOn, warmEvictOrder)
@@ -986,7 +1027,7 @@ func (f *Fleet) makeRoom(ctx context.Context, now time.Time, machines []*schedul
 			if v.Purpose != api.PurposeWarm || v.State == api.InstanceEnding || v.HadJob() || v.Runner != "" || !v.AssignedAt.IsZero() {
 				continue
 			}
-			plan.Release(request(v))
+			plan.Release(f.request(v))
 			cand = append(cand, v)
 		}
 		if plan.Fits(now, r) && (hold == nil || cmp.Or(
@@ -1686,7 +1727,7 @@ func (f *Fleet) adaptiveWarm(i *store.Instance, now time.Time) (config.Warm, boo
 		return config.Warm{}, false
 	}
 	size, ok := f.cfg.Sizes[i.Size]
-	if !ok || i.Platform != size.Platform() || i.Resources != size.Resources() || i.Image != size.Image {
+	if !ok || i.Platform != size.Platform() || i.Resources != f.sizeResources(size) || i.Image != size.Image {
 		return config.Warm{}, false
 	}
 	a := f.agents[i.AgentID]
@@ -1840,7 +1881,7 @@ func (f *Fleet) keepWarm(ctx context.Context) error {
 		for n := len(waiting); n < want; n++ {
 			i := &store.Instance{
 				ID: id.New("ins"), Purpose: api.PurposeWarm, Size: name,
-				Platform: size.Platform(), Resources: size.Resources(), Image: size.Image,
+				Platform: size.Platform(), Resources: f.sizeResources(size), Image: size.Image,
 				Machines: maps.Clone(w.Machines),
 				State:    api.InstancePending, CreatedAt: now,
 			}

@@ -104,7 +104,7 @@ func (f *Fleet) Machines() []api.Machine {
 			m.RestingSince, m.RestingUntil, m.RestReason = a.failedAt, a.restUntil, a.failure
 		}
 		for _, i := range f.byAgent[a.row.ID] {
-			m.Used = m.Used.Add(i.Resources)
+			m.Used = m.Used.Add(f.floorResources(i.Resources, i.Image))
 			m.Instances++
 		}
 		out = append(out, m)
@@ -122,7 +122,7 @@ func (f *Fleet) Blocked(size string, labels map[string]string) (verdicts []sched
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	r := scheduler.Request{Platform: s.Platform(), Resources: s.Resources(), Image: s.Image, Labels: labels}
+	r := scheduler.Request{Platform: s.Platform(), Resources: f.sizeResources(s), Image: s.Image, Labels: labels}
 	never, _ = scheduler.Impossible(f.now(), f.machines(), r)
 	m, verdicts := scheduler.Pick(f.now(), f.machines(), r)
 	if m != nil {

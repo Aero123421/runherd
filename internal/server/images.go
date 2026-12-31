@@ -80,6 +80,50 @@ type imagesPart struct {
 type imagesView struct {
 	plans   map[string]imagesPlan // by image name
 	digests []string
+	diskGiB map[string]int64 // active build virtual disk size by image name
+}
+
+// imageManifestDiskGiB returns the virtual disk size recorded in b's manifest,
+// or 0 when unavailable. Compressed/sparse file size (b.Size) is never used.
+func imageManifestDiskGiB(b *store.Image) int64 {
+	if b == nil || b.Manifest == "" {
+		return 0
+	}
+	var m api.ImageManifest
+	if err := json.Unmarshal([]byte(b.Manifest), &m); err != nil || m.DiskGiB <= 0 {
+		return 0
+	}
+	return m.DiskGiB
+}
+
+// seedDiskGiB populates view with active image virtual disk sizes before
+// fleet.Open runs so startup warm-VM reconciliation sees the same floor as
+// normal operation.
+func (p *imagesPart) seedDiskGiB(ctx context.Context, s *Server) error {
+	rows, err := s.db.Images(ctx)
+	if err != nil {
+		return err
+	}
+	disks := map[string]int64{}
+	for _, b := range rows {
+		if b.Active {
+			if d := imageManifestDiskGiB(b); d > 0 {
+				disks[b.Name] = d
+			}
+		}
+	}
+	p.view.Store(&imagesView{diskGiB: disks})
+	return nil
+}
+
+// diskGiB returns the active build's virtual disk size in GiB, or 0 when
+// unknown. The fleet calls it with its lock held, so it only reads the atomic
+// view.
+func (p *imagesPart) diskGiB(name string) int64 {
+	if v := p.view.Load(); v != nil {
+		return v.diskGiB[name]
+	}
+	return 0
 }
 
 // imagesPlan is what machines need to know of one image.
@@ -379,6 +423,14 @@ func (p *imagesPart) update(ctx context.Context, s *Server) error {
 		p.judgeUnserved(report, name, img, plan.active, able, now)
 	}
 	p.bad = bad
+	for name, plan := range view.plans {
+		if d := imageManifestDiskGiB(plan.active); d > 0 {
+			if view.diskGiB == nil {
+				view.diskGiB = map[string]int64{}
+			}
+			view.diskGiB[name] = d
+		}
+	}
 	for _, b := range p.all {
 		view.digests = append(view.digests, b.Digest)
 	}

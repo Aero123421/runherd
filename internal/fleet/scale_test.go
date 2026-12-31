@@ -84,9 +84,9 @@ func verifySaturated(b *testing.B, f *Fleet, want int) {
 			if f.belowFloor(i, has) {
 				floored++
 			}
-			if !slices.ContainsFunc(kinds, func(v *store.Instance) bool { return alike(v, i) }) {
+			if !slices.ContainsFunc(kinds, func(v *store.Instance) bool { return f.alike(v, i) }) {
 				kinds = append(kinds, i)
-				if r := request(i); !slices.ContainsFunc(ms, func(m *scheduler.Machine) bool { return m.Could(now, r) }) {
+				if r := f.request(i); !slices.ContainsFunc(ms, func(m *scheduler.Machine) bool { return m.Could(now, r) }) {
 					b.Fatalf("kind %s/%s/%v matches no machine", i.Purpose, i.Size, i.Machines)
 				} else if m, _ := scheduler.Pick(now, ms, r); m != nil {
 					b.Fatalf("kind %s/%s/%v unexpectedly fits on %s", i.Purpose, i.Size, i.Machines, m.ID)

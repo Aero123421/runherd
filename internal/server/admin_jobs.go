@@ -504,7 +504,7 @@ func (a adminAPI) listSizes(r *http.Request, who auth.Identity) (any, error) {
 	out := []api.Size{}
 	for _, name := range slices.Sorted(maps.Keys(a.cfg.Sizes)) {
 		size := a.cfg.Sizes[name]
-		s := api.Size{Name: name, Platform: size.Platform(), Resources: size.Resources(), Image: size.Image}
+		s := api.Size{Name: name, Platform: size.Platform(), Resources: a.fleet.EffectiveResources(size), Image: size.Image}
 		for _, m := range machines {
 			if adminAble(m, size) {
 				s.Machines++
