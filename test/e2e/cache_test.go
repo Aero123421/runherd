@@ -191,6 +191,7 @@ var sha256Line = regexp.MustCompile(`(?m)^([0-9a-f]{64})  file$`)
 // and verifies the exact bytes and SHA-256 digest in the job.
 func TestCacheRangeResume(t *testing.T) {
 	t.Parallel()
+	const digest = "if command -v sha256sum >/dev/null; then sha256sum file; else shasum -a 256 file; fi"
 	for name, baseEnv := range map[string]map[string]string{"version 2": {}, "version 1": {"CACHE_V1": "1"}} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -198,7 +199,7 @@ func TestCacheRangeResume(t *testing.T) {
 			w.github.Install("acme", "Organization")
 			one := w.machine("one", big, nil)
 			saved := w.job(githubtest.Job{
-				Script: fmt.Sprintf("head -c %d /dev/urandom > file; cksum file; sha256sum file; $NODE save file linux-1\n", 8<<20),
+				Script: fmt.Sprintf("head -c %d /dev/urandom > file; cksum file; %s; $NODE save file linux-1\n", 8<<20, digest),
 				Env:    baseEnv,
 			})
 			says(t, saved, "saved linux-1", `Runherd: saved "linux-1" \(8 MiB\) in \d+\.\d s\.`)
@@ -216,7 +217,7 @@ func TestCacheRangeResume(t *testing.T) {
 			w.machine("two", big, nil)
 
 			rangeEnv := map[string]string{"CACHE_RANGE": "1", "CACHE_V1": baseEnv["CACHE_V1"]}
-			restoreScript := "$NODE restore file linux-2 linux-1; [ ! -e file ] || { cksum file; sha256sum file; }\n"
+			restoreScript := "$NODE restore file linux-2 linux-1; [ ! -e file ] || { cksum file; " + digest + "; }\n"
 			log := w.job(githubtest.Job{Script: restoreScript, Env: rangeEnv})
 			if !line.cut.Load() || line.conns.Load() < 2 {
 				t.Errorf("peer transfer was not interrupted and resumed: cut=%v conns=%d", line.cut.Load(), line.conns.Load())

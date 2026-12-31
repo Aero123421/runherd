@@ -1,12 +1,12 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # Prints the licences of all modules and subpackages that end up in the programs.
-set -eu
+set -euo pipefail
 cd "$(dirname "$0")/.."
 
 packages=$(
 	for target in linux/amd64 linux/arm64 darwin/arm64 windows/amd64; do
 		CGO_ENABLED=0 GOOS=${target%/*} GOARCH=${target#*/} go list -deps \
-			-f '{{if and .Module (not .Module.Main)}}{{.Module.Path}} {{.Module.Version}} {{.ImportPath}} {{.Module.Dir}}{{end}}' ./cmd/...
+			-f '{{if and .Module (not .Module.Main)}}{{.Module.Path}} {{.Module.Version}} {{.ImportPath}} {{.Module.Dir}}{{end}}' ./cmd/... || exit 1
 	done
 )
 

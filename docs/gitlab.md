@@ -5,6 +5,11 @@ fresh VM, from the same pool as the jobs of GitHub.
 
 ## Set up
 
+The generated configuration gives GitLab Runner a shared S3 key. Each runner that holds it can read and write
+**all GitLab caches on this Runherd server**. The group limits which VMs the runner can manage. Cache paths
+keep projects with the same ID on different GitLab instances apart during normal use. Use separate Runherd
+deployments for runner administrators who must not have access to one another's caches.
+
 1. Create a runner in GitLab under *Settings → CI/CD → Runners* of a project or group, or in the admin area for
    everybody. Give it a tag, such as `runherd-linux`, and keep its token, which starts with `glrt-`.
 

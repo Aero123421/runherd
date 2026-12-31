@@ -11,7 +11,7 @@ that is enforced, and what is *not* protected.
 | Operators | stopping, pausing and resuming work |
 | The server | all credentials: GitHub App keys, the CA, the cache policy |
 | An agent | its own VMs and the bytes of the cache it holds; nothing about other machines |
-| `gitlab-runner` (with `fleeting-plugin-runherd`) | creating, connecting to over SSH, and ending VMs in its exact assigned group, and that GitLab cache scope |
+| `gitlab-runner` (with `fleeting-plugin-runherd`) | managing VMs in its assigned group and, with the shared S3 key, reading and writing all GitLab caches on this Runherd server |
 | People with write access to a repository | whatever its jobs can do, inside a VM, for that repository |
 | A job's code | nothing outside its VM and its repository's cache |
 | Pull requests from forks | nothing; they do not run unless `allow_forks` is set |

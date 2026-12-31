@@ -55,16 +55,12 @@ validate_version() {
 }
 
 validate_dir() {
-	nl='
-'
-	cr=$(printf '\r')
-	tab=$(printf '\t')
 	case $1 in
 	/*) ;;
 	*) fail "RUNHERD_DIR must be an absolute path." ;;
 	esac
 	case $1 in
-	*"$nl"* | *"$cr"* | *"$tab"* | *\\*)
+	*[[:cntrl:]]* | *\\*)
 		fail "RUNHERD_DIR must not contain control characters or backslashes."
 		;;
 	esac

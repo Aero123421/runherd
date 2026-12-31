@@ -12,6 +12,14 @@ case "$VERSION" in
 	;;
 esac
 export VERSION
+if command -v sha256sum >/dev/null; then
+	checksum() { sha256sum "$@"; }
+elif command -v shasum >/dev/null; then
+	checksum() { shasum -a 256 "$@"; }
+else
+	echo 'Install sha256sum or shasum to build a release.' >&2
+	exit 1
+fi
 out=dist/release
 rm -rf "$out"
 mkdir -p "$out"
@@ -49,5 +57,5 @@ for arch in amd64 arm64; do
 	done
 done
 
-(cd "$out" && sha256sum -- runherd-* fleeting-plugin-runherd-* *.txt >SHA256SUMS && sha256sum -c SHA256SUMS >/dev/null)
+(cd "$out" && checksum -- runherd-* fleeting-plugin-runherd-* *.txt >SHA256SUMS && checksum -c SHA256SUMS >/dev/null)
 ls -l "$out"
