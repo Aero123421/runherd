@@ -37,8 +37,8 @@ const fixedSubjects = new Set(['machines', 'targets', 'audit log', 'clock', 'web
 const subjectJa = new Map(answers.filter(([text]) => fixedSubjects.has(text)));
 // Only placeholders that hold another server message or duration are translated.
 const nestedArgs = new Map([
-  ["1 job waits for {0}, which no machine can run: {1}", { 1: 'said' }],
-  ["{0} jobs wait for {1}, which no machine can run: {2}", { 2: 'said' }],
+  ["1 job waits for {0}, which no machine can run: {1}", { 1: 'saidList' }],
+  ["{0} jobs wait for {1}, which no machine can run: {2}", { 2: 'saidList' }],
   ["VMs fail there before they get a job: {0}", { 0: 'said' }],
   ["The clock of this server is {0} ahead of GitHub's.", { 0: 'duration' }],
   ["The clock of this server is {0} behind of GitHub's.", { 0: 'duration' }],
@@ -59,17 +59,23 @@ const known = answers.filter(([text]) => !fixedSubjects.has(text)).map(([text, j
 ]);
 
 function saidDuration(text) {
-  text = text.replace(/\b(\d+h)0m0s\b|\b(\d+m)0s\b/g, '$1$2'); // as Go writes a duration
-  if (language !== 'ja') return text;
-  const time = text.match(/^(\d+)([hms])$/);
-  return time ? t({ h: '{0} h', m: '{0} min', s: '{0} s' }[time[2]], time[1]) : text;
+  if (language !== 'ja') {
+    return text.replace(/\b(\d+h)0m0s\b|\b(\d+m)0s\b/g, '$1$2'); // as Go writes a duration
+  }
+  const full = text.match(/^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/);
+  if (!full || (!full[1] && !full[2] && !full[3])) return text;
+  const parts = [['h', full[1], '{0} h'], ['m', full[2], '{0} min'], ['s', full[3], '{0} s']]
+    .filter(([, value]) => value !== undefined);
+  const nonZero = parts.filter(([, value]) => value !== '0');
+  const shown = nonZero.length ? nonZero : [parts[parts.length - 1]];
+  return shown.map(([, value, key]) => t(key, value)).join(' ');
 }
 
 /**
  * said translates what the server says, leaving names, commands, IDs and free-form
  * reasons untouched. Unknown parts stay as they are.
  */
-function said(text) {
+function said(text, allowList = false) {
   if (!text) return text;
   for (const [pattern, en, ja, nested] of known) {
     const m = text.match(pattern);
@@ -77,15 +83,17 @@ function said(text) {
     const args = m.slice(1).map((arg, i) => {
       const kind = nested?.[i];
       if (kind === 'duration') return saidDuration(arg);
-      if (kind === 'said') return language === 'ja' ? said(arg) : arg;
+      if (kind === 'said') return language === 'ja' ? said(arg, false) : arg;
+      if (kind === 'saidList') return language === 'ja' ? said(arg, true) : arg;
       return arg;
     });
     return fill(language === 'ja' ? ja : en, args);
   }
-  if (language !== 'ja') return text;
+  if (language !== 'ja' || !allowList) return text;
   const parts = text.split('; ');
-  const spoken = parts.length > 1 ? parts.map(said) : parts;
-  return spoken.some((part, i) => part !== parts[i]) ? spoken.join('、') : text;
+  if (parts.length < 2) return text;
+  const spoken = parts.map(part => said(part, false));
+  return spoken.every((part, i) => part !== parts[i]) ? spoken.join('、') : text;
 }
 
 /** subjectText only translates built-in problem subjects, not machines with those names. */
@@ -95,7 +103,14 @@ function subjectText(p) {
   const isFixed =
     (p.subject === 'machines' && msg === 'There is no machine yet, so nothing can run.') ||
     (p.subject === 'targets' && msg === 'Nothing sends jobs here yet.') ||
-    (p.subject === 'audit log' && !msg.startsWith('The machine ') && !msg.startsWith('VMs ') && !msg.startsWith('Image ')) ||
+    (p.subject === 'audit log' && (
+      msg.startsWith('Could not ') ||
+      msg === "the server's mark at the end of the audit log was removed" ||
+      msg === "the server's mark at the end of the audit log was replaced" ||
+      msg === 'the audit log was changed' ||
+      msg.startsWith('the audit log was changed: ') ||
+      msg.startsWith('the audit log was changed at or before event ')
+    )) ||
     (p.subject === 'clock' && msg.startsWith('The clock of this server is ')) ||
     (p.subject === 'web interface' && (msg.startsWith('The certificate ') || msg.startsWith('It does not work: ')));
   return isFixed ? (subjectJa.get(p.subject) ?? p.subject) : p.subject;
@@ -118,8 +133,11 @@ class Failure extends Error {
 
 // What the page asks for by itself does not keep a session alive, so an open page
 // that nobody uses ends up signed out.
-let used = Date.now();
+let used = Date.now(), pressedInContent = false;
 for (const kind of ['pointerdown', 'keydown']) addEventListener(kind, () => { used = Date.now(); }, true);
+addEventListener('pointerdown', e => { pressedInContent = e.button === 0 && Boolean($('content')?.contains(e.target)); }, true);
+for (const kind of ['pointerup', 'pointercancel', 'contextmenu', 'dragstart']) addEventListener(kind, () => { pressedInContent = false; }, true);
+addEventListener('blur', () => { pressedInContent = false; });
 
 async function api(method, path, body, options = {}) {
   const headers = {};
@@ -256,9 +274,14 @@ function action(label, title, text, call) {
       const button = e.currentTarget;
       const reason = await ask(title, text, label);
       if (reason === null) return;
+      const hadFocus = document.activeElement === button;
       button.disabled = true;
       try { await call(reason); } catch (err) { say(err.message); }
       button.disabled = false;
+      if (hadFocus && (document.activeElement === button || document.activeElement === document.body)) {
+        button.blur?.();
+        $('main').focus({ preventScroll: true });
+      }
       refresh();
     },
   }, label);
@@ -530,7 +553,78 @@ function scheduleRefresh() {
 }
 
 function markNav(name) {
-  for (const a of $('nav').querySelectorAll('a')) a.toggleAttribute('aria-current', a.hash === `#/${name}`);
+  for (const a of $('nav').querySelectorAll('a')) a.toggleAttribute('aria-current', name !== null && a.hash === `#/${name}`);
+}
+
+function rowOf(el) {
+  let cur = el;
+  while (cur && cur.tagName?.toLowerCase() !== 'tr') cur = cur.parentNode;
+  return cur;
+}
+
+function rowIdentity(tr) {
+  const first = tr.children[0];
+  if (!first) return null;
+  const href = first.querySelector?.('a')?.getAttribute('href') ?? '';
+  const text = (first.textContent ?? '').trim();
+  if (!href && !text) return null;
+  return { href, text };
+}
+
+function isBusy(box) {
+  if (!getSelection().isCollapsed || pressedInContent) return true;
+  const active = document.activeElement;
+  if (!active || active === document.body || !box.contains(active)) return false;
+  const tag = active.tagName?.toLowerCase();
+  if (tag === 'input' || tag === 'textarea' || tag === 'select' || active.isContentEditable) return true;
+  return tag === 'button' && Boolean(active.disabled);
+}
+
+function captureFocus(box) {
+  const active = document.activeElement;
+  if (!active || active === document.body || !box.contains(active)) return null;
+  const tag = active.tagName?.toLowerCase();
+  if (tag === 'a') {
+    const href = active.getAttribute('href');
+    return href ? { tag: 'a', href } : null;
+  }
+  if (tag === 'button') {
+    const tr = rowOf(active);
+    if (tr) {
+      const id = rowIdentity(tr);
+      if (!id) return null;
+      const index = [...tr.querySelectorAll('button')].indexOf(active);
+      return { tag: 'button', ...id, label: active.textContent, index };
+    }
+    const buttons = [...box.querySelectorAll('button')].filter(b => !rowOf(b));
+    return { tag: 'button', label: active.textContent, index: buttons.indexOf(active) };
+  }
+  return null;
+}
+
+function restoreFocus(box, saved) {
+  if (!saved) return;
+  let target = null;
+  if (saved.tag === 'a') {
+    target = [...box.querySelectorAll('a')].find(a => a.getAttribute('href') === saved.href) ?? null;
+  } else if (saved.tag === 'button' && 'href' in saved) {
+    const rows = [...box.querySelectorAll('tr')].filter(tr => {
+      const id = rowIdentity(tr);
+      return id && id.href === saved.href && id.text === saved.text;
+    });
+    for (const row of rows) {
+      const candidate = row.querySelectorAll('button')[saved.index];
+      if (candidate && candidate.textContent === saved.label) {
+        target = candidate;
+        break;
+      }
+    }
+  } else if (saved.tag === 'button') {
+    const candidate = [...box.querySelectorAll('button')].filter(b => !rowOf(b))[saved.index];
+    if (candidate && candidate.textContent === saved.label) target = candidate;
+  }
+  if (target) target.focus({ preventScroll: true });
+  else $('main').focus({ preventScroll: true });
 }
 
 function filters() {
@@ -549,10 +643,17 @@ async function refresh() {
   activeAbort = controller;
   refreshing = true;
   const mine = ++round;
-  const [name = '', arg] = location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent);
-  const page = arg ? { jobs: 'job', machines: 'machine' }[name] : name || 'overview';
   const here = location.hash;
+  let name = null;
   try {
+    let arg;
+    try {
+      [name = '', arg] = here.replace(/^#\/?/, '').split('/').map(decodeURIComponent);
+    } catch {
+      name = null;
+      throw new Failure(404, t('Page not found.'));
+    }
+    const page = arg ? { jobs: 'job', machines: 'machine' }[name] : name || 'overview';
     const result = await (pages[page] ?? pages.overview)(arg, controller.signal);
     if (mine !== round || controller.signal.aborted) return; // somebody moved on meanwhile
     const content = Array.isArray(result) ? result : result.content;
@@ -563,11 +664,14 @@ async function refresh() {
       if (shown !== null && shown !== here) $('main').focus();
       shown = here;
     }
-    // Do not pull the page away from under a selection or a button in use.
-    const box = $('content'), busy = !getSelection().isCollapsed || box.contains(document.activeElement) && document.activeElement !== document.body;
+    // Do not pull the page away from under a selection, an edited control, or a button being pressed.
+    const box = $('content');
+    const busy = isBusy(box);
     const next = h('div', null, content);
     if (!busy || box.childElementCount === 0) {
+      const savedFocus = captureFocus(box);
       box.replaceChildren(...next.childNodes);
+      restoreFocus(box, savedFocus);
       $('fresh').textContent = t('As of {0}', new Date().toLocaleTimeString(language));
     }
     if ($('notice').dataset.kind === 'offline') { say(); $('notice').dataset.kind = ''; }

@@ -79,6 +79,7 @@ export const texts = {
   "Open the job": "ジョブを開く",
   "Operation": "運用",
   "Overview": "概要",
+  "Page not found.": "ページが見つかりません。",
   "Pages": "ページ",
   "Pause": "一時停止",
   "Pause everything": "すべて一時停止",

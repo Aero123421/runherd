@@ -14,7 +14,7 @@ class FakeNode {
   constructor(tag, text = '') {
     this.tagName = tag;
     this.nodeType = tag === '#text' ? 3 : 1;
-    this.textContent = text;
+    this._text = text;
     this.attrs = new Map();
     this.dataset = {};
     this.style = {};
@@ -27,6 +27,17 @@ class FakeNode {
     this.value = '';
     this.returnValue = 'cancel';
     this.focused = false;
+    this.onfocus = null;
+    this.onblur = null;
+  }
+  get textContent() {
+    if (this.nodeType === 3 || this.children.length === 0) return this._text;
+    return this.children.map(c => c.textContent).join('');
+  }
+  set textContent(value) {
+    for (const c of this.children) c.parentNode = null;
+    this.children = [];
+    this._text = String(value ?? '');
   }
   get childNodes() { return this.children; }
   get childElementCount() { return this.children.filter(c => c.nodeType === 1).length; }
@@ -37,6 +48,10 @@ class FakeNode {
     if (k === 'id') this.id = String(v);
     if (k === 'value') this.value = String(v);
     if (k === 'href') this.href = String(v);
+    if (k.startsWith('data-')) {
+      const prop = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      this.dataset[prop] = String(v);
+    }
   }
   getAttribute(k) { return this.attrs.get(k) ?? null; }
   toggleAttribute(k, force) {
@@ -61,7 +76,14 @@ class FakeNode {
     this.listeners.set(type, remaining);
   }
   click() { return this.dispatch('click'); }
-  focus() { this.focused = true; }
+  focus() {
+    this.focused = true;
+    this.onfocus?.(this);
+  }
+  blur() {
+    this.focused = false;
+    this.onblur?.(this);
+  }
   showModal() { this.open = true; }
   close(value) {
     this.returnValue = value;
@@ -123,8 +145,14 @@ class FakeNode {
 
 function createHarness({ lang = 'en', hash = '#/', fetcher }) {
   const byId = new Map();
+  const wire = el => {
+    el.onfocus = node => { document.activeElement = node; };
+    el.onblur = node => { if (document.activeElement === node) document.activeElement = document.body; };
+    return el;
+  };
+
   const make = (id, tag = 'div') => {
-    const el = new FakeNode(tag);
+    const el = wire(new FakeNode(tag));
     el.id = id;
     byId.set(id, el);
     return el;
@@ -171,8 +199,8 @@ function createHarness({ lang = 'en', hash = '#/', fetcher }) {
       };
       return find(byId.get('main'));
     },
-    createElement: tag => new FakeNode(tag.toLowerCase()),
-    createElementNS: (_ns, tag) => new FakeNode(tag.toLowerCase()),
+    createElement: tag => wire(new FakeNode(tag.toLowerCase())),
+    createElementNS: (_ns, tag) => wire(new FakeNode(tag.toLowerCase())),
     querySelectorAll: sel => byId.get('main').querySelectorAll(sel),
     addEventListener(type, fn) {
       const list = docListeners.get(type) ?? [];
@@ -189,6 +217,7 @@ function createHarness({ lang = 'en', hash = '#/', fetcher }) {
     static now() { return now; }
   };
 
+  const selection = { isCollapsed: true };
   const sandbox = {
     answers,
     texts,
@@ -200,9 +229,10 @@ function createHarness({ lang = 'en', hash = '#/', fetcher }) {
     URLSearchParams,
     AbortController,
     encodeURIComponent,
+    decodeURIComponent,
     console,
     fetch: (url, init) => fetcher(url, init),
-    getSelection: () => ({ isCollapsed: true }),
+    getSelection: () => selection,
     addEventListener(type, fn) {
       const list = windowListeners.get(type) ?? [];
       list.push(fn);
@@ -249,16 +279,22 @@ function createHarness({ lang = 'en', hash = '#/', fetcher }) {
   const buttonNamed = label => byId.get('main').querySelectorAll('button').find(b => b.text === label)
     ?? byId.get('notice').querySelectorAll('button').find(b => b.text === label);
 
-  const confirm = async (label, reason = '') => {
+  const confirm = async (label, reason = '', { restoreFocus = false } = {}) => {
     const btn = buttonNamed(label);
     assert.ok(btn, `button ${label} not found`);
+    if (restoreFocus) btn.focus();
     const click = btn.dispatch('click');
     await flush(2);
     assert.equal(ask.open, true);
     reasonInput.value = reason;
     ask.close('ok');
+    if (restoreFocus) btn.focus();
     await click;
     await flush();
+  };
+
+  const emitWindow = (type, event = {}) => {
+    for (const fn of windowListeners.get(type) ?? []) fn(event);
   };
 
   return {
@@ -268,12 +304,14 @@ function createHarness({ lang = 'en', hash = '#/', fetcher }) {
     reasonInput,
     document,
     location,
+    selection,
     flush,
     advance,
     navigate,
     pendingTimers,
     buttonNamed,
     confirm,
+    emitWindow,
     get replacedLocation() { return replacedLocation; },
   };
 }
@@ -647,4 +685,250 @@ test('Web UI Low (B + S): ending, stop button, single overview fetch, banner rac
 
   await scoped.navigate('#/cache');
   assert.doesNotMatch(scoped.byId.get('main').text, /Cache hits|Found|Not found/);
+});
+
+test('confirming an action moves focus off the button and keeps polling alive', async () => {
+  let machineDrained = false;
+  let running = 1;
+  let paused = null;
+  let targetPaused = false;
+  let showLink = true;
+  let showUseImage = true;
+
+  const h = createHarness({
+    hash: '#/machines/alpha',
+    fetcher(url, init) {
+      if (init?.method === 'PATCH' && url === '/api/v1/machines/m1') {
+        machineDrained = JSON.parse(init.body).drained;
+        return Promise.resolve(jsonResp(204, null));
+      }
+      if (init?.method === 'PATCH' && url === '/api/v1/targets/t1') {
+        targetPaused = JSON.parse(init.body).paused;
+        return Promise.resolve(jsonResp(204, null));
+      }
+      if (init?.method === 'POST' && url === '/api/v1/resume') {
+        paused = null;
+        return Promise.resolve(jsonResp(204, null));
+      }
+      if (url === '/api/v1/whoami') return Promise.resolve(jsonResp(200, { name: 'adm', role: 'admin' }));
+      if (url === '/api/v1/machines/alpha') return Promise.resolve(jsonResp(200, { ...sampleMachine, drained: machineDrained }));
+      if (url === '/api/v1/overview') {
+        return Promise.resolve(jsonResp(200, emptyOverview({
+          paused,
+          running,
+          targets: [{ id: 't1', name: 'acme', paused: targetPaused, running: 0, queued: 0, url: 'https://github.com/acme' }],
+        })));
+      }
+      if (url === '/api/v1/jobs?limit=15') {
+        return Promise.resolve(jsonResp(200, showLink
+          ? [{ id: 'j1', name: 'build', repo: 'acme/app', label: 'linux', state: 'running', machine: 'alpha', queued_at: '2026-01-01T00:00:00Z' }]
+          : []));
+      }
+      if (url === '/api/v1/images') {
+        const list = [{ id: 'img-1', name: 'ubuntu', active: true, usable: false, machines: [] }];
+        if (showUseImage) list.push({ id: 'img-2', name: 'ubuntu', active: false, usable: true, machines: [] });
+        return Promise.resolve(jsonResp(200, list));
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  await h.flush();
+  assert.ok(h.buttonNamed('Drain'));
+
+  // Browser restores focus to the Drain button when closing the dialog; action() must move focus to #main.
+  await h.confirm('Drain', 'maint', { restoreFocus: true });
+  assert.equal(h.document.activeElement, h.byId.get('main'));
+  assert.equal(h.buttonNamed('Drain'), undefined);
+  assert.ok(h.buttonNamed('Resume'));
+
+  // Subsequent polling continues updating the page.
+  await h.navigate('#/');
+  const targetPause = h.buttonNamed('Pause');
+  assert.ok(targetPause);
+  await h.confirm('Pause', 'hold', { restoreFocus: true });
+  assert.equal(h.document.activeElement, h.byId.get('main'));
+  assert.ok(h.buttonNamed('Resume'));
+  running = 9;
+  await h.advance(5000);
+  assert.match(h.byId.get('main').text, /9/);
+
+  // Canceling the dialog leaves focus on the enabled button, and polling still updates while keeping focus there.
+  const resumeTarget = h.buttonNamed('Resume');
+  const cancelClick = resumeTarget.dispatch('click');
+  await h.flush(2);
+  h.ask.close('cancel');
+  resumeTarget.focus();
+  await cancelClick;
+  await h.flush();
+  assert.equal(h.document.activeElement, resumeTarget);
+  running = 11;
+  await h.advance(5000);
+  assert.match(h.byId.get('main').text, /11/);
+  assert.equal(h.document.activeElement.tagName, 'button');
+  assert.equal(h.document.activeElement.text, 'Resume');
+  assert.notEqual(h.document.activeElement, resumeTarget, 'DOM should have been replaced');
+
+  // Focused link keeps keyboard focus across refreshes, and falls back to #main when gone.
+  const jobLink = h.byId.get('main').querySelectorAll('a').find(a => a.hash === '#/jobs/j1');
+  assert.ok(jobLink);
+  jobLink.focus();
+  running = 12;
+  await h.advance(5000);
+  assert.match(h.byId.get('main').text, /12/);
+  assert.equal(h.document.activeElement.hash, '#/jobs/j1');
+  showLink = false;
+  await h.advance(5000);
+  assert.equal(h.document.activeElement, h.byId.get('main'));
+
+  // Duplicate row names (ubuntu): focus stays on Use and falls back to #main if Use disappears instead of jumping to Build.
+  await h.navigate('#/images');
+  const useBtn = h.buttonNamed('Use');
+  assert.ok(useBtn);
+  useBtn.focus();
+  await h.advance(5000);
+  assert.equal(h.document.activeElement.text, 'Use');
+  showUseImage = false;
+  await h.advance(5000);
+  assert.equal(h.document.activeElement, h.byId.get('main'));
+
+  // Non-collapsed selection, active pointer press, focused input, and focused disabled button still defer updates.
+  await h.navigate('#/');
+  h.selection.isCollapsed = false;
+  running = 21;
+  await h.advance(5000);
+  assert.doesNotMatch(h.byId.get('main').text, /21/);
+  h.selection.isCollapsed = true;
+  await h.advance(5000);
+  assert.match(h.byId.get('main').text, /21/);
+
+  const content = h.document.getElementById('content');
+  h.emitWindow('pointerdown', { target: content, button: 0 });
+  running = 22;
+  await h.advance(5000);
+  assert.doesNotMatch(h.byId.get('main').text, /22/);
+  h.emitWindow('pointerup');
+  await h.advance(5000);
+  assert.match(h.byId.get('main').text, /22/);
+
+  // A context menu or drag can consume the corresponding pointerup.
+  for (const [button, end, count] of [[2, null, 31], [0, 'contextmenu', 32], [0, 'dragstart', 33]]) {
+    h.emitWindow('pointerdown', { target: content, button });
+    if (end) h.emitWindow(end);
+    running = count;
+    await h.advance(5000);
+    assert.match(h.byId.get('main').text, new RegExp(String(count)));
+  }
+
+  const fakeInput = h.document.createElement('input');
+  h.document.getElementById('content').append(fakeInput);
+  fakeInput.focus();
+  running = 23;
+  await h.advance(5000);
+  assert.doesNotMatch(h.byId.get('main').text, /23/);
+  fakeInput.blur();
+  const disabledBtn = h.buttonNamed('Pause everything');
+  disabledBtn.disabled = true;
+  disabledBtn.focus();
+  running = 24;
+  await h.advance(5000);
+  assert.doesNotMatch(h.byId.get('main').text, /24/);
+  disabledBtn.disabled = false;
+  await h.advance(5000);
+  assert.match(h.byId.get('main').text, /24/);
+
+  // Banner Resume also moves focus to #main when confirmed.
+  paused = { by: 'ops' };
+  await h.advance(5000);
+  const bannerResume = h.byId.get('notice').querySelectorAll('button').find(b => b.text === 'Resume');
+  assert.ok(bannerResume);
+  bannerResume.focus();
+  const bannerClick = bannerResume.dispatch('click');
+  await h.flush(2);
+  assert.equal(h.ask.open, true);
+  h.reasonInput.value = 'go';
+  h.ask.close('ok');
+  bannerResume.focus();
+  await bannerClick;
+  await h.flush();
+  assert.equal(h.document.activeElement, h.byId.get('main'));
+  assert.equal(h.byId.get('notice').hidden, true);
+});
+
+test('malformed percent-encoding in hash shows 404 and keeps polling alive', async () => {
+  const h = createHarness({
+    lang: 'ja',
+    hash: '#/machines/alpha',
+    fetcher(url) {
+      if (url === '/api/v1/whoami') return Promise.resolve(jsonResp(200, { name: 'op', role: 'operator' }));
+      if (url === '/api/v1/machines/alpha') return Promise.resolve(jsonResp(200, sampleMachine));
+      if (url === '/api/v1/overview') return Promise.resolve(jsonResp(200, emptyOverview({ running: 5 })));
+      if (url === '/api/v1/jobs?limit=15') return Promise.resolve(jsonResp(200, []));
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  await h.flush();
+  assert.ok(h.buttonNamed('切り離す'));
+
+  await h.navigate('#/%');
+  assert.equal(h.buttonNamed('切り離す'), undefined);
+  assert.match(h.byId.get('main').text, /ページが見つかりません。/);
+  assert.equal(h.byId.get('fresh').textContent, '');
+  assert.deepEqual(h.pendingTimers(), [5000]);
+
+  await h.navigate('#/jobs/%E0%A4%A');
+  assert.match(h.byId.get('main').text, /ページが見つかりません。/);
+  assert.deepEqual(h.pendingTimers(), [5000]);
+
+  // Polling timer remains active and navigation recovers cleanly.
+  await h.advance(5000);
+  assert.deepEqual(h.pendingTimers(), [5000]);
+  await h.navigate('#/');
+  assert.match(h.byId.get('main').text, /5/);
+  assert.equal(h.byId.get('notice').hidden, true);
+});
+
+test('said(), subjectText(), and compound durations preserve names and translate accurately', async () => {
+  const ja = createHarness({
+    lang: 'ja',
+    fetcher: url => Promise.resolve(url === '/api/v1/whoami' ? jsonResp(200, { name: 'op', role: 'viewer' }) : jsonResp(200, emptyOverview())),
+  });
+  await ja.flush();
+
+  // Semicolons in machine names must not be split or partially translated.
+  assert.equal(ja.said('a; b is offline'), 'a; b is offline');
+  assert.equal(
+    ja.said('1 job waits for linux, which no machine can run: a; b is offline'),
+    'ジョブ 1 件が linux を待っていますが、実行できるマシンがありません: a; b is offline',
+  );
+  assert.equal(
+    ja.said('1 job waits for linux, which no machine can run: alpha is offline; unknown reason'),
+    'ジョブ 1 件が linux を待っていますが、実行できるマシンがありません: alpha is offline; unknown reason',
+  );
+  assert.equal(ja.said('alpha is offline; beta is drained'), 'alpha is offline; beta is drained');
+  assert.equal(
+    ja.said('1 job waits for clock, which no machine can run: clock is offline; clock has 2 CPUs, 4 needed'),
+    'ジョブ 1 件が clock を待っていますが、実行できるマシンがありません: clock はオフラインです、clock の CPU は 2 個です（必要: 4 個）',
+  );
+
+  // subjectText("audit log") only translates genuine audit log problems.
+  assert.equal(ja.subjectText({ subject: 'audit log', message: 'GitHub: unauthorized' }), 'audit log');
+  assert.equal(ja.subjectText({ subject: 'audit log', message: '1 job waits for linux, which no machine can run: alpha is offline' }), 'audit log');
+  assert.equal(ja.subjectText({ subject: 'audit log', message: 'The access token of gitlab-runner ends on 2027-01-01.' }), 'audit log');
+  assert.equal(ja.subjectText({ subject: 'audit log', message: 'Could not copy new events to audit.file: disk full' }), '監査ログ');
+  assert.equal(ja.subjectText({ subject: 'audit log', message: "the server's mark at the end of the audit log was removed" }), '監査ログ');
+  assert.equal(ja.subjectText({ subject: 'audit log', message: "the server's mark at the end of the audit log was replaced" }), '監査ログ');
+  assert.equal(ja.subjectText({ subject: 'audit log', message: 'the audit log was changed' }), '監査ログ');
+  assert.equal(ja.subjectText({ subject: 'audit log', message: 'the audit log was changed: event 3, and maybe some before it, was removed or replaced' }), '監査ログ');
+  assert.equal(ja.subjectText({ subject: 'audit log', message: 'the audit log was changed at or before event 3' }), '監査ログ');
+
+  // Compound Go durations are translated in Japanese without breaking simple/unknown durations.
+  assert.equal(ja.said('somebody used it in the last 1m30s'), '直近 1 分 30 秒以内に人が使っていました');
+  assert.equal(ja.said('somebody used it in the last 1h30m0s'), '直近 1 時間 30 分以内に人が使っていました');
+  assert.equal(ja.said('somebody used it in the last 1h0m30s'), '直近 1 時間 30 秒以内に人が使っていました');
+  assert.equal(ja.said("The clock of this server is 1h2m3s ahead of GitHub's."), 'このサーバーの時計は GitHub より 1 時間 2 分 3 秒 進んでいます。');
+  assert.equal(ja.said('somebody used it in the last 0s'), '直近 0 秒以内に人が使っていました');
+  assert.equal(ja.said('somebody used it in the last 0m0s'), '直近 0 秒以内に人が使っていました');
+  assert.equal(ja.said('somebody used it in the last 500ms'), '直近 500ms以内に人が使っていました');
 });
