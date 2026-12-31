@@ -236,9 +236,12 @@ func (w *worker) open(ctx context.Context) (*scaleset.MessageSessionClient, erro
 	if err != nil || !exists {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, setupFor)
+	// Whoever stops us now still waits a moment for GitHub's answer, so that the
+	// session can be closed. Otherwise nobody else gets one for minutes.
+	asking, cancel := context.WithTimeout(context.WithoutCancel(ctx), setupFor)
 	defer cancel()
-	session, err := w.client.MessageSessionClient(ctx, w.set.RemoteID, w.c.owner)
+	defer context.AfterFunc(ctx, func() { time.AfterFunc(5*time.Second, cancel) })()
+	session, err := w.client.MessageSessionClient(asking, w.set.RemoteID, w.c.owner)
 	if errors.Is(err, scaleset.ConflictError) {
 		return nil, errHeld
 	}

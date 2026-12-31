@@ -118,6 +118,44 @@ func TestHeldSession(t *testing.T) {
 	})
 }
 
+// The server is stopped while GitHub opens a session. The next one must not wait
+// until GitHub forgets it.
+func TestStoppedWhileOpening(t *testing.T) {
+	var opened chan struct{}
+	var once sync.Once
+	inWorld(t, func(w *world) {
+		w.github.Install("acme", "Organization")
+		<-opened
+		w.stop()
+		if s := w.github.Sessions(); len(s) != 0 {
+			w.Errorf("left at GitHub: %q", s)
+		}
+		w.serve()
+		w.succeeds(time.Minute, w.job("acme/site", "linux", time.Second))
+	}, func(w *world) {
+		opened = make(chan struct{})
+		next := w.http.Transport
+		w.http = &http.Client{Transport: watched(func(r *http.Request) (*http.Response, error) {
+			resp, err := next.RoundTrip(r)
+			if err == nil && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/sessions") {
+				once.Do(func() {
+					close(opened)
+					select {
+					case <-time.After(time.Second):
+					case <-r.Context().Done():
+						resp.Body.Close()
+						err = r.Context().Err()
+					}
+				})
+			}
+			if err != nil {
+				return nil, err
+			}
+			return resp, nil
+		})}
+	})
+}
+
 func TestExpiredMessageToken(t *testing.T) {
 	inWorld(t, func(w *world) {
 		w.github.Install("acme", "Organization")
