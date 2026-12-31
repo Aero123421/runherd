@@ -3,12 +3,21 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/Aero123421/runherd/internal/vm"
 )
+
+var privateIPv4 = []netip.Prefix{
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+}
 
 // Agent is agent.yaml.
 type Agent struct {
@@ -158,7 +167,13 @@ func (c *Agent) Finish() error {
 		c.Shared.IdleAfter = Duration(5 * 60 * 1e9)
 	}
 	c.Log.setDefaults()
-	return c.validate()
+	if err := c.validate(); err != nil {
+		return err
+	}
+	if c.Peer.URL != "" {
+		c.Peer.URL = strings.TrimRight(c.Peer.URL, "/")
+	}
+	return nil
 }
 
 func (c *Agent) validate() error {
@@ -173,10 +188,10 @@ func (c *Agent) validate() error {
 	if c.Mode == "schedule" && c.Hours.Always() {
 		bad("hours: mode schedule needs a schedule, such as \"mon-fri 19:00-08:00\"")
 	}
-	if c.CPURatio < 1 || c.CPURatio > 16 {
+	if math.IsNaN(c.CPURatio) || math.IsInf(c.CPURatio, 0) || c.CPURatio < 1 || c.CPURatio > 16 {
 		bad("cpu_ratio: must be between 1 and 16")
 	}
-	if c.Limits.CPU < 0 || c.Limits.VMs < 0 {
+	if c.Limits.CPU < 0 || c.Limits.Memory < 0 || c.Limits.Disk < 0 || c.Limits.VMs < 0 {
 		bad("limits: must not be negative")
 	}
 	seen := map[string]bool{}
@@ -185,17 +200,41 @@ func (c *Agent) validate() error {
 		if !filepath.IsAbs(t.Path) {
 			bad("cache.tiers[%d].path: must be an absolute path", i)
 		}
+		if t.Max < 0 {
+			bad("cache.tiers[%d].max: must not be negative", i)
+		}
 		if p := filepath.Clean(t.Path); seen[p] {
 			bad("cache.tiers[%d].path: %s is listed twice", i, p)
 		} else {
 			seen[p] = true
 		}
 	}
-	if p, err := netip.ParsePrefix(c.Network.Subnet); c.Network.Subnet != "" && (err != nil || !p.Addr().Is4() || !p.Addr().IsPrivate() || p.Bits() > 24 || p != p.Masked()) {
+	if c.Cache.DemoteAfter <= 0 || c.Cache.DemoteAfter > maxDuration {
+		bad("cache.demote_after: must be positive and at most 36500d")
+	}
+	if c.Shared.IdleAfter <= 0 || c.Shared.IdleAfter > maxDuration {
+		bad("shared.idle_after: must be positive and at most 36500d")
+	}
+	if c.Peer.Listen != "off" {
+		if err := validateListen("peer.listen", c.Peer.Listen); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if c.Peer.URL != "" {
+		if _, err := parseOriginURL(c.Peer.URL, false); err != nil {
+			bad("peer.url: %v", err)
+		}
+	}
+	if c.Proxy != "" {
+		if err := validateOutboundProxy("proxy", c.Proxy); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if p, err := netip.ParsePrefix(c.Network.Subnet); c.Network.Subnet != "" && (err != nil || !p.Addr().Is4() || p.Bits() > 24 || p != p.Masked() || !vm.Within(p, privateIPv4)) {
 		bad("network.subnet: %q must be a private IPv4 network of at least /24, such as 10.213.0.0/16", c.Network.Subnet)
 	}
 	for i, d := range c.Network.DNS {
-		if _, err := netip.ParseAddr(d); err != nil {
+		if a, err := netip.ParseAddr(d); err != nil || a.IsUnspecified() || a.IsMulticast() {
 			bad("network.dns[%d]: %q is not an IP address", i, d)
 		}
 	}

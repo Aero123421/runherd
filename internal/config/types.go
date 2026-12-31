@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"net/netip"
@@ -23,10 +24,92 @@ const (
 
 var units = []struct {
 	suffix string
-	size   float64
+	size   int64
 }{
 	{"tib", 1 << 40}, {"gib", 1 << 30}, {"mib", 1 << 20}, {"kib", 1 << 10},
 	{"tb", 1e12}, {"gb", 1e9}, {"mb", 1e6}, {"kb", 1e3}, {"b", 1},
+}
+
+// parseDecimalScaled parses an unsigned decimal number multiplied by scale as
+// an exact integer in [0, maxVal]. Signs, exponents, hex, underscores, NaN/Inf,
+// overflow, and fractional remainders are rejected.
+func parseDecimalScaled(raw string, scale, maxVal int64) (int64, error) {
+	if raw == "" || scale <= 0 || maxVal < 0 {
+		return 0, errors.New("invalid number")
+	}
+	intPart, fracPart, hasDot := strings.Cut(raw, ".")
+	if intPart == "" && (!hasDot || fracPart == "") {
+		return 0, errors.New("invalid number")
+	}
+	if hasDot && fracPart == "" {
+		return 0, errors.New("invalid number")
+	}
+	for i := 0; i < len(intPart); i++ {
+		if intPart[i] < '0' || intPart[i] > '9' {
+			return 0, errors.New("invalid number")
+		}
+	}
+	for i := 0; i < len(fracPart); i++ {
+		if fracPart[i] < '0' || fracPart[i] > '9' {
+			return 0, errors.New("invalid number")
+		}
+	}
+	intPart = strings.TrimLeft(intPart, "0")
+	fracPart = strings.TrimRight(fracPart, "0")
+
+	var whole int64
+	if intPart != "" {
+		n, err := strconv.ParseInt(intPart, 10, 64)
+		if err != nil {
+			return 0, errors.New("overflow")
+		}
+		if n > maxVal/scale {
+			return 0, errors.New("overflow")
+		}
+		whole = n * scale
+	}
+
+	var frac int64
+	if fracPart != "" {
+		// Compute (fracVal * scale) / 10^len(fracPart) exactly using uint64/int64 steps.
+		// Reduce scale and denom by factors of 2 and 5 first to avoid needless overflow.
+		rem := scale
+		twos, fives := 0, 0
+		for twos < len(fracPart) && rem%2 == 0 {
+			rem /= 2
+			twos++
+		}
+		for fives < len(fracPart) && rem%5 == 0 {
+			rem /= 5
+			fives++
+		}
+		// Compute exact divisor = 10^len(fracPart) / (2^twos * 5^fives).
+		need2 := len(fracPart) - twos
+		need5 := len(fracPart) - fives
+		div := int64(1)
+		for range need2 {
+			if div > math.MaxInt64/2 {
+				return 0, errors.New("fractional value")
+			}
+			div *= 2
+		}
+		for range need5 {
+			if div > math.MaxInt64/5 {
+				return 0, errors.New("fractional value")
+			}
+			div *= 5
+		}
+		fracVal, err := strconv.ParseInt(fracPart, 10, 64)
+		if err != nil || fracVal%div != 0 {
+			return 0, errors.New("fractional value")
+		}
+		q := fracVal / div
+		if q > (maxVal-whole)/rem {
+			return 0, errors.New("overflow")
+		}
+		frac = q * rem
+	}
+	return whole + frac, nil
 }
 
 // ParseBytes reads a size. A bare number is refused: 16 could mean anything.
@@ -37,11 +120,11 @@ func ParseBytes(s string) (Bytes, error) {
 		if !ok {
 			continue
 		}
-		f, err := strconv.ParseFloat(strings.TrimSpace(num), 64)
-		if err != nil || f < 0 || math.IsNaN(f) || f*u.size > math.MaxInt64/2 {
+		n, err := parseDecimalScaled(strings.TrimSpace(num), u.size, math.MaxInt64/2)
+		if err != nil {
 			return 0, fmt.Errorf("%q is not a size", s)
 		}
-		return Bytes(f * u.size), nil
+		return Bytes(n), nil
 	}
 	return 0, fmt.Errorf("%q needs a unit, such as 16GiB or 500MB", s)
 }
@@ -49,8 +132,8 @@ func ParseBytes(s string) (Bytes, error) {
 // String is for people and rounds to one decimal.
 func (b Bytes) String() string {
 	for _, u := range units[:4] {
-		if float64(b) >= u.size {
-			return trimZero(float64(b)/u.size) + strings.ToUpper(u.suffix[:1]) + "iB"
+		if b >= Bytes(u.size) {
+			return trimZero(float64(b)/float64(u.size)) + strings.ToUpper(u.suffix[:1]) + "iB"
 		}
 	}
 	return strconv.FormatInt(int64(b), 10) + "B"
@@ -63,7 +146,10 @@ type Network struct{ netip.Prefix }
 func ParseNetwork(s string) (Network, error) {
 	p, err := netip.ParsePrefix(s)
 	if a, wrong := netip.ParseAddr(s); wrong == nil {
-		p, err = a.WithZone("").Prefix(a.BitLen())
+		if a.Zone() != "" {
+			return Network{}, fmt.Errorf("%q is not an address or network", s)
+		}
+		p, err = a.Prefix(a.BitLen())
 	}
 	if err != nil {
 		return Network{}, fmt.Errorf("%q is not an address or network", s)
@@ -79,7 +165,11 @@ func (n Network) String() string {
 }
 
 func (n *Network) UnmarshalYAML(node *yaml.Node) error {
-	v, err := ParseNetwork(node.Value)
+	s, err := scalarString(node, "network")
+	if err != nil {
+		return err
+	}
+	v, err := ParseNetwork(s)
 	if err != nil {
 		return at(node, err)
 	}
@@ -100,7 +190,11 @@ func (b Bytes) MiB() int64 { return int64(b / MiB) }
 func (b Bytes) GiB() int64 { return int64((b + GiB - 1) / GiB) }
 
 func (b *Bytes) UnmarshalYAML(n *yaml.Node) error {
-	v, err := ParseBytes(n.Value)
+	s, err := scalarString(n, "size")
+	if err != nil {
+		return err
+	}
+	v, err := ParseBytes(s)
 	if err != nil {
 		return at(n, err)
 	}
@@ -124,23 +218,36 @@ type Duration time.Duration
 // Day is not in package time because a day is not always 24 hours. Here it is.
 const Day = 24 * time.Hour
 
+// maxDuration bounds configured durations so adding or subtracting an hour
+// margin around them can never overflow time.Duration.
+const maxDuration = Duration(36500 * Day)
+
 // ParseDuration reads what time.ParseDuration reads, plus d for days.
 func ParseDuration(s string) (Duration, error) {
 	in := strings.TrimSpace(s)
+	if in == "" || strings.HasPrefix(in, "+") || strings.HasPrefix(in, "-") {
+		return 0, fmt.Errorf("%q is not a duration, write something like 90s, 6h or 14d", s)
+	}
 	var total time.Duration
 	if days, rest, ok := strings.Cut(in, "d"); ok {
-		n, err := strconv.ParseFloat(days, 64)
-		if err != nil || n < 0 || n > 36500 {
+		n, err := parseDecimalScaled(days, int64(Day), int64(maxDuration))
+		if err != nil {
 			return 0, fmt.Errorf("%q is not a duration", s)
 		}
-		total = time.Duration(n * float64(Day))
+		total = time.Duration(n)
 		if in = rest; in == "" {
 			return Duration(total), nil
+		}
+		if strings.HasPrefix(in, "+") || strings.HasPrefix(in, "-") {
+			return 0, fmt.Errorf("%q is not a duration, write something like 90s, 6h or 14d", s)
 		}
 	}
 	d, err := time.ParseDuration(in)
 	if err != nil || d < 0 {
 		return 0, fmt.Errorf("%q is not a duration, write something like 90s, 6h or 14d", s)
+	}
+	if d > time.Duration(math.MaxInt64)-total {
+		return 0, fmt.Errorf("%q is too large for a duration", s)
 	}
 	return Duration(total + d), nil
 }
@@ -166,7 +273,11 @@ func (d Duration) String() string {
 func (d Duration) D() time.Duration { return time.Duration(d) }
 
 func (d *Duration) UnmarshalYAML(n *yaml.Node) error {
-	v, err := ParseDuration(n.Value)
+	s, err := scalarString(n, "duration")
+	if err != nil {
+		return err
+	}
+	v, err := ParseDuration(s)
 	if err != nil {
 		return at(n, err)
 	}
@@ -269,12 +380,24 @@ func dayIndex(s string) (int, error) {
 
 func clock(s string) (int, error) {
 	hh, mm, ok := strings.Cut(s, ":")
+	if !ok || len(hh) < 1 || len(hh) > 2 || len(mm) != 2 || !allDigits(hh) || !allDigits(mm) {
+		return 0, fmt.Errorf("%q is not a time", s)
+	}
 	h, err1 := strconv.Atoi(hh)
 	m, err2 := strconv.Atoi(mm)
-	if !ok || err1 != nil || err2 != nil || len(mm) != 2 || h < 0 || h > 24 || m < 0 || m > 59 || h*60+m > minutesPerDay {
+	if err1 != nil || err2 != nil || h < 0 || h > 24 || m < 0 || m > 59 || h*60+m > minutesPerDay {
 		return 0, fmt.Errorf("%q is not a time", s)
 	}
 	return h*60 + m, nil
+}
+
+func allDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return len(s) > 0
 }
 
 // Always reports whether no schedule was given.
@@ -304,7 +427,11 @@ func (h Hours) String() string { return h.text }
 func (h Hours) IsZero() bool { return h.Always() }
 
 func (h *Hours) UnmarshalYAML(n *yaml.Node) error {
-	v, err := ParseHours(n.Value)
+	s, err := scalarString(n, "schedule")
+	if err != nil {
+		return err
+	}
+	v, err := ParseHours(s)
 	if err != nil {
 		return at(n, err)
 	}
@@ -313,5 +440,12 @@ func (h *Hours) UnmarshalYAML(n *yaml.Node) error {
 }
 
 func (h Hours) MarshalYAML() (any, error) { return h.text, nil }
+
+func scalarString(n *yaml.Node, what string) (string, error) {
+	if n.Kind != yaml.ScalarNode || n.Tag != "!!str" {
+		return "", at(n, fmt.Errorf("must be a %s string", what))
+	}
+	return n.Value, nil
+}
 
 func at(n *yaml.Node, err error) error { return fmt.Errorf("line %d: %w", n.Line, err) }

@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Aero123421/runherd/internal/api"
 	"github.com/Aero123421/runherd/internal/vm"
@@ -43,7 +44,7 @@ type Server struct {
 	UI      UI               `yaml:"ui,omitempty"`
 	GitHub  []GitHub         `yaml:"github,omitempty"`
 	GitLab  GitLab           `yaml:"gitlab,omitempty"`
-	Sizes   map[string]Size  `yaml:"sizes,omitempty"`
+	Sizes   map[string]Size  `yaml:"sizes"`
 	Warm    map[string]Warm  `yaml:"warm,omitempty"`
 	Images  map[string]Image `yaml:"images,omitempty"`
 	Jobs    Jobs             `yaml:"jobs,omitempty"`
@@ -211,13 +212,96 @@ func parseProxyURL(raw string) (*url.URL, error) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Opaque != "" || u.Hostname() == "" || u.Host == "" || (strings.HasPrefix(u.Host, "[") && !strings.Contains(u.Hostname(), ":")) {
 		return nil, errors.New("must look like http://proxy.example.com:3128")
 	}
-	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(raw, "#") {
 		return nil, errors.New("must look like http://proxy.example.com:3128")
 	}
 	if _, err := proxyPort(u); err != nil {
 		return nil, err
 	}
 	return u, nil
+}
+
+func validateOutboundProxy(field, raw string) error {
+	if raw != strings.TrimSpace(raw) {
+		return fmt.Errorf("%s: must look like http://proxy.example.com:3128", field)
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Opaque != "" || u.Hostname() == "" || u.Host == "" || (strings.HasPrefix(u.Host, "[") && !strings.Contains(u.Hostname(), ":")) {
+		return fmt.Errorf("%s: must look like http://proxy.example.com:3128", field)
+	}
+	switch u.Scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return fmt.Errorf("%s: must use http://, https://, socks5:// or socks5h://", field)
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(raw, "#") {
+		return fmt.Errorf("%s: must not have a query or fragment", field)
+	}
+	if u.Port() != "" || strings.HasSuffix(u.Host, ":") {
+		if _, err := parsePort(u.Port(), strings.HasSuffix(u.Host, ":"), false); err != nil {
+			return fmt.Errorf("%s: %w", field, err)
+		}
+	}
+	return nil
+}
+
+func parseOriginURL(raw string, allowHTTP bool) (*url.URL, error) {
+	if raw == "" || raw != strings.TrimSpace(raw) {
+		return nil, errors.New("must not be empty or have surrounding space")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Opaque != "" || u.Host == "" || u.Hostname() == "" || u.User != nil {
+		return nil, errors.New("is not a valid URL")
+	}
+	if strings.HasPrefix(u.Host, "[") && !strings.Contains(u.Hostname(), ":") {
+		return nil, errors.New("is not a valid URL")
+	}
+	if u.Scheme != "https" && !(allowHTTP && u.Scheme == "http") {
+		if allowHTTP {
+			return nil, errors.New("must use http:// or https://")
+		}
+		return nil, errors.New("must use https://")
+	}
+	if u.Path != "" && u.Path != "/" {
+		return nil, errors.New("without a path")
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(raw, "#") {
+		return nil, errors.New("must not have a query or fragment")
+	}
+	if u.Port() != "" || strings.HasSuffix(u.Host, ":") {
+		if _, err := parsePort(u.Port(), strings.HasSuffix(u.Host, ":"), false); err != nil {
+			return nil, err
+		}
+	}
+	return u, nil
+}
+
+func validateListen(field, addr string) error {
+	if addr == "" || addr != strings.TrimSpace(addr) {
+		return fmt.Errorf("%s: must be host:port", field)
+	}
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("%s: %w", field, err)
+	}
+	if _, err := parsePort(port, port == "", true); err != nil {
+		return fmt.Errorf("%s: %w", field, err)
+	}
+	return nil
+}
+
+func parsePort(portStr string, empty, allowZero bool) (uint16, error) {
+	if empty {
+		return 0, errors.New("has an empty port")
+	}
+	p, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || (!allowZero && p == 0) || strconv.FormatUint(p, 10) != portStr {
+		if allowZero {
+			return 0, errors.New("must use a TCP port between 0 and 65535")
+		}
+		return 0, errors.New("must use a TCP port between 1 and 65535")
+	}
+	return uint16(p), nil
 }
 
 func proxyPort(u *url.URL) (uint16, error) {
@@ -231,11 +315,7 @@ func proxyPort(u *url.URL) (uint16, error) {
 		}
 		return 80, nil
 	}
-	p, err := strconv.ParseUint(portStr, 10, 16)
-	if err != nil || p == 0 || strconv.FormatUint(p, 10) != portStr {
-		return 0, errors.New("must use a TCP port between 1 and 65535")
-	}
-	return uint16(p), nil
+	return parsePort(portStr, false, false)
 }
 
 func parseProxyEndpoint(raw string) (netip.AddrPort, error) {
@@ -306,7 +386,7 @@ type Cache struct {
 	MaxEntrySize   Bytes    `yaml:"max_entry_size,omitempty"`
 	// WriteEvents are the events whose jobs may write to a branch's cache. Pull
 	// requests always write to a cache of their own that no branch reads.
-	WriteEvents []string `yaml:"write_events,omitempty"`
+	WriteEvents []string `yaml:"write_events"`
 }
 
 // Auth decides who may use the web interface and the API.
@@ -417,11 +497,12 @@ func (c *Server) Finish() error {
 	if c.UI.Listen == "" {
 		c.UI.Listen = "127.0.0.1:7480"
 	}
-	if c.UI.URL == "" {
-		_, port, _ := net.SplitHostPort(c.UI.Listen)
-		c.UI.URL = "http://localhost:" + port
-		if c.UI.Cert != "" {
-			c.UI.URL = "https://localhost:" + port
+	if c.UI.URL == "" && c.UI.Listen != "off" {
+		if _, port, err := net.SplitHostPort(c.UI.Listen); err == nil && port != "" {
+			c.UI.URL = "http://localhost:" + port
+			if c.UI.Cert != "" {
+				c.UI.URL = "https://localhost:" + port
+			}
 		}
 	}
 	for i := range c.GitHub {
@@ -429,7 +510,6 @@ func (c *Server) Finish() error {
 		if g.URL == "" {
 			g.URL = "https://github.com"
 		}
-		g.URL = strings.TrimRight(g.URL, "/")
 		if g.RunnerGroup == "" {
 			g.RunnerGroup = "default"
 		}
@@ -494,7 +574,19 @@ func (c *Server) Finish() error {
 		c.Audit.Retention = Duration(400 * Day)
 	}
 	c.Log.setDefaults()
-	return c.validate()
+	if err := c.validate(); err != nil {
+		return err
+	}
+	for i, u := range c.URLs {
+		c.URLs[i] = strings.TrimRight(u, "/")
+	}
+	if c.UI.URL != "" {
+		c.UI.URL = strings.TrimRight(c.UI.URL, "/")
+	}
+	for i := range c.GitHub {
+		c.GitHub[i].URL = strings.TrimRight(c.GitHub[i].URL, "/")
+	}
+	return nil
 }
 
 func (s Size) withDefaults() Size {
@@ -571,49 +663,83 @@ func (c *Server) validate() error {
 	bad := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
 
 	errs = append(errs, c.Log.validate(), oneOf("cache.scope", c.Cache.Scope, "repository", "group", "organization"))
+	if err := validateListen("listen", c.Listen); err != nil {
+		errs = append(errs, err)
+	}
 	for i, u := range c.URLs {
-		if p, err := url.Parse(u); err != nil || p.Scheme != "https" || p.Host == "" || strings.Trim(p.Path, "/") != "" {
-			bad("urls[%d]: %q must look like https://runherd.example.com:7443", i, u)
+		if _, err := parseOriginURL(u, false); err != nil {
+			bad("urls[%d]: %q must look like https://runherd.example.com:7443 (%v)", i, u, err)
 		}
 	}
 	errs = append(errs, c.ValidateRevokedAgents())
-	if c.Database != "" && !strings.HasPrefix(c.Database, "postgres://") && !strings.HasPrefix(c.Database, "postgresql://") {
-		bad("database: must be empty or start with postgres://")
+	if c.Database != "" {
+		if !strings.HasPrefix(c.Database, "postgres://") && !strings.HasPrefix(c.Database, "postgresql://") {
+			bad("database: must be empty or start with postgres://")
+		} else if u, err := url.Parse(c.Database); err != nil || u.Opaque != "" || u.Fragment != "" || strings.Contains(c.Database, "#") || ((u.Host == "" || u.Hostname() == "") && u.Query().Get("host") == "") {
+			bad("database: must be empty or a valid postgres:// URL")
+		} else if u.Host != "" && (u.Port() != "" || strings.HasSuffix(u.Host, ":")) {
+			if _, err := parsePort(u.Port(), strings.HasSuffix(u.Host, ":"), false); err != nil {
+				bad("database: %v", err)
+			}
+		}
+	}
+	if c.DatabasePasswordFile != "" && c.Database == "" {
+		bad("database_password_file: requires database to be set")
 	}
 	if c.MasterKey.File != "" && len(c.MasterKey.Command) > 0 {
 		bad("master_key: set file or command, not both")
 	}
+	if len(c.MasterKey.Command) > 0 && strings.TrimSpace(c.MasterKey.Command[0]) == "" {
+		bad("master_key.command: first element must not be empty")
+	}
+	if c.Proxy != "" {
+		if err := validateOutboundProxy("proxy", c.Proxy); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if c.UI.Listen != "off" {
-		u, err := url.Parse(c.UI.URL)
-		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || strings.Trim(u.Path, "/") != "" {
-			bad("ui.url: %q must look like https://ci.example.com, without a path", c.UI.URL)
-		} else if u.Scheme == "http" && !isLoopbackName(u.Hostname()) {
-			bad("ui.url: use https for anything but localhost, sign-in cookies would travel in the clear")
+		listenErr := validateListen("ui.listen", c.UI.Listen)
+		if listenErr != nil {
+			errs = append(errs, listenErr)
+		}
+		var u *url.URL
+		if c.UI.URL != "" {
+			var err error
+			if u, err = parseOriginURL(c.UI.URL, true); err != nil {
+				bad("ui.url: %q must look like https://ci.example.com, without a path (%v)", c.UI.URL, err)
+			} else if u.Scheme == "http" && !isLoopbackName(u.Hostname()) {
+				bad("ui.url: use https for anything but localhost, sign-in cookies would travel in the clear")
+			}
+		} else if listenErr == nil {
+			bad("ui.url: is required")
 		}
 		if (c.UI.Cert == "") != (c.UI.Key == "") {
 			bad("ui: set both cert and key, or neither")
 		}
-		if host, _, err := net.SplitHostPort(c.UI.Listen); err != nil {
-			bad("ui.listen: %w", err)
-		} else if !isLoopbackName(host) && c.UI.Cert == "" && u != nil && u.Scheme != "https" {
-			bad("ui.listen: %s is reachable from other machines, set cert and key, or put a TLS proxy in front and set ui.url", c.UI.Listen)
+		if listenErr == nil {
+			host, _, _ := net.SplitHostPort(c.UI.Listen)
+			if !isLoopbackName(host) && c.UI.Cert == "" && u != nil && u.Scheme != "https" {
+				bad("ui.listen: %s is reachable from other machines, set cert and key, or put a TLS proxy in front and set ui.url", c.UI.Listen)
+			}
 		}
 	}
 	names := map[string]bool{}
 	for i, g := range c.GitHub {
 		where := fmt.Sprintf("github[%d]", i)
-		if g.Name == "" || names[g.Name] {
+		if strings.TrimSpace(g.Name) == "" || names[g.Name] {
 			bad("%s.name: every entry needs its own name", where)
 		}
 		names[g.Name] = true
-		if u, err := url.Parse(g.URL); err != nil || u.Scheme != "https" || u.Host == "" || strings.Trim(u.Path, "/") != "" {
-			bad("%s.url: %q must be https://github.com or the address of your GitHub Enterprise Server; accounts go into `only`", where, g.URL)
+		if _, err := parseOriginURL(g.URL, false); err != nil {
+			bad("%s.url: %q must be https://github.com or the address of your GitHub Enterprise Server; accounts go into `only` (%v)", where, g.URL, err)
 		}
 		switch hasKey, hasCommand := g.PrivateKeyFile != "", len(g.SignCommand) > 0; {
 		case hasKey && hasCommand, g.ClientID != "" && !hasKey && !hasCommand:
 			bad("%s: set private_key_file or sign_command", where)
 		case g.ClientID == "" && (hasKey || hasCommand):
 			bad("%s.client_id: missing", where)
+		case hasCommand && strings.TrimSpace(g.SignCommand[0]) == "":
+			bad("%s.sign_command: first element must not be empty", where)
 		}
 		if g.MinJobs < 0 {
 			bad("%s.min_jobs: must not be negative", where)
@@ -648,7 +774,16 @@ func (c *Server) validate() error {
 		if img.OS == api.Linux && !strings.HasPrefix(img.Source, "https://") {
 			bad("images.%s.source: must start with https://", name)
 		}
+		if img.Rebuild <= 0 || img.Rebuild > maxDuration {
+			bad("images.%s.rebuild: must be positive and at most 36500d", name)
+		}
 		validateMachineLabels("images."+name+".builders", img.Builders, bad)
+	}
+	if c.Jobs.MaxDuration < Duration(time.Second) || c.Jobs.MaxDuration > maxDuration {
+		bad("jobs.max_duration: must be between 1s and 36500d")
+	}
+	if c.Jobs.BootTimeout < Duration(time.Second) || c.Jobs.BootTimeout > maxDuration {
+		bad("jobs.boot_timeout: must be between 1s and 36500d")
 	}
 	for name, s := range c.Sizes {
 		errs = append(errs, c.validateSize(name, s))
@@ -667,12 +802,24 @@ func (c *Server) validate() error {
 		}
 		if w.IdleTimeout < 0 {
 			bad("warm.%s.idle_timeout: must not be negative", name)
+		} else if w.IdleTimeout > maxDuration {
+			bad("warm.%s.idle_timeout: must be at most 36500d", name)
 		} else if w.IdleTimeout > 0 && w.Max == 0 {
 			bad("warm.%s.idle_timeout: requires max to be set", name)
 		} else if w.Max > w.Count && w.IdleTimeout == 0 {
 			bad("warm.%s.idle_timeout: must be set when max exceeds count", name)
 		}
 		validateMachineLabels("warm."+name+".machines", w.Machines, bad)
+	}
+	for i, p := range c.Network.AllowPrivate {
+		if !p.IsValid() {
+			bad("network.allow_private[%d]: is not an address or network", i)
+		}
+	}
+	for i, p := range c.Network.Block {
+		if !p.IsValid() {
+			bad("network.block[%d]: is not an address or network", i)
+		}
 	}
 	if c.Network.AllowProxy && c.Network.Proxy == "" {
 		bad("network.allow_proxy: requires network.proxy to be set to an IPv4 address")
@@ -706,18 +853,38 @@ func (c *Server) validate() error {
 			bad("network.no_proxy[%d]: must be one name, such as .example.com", i)
 		}
 	}
+	if c.Cache.Retention <= 0 || c.Cache.Retention > maxDuration {
+		bad("cache.retention: must be positive and at most 36500d")
+	}
+	if c.Cache.MaxSizePerRepo < 0 {
+		bad("cache.max_size_per_repo: must not be negative")
+	}
+	if c.Cache.MaxEntrySize < 0 {
+		bad("cache.max_entry_size: must not be negative")
+	}
 	if c.Cache.Scope == "group" && len(c.Cache.Groups) == 0 {
 		bad("cache.groups: scope group needs at least one group")
 	}
 	for name, patterns := range c.Cache.Groups {
+		if strings.TrimSpace(name) == "" {
+			bad("cache.groups: group name must not be empty")
+		}
 		for _, p := range patterns {
-			if _, err := path.Match(p, ""); err != nil {
+			if p == "" {
+				bad("cache.groups.%s: pattern must not be empty", name)
+			} else if _, err := path.Match(p, ""); err != nil {
 				bad("cache.groups.%s: %q is not a valid pattern", name, p)
 			}
 		}
 	}
 	if c.Cache.MaxEntrySize > c.Cache.MaxSizePerRepo {
 		bad("cache.max_entry_size: must not exceed max_size_per_repo")
+	}
+	if c.Audit.Retention <= 0 || c.Audit.Retention > maxDuration {
+		bad("audit.retention: must be positive and at most 36500d")
+	}
+	if c.Auth.Session <= 0 || c.Auth.Session > maxDuration {
+		bad("auth.session: must be positive and at most 36500d")
 	}
 	for i, r := range c.Auth.Roles {
 		if !r.Role.Valid() || r.Role == api.RoleGitLab {
@@ -726,23 +893,35 @@ func (c *Server) validate() error {
 		if len(r.Users)+len(r.Groups) == 0 {
 			bad("auth.roles[%d]: name at least one user or group", i)
 		}
-		if slices.Contains(r.Targets, "") {
+		if slices.ContainsFunc(r.Users, func(s string) bool { return strings.TrimSpace(s) == "" }) {
+			bad("auth.roles[%d].users: must not contain empty names", i)
+		}
+		if slices.ContainsFunc(r.Groups, func(s string) bool { return strings.TrimSpace(s) == "" }) {
+			bad("auth.roles[%d].groups: must not contain empty names", i)
+		}
+		if slices.ContainsFunc(r.Targets, func(s string) bool { return strings.TrimSpace(s) == "" }) {
 			bad("auth.roles[%d].targets: must not contain empty names", i)
 		}
 	}
 	if o := c.Auth.OIDC; o != nil {
 		if o.Issuer == "" || o.ClientID == "" {
 			bad("auth.oidc: issuer and client_id are required")
-		} else if u, err := url.Parse(o.Issuer); err != nil || u.Scheme != "https" || u.Host == "" {
-			bad("auth.oidc.issuer: %q must start with https://", o.Issuer)
+		} else if o.Issuer != strings.TrimSpace(o.Issuer) {
+			bad("auth.oidc.issuer: must not have surrounding space")
+		} else if u, err := url.Parse(o.Issuer); err != nil || u.Scheme != "https" || u.Opaque != "" || u.Host == "" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(o.Issuer, "#") || (strings.HasPrefix(u.Host, "[") && !strings.Contains(u.Hostname(), ":")) {
+			bad("auth.oidc.issuer: %q must start with https:// and must not contain credentials, query or fragment", o.Issuer)
+		} else if u.Port() != "" || strings.HasSuffix(u.Host, ":") {
+			if _, err := parsePort(u.Port(), strings.HasSuffix(u.Host, ":"), false); err != nil {
+				bad("auth.oidc.issuer: %v", err)
+			}
 		}
 		if len(c.Auth.Roles) == 0 {
 			bad("auth.roles: without a rule, nobody who signs in may do anything")
 		}
 	}
 	if l := c.Metrics.Listen; l != "" && l != "off" {
-		if _, _, err := net.SplitHostPort(l); err != nil {
-			bad("metrics.listen: %w", err)
+		if err := validateListen("metrics.listen", l); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
