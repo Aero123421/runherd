@@ -9,8 +9,13 @@ export const readInputs = () => ({
 
 export const isTrue = name => core.getInput(name).toLowerCase() === 'true'
 
-// GitHub does not tell keys apart that only differ in case.
-export const isSameKey = (a, b) => a?.localeCompare(b, undefined, {sensitivity: 'accent'}) === 0
+// Runherd's database compares cache keys byte-for-byte (COLLATE "C" / SQLite
+// BINARY), whereas GitHub's hosted cache treats keys case-insensitively.
+export const isSameKey = (a, b) => {
+  if (typeof a !== 'string' || typeof b !== 'string') return false
+  if (process.env.RUNHERD_URL) return a === b
+  return a.localeCompare(b, undefined, {sensitivity: 'accent'}) === 0
+}
 
 // The runner says so when a job may not read or not write the cache.
 export function isAllowed(what) {

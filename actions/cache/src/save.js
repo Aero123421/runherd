@@ -1,6 +1,6 @@
 import * as core from '@actions/core'
-import {statSync, writeFileSync} from 'node:fs'
-import {besideVolumes, end, isAllowed, isSameKey, marker, readInputs, size} from './common.js'
+import {lstatSync, writeFileSync} from 'node:fs'
+import {besideVolumes, end, isAllowed, isSameKey, marker, size} from './common.js'
 import {isUnsupported, saveVolume, toAbsolute, volumePaths} from './volumes.js'
 
 // Nothing here is worth failing a job for that has done its work.
@@ -12,13 +12,14 @@ save()
 async function save() {
   const state = core.getState('found')
   if (!state) return // The first step did not get that far.
-  // The key was computed before the job ran. Files it depends on may have changed since.
-  const {key, volumes, unfit, rest, restKey} = JSON.parse(state)
-  const {paths} = readInputs()
+  // The key and paths were computed before the job ran. Files they depend on may have changed since.
+  const {key, paths: savedPaths, volumes, unfit, rest, restKey} = JSON.parse(state)
+  const paths = Array.isArray(savedPaths) ? savedPaths : core.getMultilineInput('path', {required: true})
+  const volumeHits = Object.assign(Object.create(null), volumes)
 
   // Every directory becomes a volume, also if the normal cache had it: that is faster next time.
-  const done = new Set(Object.keys(volumes).filter(p => isSameKey(volumes[p], key)))
-  const isDirectory = p => statSync(toAbsolute(p), {throwIfNoEntry: false})?.isDirectory()
+  const done = new Set(Object.keys(volumeHits).filter(p => isSameKey(volumeHits[p], key)))
+  const isDirectory = p => lstatSync(toAbsolute(p), {throwIfNoEntry: false})?.isDirectory()
   const fits = p => !done.has(p) && !unfit.includes(p) && isDirectory(p)
   const directories = isAllowed('write') ? volumePaths(paths).filter(fits) : []
   await Promise.all(
@@ -27,12 +28,20 @@ async function save() {
       try {
         const answer = await saveVolume(p, key)
         const took = ((Date.now() - start) / 1000).toFixed(1)
-        core.info(answer.saved ? `${p}: saved ${size(answer.size)} in ${took} s with key: ${key}` : `${p} was not saved: ${answer.message}`)
+        if (answer.saved) {
+          core.info(`${p}: saved ${size(answer.size)} in ${took} s with key: ${key}`)
+          done.add(p)
+        } else {
+          core.info(`${p} was not saved: ${answer.message}`)
+          // Only skip the normal cache fallback when the key already exists.
+          if (/already exists|with this key already/i.test(answer.message || '')) {
+            done.add(p)
+          }
+        }
       } catch (error) {
         if (isUnsupported(error)) return
         core.warning(`${p} was not saved: ${error.message}`)
       }
-      done.add(p)
     }),
   )
 

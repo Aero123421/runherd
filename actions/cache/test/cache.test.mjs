@@ -1,0 +1,804 @@
+import assert from 'node:assert/strict'
+import {spawn, spawnSync} from 'node:child_process'
+import fs from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import {afterEach, describe, it} from 'node:test'
+import zlib from 'node:zlib'
+import {restoreCache, saveCache} from '../dist/cache.js'
+import {MAX_VOLUMES, restoreVolume, saveVolume, volumePaths} from '../src/volumes.js'
+
+const tempDirs = []
+const makeTemp = (prefix = 'rh-cache-test-') => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop(), {recursive: true, force: true})
+  }
+})
+
+// Builds a raw POSIX ustar tar archive from entry descriptors, then gzip-compresses it.
+function buildTarGzBytes(entries) {
+  const blocks = []
+  const writeOctal = (buf, off, len, value) => {
+    const str = value.toString(8).padStart(len - 1, '0')
+    buf.write(str, off, len - 1, 'ascii')
+    buf[off + len - 1] = 0
+  }
+  const makeHeader = (name, {type = '0', mode = 0o644, size = 0, mtime = 1700000000, linkname = ''} = {}) => {
+    const header = Buffer.alloc(512, 0)
+    header.write(name, 0, Math.min(Buffer.byteLength(name), 100), 'utf8')
+    writeOctal(header, 100, 8, mode)
+    writeOctal(header, 108, 8, 0)
+    writeOctal(header, 116, 8, 0)
+    writeOctal(header, 124, 12, size)
+    writeOctal(header, 136, 12, mtime)
+    header.fill(0x20, 148, 156)
+    header[156] = type.charCodeAt(0)
+    if (linkname) {
+      header.write(linkname, 157, Math.min(Buffer.byteLength(linkname), 100), 'utf8')
+    }
+    header.write('ustar\0', 257, 6, 'ascii')
+    header.write('00', 263, 2, 'ascii')
+    let sum = 0
+    for (let i = 0; i < 512; i++) sum += header[i]
+    const chk = sum.toString(8).padStart(6, '0')
+    header.write(chk, 148, 6, 'ascii')
+    header[154] = 0
+    header[155] = 0x20
+    return header
+  }
+  const padTo512 = buf => {
+    const rem = buf.length % 512
+    return rem === 0 ? buf : Buffer.concat([buf, Buffer.alloc(512 - rem, 0)])
+  }
+
+  for (const e of entries) {
+    if (Buffer.byteLength(e.name) > 100) {
+      const longBuf = Buffer.from(e.name + '\0', 'utf8')
+      blocks.push(makeHeader('././@LongLink', {type: 'L', size: longBuf.length}))
+      blocks.push(padTo512(longBuf))
+    }
+    if (e.pax) {
+      let payload = ''
+      for (const [k, v] of Object.entries(e.pax)) {
+        const body = `${k}=${v}\n`
+        let len = Buffer.byteLength(body) + 2
+        while (len !== String(len).length + 1 + Buffer.byteLength(body)) {
+          len = String(len).length + 1 + Buffer.byteLength(body)
+        }
+        payload += `${len} ${body}`
+      }
+      const paxBuf = Buffer.from(payload, 'utf8')
+      blocks.push(makeHeader('PaxHeaders/entry', {type: 'x', size: paxBuf.length}))
+      blocks.push(padTo512(paxBuf))
+    }
+    const content = e.content !== undefined ? Buffer.from(e.content) : Buffer.alloc(0)
+    const shortName = Buffer.byteLength(e.name) > 100 ? e.name.slice(0, 100) : e.name
+    blocks.push(makeHeader(shortName, {...e, size: content.length}))
+    if (content.length > 0) blocks.push(padTo512(content))
+  }
+  blocks.push(Buffer.alloc(1024, 0))
+  return zlib.gzipSync(Buffer.concat(blocks))
+}
+
+function withEnv(vars, fn) {
+  const saved = {}
+  for (const [k, v] of Object.entries(vars)) {
+    saved[k] = process.env[k]
+    if (v === undefined) delete process.env[k]
+    else process.env[k] = v
+  }
+  const restore = () => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+  }
+  try {
+    const out = fn()
+    if (out && typeof out.then === 'function') return out.finally(restore)
+    restore()
+    return out
+  } catch (err) {
+    restore()
+    throw err
+  }
+}
+
+// Runs a one-shot v1 mock cache server serving archiveBytes and returns the
+// result of dist/cache.js restoreCache().
+async function runV1Restore(archiveBytes, declaredPaths, env) {
+  const server = http.createServer((req, res) => {
+    if (req.url.startsWith('/_apis/artifactcache/cache?')) {
+      const {port} = server.address()
+      res.writeHead(200, {'Content-Type': 'application/json'})
+      res.end(JSON.stringify({
+        cacheKey: 'k-1',
+        scope: 'refs/heads/main',
+        archiveLocation: `http://127.0.0.1:${port}/blob.tgz`,
+      }))
+      return
+    }
+    if (req.url === '/blob.tgz') {
+      res.writeHead(200, {'Content-Type': 'application/octet-stream', 'Content-Length': archiveBytes.length})
+      res.end(archiveBytes)
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const {port} = server.address()
+    return await withEnv(
+      {
+        ACTIONS_CACHE_URL: `http://127.0.0.1:${port}/`,
+        ACTIONS_RESULTS_URL: undefined,
+        ACTIONS_RUNTIME_TOKEN: 'tok',
+        GITHUB_SERVER_URL: 'https://ghes.example',
+        ...env,
+      },
+      () => restoreCache(declaredPaths, 'k-1'),
+    )
+  } finally {
+    server.closeAllConnections?.()
+    await new Promise(resolve => server.close(resolve))
+  }
+}
+
+function runAction(distFile, env, cwd) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [path.resolve(import.meta.dirname, '..', distFile)], {
+      cwd,
+      env: {...process.env, ...env},
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    let stdout = ''
+    let stderr = ''
+    const timer = setTimeout(() => child.kill('SIGKILL'), 15_000)
+    child.stdout.on('data', d => { stdout += d.toString() })
+    child.stderr.on('data', d => { stderr += d.toString() })
+    child.on('error', err => { clearTimeout(timer); reject(err) })
+    child.on('close', status => { clearTimeout(timer); resolve({status, stdout, stderr}) })
+  })
+}
+
+function parseOutputFile(file) {
+  if (!fs.existsSync(file)) return {}
+  const lines = fs.readFileSync(file, 'utf8').split('\n')
+  const out = {}
+  for (let i = 0; i + 2 < lines.length; i += 3) {
+    const name = lines[i].split('<<')[0]
+    out[name] = lines[i + 1]
+  }
+  return out
+}
+
+// Force gzip compression in @actions/cache by putting a shim bin dir first in PATH without zstd.
+function noZstdPath(tmp) {
+  const binDir = path.join(tmp, 'empty-bin')
+  fs.mkdirSync(binDir, {recursive: true})
+  const tarPath = spawnSync('which', ['tar'], {encoding: 'utf8'}).stdout.trim()
+  fs.symlinkSync(tarPath, path.join(binDir, 'tar'))
+  return binDir
+}
+
+describe('S-H6 safe tar extraction (via dist/cache.js)', () => {
+  it('restores regular files, modes, read-only dirs, safe symlinks, and hardlinks', async () => {
+    const root = makeTemp()
+    const ws = path.join(root, 'ws')
+    const tmp = path.join(root, 'tmp')
+    fs.mkdirSync(ws)
+    fs.mkdirSync(tmp)
+    const archive = buildTarGzBytes([
+      {name: 'node_modules/', type: '5', mode: 0o755},
+      {name: 'node_modules/ro/', type: '5', mode: 0o555},
+      {name: 'node_modules/ro/data.txt', content: 'readonly-content', mode: 0o444},
+      {name: 'node_modules/bin.sh', content: '#!/bin/sh\necho ok\n', mode: 0o755},
+      {name: 'node_modules/hard.sh', type: '1', linkname: 'node_modules/bin.sh'},
+      {name: 'node_modules/link.sh', type: '2', linkname: 'bin.sh'},
+    ])
+
+    const hit = await runV1Restore(archive, ['node_modules'], {
+      GITHUB_WORKSPACE: ws,
+      RUNNER_TEMP: tmp,
+      PATH: noZstdPath(tmp),
+    })
+
+    assert.equal(hit, 'k-1')
+    assert.equal(fs.readFileSync(path.join(ws, 'node_modules/ro/data.txt'), 'utf8'), 'readonly-content')
+    assert.equal(fs.statSync(path.join(ws, 'node_modules/ro')).mode & 0o777, 0o555)
+    assert.equal(fs.statSync(path.join(ws, 'node_modules/bin.sh')).mode & 0o777, 0o755)
+    assert.equal(fs.readFileSync(path.join(ws, 'node_modules/hard.sh'), 'utf8'), '#!/bin/sh\necho ok\n')
+    assert.equal(fs.readlinkSync(path.join(ws, 'node_modules/link.sh')), 'bin.sh')
+    fs.chmodSync(path.join(ws, 'node_modules/ro'), 0o755)
+  })
+
+  it('rejects absolute paths, .. traversal, backslash traversal, and undeclared workspace writes', async () => {
+    const root = makeTemp()
+    const ws = path.join(root, 'ws')
+    const tmp = path.join(root, 'tmp')
+    const victim = path.join(root, 'victim.txt')
+    fs.mkdirSync(ws)
+    fs.mkdirSync(tmp)
+    const bin = noZstdPath(tmp)
+
+    const cases = [
+      {label: 'absolute', entries: [{name: victim, content: 'pwn'}]},
+      {label: 'dotdot outside ws', entries: [{name: '../victim.txt', content: 'pwn'}]},
+      {label: 'nested dotdot', entries: [{name: 'node_modules/../../victim.txt', content: 'pwn'}]},
+      {label: 'backslash dotdot', entries: [{name: 'node_modules\\..\\..\\victim.txt', content: 'pwn'}]},
+      {label: 'undeclared ws path', entries: [{name: '.github/workflows/pwn.yml', content: 'pwn'}]},
+      {label: 'dot root', entries: [{name: './', type: '5'}]},
+    ]
+    for (const c of cases) {
+      const archive = buildTarGzBytes([{name: 'node_modules/ok.txt', content: 'ok'}, ...c.entries])
+      const hit = await runV1Restore(archive, ['node_modules'], {
+        GITHUB_WORKSPACE: ws,
+        RUNNER_TEMP: tmp,
+        PATH: bin,
+      })
+      assert.equal(hit, undefined, `${c.label} should be rejected (cache miss)`)
+      assert.equal(fs.existsSync(victim), false, c.label)
+      assert.equal(fs.existsSync(path.join(ws, 'node_modules/ok.txt')), false, `${c.label} should not partially commit`)
+      assert.equal(fs.existsSync(path.join(ws, '.github/workflows/pwn.yml')), false, c.label)
+    }
+  })
+
+  it('rejects escaping symlinks, symlink chains, symlink parent traversal, bad hardlinks, and FIFOs', async () => {
+    const root = makeTemp()
+    const ws = path.join(root, 'ws')
+    const tmp = path.join(root, 'tmp')
+    fs.mkdirSync(ws)
+    fs.mkdirSync(tmp)
+    fs.mkdirSync(path.join(root, 'outside'))
+    const bin = noZstdPath(tmp)
+
+    const cases = [
+      {label: 'relative symlink escape', entries: [{name: 'node_modules/escape', type: '2', linkname: '../../outside/secret'}]},
+      {label: 'absolute symlink escape', entries: [{name: 'node_modules/escape', type: '2', linkname: '/etc/passwd'}]},
+      {
+        label: 'symlink chain escape',
+        entries: [
+          {name: 'node_modules/a', type: '2', linkname: 'b'},
+          {name: 'node_modules/b', type: '2', linkname: '../../outside/secret'},
+        ],
+      },
+      {
+        label: 'entry traverses archived symlink',
+        entries: [
+          {name: 'node_modules/sub', type: '2', linkname: 'other'},
+          {name: 'node_modules/sub/file.txt', content: 'pwn'},
+        ],
+      },
+      {label: 'hardlink outside root', entries: [{name: 'node_modules/hl', type: '1', linkname: '../outside/secret'}]},
+      {
+        label: 'hardlink to symlink',
+        entries: [
+          {name: 'node_modules/s', type: '2', linkname: 'x'},
+          {name: 'node_modules/hl', type: '1', linkname: 'node_modules/s'},
+        ],
+      },
+      {label: 'fifo entry', entries: [{name: 'node_modules/pipe', type: '6'}]},
+    ]
+    for (const c of cases) {
+      const archive = buildTarGzBytes(c.entries)
+      const hit = await runV1Restore(archive, ['node_modules'], {
+        GITHUB_WORKSPACE: ws,
+        RUNNER_TEMP: tmp,
+        PATH: bin,
+      })
+      assert.equal(hit, undefined, `${c.label} should be rejected`)
+    }
+  })
+
+  it('refuses to follow a pre-existing symlink at the destination', async () => {
+    const root = makeTemp()
+    const ws = path.join(root, 'ws')
+    const tmp = path.join(root, 'tmp')
+    const outside = path.join(root, 'outside')
+    fs.mkdirSync(ws)
+    fs.mkdirSync(tmp)
+    fs.mkdirSync(outside)
+    fs.symlinkSync(outside, path.join(ws, 'data'))
+
+    const archive = buildTarGzBytes([{name: 'data/file.txt', content: 'pwn'}])
+    const hit = await runV1Restore(archive, ['dat?'], {
+      GITHUB_WORKSPACE: ws,
+      RUNNER_TEMP: tmp,
+      PATH: noZstdPath(tmp),
+    })
+    assert.equal(hit, undefined)
+    assert.equal(fs.existsSync(path.join(outside, 'file.txt')), false)
+  })
+
+  it('preserves legitimate home (~/.npm), external absolute cache, marker, and long names', async () => {
+    const root = makeTemp()
+    const home = path.join(root, 'home')
+    const ws = path.join(home, 'a', 'b', 'repo')
+    const tmp = path.join(root, 'tmp')
+    const ext = path.join(root, 'ext-cache')
+    const markerFile = path.join(tmp, 'runherd-cache')
+    fs.mkdirSync(ws, {recursive: true})
+    fs.mkdirSync(tmp)
+    const bin = noZstdPath(tmp)
+
+    const longName = 'node_modules/' + 'segment/'.repeat(16) + 'file.txt'
+    const archive = buildTarGzBytes([
+      {name: '../../../.npm/pkg.tgz', content: 'same-depth'},
+      {name: '../../../../.npm/cross.tgz', content: 'cross-depth'},
+      {name: path.join(home, '.npm/abs.tgz'), content: 'abs-home'},
+      {name: path.join(ext, 'item.bin'), content: 'ext-ok'},
+      {name: markerFile, content: ''},
+      {name: longName, content: 'long-ok'},
+      {name: 'pax-placeholder', pax: {path: 'node_modules/pax-real.txt'}, content: 'pax-ok'},
+    ])
+
+    const hit = await runV1Restore(archive, ['~/.npm', ext, 'node_modules', markerFile], {
+      GITHUB_WORKSPACE: ws,
+      RUNNER_TEMP: tmp,
+      HOME: home,
+      PATH: bin,
+    })
+    assert.equal(hit, 'k-1')
+    assert.equal(fs.readFileSync(path.join(home, '.npm/pkg.tgz'), 'utf8'), 'same-depth')
+    assert.equal(fs.readFileSync(path.join(home, '.npm/cross.tgz'), 'utf8'), 'cross-depth')
+    assert.equal(fs.readFileSync(path.join(home, '.npm/abs.tgz'), 'utf8'), 'abs-home')
+    assert.equal(fs.readFileSync(path.join(ext, 'item.bin'), 'utf8'), 'ext-ok')
+    assert.equal(fs.existsSync(markerFile), true)
+    assert.equal(fs.readFileSync(path.join(ws, longName), 'utf8'), 'long-ok')
+    assert.equal(fs.readFileSync(path.join(ws, 'node_modules/pax-real.txt'), 'utf8'), 'pax-ok')
+
+    // Still rejects undeclared ~/.ssh even when ~/.npm is declared.
+    const bad = buildTarGzBytes([{name: path.join(home, '.ssh/authorized_keys'), content: 'evil'}])
+    const badHit = await runV1Restore(bad, ['~/.npm'], {
+      GITHUB_WORKSPACE: ws,
+      RUNNER_TEMP: tmp,
+      HOME: home,
+      PATH: bin,
+    })
+    assert.equal(badHit, undefined)
+    assert.equal(fs.existsSync(path.join(home, '.ssh/authorized_keys')), false)
+  })
+
+  it('strips setuid/setgid bits on extracted files', async () => {
+    const root = makeTemp()
+    const ws = path.join(root, 'ws')
+    const tmp = path.join(root, 'tmp')
+    fs.mkdirSync(ws)
+    fs.mkdirSync(tmp)
+    const archive = buildTarGzBytes([{name: 'node_modules/tool', content: 'x', mode: 0o4755}])
+
+    const hit = await runV1Restore(archive, ['node_modules'], {
+      GITHUB_WORKSPACE: ws,
+      RUNNER_TEMP: tmp,
+      PATH: noZstdPath(tmp),
+    })
+    assert.equal(hit, 'k-1')
+    const mode = fs.statSync(path.join(ws, 'node_modules/tool')).mode & 0o7777
+    assert.equal(mode & 0o6000, 0)
+    assert.equal(mode, 0o755)
+  })
+})
+
+describe('B-M39 whitespace in workspace and runner temp (via dist/cache.js)', () => {
+  it('saveCache and restoreCache work with spaces in paths', async () => {
+    let stored = null
+    const server = http.createServer((req, res) => {
+      const chunks = []
+      req.on('data', c => chunks.push(c))
+      req.on('end', () => {
+        if (req.url.endsWith('/_apis/artifactcache/caches') && req.method === 'POST') {
+          res.writeHead(200, {'Content-Type': 'application/json'})
+          res.end(JSON.stringify({cacheId: 1}))
+        } else if (req.url.includes('/_apis/artifactcache/caches/1') && req.method === 'PATCH') {
+          stored = Buffer.concat(chunks)
+          res.writeHead(200, {'Content-Type': 'application/json'})
+          res.end('{}')
+        } else if (req.url.includes('/_apis/artifactcache/caches/1') && req.method === 'POST') {
+          res.writeHead(200, {'Content-Type': 'application/json'})
+          res.end('{}')
+        } else if (req.url.startsWith('/_apis/artifactcache/cache?')) {
+          const {port} = server.address()
+          res.writeHead(200, {'Content-Type': 'application/json'})
+          res.end(JSON.stringify({cacheKey: 'space-k', archiveLocation: `http://127.0.0.1:${port}/blob`}))
+        } else if (req.url === '/blob') {
+          res.writeHead(200, {'Content-Length': stored.length})
+          res.end(stored)
+        } else {
+          res.writeHead(404)
+          res.end()
+        }
+      })
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const {port} = server.address()
+      const root = makeTemp('rh space test ')
+      const ws = path.join(root, 'my workspace')
+      const tmp = path.join(root, 'my temp')
+      fs.mkdirSync(path.join(ws, 'node_modules'), {recursive: true})
+      fs.writeFileSync(path.join(ws, 'node_modules/hello.txt'), 'world')
+      fs.mkdirSync(tmp)
+      const env = {
+        ACTIONS_CACHE_URL: `http://127.0.0.1:${port}/`,
+        ACTIONS_RESULTS_URL: undefined,
+        ACTIONS_RUNTIME_TOKEN: 'tok',
+        GITHUB_SERVER_URL: 'https://ghes.example',
+        GITHUB_WORKSPACE: ws,
+        RUNNER_TEMP: tmp,
+      }
+      const prevCwd = process.cwd()
+      process.chdir(ws)
+      try {
+        await withEnv(env, async () => {
+          const id = await saveCache(['node_modules'], 'space-k')
+          assert.equal(id, 1)
+          fs.rmSync(path.join(ws, 'node_modules'), {recursive: true})
+          const hit = await restoreCache(['node_modules'], 'space-k')
+          assert.equal(hit, 'space-k')
+        })
+      } finally {
+        process.chdir(prevCwd)
+      }
+      assert.equal(fs.readFileSync(path.join(ws, 'node_modules/hello.txt'), 'utf8'), 'world')
+    } finally {
+      server.closeAllConnections?.()
+      await new Promise(resolve => server.close(resolve))
+    }
+  })
+})
+
+describe('S-H4 / B-M30 / B-M31 / B-M32 / B-M41 volumes.js', () => {
+  it('only allows non-symlinked directories strictly under the real workspace', () => {
+    const root = makeTemp()
+    const ws = path.join(root, 'ws')
+    const outside = path.join(root, 'outside')
+    fs.mkdirSync(path.join(ws, 'good'), {recursive: true})
+    fs.mkdirSync(path.join(ws, 'parent'), {recursive: true})
+    fs.mkdirSync(outside, {recursive: true})
+    fs.symlinkSync(outside, path.join(ws, 'top-link'))
+    fs.symlinkSync(outside, path.join(ws, 'parent', 'mid-link'))
+
+    withEnv({RUNHERD_URL: 'http://127.0.0.1:1', GITHUB_WORKSPACE: ws}, () => {
+      const got = volumePaths([
+        'good',
+        'top-link',
+        'parent/mid-link/child',
+        '~/.npm',
+        outside,
+        '../outside',
+      ])
+      assert.deepEqual(got, ['good'])
+      assert.deepEqual(volumePaths(['.']), [])
+    })
+  })
+
+  it('excludes volumes overlapping globs (M30) and caps deterministically at MAX_VOLUMES (M32)', () => {
+    const root = makeTemp()
+    const ws = path.join(root, 'ws')
+    fs.mkdirSync(ws)
+
+    withEnv({RUNHERD_URL: 'http://127.0.0.1:1', GITHUB_WORKSPACE: ws}, () => {
+      assert.deepEqual(volumePaths(['node_modules', '**/package.json']), [])
+      assert.deepEqual(volumePaths(['node_modules', 'node_*']), [])
+      assert.deepEqual(volumePaths(['node_modules', 'node_modules/*.js']), [])
+      assert.deepEqual(volumePaths(['node_modules', 'dist/*.js']), ['node_modules'])
+      assert.deepEqual(volumePaths(['node_modules', 'dat?']), ['node_modules'])
+      assert.deepEqual(volumePaths(['node_modules', './node_modules']), [])
+      assert.deepEqual(volumePaths(['node_modules', '# node_modules']), ['node_modules'])
+
+      const many = Array.from({length: 15}, (_, i) => `dir-${i}`)
+      assert.deepEqual(volumePaths(many), many.slice(0, MAX_VOLUMES))
+      assert.equal(MAX_VOLUMES, 12)
+    })
+  })
+
+  it('times out unresponsive volume helper requests (M31)', async () => {
+    const server = http.createServer(() => {})
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const {port} = server.address()
+      const root = makeTemp()
+      const ws = path.join(root, 'ws')
+      fs.mkdirSync(ws)
+      await withEnv(
+        {RUNHERD_URL: `http://127.0.0.1:${port}`, GITHUB_WORKSPACE: ws, ACTIONS_RUNTIME_TOKEN: 'tok'},
+        async () => {
+          await assert.rejects(() => restoreVolume('a', 'k', [], false, 150), /did not finish within/)
+          await assert.rejects(() => saveVolume('a', 'k', 150), /did not finish within/)
+        },
+      )
+    } finally {
+      server.closeAllConnections?.()
+      await new Promise(resolve => server.close(resolve))
+    }
+  })
+})
+
+describe('Low fixes and restore/save integration', () => {
+  it('Low: cache-hit is case-sensitive on Runherd (matching DB collation)', async () => {
+    const server = http.createServer((req, res) => {
+      req.resume()
+      req.on('end', () => {
+        if (req.url === '/_runherd/volumes/restore') {
+          res.writeHead(200, {'Content-Type': 'application/json'})
+          res.end(JSON.stringify({hit: true, matched_key: 'foo', size: 1024}))
+        } else {
+          res.writeHead(204)
+          res.end()
+        }
+      })
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const {port} = server.address()
+      const root = makeTemp()
+      const ws = path.join(root, 'ws')
+      const tmp = path.join(root, 'tmp')
+      fs.mkdirSync(ws)
+      fs.mkdirSync(tmp)
+      const outFile = path.join(tmp, 'out')
+      const stateFile = path.join(tmp, 'state')
+      fs.writeFileSync(outFile, '')
+      fs.writeFileSync(stateFile, '')
+      const res = await runAction('dist/restore.js', {
+        RUNHERD_URL: `http://127.0.0.1:${port}`,
+        ACTIONS_CACHE_URL: `http://127.0.0.1:${port}/`,
+        ACTIONS_RUNTIME_TOKEN: 'tok',
+        GITHUB_SERVER_URL: 'https://ghes.example',
+        GITHUB_WORKSPACE: ws,
+        RUNNER_TEMP: tmp,
+        GITHUB_OUTPUT: outFile,
+        GITHUB_STATE: stateFile,
+        INPUT_KEY: 'Foo',
+        INPUT_PATH: 'node_modules',
+      }, ws)
+      assert.equal(res.status, 0, res.stderr + res.stdout)
+      assert.equal(parseOutputFile(outFile)['cache-hit'], 'false')
+    } finally {
+      server.closeAllConnections?.()
+      await new Promise(resolve => server.close(resolve))
+    }
+  })
+
+  it('M29 + M40: save falls back to normal cache on volume failure, skips on already-exists, and uses saved state paths', async () => {
+    const savedVolumeCalls = []
+    const cacheUploads = []
+    const server = http.createServer((req, res) => {
+      const chunks = []
+      req.on('data', c => chunks.push(c))
+      req.on('end', () => {
+        const body = Buffer.concat(chunks)
+        if (req.url === '/_runherd/volumes/save') {
+          const q = JSON.parse(body.toString())
+          const name = path.basename(q.path)
+          savedVolumeCalls.push(name)
+          if (name === 'boom') {
+            res.writeHead(500, {'Content-Type': 'application/json'})
+            res.end(JSON.stringify({code: 'internal', message: 'mkfs.erofs failed'}))
+          } else if (name === 'softfail') {
+            res.writeHead(200, {'Content-Type': 'application/json'})
+            res.end(JSON.stringify({saved: false, message: 'unable to finalize'}))
+          } else if (name === 'exists') {
+            res.writeHead(200, {'Content-Type': 'application/json'})
+            res.end(JSON.stringify({saved: false, message: 'there is a volume with this key already'}))
+          }
+          return
+        }
+        if (req.url.endsWith('/_apis/artifactcache/caches') && req.method === 'POST') {
+          cacheUploads.push(JSON.parse(body.toString()))
+          res.writeHead(200, {'Content-Type': 'application/json'})
+          res.end(JSON.stringify({cacheId: 1}))
+          return
+        }
+        if (req.url.includes('/_apis/artifactcache/caches/1') && (req.method === 'PATCH' || req.method === 'POST')) {
+          res.writeHead(200, {'Content-Type': 'application/json'})
+          res.end('{}')
+          return
+        }
+        res.writeHead(404)
+        res.end('{}')
+      })
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const {port} = server.address()
+      const root = makeTemp()
+      const ws = path.join(root, 'ws')
+      const tmp = path.join(root, 'tmp')
+      fs.mkdirSync(tmp)
+      for (const name of ['boom', 'softfail', 'exists']) {
+        fs.mkdirSync(path.join(ws, name), {recursive: true})
+        fs.writeFileSync(path.join(ws, name, 'file'), name)
+      }
+      const state = JSON.stringify({
+        key: 'k-1',
+        paths: ['boom', 'softfail', 'exists'],
+        volumes: {},
+        unfit: [],
+        rest: ['boom', 'softfail', 'exists'],
+        restKey: undefined,
+      })
+      const res = await runAction('dist/save.js', {
+        RUNHERD_URL: `http://127.0.0.1:${port}`,
+        ACTIONS_CACHE_URL: `http://127.0.0.1:${port}/`,
+        ACTIONS_RUNTIME_TOKEN: 'tok',
+        GITHUB_SERVER_URL: 'https://ghes.example',
+        GITHUB_WORKSPACE: ws,
+        RUNNER_TEMP: tmp,
+        STATE_found: state,
+      }, ws)
+      assert.equal(res.status, 0, res.stderr + res.stdout)
+      assert.deepEqual(savedVolumeCalls.sort(), ['boom', 'exists', 'softfail'])
+      assert.equal(cacheUploads.length, 1)
+      assert.match(res.stdout, /Cache saved with key: k-1/)
+      assert.match(res.stdout, /boom was not saved: mkfs\.erofs failed/)
+      assert.match(res.stdout, /softfail was not saved: unable to finalize/)
+      assert.match(res.stdout, /exists was not saved: there is a volume with this key already/)
+    } finally {
+      server.closeAllConnections?.()
+      await new Promise(resolve => server.close(resolve))
+    }
+  })
+
+  it('Low: v1 upload failure does not log "Cache saved with key:"', async () => {
+    const server = http.createServer((req, res) => {
+      req.resume()
+      req.on('end', () => {
+        if (req.url.endsWith('/_apis/artifactcache/caches') && req.method === 'POST') {
+          res.writeHead(200, {'Content-Type': 'application/json'})
+          res.end(JSON.stringify({cacheId: 7}))
+        } else if (req.url.includes('/_apis/artifactcache/caches/7')) {
+          res.writeHead(500, {'Content-Type': 'application/json'})
+          res.end(JSON.stringify({message: 'disk full'}))
+        } else {
+          res.writeHead(404)
+          res.end('{}')
+        }
+      })
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const {port} = server.address()
+      const root = makeTemp()
+      const ws = path.join(root, 'ws')
+      const tmp = path.join(root, 'tmp')
+      fs.mkdirSync(path.join(ws, 'data'), {recursive: true})
+      fs.writeFileSync(path.join(ws, 'data/f'), 'hello')
+      fs.mkdirSync(tmp)
+      const res = await runAction('dist/save.js', {
+        ACTIONS_CACHE_URL: `http://127.0.0.1:${port}/`,
+        ACTIONS_RUNTIME_TOKEN: 'tok',
+        GITHUB_SERVER_URL: 'https://ghes.example',
+        GITHUB_WORKSPACE: ws,
+        RUNNER_TEMP: tmp,
+        STATE_found: JSON.stringify({
+          key: 'v1-fail',
+          paths: ['dat?'],
+          volumes: {},
+          unfit: [],
+          rest: ['dat?'],
+          restKey: undefined,
+        }),
+      }, ws)
+      assert.equal(res.status, 0, res.stderr)
+      assert.match(res.stdout, /Failed to save:/)
+      assert.doesNotMatch(res.stdout, /Cache saved with key:/)
+    } finally {
+      server.closeAllConnections?.()
+      await new Promise(resolve => server.close(resolve))
+    }
+  })
+
+  it('Low: constructor/toString directory names are not dropped by prototype lookup', async () => {
+    const server = http.createServer((req, res) => {
+      req.resume()
+      req.on('end', () => {
+        if (req.url === '/_runherd/volumes/restore') {
+          res.writeHead(200, {'Content-Type': 'application/json'})
+          res.end(JSON.stringify({hit: false}))
+        } else {
+          res.writeHead(204)
+          res.end()
+        }
+      })
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const {port} = server.address()
+      const root = makeTemp()
+      const ws = path.join(root, 'ws')
+      const tmp = path.join(root, 'tmp')
+      fs.mkdirSync(ws)
+      fs.mkdirSync(tmp)
+      const outFile = path.join(tmp, 'out')
+      const stateFile = path.join(tmp, 'state')
+      fs.writeFileSync(outFile, '')
+      fs.writeFileSync(stateFile, '')
+      const res = await runAction('dist/restore.js', {
+        RUNHERD_URL: `http://127.0.0.1:${port}`,
+        ACTIONS_CACHE_URL: `http://127.0.0.1:${port}/`,
+        ACTIONS_RUNTIME_TOKEN: 'tok',
+        GITHUB_SERVER_URL: 'https://ghes.example',
+        GITHUB_WORKSPACE: ws,
+        RUNNER_TEMP: tmp,
+        GITHUB_OUTPUT: outFile,
+        GITHUB_STATE: stateFile,
+        INPUT_KEY: 'proto-key',
+        INPUT_PATH: 'constructor\ntoString',
+      }, ws)
+      assert.equal(res.status, 0, res.stderr + res.stdout)
+      const saved = JSON.parse(parseOutputFile(stateFile).found)
+      assert.deepEqual(saved.rest, ['constructor', 'toString'])
+      assert.deepEqual(saved.paths, ['constructor', 'toString'])
+    } finally {
+      server.closeAllConnections?.()
+      await new Promise(resolve => server.close(resolve))
+    }
+  })
+
+  it('B-M41: save.js does not call volume helper for top-level symlink directory', async () => {
+    const volumeCalls = []
+    const server = http.createServer((req, res) => {
+      req.resume()
+      req.on('end', () => {
+        if (req.url === '/_runherd/volumes/save') {
+          volumeCalls.push(req.url)
+          res.writeHead(200, {'Content-Type': 'application/json'})
+          res.end(JSON.stringify({saved: true, size: 100}))
+        } else if (req.url.endsWith('/_apis/artifactcache/caches') && req.method === 'POST') {
+          res.writeHead(200, {'Content-Type': 'application/json'})
+          res.end(JSON.stringify({cacheId: 2}))
+        } else if (req.url.includes('/_apis/artifactcache/caches/2')) {
+          res.writeHead(200, {'Content-Type': 'application/json'})
+          res.end('{}')
+        } else {
+          res.writeHead(404)
+          res.end('{}')
+        }
+      })
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const {port} = server.address()
+      const root = makeTemp()
+      const ws = path.join(root, 'ws')
+      const tmp = path.join(root, 'tmp')
+      const target = path.join(root, 'real-dir')
+      fs.mkdirSync(ws)
+      fs.mkdirSync(tmp)
+      fs.mkdirSync(target)
+      fs.writeFileSync(path.join(target, 'x'), 'y')
+      fs.symlinkSync(target, path.join(ws, 'linked'))
+      const res = await runAction('dist/save.js', {
+        RUNHERD_URL: `http://127.0.0.1:${port}`,
+        ACTIONS_CACHE_URL: `http://127.0.0.1:${port}/`,
+        ACTIONS_RUNTIME_TOKEN: 'tok',
+        GITHUB_SERVER_URL: 'https://ghes.example',
+        GITHUB_WORKSPACE: ws,
+        RUNNER_TEMP: tmp,
+        STATE_found: JSON.stringify({
+          key: 'sym-k',
+          paths: ['linked'],
+          volumes: {},
+          unfit: [],
+          rest: ['linked'],
+          restKey: undefined,
+        }),
+      }, ws)
+      assert.equal(res.status, 0, res.stderr + res.stdout)
+      assert.equal(volumeCalls.length, 0)
+      assert.match(res.stdout, /Cache saved with key: sym-k/)
+    } finally {
+      server.closeAllConnections?.()
+      await new Promise(resolve => server.close(resolve))
+    }
+  })
+})

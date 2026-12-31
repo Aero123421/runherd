@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto'
+import {lstatSync, realpathSync} from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
@@ -6,6 +7,13 @@ import path from 'node:path'
 // A volume is a directory that Runherd stores as the image of a file system. The
 // helper in the VM, whose address is in RUNHERD_URL, mounts it instead of
 // unpacking it.
+
+// Matches internal/cache/cache.go maxVolumes (QEMU hotplug port limit).
+export const MAX_VOLUMES = 12
+// Longer than the guest helper's 10-minute ResponseHeaderTimeout so legitimate
+// large transfers finish, while stalled helpers never hang the job forever.
+export const VOLUME_TIMEOUT_MS = 15 * 60_000
+export const LOOKUP_TIMEOUT_MS = 60_000
 
 const workspace = () => process.env.GITHUB_WORKSPACE || process.cwd()
 
@@ -15,21 +23,152 @@ export function toAbsolute(p) {
   return path.resolve(workspace(), p)
 }
 
-// Returns those of the paths that could be volumes: plain ones, in which no
-// other path has a say.
-export function volumePaths(paths) {
-  if (!process.env.RUNHERD_URL || paths.some(p => p.startsWith('!'))) return []
-  const plain = paths.filter(p => !/[*?[\]\\#]/.test(p))
-  const inside = (p, q) => toAbsolute(p).startsWith(toAbsolute(q) + path.sep)
-  return plain.filter(p => !paths.some(q => inside(p, q) || inside(q, p)))
+function isGlobPattern(p) {
+  return /[*?[\]\\#]/.test(p)
 }
 
-export const restoreVolume = (p, key, restoreKeys, lookupOnly) =>
-  call('restore', p, {key, restore_keys: restoreKeys, lookup_only: lookupOnly})
+function segmentToRegex(seg) {
+  let re = '^'
+  for (let i = 0; i < seg.length; i++) {
+    const ch = seg[i]
+    if (ch === '\\' && i + 1 < seg.length) {
+      re += seg[++i].replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    } else if (ch === '*') {
+      re += '[^/]*'
+    } else if (ch === '?') {
+      re += '[^/]'
+    } else if (ch === '[') {
+      let j = i + 1
+      let body = ''
+      if (j < seg.length && (seg[j] === '!' || seg[j] === '^')) {
+        body += '^'
+        j++
+      }
+      if (j < seg.length && seg[j] === ']') {
+        body += '\\]'
+        j++
+      }
+      while (j < seg.length && seg[j] !== ']') {
+        const c = seg[j++]
+        body += c === '\\' && j < seg.length ? '\\' + seg[j++] : c
+      }
+      if (j < seg.length && seg[j] === ']') {
+        re += `[${body}]`
+        i = j
+      } else {
+        re += '\\['
+      }
+    } else {
+      re += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    }
+  }
+  return new RegExp(re + '$')
+}
 
-export const saveVolume = (p, key) => call('save', p, {key})
+// Checks whether a glob pattern can overlap a plain path (matching it, an
+// ancestor of it, or a descendant inside it).
+function globOverlaps(plainAbs, globPattern) {
+  const globAbs = toAbsolute(globPattern)
+  const plainParsed = path.parse(plainAbs)
+  const globParsed = path.parse(globAbs)
+  if (plainParsed.root !== globParsed.root) return false
+  const plainSegs = plainAbs.slice(plainParsed.root.length).split(path.sep).filter(Boolean)
+  const globSegs = globAbs.slice(globParsed.root.length).split(path.sep).filter(Boolean)
+  const max = Math.max(plainSegs.length, globSegs.length)
+  for (let i = 0; i < max; i++) {
+    if (i >= globSegs.length || i >= plainSegs.length) return true
+    if (globSegs[i] === '**') return true
+    if (!segmentToRegex(globSegs[i]).test(plainSegs[i])) return false
+  }
+  return true
+}
 
-function call(what, p, fields) {
+// Checks that p resolves strictly inside the real workspace directory and that
+// neither p nor any component between the real workspace and p is a symlink.
+export function volumeWorkspaceProblem(p) {
+  const ws = path.resolve(workspace())
+  let realWs
+  try {
+    realWs = realpathSync(ws)
+  } catch {
+    return 'workspace does not exist'
+  }
+  const abs = toAbsolute(p)
+  const rel = path.relative(ws, abs)
+  if (rel === '' || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+    return 'it is outside the workspace'
+  }
+  let cur = realWs
+  for (const seg of rel.split(path.sep).filter(Boolean)) {
+    cur = path.join(cur, seg)
+    let st
+    try {
+      st = lstatSync(cur, {throwIfNoEntry: false})
+    } catch {
+      return 'it could not be inspected safely'
+    }
+    if (!st) break
+    if (st.isSymbolicLink()) return 'it or a parent directory is a symlink'
+  }
+  return null
+}
+
+// Classifies workflow paths into eligible volume paths (bounded deterministically
+// to MAX_VOLUMES) and plain paths skipped with an explanation.
+export function classifyVolumePaths(paths) {
+  if (!process.env.RUNHERD_URL || paths.some(p => p.startsWith('!'))) {
+    return {volumes: [], skipped: []}
+  }
+  const plain = paths.filter(p => !isGlobPattern(p))
+  const globs = paths.filter(p => isGlobPattern(p) && !p.trim().startsWith('#'))
+  const inside = (p, q) => toAbsolute(p).startsWith(toAbsolute(q) + path.sep)
+  const absCounts = new Map()
+  for (const p of plain) {
+    const abs = toAbsolute(p)
+    absCounts.set(abs, (absCounts.get(abs) || 0) + 1)
+  }
+
+  const volumes = []
+  const skipped = []
+  for (const p of plain) {
+    const abs = toAbsolute(p)
+    if ((absCounts.get(abs) || 0) > 1) {
+      continue
+    }
+    if (plain.some(q => q !== p && (inside(p, q) || inside(q, p)))) {
+      continue
+    }
+    if (globs.some(g => globOverlaps(abs, g))) {
+      skipped.push({path: p, reason: 'it overlaps a pattern in path'})
+      continue
+    }
+    const problem = volumeWorkspaceProblem(p)
+    if (problem) {
+      skipped.push({path: p, reason: problem})
+      continue
+    }
+    if (volumes.length >= MAX_VOLUMES) {
+      skipped.push({path: p, reason: `at most ${MAX_VOLUMES} volumes are supported per job`})
+      continue
+    }
+    volumes.push(p)
+  }
+  return {volumes, skipped}
+}
+
+// Returns those of the paths that could be volumes: plain ones under the actual
+// workspace with no symlinks and no overlap with other paths or patterns,
+// deterministically capped at MAX_VOLUMES.
+export function volumePaths(paths) {
+  return classifyVolumePaths(paths).volumes
+}
+
+export const restoreVolume = (p, key, restoreKeys, lookupOnly, timeoutMs) =>
+  call('restore', p, {key, restore_keys: restoreKeys, lookup_only: lookupOnly}, timeoutMs ?? (lookupOnly ? LOOKUP_TIMEOUT_MS : VOLUME_TIMEOUT_MS))
+
+export const saveVolume = (p, key, timeoutMs) => call('save', p, {key}, timeoutMs ?? VOLUME_TIMEOUT_MS)
+
+function call(what, p, fields, timeoutMs) {
   // Files keep the numbers of their owners, so users with other numbers get volumes of their own.
   const version = ['erofs', p, process.platform, process.arch, process.getuid?.()].join('|')
   const body = JSON.stringify({
@@ -38,20 +177,36 @@ function call(what, p, fields) {
     path: toAbsolute(p),
     version: createHash('sha256').update(version).digest('hex'),
   })
-  // Not with fetch, which gives up after five minutes. Large directories may take longer.
   return new Promise((resolve, reject) => {
+    let settled = false
+    const fail = error => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      reject(error)
+    }
+    const succeed = value => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(value)
+    }
     const request = http.request(`${process.env.RUNHERD_URL}/_runherd/volumes/${what}`, {
       method: 'POST',
       headers: {'Content-Type': 'application/json', Authorization: `Bearer ${process.env.ACTIONS_RUNTIME_TOKEN}`},
     })
-    request.on('error', reject)
+    const timer = setTimeout(() => {
+      request.destroy(new Error(`the helper of this VM did not finish within ${Math.ceil(timeoutMs / 1000)} s`))
+    }, timeoutMs)
+    timer.unref?.()
+    request.on('error', fail)
     request.on('response', async response => {
       try {
         const answer = JSON.parse(Buffer.concat(await response.toArray()).toString())
-        if (response.statusCode === 200) return resolve(answer)
-        reject(Object.assign(new Error(answer.message), {code: answer.code}))
+        if (response.statusCode === 200) return succeed(answer)
+        fail(Object.assign(new Error(answer.message), {code: answer.code}))
       } catch {
-        reject(new Error(`the helper of this VM gave an answer that makes no sense (status ${response.statusCode})`))
+        fail(new Error(`the helper of this VM gave an answer that makes no sense (status ${response.statusCode})`))
       }
     })
     request.end(body)

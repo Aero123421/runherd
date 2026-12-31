@@ -1,6 +1,6 @@
 import * as core from '@actions/core'
 import {besideVolumes, end, isAllowed, isSameKey, isTrue, readInputs, size} from './common.js'
-import {isUnsupported, restoreVolume, volumePaths} from './volumes.js'
+import {classifyVolumePaths, isUnsupported, restoreVolume} from './volumes.js'
 
 restore()
   .catch(error => core.setFailed(error.message))
@@ -12,11 +12,16 @@ async function restore() {
 
   // Under which key each volume was found, and which paths cannot be volumes. The step
   // at the end of the job needs both.
-  const volumes = {}
+  const volumes = Object.create(null)
   const unfit = []
   if (isAllowed('read')) {
+    const {volumes: candidates, skipped} = classifyVolumePaths(paths)
+    for (const s of skipped) {
+      unfit.push(s.path)
+      core.info(`${s.path}: using the normal cache, because ${s.reason}`)
+    }
     await Promise.all(
-      volumePaths(paths).map(async p => {
+      candidates.map(async p => {
         const start = Date.now()
         try {
           const found = await restoreVolume(p, key, restoreKeys, lookupOnly)
@@ -35,12 +40,12 @@ async function restore() {
 
   // What is no volume may still be in the normal cache: files, patterns, and what a
   // job stored on a machine that has no volumes.
-  const rest = paths.filter(p => !(p in volumes))
+  const rest = paths.filter(p => !Object.hasOwn(volumes, p))
   let restKey
   if (rest.length > 0) {
     restKey = await restoreNormal(rest.length < paths.length ? besideVolumes(rest) : rest, key, restoreKeys, lookupOnly)
   }
-  core.saveState('found', {key, volumes, unfit, rest, restKey})
+  core.saveState('found', {key, paths, volumes, unfit, rest, restKey})
 
   const found = Object.values(volumes).concat(restKey ?? [])
   const complete = rest.length === 0 || restKey !== undefined

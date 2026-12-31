@@ -408,16 +408,15 @@ function getState(name) {
 }
 
 // src/save.js
-import { statSync, writeFileSync } from "node:fs";
+import { lstatSync as lstatSync2, writeFileSync } from "node:fs";
 
 // src/common.js
 import path from "node:path";
-var readInputs = () => ({
-  key: getInput("key", { required: true }),
-  restoreKeys: getMultilineInput("restore-keys"),
-  paths: getMultilineInput("path", { required: true })
-});
-var isSameKey = (a, b) => a?.localeCompare(b, void 0, { sensitivity: "accent" }) === 0;
+var isSameKey = (a, b) => {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  if (process.env.RUNHERD_URL) return a === b;
+  return a.localeCompare(b, void 0, { sensitivity: "accent" }) === 0;
+};
 function isAllowed(what) {
   const mode = (process.env.ACTIONS_CACHE_MODE || "").trim().toLowerCase();
   const modes = { none: [], read: ["read"], write: ["read", "write"], "write-only": ["write"] };
@@ -430,22 +429,143 @@ var end = () => process.stdout.write("", () => process.exit());
 
 // src/volumes.js
 import { createHash } from "node:crypto";
+import { lstatSync, realpathSync } from "node:fs";
 import http from "node:http";
 import os4 from "node:os";
 import path2 from "node:path";
+var MAX_VOLUMES = 12;
+var VOLUME_TIMEOUT_MS = 15 * 6e4;
 var workspace = () => process.env.GITHUB_WORKSPACE || process.cwd();
 function toAbsolute(p) {
   if (p === "~" || p.startsWith("~/")) p = os4.homedir() + p.slice(1);
   return path2.resolve(workspace(), p);
 }
-function volumePaths(paths) {
-  if (!process.env.RUNHERD_URL || paths.some((p) => p.startsWith("!"))) return [];
-  const plain = paths.filter((p) => !/[*?[\]\\#]/.test(p));
-  const inside = (p, q) => toAbsolute(p).startsWith(toAbsolute(q) + path2.sep);
-  return plain.filter((p) => !paths.some((q) => inside(p, q) || inside(q, p)));
+function isGlobPattern(p) {
+  return /[*?[\]\\#]/.test(p);
 }
-var saveVolume = (p, key) => call("save", p, { key });
-function call(what, p, fields) {
+function segmentToRegex(seg) {
+  let re = "^";
+  for (let i = 0; i < seg.length; i++) {
+    const ch = seg[i];
+    if (ch === "\\" && i + 1 < seg.length) {
+      re += seg[++i].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    } else if (ch === "*") {
+      re += "[^/]*";
+    } else if (ch === "?") {
+      re += "[^/]";
+    } else if (ch === "[") {
+      let j = i + 1;
+      let body = "";
+      if (j < seg.length && (seg[j] === "!" || seg[j] === "^")) {
+        body += "^";
+        j++;
+      }
+      if (j < seg.length && seg[j] === "]") {
+        body += "\\]";
+        j++;
+      }
+      while (j < seg.length && seg[j] !== "]") {
+        const c = seg[j++];
+        body += c === "\\" && j < seg.length ? "\\" + seg[j++] : c;
+      }
+      if (j < seg.length && seg[j] === "]") {
+        re += `[${body}]`;
+        i = j;
+      } else {
+        re += "\\[";
+      }
+    } else {
+      re += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    }
+  }
+  return new RegExp(re + "$");
+}
+function globOverlaps(plainAbs, globPattern) {
+  const globAbs = toAbsolute(globPattern);
+  const plainParsed = path2.parse(plainAbs);
+  const globParsed = path2.parse(globAbs);
+  if (plainParsed.root !== globParsed.root) return false;
+  const plainSegs = plainAbs.slice(plainParsed.root.length).split(path2.sep).filter(Boolean);
+  const globSegs = globAbs.slice(globParsed.root.length).split(path2.sep).filter(Boolean);
+  const max = Math.max(plainSegs.length, globSegs.length);
+  for (let i = 0; i < max; i++) {
+    if (i >= globSegs.length || i >= plainSegs.length) return true;
+    if (globSegs[i] === "**") return true;
+    if (!segmentToRegex(globSegs[i]).test(plainSegs[i])) return false;
+  }
+  return true;
+}
+function volumeWorkspaceProblem(p) {
+  const ws = path2.resolve(workspace());
+  let realWs;
+  try {
+    realWs = realpathSync(ws);
+  } catch {
+    return "workspace does not exist";
+  }
+  const abs = toAbsolute(p);
+  const rel = path2.relative(ws, abs);
+  if (rel === "" || rel === ".." || rel.startsWith(".." + path2.sep) || path2.isAbsolute(rel)) {
+    return "it is outside the workspace";
+  }
+  let cur = realWs;
+  for (const seg of rel.split(path2.sep).filter(Boolean)) {
+    cur = path2.join(cur, seg);
+    let st;
+    try {
+      st = lstatSync(cur, { throwIfNoEntry: false });
+    } catch {
+      return "it could not be inspected safely";
+    }
+    if (!st) break;
+    if (st.isSymbolicLink()) return "it or a parent directory is a symlink";
+  }
+  return null;
+}
+function classifyVolumePaths(paths) {
+  if (!process.env.RUNHERD_URL || paths.some((p) => p.startsWith("!"))) {
+    return { volumes: [], skipped: [] };
+  }
+  const plain = paths.filter((p) => !isGlobPattern(p));
+  const globs = paths.filter((p) => isGlobPattern(p) && !p.trim().startsWith("#"));
+  const inside = (p, q) => toAbsolute(p).startsWith(toAbsolute(q) + path2.sep);
+  const absCounts = /* @__PURE__ */ new Map();
+  for (const p of plain) {
+    const abs = toAbsolute(p);
+    absCounts.set(abs, (absCounts.get(abs) || 0) + 1);
+  }
+  const volumes = [];
+  const skipped = [];
+  for (const p of plain) {
+    const abs = toAbsolute(p);
+    if ((absCounts.get(abs) || 0) > 1) {
+      continue;
+    }
+    if (plain.some((q) => q !== p && (inside(p, q) || inside(q, p)))) {
+      continue;
+    }
+    if (globs.some((g) => globOverlaps(abs, g))) {
+      skipped.push({ path: p, reason: "it overlaps a pattern in path" });
+      continue;
+    }
+    const problem = volumeWorkspaceProblem(p);
+    if (problem) {
+      skipped.push({ path: p, reason: problem });
+      continue;
+    }
+    if (volumes.length >= MAX_VOLUMES) {
+      skipped.push({ path: p, reason: `at most ${MAX_VOLUMES} volumes are supported per job` });
+      continue;
+    }
+    volumes.push(p);
+  }
+  return { volumes, skipped };
+}
+function volumePaths(paths) {
+  return classifyVolumePaths(paths).volumes;
+}
+var saveVolume = (p, key, timeoutMs) => call("save", p, { key }, timeoutMs ?? VOLUME_TIMEOUT_MS);
+function call(what, p, fields, timeoutMs) {
   const version = ["erofs", p, process.platform, process.arch, process.getuid?.()].join("|");
   const body = JSON.stringify({
     ...fields,
@@ -454,18 +574,35 @@ function call(what, p, fields) {
     version: createHash("sha256").update(version).digest("hex")
   });
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    };
+    const succeed = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
     const request = http.request(`${process.env.RUNHERD_URL}/_runherd/volumes/${what}`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${process.env.ACTIONS_RUNTIME_TOKEN}` }
     });
-    request.on("error", reject);
+    const timer = setTimeout(() => {
+      request.destroy(new Error(`the helper of this VM did not finish within ${Math.ceil(timeoutMs / 1e3)} s`));
+    }, timeoutMs);
+    timer.unref?.();
+    request.on("error", fail);
     request.on("response", async (response) => {
       try {
         const answer = JSON.parse(Buffer.concat(await response.toArray()).toString());
-        if (response.statusCode === 200) return resolve(answer);
-        reject(Object.assign(new Error(answer.message), { code: answer.code }));
+        if (response.statusCode === 200) return succeed(answer);
+        fail(Object.assign(new Error(answer.message), { code: answer.code }));
       } catch {
-        reject(new Error(`the helper of this VM gave an answer that makes no sense (status ${response.statusCode})`));
+        fail(new Error(`the helper of this VM gave an answer that makes no sense (status ${response.statusCode})`));
       }
     });
     request.end(body);
@@ -479,10 +616,11 @@ save().catch((error) => warning(error.message)).finally(end);
 async function save() {
   const state = getState("found");
   if (!state) return;
-  const { key, volumes, unfit, rest, restKey } = JSON.parse(state);
-  const { paths } = readInputs();
-  const done = new Set(Object.keys(volumes).filter((p) => isSameKey(volumes[p], key)));
-  const isDirectory2 = (p) => statSync(toAbsolute(p), { throwIfNoEntry: false })?.isDirectory();
+  const { key, paths: savedPaths, volumes, unfit, rest, restKey } = JSON.parse(state);
+  const paths = Array.isArray(savedPaths) ? savedPaths : getMultilineInput("path", { required: true });
+  const volumeHits = Object.assign(/* @__PURE__ */ Object.create(null), volumes);
+  const done = new Set(Object.keys(volumeHits).filter((p) => isSameKey(volumeHits[p], key)));
+  const isDirectory2 = (p) => lstatSync2(toAbsolute(p), { throwIfNoEntry: false })?.isDirectory();
   const fits = (p) => !done.has(p) && !unfit.includes(p) && isDirectory2(p);
   const directories = isAllowed("write") ? volumePaths(paths).filter(fits) : [];
   await Promise.all(
@@ -491,12 +629,19 @@ async function save() {
       try {
         const answer = await saveVolume(p, key);
         const took = ((Date.now() - start) / 1e3).toFixed(1);
-        info(answer.saved ? `${p}: saved ${size(answer.size)} in ${took} s with key: ${key}` : `${p} was not saved: ${answer.message}`);
+        if (answer.saved) {
+          info(`${p}: saved ${size(answer.size)} in ${took} s with key: ${key}`);
+          done.add(p);
+        } else {
+          info(`${p} was not saved: ${answer.message}`);
+          if (/already exists|with this key already/i.test(answer.message || "")) {
+            done.add(p);
+          }
+        }
       } catch (error) {
         if (isUnsupported(error)) return;
         warning(`${p} was not saved: ${error.message}`);
       }
-      done.add(p);
     })
   );
   let normal = paths.filter((p) => !done.has(p));

@@ -462,7 +462,11 @@ var readInputs = () => ({
   paths: getMultilineInput("path", { required: true })
 });
 var isTrue = (name) => getInput(name).toLowerCase() === "true";
-var isSameKey = (a, b) => a?.localeCompare(b, void 0, { sensitivity: "accent" }) === 0;
+var isSameKey = (a, b) => {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  if (process.env.RUNHERD_URL) return a === b;
+  return a.localeCompare(b, void 0, { sensitivity: "accent" }) === 0;
+};
 function isAllowed(what) {
   const mode = (process.env.ACTIONS_CACHE_MODE || "").trim().toLowerCase();
   const modes = { none: [], read: ["read"], write: ["read", "write"], "write-only": ["write"] };
@@ -475,22 +479,141 @@ var end = () => process.stdout.write("", () => process.exit());
 
 // src/volumes.js
 import { createHash } from "node:crypto";
+import { lstatSync, realpathSync } from "node:fs";
 import http from "node:http";
 import os5 from "node:os";
 import path2 from "node:path";
+var MAX_VOLUMES = 12;
+var VOLUME_TIMEOUT_MS = 15 * 6e4;
+var LOOKUP_TIMEOUT_MS = 6e4;
 var workspace = () => process.env.GITHUB_WORKSPACE || process.cwd();
 function toAbsolute(p) {
   if (p === "~" || p.startsWith("~/")) p = os5.homedir() + p.slice(1);
   return path2.resolve(workspace(), p);
 }
-function volumePaths(paths) {
-  if (!process.env.RUNHERD_URL || paths.some((p) => p.startsWith("!"))) return [];
-  const plain = paths.filter((p) => !/[*?[\]\\#]/.test(p));
-  const inside = (p, q) => toAbsolute(p).startsWith(toAbsolute(q) + path2.sep);
-  return plain.filter((p) => !paths.some((q) => inside(p, q) || inside(q, p)));
+function isGlobPattern(p) {
+  return /[*?[\]\\#]/.test(p);
 }
-var restoreVolume = (p, key, restoreKeys, lookupOnly) => call("restore", p, { key, restore_keys: restoreKeys, lookup_only: lookupOnly });
-function call(what, p, fields) {
+function segmentToRegex(seg) {
+  let re = "^";
+  for (let i = 0; i < seg.length; i++) {
+    const ch = seg[i];
+    if (ch === "\\" && i + 1 < seg.length) {
+      re += seg[++i].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    } else if (ch === "*") {
+      re += "[^/]*";
+    } else if (ch === "?") {
+      re += "[^/]";
+    } else if (ch === "[") {
+      let j = i + 1;
+      let body = "";
+      if (j < seg.length && (seg[j] === "!" || seg[j] === "^")) {
+        body += "^";
+        j++;
+      }
+      if (j < seg.length && seg[j] === "]") {
+        body += "\\]";
+        j++;
+      }
+      while (j < seg.length && seg[j] !== "]") {
+        const c = seg[j++];
+        body += c === "\\" && j < seg.length ? "\\" + seg[j++] : c;
+      }
+      if (j < seg.length && seg[j] === "]") {
+        re += `[${body}]`;
+        i = j;
+      } else {
+        re += "\\[";
+      }
+    } else {
+      re += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    }
+  }
+  return new RegExp(re + "$");
+}
+function globOverlaps(plainAbs, globPattern) {
+  const globAbs = toAbsolute(globPattern);
+  const plainParsed = path2.parse(plainAbs);
+  const globParsed = path2.parse(globAbs);
+  if (plainParsed.root !== globParsed.root) return false;
+  const plainSegs = plainAbs.slice(plainParsed.root.length).split(path2.sep).filter(Boolean);
+  const globSegs = globAbs.slice(globParsed.root.length).split(path2.sep).filter(Boolean);
+  const max = Math.max(plainSegs.length, globSegs.length);
+  for (let i = 0; i < max; i++) {
+    if (i >= globSegs.length || i >= plainSegs.length) return true;
+    if (globSegs[i] === "**") return true;
+    if (!segmentToRegex(globSegs[i]).test(plainSegs[i])) return false;
+  }
+  return true;
+}
+function volumeWorkspaceProblem(p) {
+  const ws = path2.resolve(workspace());
+  let realWs;
+  try {
+    realWs = realpathSync(ws);
+  } catch {
+    return "workspace does not exist";
+  }
+  const abs = toAbsolute(p);
+  const rel = path2.relative(ws, abs);
+  if (rel === "" || rel === ".." || rel.startsWith(".." + path2.sep) || path2.isAbsolute(rel)) {
+    return "it is outside the workspace";
+  }
+  let cur = realWs;
+  for (const seg of rel.split(path2.sep).filter(Boolean)) {
+    cur = path2.join(cur, seg);
+    let st;
+    try {
+      st = lstatSync(cur, { throwIfNoEntry: false });
+    } catch {
+      return "it could not be inspected safely";
+    }
+    if (!st) break;
+    if (st.isSymbolicLink()) return "it or a parent directory is a symlink";
+  }
+  return null;
+}
+function classifyVolumePaths(paths) {
+  if (!process.env.RUNHERD_URL || paths.some((p) => p.startsWith("!"))) {
+    return { volumes: [], skipped: [] };
+  }
+  const plain = paths.filter((p) => !isGlobPattern(p));
+  const globs = paths.filter((p) => isGlobPattern(p) && !p.trim().startsWith("#"));
+  const inside = (p, q) => toAbsolute(p).startsWith(toAbsolute(q) + path2.sep);
+  const absCounts = /* @__PURE__ */ new Map();
+  for (const p of plain) {
+    const abs = toAbsolute(p);
+    absCounts.set(abs, (absCounts.get(abs) || 0) + 1);
+  }
+  const volumes = [];
+  const skipped = [];
+  for (const p of plain) {
+    const abs = toAbsolute(p);
+    if ((absCounts.get(abs) || 0) > 1) {
+      continue;
+    }
+    if (plain.some((q) => q !== p && (inside(p, q) || inside(q, p)))) {
+      continue;
+    }
+    if (globs.some((g) => globOverlaps(abs, g))) {
+      skipped.push({ path: p, reason: "it overlaps a pattern in path" });
+      continue;
+    }
+    const problem = volumeWorkspaceProblem(p);
+    if (problem) {
+      skipped.push({ path: p, reason: problem });
+      continue;
+    }
+    if (volumes.length >= MAX_VOLUMES) {
+      skipped.push({ path: p, reason: `at most ${MAX_VOLUMES} volumes are supported per job` });
+      continue;
+    }
+    volumes.push(p);
+  }
+  return { volumes, skipped };
+}
+var restoreVolume = (p, key, restoreKeys, lookupOnly, timeoutMs) => call("restore", p, { key, restore_keys: restoreKeys, lookup_only: lookupOnly }, timeoutMs ?? (lookupOnly ? LOOKUP_TIMEOUT_MS : VOLUME_TIMEOUT_MS));
+function call(what, p, fields, timeoutMs) {
   const version = ["erofs", p, process.platform, process.arch, process.getuid?.()].join("|");
   const body = JSON.stringify({
     ...fields,
@@ -499,18 +622,35 @@ function call(what, p, fields) {
     version: createHash("sha256").update(version).digest("hex")
   });
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const fail = (error2) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error2);
+    };
+    const succeed = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
     const request = http.request(`${process.env.RUNHERD_URL}/_runherd/volumes/${what}`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${process.env.ACTIONS_RUNTIME_TOKEN}` }
     });
-    request.on("error", reject);
+    const timer = setTimeout(() => {
+      request.destroy(new Error(`the helper of this VM did not finish within ${Math.ceil(timeoutMs / 1e3)} s`));
+    }, timeoutMs);
+    timer.unref?.();
+    request.on("error", fail);
     request.on("response", async (response) => {
       try {
         const answer = JSON.parse(Buffer.concat(await response.toArray()).toString());
-        if (response.statusCode === 200) return resolve(answer);
-        reject(Object.assign(new Error(answer.message), { code: answer.code }));
+        if (response.statusCode === 200) return succeed(answer);
+        fail(Object.assign(new Error(answer.message), { code: answer.code }));
       } catch {
-        reject(new Error(`the helper of this VM gave an answer that makes no sense (status ${response.statusCode})`));
+        fail(new Error(`the helper of this VM gave an answer that makes no sense (status ${response.statusCode})`));
       }
     });
     request.end(body);
@@ -523,11 +663,16 @@ restore().catch((error2) => setFailed(error2.message)).finally(end);
 async function restore() {
   const { key, restoreKeys, paths } = readInputs();
   const lookupOnly = isTrue("lookup-only");
-  const volumes = {};
+  const volumes = /* @__PURE__ */ Object.create(null);
   const unfit = [];
   if (isAllowed("read")) {
+    const { volumes: candidates, skipped } = classifyVolumePaths(paths);
+    for (const s of skipped) {
+      unfit.push(s.path);
+      info(`${s.path}: using the normal cache, because ${s.reason}`);
+    }
     await Promise.all(
-      volumePaths(paths).map(async (p) => {
+      candidates.map(async (p) => {
         const start = Date.now();
         try {
           const found2 = await restoreVolume(p, key, restoreKeys, lookupOnly);
@@ -543,12 +688,12 @@ async function restore() {
       })
     );
   }
-  const rest = paths.filter((p) => !(p in volumes));
+  const rest = paths.filter((p) => !Object.hasOwn(volumes, p));
   let restKey;
   if (rest.length > 0) {
     restKey = await restoreNormal(rest.length < paths.length ? besideVolumes(rest) : rest, key, restoreKeys, lookupOnly);
   }
-  saveState("found", { key, volumes, unfit, rest, restKey });
+  saveState("found", { key, paths, volumes, unfit, rest, restKey });
   const found = Object.values(volumes).concat(restKey ?? []);
   const complete = rest.length === 0 || restKey !== void 0;
   if (!complete && isTrue("fail-on-cache-miss")) {

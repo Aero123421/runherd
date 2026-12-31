@@ -2164,9 +2164,9 @@ var require_dispatcher_base = __commonJS({
       }
       close(callback) {
         if (callback === void 0) {
-          return new Promise((resolve3, reject) => {
+          return new Promise((resolve2, reject) => {
             this.close((err, data) => {
-              return err ? reject(err) : resolve3(data);
+              return err ? reject(err) : resolve2(data);
             });
           });
         }
@@ -2204,12 +2204,12 @@ var require_dispatcher_base = __commonJS({
           err = null;
         }
         if (callback === void 0) {
-          return new Promise((resolve3, reject) => {
+          return new Promise((resolve2, reject) => {
             this.destroy(err, (err2, data) => {
               return err2 ? (
                 /* istanbul ignore next: should never error */
                 reject(err2)
-              ) : resolve3(data);
+              ) : resolve2(data);
             });
           });
         }
@@ -4081,7 +4081,7 @@ var require_util2 = __commonJS({
   "node_modules/undici/lib/web/fetch/util.js"(exports2, module) {
     "use strict";
     var { Transform: Transform2 } = __require("node:stream");
-    var zlib2 = __require("node:zlib");
+    var zlib3 = __require("node:zlib");
     var { redirectStatusSet, referrerPolicySet: referrerPolicyTokens, badPortsSet } = require_constants3();
     var { getGlobalOrigin } = require_global();
     var { collectASequenceOfCodePoints, collectAnHTTPQuotedString, removeChars, parseMIMEType } = require_data_url();
@@ -4476,8 +4476,8 @@ var require_util2 = __commonJS({
     function createDeferredPromise() {
       let res;
       let rej;
-      const promise = new Promise((resolve3, reject) => {
-        res = resolve3;
+      const promise = new Promise((resolve2, reject) => {
+        res = resolve2;
         rej = reject;
       });
       return { promise, resolve: res, reject: rej };
@@ -4781,7 +4781,7 @@ var require_util2 = __commonJS({
             callback();
             return;
           }
-          this._inflateStream = (chunk[0] & 15) === 8 ? zlib2.createInflate(this.#zlibOptions) : zlib2.createInflateRaw(this.#zlibOptions);
+          this._inflateStream = (chunk[0] & 15) === 8 ? zlib3.createInflate(this.#zlibOptions) : zlib3.createInflateRaw(this.#zlibOptions);
           this._inflateStream.on("data", this.push.bind(this));
           this._inflateStream.on("end", () => this.push(null));
           this._inflateStream.on("error", (err) => this.destroy(err));
@@ -6740,12 +6740,12 @@ upgrade: ${upgrade}\r
           cb();
         }
       }
-      const waitForDrain = () => new Promise((resolve3, reject) => {
+      const waitForDrain = () => new Promise((resolve2, reject) => {
         assert4(callback === null);
         if (socket[kError]) {
           reject(socket[kError]);
         } else {
-          callback = resolve3;
+          callback = resolve2;
         }
       });
       socket.on("close", onDrain).on("drain", onDrain);
@@ -7415,12 +7415,12 @@ var require_client_h2 = __commonJS({
           cb();
         }
       }
-      const waitForDrain = () => new Promise((resolve3, reject) => {
+      const waitForDrain = () => new Promise((resolve2, reject) => {
         assert4(callback === null);
         if (socket[kError]) {
           reject(socket[kError]);
         } else {
-          callback = resolve3;
+          callback = resolve2;
         }
       });
       h2stream.on("close", onDrain).on("drain", onDrain);
@@ -7903,16 +7903,16 @@ var require_client = __commonJS({
         return this[kNeedDrain] < 2;
       }
       async [kClose]() {
-        return new Promise((resolve3) => {
+        return new Promise((resolve2) => {
           if (this[kSize]) {
-            this[kClosedResolve] = resolve3;
+            this[kClosedResolve] = resolve2;
           } else {
-            resolve3(null);
+            resolve2(null);
           }
         });
       }
       async [kDestroy](err) {
-        return new Promise((resolve3) => {
+        return new Promise((resolve2) => {
           const requests = this[kQueue].splice(this[kPendingIdx]);
           for (let i = 0; i < requests.length; i++) {
             const request = requests[i];
@@ -7923,7 +7923,7 @@ var require_client = __commonJS({
               this[kClosedResolve]();
               this[kClosedResolve] = null;
             }
-            resolve3(null);
+            resolve2(null);
           };
           if (this[kHTTPContext]) {
             this[kHTTPContext].destroy(err, callback);
@@ -7974,7 +7974,7 @@ var require_client = __commonJS({
         });
       }
       try {
-        const socket = await new Promise((resolve3, reject) => {
+        const socket = await new Promise((resolve2, reject) => {
           client[kConnector]({
             host,
             hostname,
@@ -7986,7 +7986,7 @@ var require_client = __commonJS({
             if (err) {
               reject(err);
             } else {
-              resolve3(socket2);
+              resolve2(socket2);
             }
           });
         });
@@ -8322,8 +8322,8 @@ var require_pool_base = __commonJS({
         if (this[kQueue].isEmpty()) {
           await Promise.all(this[kClients].map((c) => c.close()));
         } else {
-          await new Promise((resolve3) => {
-            this[kClosedResolve] = resolve3;
+          await new Promise((resolve2) => {
+            this[kClosedResolve] = resolve2;
           });
         }
       }
@@ -9598,7 +9598,7 @@ var require_readable = __commonJS({
         if (this._readableState.closeEmitted) {
           return null;
         }
-        return await new Promise((resolve3, reject) => {
+        return await new Promise((resolve2, reject) => {
           if (this[kContentLength] > limit) {
             this.destroy(new AbortError3());
           }
@@ -9611,7 +9611,7 @@ var require_readable = __commonJS({
             if (signal?.aborted) {
               reject(signal.reason ?? new AbortError3());
             } else {
-              resolve3(null);
+              resolve2(null);
             }
           }).on("error", noop).on("data", function(chunk) {
             limit -= chunk.length;
@@ -9630,7 +9630,7 @@ var require_readable = __commonJS({
     }
     async function consume(stream2, type) {
       assert4(!stream2[kConsume]);
-      return new Promise((resolve3, reject) => {
+      return new Promise((resolve2, reject) => {
         if (isUnusable(stream2)) {
           const rState = stream2._readableState;
           if (rState.destroyed && rState.closeEmitted === false) {
@@ -9647,7 +9647,7 @@ var require_readable = __commonJS({
             stream2[kConsume] = {
               type,
               stream: stream2,
-              resolve: resolve3,
+              resolve: resolve2,
               reject,
               length: 0,
               body: []
@@ -9717,18 +9717,18 @@ var require_readable = __commonJS({
       return buffer3;
     }
     function consumeEnd(consume2) {
-      const { type, body: body2, resolve: resolve3, stream: stream2, length } = consume2;
+      const { type, body: body2, resolve: resolve2, stream: stream2, length } = consume2;
       try {
         if (type === "text") {
-          resolve3(chunksDecode(body2, length));
+          resolve2(chunksDecode(body2, length));
         } else if (type === "json") {
-          resolve3(JSON.parse(chunksDecode(body2, length)));
+          resolve2(JSON.parse(chunksDecode(body2, length)));
         } else if (type === "arrayBuffer") {
-          resolve3(chunksConcat(body2, length).buffer);
+          resolve2(chunksConcat(body2, length).buffer);
         } else if (type === "blob") {
-          resolve3(new Blob(body2, { type: stream2[kContentType] }));
+          resolve2(new Blob(body2, { type: stream2[kContentType] }));
         } else if (type === "bytes") {
-          resolve3(chunksConcat(body2, length));
+          resolve2(chunksConcat(body2, length));
         }
         consumeFinish(consume2);
       } catch (err) {
@@ -9985,9 +9985,9 @@ var require_api_request = __commonJS({
     };
     function request(opts, callback) {
       if (callback === void 0) {
-        return new Promise((resolve3, reject) => {
+        return new Promise((resolve2, reject) => {
           request.call(this, opts, (err, data) => {
-            return err ? reject(err) : resolve3(data);
+            return err ? reject(err) : resolve2(data);
           });
         });
       }
@@ -10214,9 +10214,9 @@ var require_api_stream = __commonJS({
     };
     function stream2(opts, factory, callback) {
       if (callback === void 0) {
-        return new Promise((resolve3, reject) => {
+        return new Promise((resolve2, reject) => {
           stream2.call(this, opts, factory, (err, data) => {
-            return err ? reject(err) : resolve3(data);
+            return err ? reject(err) : resolve2(data);
           });
         });
       }
@@ -10501,9 +10501,9 @@ var require_api_upgrade = __commonJS({
     };
     function upgrade(opts, callback) {
       if (callback === void 0) {
-        return new Promise((resolve3, reject) => {
+        return new Promise((resolve2, reject) => {
           upgrade.call(this, opts, (err, data) => {
-            return err ? reject(err) : resolve3(data);
+            return err ? reject(err) : resolve2(data);
           });
         });
       }
@@ -10595,9 +10595,9 @@ var require_api_connect = __commonJS({
     };
     function connect(opts, callback) {
       if (callback === void 0) {
-        return new Promise((resolve3, reject) => {
+        return new Promise((resolve2, reject) => {
           connect.call(this, opts, (err, data) => {
-            return err ? reject(err) : resolve3(data);
+            return err ? reject(err) : resolve2(data);
           });
         });
       }
@@ -13557,7 +13557,7 @@ var require_fetch = __commonJS({
     } = require_response();
     var { HeadersList } = require_headers();
     var { Request, cloneRequest } = require_request2();
-    var zlib2 = __require("node:zlib");
+    var zlib3 = __require("node:zlib");
     var {
       bytesMatch,
       makePolicyContainer,
@@ -14469,7 +14469,7 @@ var require_fetch = __commonJS({
       function dispatch({ body: body2 }) {
         const url2 = requestCurrentURL(request);
         const agent = fetchParams.controller.dispatcher;
-        return new Promise((resolve3, reject) => agent.dispatch(
+        return new Promise((resolve2, reject) => agent.dispatch(
           {
             path: url2.pathname + url2.search,
             origin: url2.origin,
@@ -14519,23 +14519,23 @@ var require_fetch = __commonJS({
                 for (let i = codings.length - 1; i >= 0; --i) {
                   const coding = codings[i].trim();
                   if (coding === "x-gzip" || coding === "gzip") {
-                    decoders.push(zlib2.createGunzip({
+                    decoders.push(zlib3.createGunzip({
                       // Be less strict when decoding compressed responses, since sometimes
                       // servers send slightly invalid responses that are still accepted
                       // by common browsers.
                       // Always using Z_SYNC_FLUSH is what cURL does.
-                      flush: zlib2.constants.Z_SYNC_FLUSH,
-                      finishFlush: zlib2.constants.Z_SYNC_FLUSH
+                      flush: zlib3.constants.Z_SYNC_FLUSH,
+                      finishFlush: zlib3.constants.Z_SYNC_FLUSH
                     }));
                   } else if (coding === "deflate") {
                     decoders.push(createInflate({
-                      flush: zlib2.constants.Z_SYNC_FLUSH,
-                      finishFlush: zlib2.constants.Z_SYNC_FLUSH
+                      flush: zlib3.constants.Z_SYNC_FLUSH,
+                      finishFlush: zlib3.constants.Z_SYNC_FLUSH
                     }));
                   } else if (coding === "br") {
-                    decoders.push(zlib2.createBrotliDecompress({
-                      flush: zlib2.constants.BROTLI_OPERATION_FLUSH,
-                      finishFlush: zlib2.constants.BROTLI_OPERATION_FLUSH
+                    decoders.push(zlib3.createBrotliDecompress({
+                      flush: zlib3.constants.BROTLI_OPERATION_FLUSH,
+                      finishFlush: zlib3.constants.BROTLI_OPERATION_FLUSH
                     }));
                   } else {
                     decoders.length = 0;
@@ -14545,7 +14545,7 @@ var require_fetch = __commonJS({
               }
               this.body = new Readable5({ read: resume });
               const onError = this.onError.bind(this);
-              resolve3({
+              resolve2({
                 status,
                 statusText,
                 headersList,
@@ -14588,7 +14588,7 @@ var require_fetch = __commonJS({
               for (let i = 0; i < rawHeaders.length; i += 2) {
                 headersList.append(bufferToLowerCasedHeaderName(rawHeaders[i]), rawHeaders[i + 1].toString("latin1"), true);
               }
-              resolve3({
+              resolve2({
                 status,
                 statusText: STATUS_CODES[status],
                 headersList,
@@ -18341,8 +18341,8 @@ var require_util8 = __commonJS({
       return true;
     }
     function delay4(ms) {
-      return new Promise((resolve3) => {
-        setTimeout(resolve3, ms).unref();
+      return new Promise((resolve2) => {
+        setTimeout(resolve2, ms).unref();
       });
     }
     module.exports = {
@@ -22121,8 +22121,8 @@ var require_helpers = __commonJS({
     function req(url2, opts = {}) {
       const href = typeof url2 === "string" ? url2 : url2.href;
       const req2 = (href.startsWith("https:") ? https3 : http3).request(url2, opts);
-      const promise = new Promise((resolve3, reject) => {
-        req2.once("response", resolve3).once("error", reject).end();
+      const promise = new Promise((resolve2, reject) => {
+        req2.once("response", resolve2).once("error", reject).end();
       });
       req2.then = promise.then.bind(promise);
       return req2;
@@ -22299,7 +22299,7 @@ var require_parse_proxy_response = __commonJS({
     var debug_1 = __importDefault(require_src());
     var debug2 = (0, debug_1.default)("https-proxy-agent:parse-proxy-response");
     function parseProxyResponse(socket) {
-      return new Promise((resolve3, reject) => {
+      return new Promise((resolve2, reject) => {
         let buffersLength = 0;
         const buffers = [];
         function read() {
@@ -22365,7 +22365,7 @@ var require_parse_proxy_response = __commonJS({
           }
           debug2("got proxy server response: %o %o", firstLine, headers);
           cleanup();
-          resolve3({
+          resolve2({
             connect: {
               statusCode,
               statusText,
@@ -26032,8 +26032,8 @@ var require_deferred = __commonJS({
        */
       constructor(preventUnhandledRejectionWarning = true) {
         this._state = DeferredState.PENDING;
-        this._promise = new Promise((resolve3, reject) => {
-          this._resolve = resolve3;
+        this._promise = new Promise((resolve2, reject) => {
+          this._resolve = resolve2;
           this._reject = reject;
         });
         if (preventUnhandledRejectionWarning) {
@@ -26246,13 +26246,13 @@ var require_rpc_output_stream = __commonJS({
 var require_unary_call = __commonJS({
   "node_modules/@protobuf-ts/runtime-rpc/build/commonjs/unary-call.js"(exports2) {
     "use strict";
-    var __awaiter18 = exports2 && exports2.__awaiter || function(thisArg, _arguments, P, generator) {
+    var __awaiter17 = exports2 && exports2.__awaiter || function(thisArg, _arguments, P, generator) {
       function adopt(value) {
-        return value instanceof P ? value : new P(function(resolve3) {
-          resolve3(value);
+        return value instanceof P ? value : new P(function(resolve2) {
+          resolve2(value);
         });
       }
-      return new (P || (P = Promise))(function(resolve3, reject) {
+      return new (P || (P = Promise))(function(resolve2, reject) {
         function fulfilled(value) {
           try {
             step(generator.next(value));
@@ -26268,7 +26268,7 @@ var require_unary_call = __commonJS({
           }
         }
         function step(result) {
-          result.done ? resolve3(result.value) : adopt(result.value).then(fulfilled, rejected);
+          result.done ? resolve2(result.value) : adopt(result.value).then(fulfilled, rejected);
         }
         step((generator = generator.apply(thisArg, _arguments || [])).next());
       });
@@ -26293,7 +26293,7 @@ var require_unary_call = __commonJS({
         return this.promiseFinished().then((value) => onfulfilled ? Promise.resolve(onfulfilled(value)) : value, (reason) => onrejected ? Promise.resolve(onrejected(reason)) : Promise.reject(reason));
       }
       promiseFinished() {
-        return __awaiter18(this, void 0, void 0, function* () {
+        return __awaiter17(this, void 0, void 0, function* () {
           let [headers, response, status, trailers] = yield Promise.all([this.headers, this.response, this.status, this.trailers]);
           return {
             method: this.method,
@@ -26315,13 +26315,13 @@ var require_unary_call = __commonJS({
 var require_server_streaming_call = __commonJS({
   "node_modules/@protobuf-ts/runtime-rpc/build/commonjs/server-streaming-call.js"(exports2) {
     "use strict";
-    var __awaiter18 = exports2 && exports2.__awaiter || function(thisArg, _arguments, P, generator) {
+    var __awaiter17 = exports2 && exports2.__awaiter || function(thisArg, _arguments, P, generator) {
       function adopt(value) {
-        return value instanceof P ? value : new P(function(resolve3) {
-          resolve3(value);
+        return value instanceof P ? value : new P(function(resolve2) {
+          resolve2(value);
         });
       }
-      return new (P || (P = Promise))(function(resolve3, reject) {
+      return new (P || (P = Promise))(function(resolve2, reject) {
         function fulfilled(value) {
           try {
             step(generator.next(value));
@@ -26337,7 +26337,7 @@ var require_server_streaming_call = __commonJS({
           }
         }
         function step(result) {
-          result.done ? resolve3(result.value) : adopt(result.value).then(fulfilled, rejected);
+          result.done ? resolve2(result.value) : adopt(result.value).then(fulfilled, rejected);
         }
         step((generator = generator.apply(thisArg, _arguments || [])).next());
       });
@@ -26364,7 +26364,7 @@ var require_server_streaming_call = __commonJS({
         return this.promiseFinished().then((value) => onfulfilled ? Promise.resolve(onfulfilled(value)) : value, (reason) => onrejected ? Promise.resolve(onrejected(reason)) : Promise.reject(reason));
       }
       promiseFinished() {
-        return __awaiter18(this, void 0, void 0, function* () {
+        return __awaiter17(this, void 0, void 0, function* () {
           let [headers, status, trailers] = yield Promise.all([this.headers, this.status, this.trailers]);
           return {
             method: this.method,
@@ -26385,13 +26385,13 @@ var require_server_streaming_call = __commonJS({
 var require_client_streaming_call = __commonJS({
   "node_modules/@protobuf-ts/runtime-rpc/build/commonjs/client-streaming-call.js"(exports2) {
     "use strict";
-    var __awaiter18 = exports2 && exports2.__awaiter || function(thisArg, _arguments, P, generator) {
+    var __awaiter17 = exports2 && exports2.__awaiter || function(thisArg, _arguments, P, generator) {
       function adopt(value) {
-        return value instanceof P ? value : new P(function(resolve3) {
-          resolve3(value);
+        return value instanceof P ? value : new P(function(resolve2) {
+          resolve2(value);
         });
       }
-      return new (P || (P = Promise))(function(resolve3, reject) {
+      return new (P || (P = Promise))(function(resolve2, reject) {
         function fulfilled(value) {
           try {
             step(generator.next(value));
@@ -26407,7 +26407,7 @@ var require_client_streaming_call = __commonJS({
           }
         }
         function step(result) {
-          result.done ? resolve3(result.value) : adopt(result.value).then(fulfilled, rejected);
+          result.done ? resolve2(result.value) : adopt(result.value).then(fulfilled, rejected);
         }
         step((generator = generator.apply(thisArg, _arguments || [])).next());
       });
@@ -26433,7 +26433,7 @@ var require_client_streaming_call = __commonJS({
         return this.promiseFinished().then((value) => onfulfilled ? Promise.resolve(onfulfilled(value)) : value, (reason) => onrejected ? Promise.resolve(onrejected(reason)) : Promise.reject(reason));
       }
       promiseFinished() {
-        return __awaiter18(this, void 0, void 0, function* () {
+        return __awaiter17(this, void 0, void 0, function* () {
           let [headers, response, status, trailers] = yield Promise.all([this.headers, this.response, this.status, this.trailers]);
           return {
             method: this.method,
@@ -26454,13 +26454,13 @@ var require_client_streaming_call = __commonJS({
 var require_duplex_streaming_call = __commonJS({
   "node_modules/@protobuf-ts/runtime-rpc/build/commonjs/duplex-streaming-call.js"(exports2) {
     "use strict";
-    var __awaiter18 = exports2 && exports2.__awaiter || function(thisArg, _arguments, P, generator) {
+    var __awaiter17 = exports2 && exports2.__awaiter || function(thisArg, _arguments, P, generator) {
       function adopt(value) {
-        return value instanceof P ? value : new P(function(resolve3) {
-          resolve3(value);
+        return value instanceof P ? value : new P(function(resolve2) {
+          resolve2(value);
         });
       }
-      return new (P || (P = Promise))(function(resolve3, reject) {
+      return new (P || (P = Promise))(function(resolve2, reject) {
         function fulfilled(value) {
           try {
             step(generator.next(value));
@@ -26476,7 +26476,7 @@ var require_duplex_streaming_call = __commonJS({
           }
         }
         function step(result) {
-          result.done ? resolve3(result.value) : adopt(result.value).then(fulfilled, rejected);
+          result.done ? resolve2(result.value) : adopt(result.value).then(fulfilled, rejected);
         }
         step((generator = generator.apply(thisArg, _arguments || [])).next());
       });
@@ -26502,7 +26502,7 @@ var require_duplex_streaming_call = __commonJS({
         return this.promiseFinished().then((value) => onfulfilled ? Promise.resolve(onfulfilled(value)) : value, (reason) => onrejected ? Promise.resolve(onrejected(reason)) : Promise.reject(reason));
       }
       promiseFinished() {
-        return __awaiter18(this, void 0, void 0, function* () {
+        return __awaiter17(this, void 0, void 0, function* () {
           let [headers, status, trailers] = yield Promise.all([this.headers, this.status, this.trailers]);
           return {
             method: this.method,
@@ -26522,13 +26522,13 @@ var require_duplex_streaming_call = __commonJS({
 var require_test_transport = __commonJS({
   "node_modules/@protobuf-ts/runtime-rpc/build/commonjs/test-transport.js"(exports2) {
     "use strict";
-    var __awaiter18 = exports2 && exports2.__awaiter || function(thisArg, _arguments, P, generator) {
+    var __awaiter17 = exports2 && exports2.__awaiter || function(thisArg, _arguments, P, generator) {
       function adopt(value) {
-        return value instanceof P ? value : new P(function(resolve3) {
-          resolve3(value);
+        return value instanceof P ? value : new P(function(resolve2) {
+          resolve2(value);
         });
       }
-      return new (P || (P = Promise))(function(resolve3, reject) {
+      return new (P || (P = Promise))(function(resolve2, reject) {
         function fulfilled(value) {
           try {
             step(generator.next(value));
@@ -26544,7 +26544,7 @@ var require_test_transport = __commonJS({
           }
         }
         function step(result) {
-          result.done ? resolve3(result.value) : adopt(result.value).then(fulfilled, rejected);
+          result.done ? resolve2(result.value) : adopt(result.value).then(fulfilled, rejected);
         }
         step((generator = generator.apply(thisArg, _arguments || [])).next());
       });
@@ -26626,7 +26626,7 @@ var require_test_transport = __commonJS({
        * not reject. If it does, code is broken.
        */
       streamResponses(method, stream2, abort) {
-        return __awaiter18(this, void 0, void 0, function* () {
+        return __awaiter17(this, void 0, void 0, function* () {
           const messages = [];
           if (this.data.response === void 0) {
             messages.push(method.O.create());
@@ -26741,11 +26741,11 @@ var require_test_transport = __commonJS({
       responseTrailer: "test"
     };
     function delay4(ms, abort) {
-      return (v) => new Promise((resolve3, reject) => {
+      return (v) => new Promise((resolve2, reject) => {
         if (abort === null || abort === void 0 ? void 0 : abort.aborted) {
           reject(new rpc_error_1.RpcError("user cancel", "CANCELLED"));
         } else {
-          const id = setTimeout(() => resolve3(v), ms);
+          const id = setTimeout(() => resolve2(v), ms);
           if (abort) {
             abort.addEventListener("abort", (ev) => {
               clearTimeout(id);
@@ -27156,11 +27156,11 @@ var tunnel = __toESM(require_tunnel2(), 1);
 var import_undici = __toESM(require_undici(), 1);
 var __awaiter = function(thisArg, _arguments, P, generator) {
   function adopt(value) {
-    return value instanceof P ? value : new P(function(resolve3) {
-      resolve3(value);
+    return value instanceof P ? value : new P(function(resolve2) {
+      resolve2(value);
     });
   }
-  return new (P || (P = Promise))(function(resolve3, reject) {
+  return new (P || (P = Promise))(function(resolve2, reject) {
     function fulfilled(value) {
       try {
         step(generator.next(value));
@@ -27176,7 +27176,7 @@ var __awaiter = function(thisArg, _arguments, P, generator) {
       }
     }
     function step(result) {
-      result.done ? resolve3(result.value) : adopt(result.value).then(fulfilled, rejected);
+      result.done ? resolve2(result.value) : adopt(result.value).then(fulfilled, rejected);
     }
     step((generator = generator.apply(thisArg, _arguments || [])).next());
   });
@@ -27249,26 +27249,26 @@ var HttpClientResponse = class {
   }
   readBody() {
     return __awaiter(this, void 0, void 0, function* () {
-      return new Promise((resolve3) => __awaiter(this, void 0, void 0, function* () {
+      return new Promise((resolve2) => __awaiter(this, void 0, void 0, function* () {
         let output = Buffer.alloc(0);
         this.message.on("data", (chunk) => {
           output = Buffer.concat([output, chunk]);
         });
         this.message.on("end", () => {
-          resolve3(output.toString());
+          resolve2(output.toString());
         });
       }));
     });
   }
   readBodyBuffer() {
     return __awaiter(this, void 0, void 0, function* () {
-      return new Promise((resolve3) => __awaiter(this, void 0, void 0, function* () {
+      return new Promise((resolve2) => __awaiter(this, void 0, void 0, function* () {
         const chunks = [];
         this.message.on("data", (chunk) => {
           chunks.push(chunk);
         });
         this.message.on("end", () => {
-          resolve3(Buffer.concat(chunks));
+          resolve2(Buffer.concat(chunks));
         });
       }));
     });
@@ -27471,14 +27471,14 @@ var HttpClient = class {
    */
   requestRaw(info2, data) {
     return __awaiter(this, void 0, void 0, function* () {
-      return new Promise((resolve3, reject) => {
+      return new Promise((resolve2, reject) => {
         function callbackForResult(err, res) {
           if (err) {
             reject(err);
           } else if (!res) {
             reject(new Error("Unknown error"));
           } else {
-            resolve3(res);
+            resolve2(res);
           }
         }
         this.requestRawWithCallback(info2, data, callbackForResult);
@@ -27722,12 +27722,12 @@ var HttpClient = class {
     return __awaiter(this, void 0, void 0, function* () {
       retryNumber = Math.min(ExponentialBackoffCeiling, retryNumber);
       const ms = ExponentialBackoffTimeSlice * Math.pow(2, retryNumber);
-      return new Promise((resolve3) => setTimeout(() => resolve3(), ms));
+      return new Promise((resolve2) => setTimeout(() => resolve2(), ms));
     });
   }
   _processResponse(res, options) {
     return __awaiter(this, void 0, void 0, function* () {
-      return new Promise((resolve3, reject) => __awaiter(this, void 0, void 0, function* () {
+      return new Promise((resolve2, reject) => __awaiter(this, void 0, void 0, function* () {
         const statusCode = res.message.statusCode || 0;
         const response = {
           statusCode,
@@ -27735,7 +27735,7 @@ var HttpClient = class {
           headers: {}
         };
         if (statusCode === HttpCodes.NotFound) {
-          resolve3(response);
+          resolve2(response);
         }
         function dateTimeDeserializer(key, value) {
           if (typeof value === "string") {
@@ -27774,7 +27774,7 @@ var HttpClient = class {
           err.result = response.result;
           reject(err);
         } else {
-          resolve3(response);
+          resolve2(response);
         }
       }));
     });
@@ -27785,11 +27785,11 @@ var lowercaseKeys = (obj) => Object.keys(obj).reduce((c, k) => (c[k.toLowerCase(
 // node_modules/@actions/http-client/lib/auth.js
 var __awaiter2 = function(thisArg, _arguments, P, generator) {
   function adopt(value) {
-    return value instanceof P ? value : new P(function(resolve3) {
-      resolve3(value);
+    return value instanceof P ? value : new P(function(resolve2) {
+      resolve2(value);
     });
   }
-  return new (P || (P = Promise))(function(resolve3, reject) {
+  return new (P || (P = Promise))(function(resolve2, reject) {
     function fulfilled(value) {
       try {
         step(generator.next(value));
@@ -27805,7 +27805,7 @@ var __awaiter2 = function(thisArg, _arguments, P, generator) {
       }
     }
     function step(result) {
-      result.done ? resolve3(result.value) : adopt(result.value).then(fulfilled, rejected);
+      result.done ? resolve2(result.value) : adopt(result.value).then(fulfilled, rejected);
     }
     step((generator = generator.apply(thisArg, _arguments || [])).next());
   });
@@ -27838,11 +27838,11 @@ import { EOL as EOL2 } from "os";
 import { constants, promises } from "fs";
 var __awaiter3 = function(thisArg, _arguments, P, generator) {
   function adopt(value) {
-    return value instanceof P ? value : new P(function(resolve3) {
-      resolve3(value);
+    return value instanceof P ? value : new P(function(resolve2) {
+      resolve2(value);
     });
   }
-  return new (P || (P = Promise))(function(resolve3, reject) {
+  return new (P || (P = Promise))(function(resolve2, reject) {
     function fulfilled(value) {
       try {
         step(generator.next(value));
@@ -27858,7 +27858,7 @@ var __awaiter3 = function(thisArg, _arguments, P, generator) {
       }
     }
     function step(result) {
-      result.done ? resolve3(result.value) : adopt(result.value).then(fulfilled, rejected);
+      result.done ? resolve2(result.value) : adopt(result.value).then(fulfilled, rejected);
     }
     step((generator = generator.apply(thisArg, _arguments || [])).next());
   });
@@ -28135,11 +28135,11 @@ import * as fs from "fs";
 import * as path from "path";
 var __awaiter4 = function(thisArg, _arguments, P, generator) {
   function adopt(value) {
-    return value instanceof P ? value : new P(function(resolve3) {
-      resolve3(value);
+    return value instanceof P ? value : new P(function(resolve2) {
+      resolve2(value);
     });
   }
-  return new (P || (P = Promise))(function(resolve3, reject) {
+  return new (P || (P = Promise))(function(resolve2, reject) {
     function fulfilled(value) {
       try {
         step(generator.next(value));
@@ -28155,7 +28155,7 @@ var __awaiter4 = function(thisArg, _arguments, P, generator) {
       }
     }
     function step(result) {
-      result.done ? resolve3(result.value) : adopt(result.value).then(fulfilled, rejected);
+      result.done ? resolve2(result.value) : adopt(result.value).then(fulfilled, rejected);
     }
     step((generator = generator.apply(thisArg, _arguments || [])).next());
   });
@@ -28259,11 +28259,11 @@ function isUnixExecutable(stats) {
 // node_modules/@actions/io/lib/io.js
 var __awaiter5 = function(thisArg, _arguments, P, generator) {
   function adopt(value) {
-    return value instanceof P ? value : new P(function(resolve3) {
-      resolve3(value);
+    return value instanceof P ? value : new P(function(resolve2) {
+      resolve2(value);
     });
   }
-  return new (P || (P = Promise))(function(resolve3, reject) {
+  return new (P || (P = Promise))(function(resolve2, reject) {
     function fulfilled(value) {
       try {
         step(generator.next(value));
@@ -28279,30 +28279,11 @@ var __awaiter5 = function(thisArg, _arguments, P, generator) {
       }
     }
     function step(result) {
-      result.done ? resolve3(result.value) : adopt(result.value).then(fulfilled, rejected);
+      result.done ? resolve2(result.value) : adopt(result.value).then(fulfilled, rejected);
     }
     step((generator = generator.apply(thisArg, _arguments || [])).next());
   });
 };
-function rmRF(inputPath) {
-  return __awaiter5(this, void 0, void 0, function* () {
-    if (IS_WINDOWS) {
-      if (/[*"<>|]/.test(inputPath)) {
-        throw new Error('File path must not contain `*`, `"`, `<`, `>` or `|` on Windows');
-      }
-    }
-    try {
-      yield rm(inputPath, {
-        force: true,
-        maxRetries: 3,
-        recursive: true,
-        retryDelay: 300
-      });
-    } catch (err) {
-      throw new Error(`File was unable to be removed ${err}`);
-    }
-  });
-}
 function mkdirP(fsPath) {
   return __awaiter5(this, void 0, void 0, function* () {
     ok(fsPath, "a path argument must be provided");
@@ -28378,11 +28359,11 @@ function findInPath(tool) {
 import { setTimeout as setTimeout2 } from "timers";
 var __awaiter6 = function(thisArg, _arguments, P, generator) {
   function adopt(value) {
-    return value instanceof P ? value : new P(function(resolve3) {
-      resolve3(value);
+    return value instanceof P ? value : new P(function(resolve2) {
+      resolve2(value);
     });
   }
-  return new (P || (P = Promise))(function(resolve3, reject) {
+  return new (P || (P = Promise))(function(resolve2, reject) {
     function fulfilled(value) {
       try {
         step(generator.next(value));
@@ -28398,7 +28379,7 @@ var __awaiter6 = function(thisArg, _arguments, P, generator) {
       }
     }
     function step(result) {
-      result.done ? resolve3(result.value) : adopt(result.value).then(fulfilled, rejected);
+      result.done ? resolve2(result.value) : adopt(result.value).then(fulfilled, rejected);
     }
     step((generator = generator.apply(thisArg, _arguments || [])).next());
   });
@@ -28617,7 +28598,7 @@ var ToolRunner = class extends events.EventEmitter {
         this.toolPath = path3.resolve(process.cwd(), this.options.cwd || process.cwd(), this.toolPath);
       }
       this.toolPath = yield which(this.toolPath, true);
-      return new Promise((resolve3, reject) => __awaiter6(this, void 0, void 0, function* () {
+      return new Promise((resolve2, reject) => __awaiter6(this, void 0, void 0, function* () {
         this._debug(`exec tool: ${this.toolPath}`);
         this._debug("arguments:");
         for (const arg of this.args) {
@@ -28700,7 +28681,7 @@ var ToolRunner = class extends events.EventEmitter {
           if (error2) {
             reject(error2);
           } else {
-            resolve3(exitCode);
+            resolve2(exitCode);
           }
         });
         if (this.options.input) {
@@ -28823,11 +28804,11 @@ var ExecState = class _ExecState extends events.EventEmitter {
 // node_modules/@actions/exec/lib/exec.js
 var __awaiter7 = function(thisArg, _arguments, P, generator) {
   function adopt(value) {
-    return value instanceof P ? value : new P(function(resolve3) {
-      resolve3(value);
+    return value instanceof P ? value : new P(function(resolve2) {
+      resolve2(value);
     });
   }
-  return new (P || (P = Promise))(function(resolve3, reject) {
+  return new (P || (P = Promise))(function(resolve2, reject) {
     function fulfilled(value) {
       try {
         step(generator.next(value));
@@ -28843,7 +28824,7 @@ var __awaiter7 = function(thisArg, _arguments, P, generator) {
       }
     }
     function step(result) {
-      result.done ? resolve3(result.value) : adopt(result.value).then(fulfilled, rejected);
+      result.done ? resolve2(result.value) : adopt(result.value).then(fulfilled, rejected);
     }
     step((generator = generator.apply(thisArg, _arguments || [])).next());
   });
@@ -31467,11 +31448,11 @@ var SearchState = class {
 // node_modules/@actions/glob/lib/internal-globber.js
 var __awaiter8 = function(thisArg, _arguments, P, generator) {
   function adopt(value) {
-    return value instanceof P ? value : new P(function(resolve3) {
-      resolve3(value);
+    return value instanceof P ? value : new P(function(resolve2) {
+      resolve2(value);
     });
   }
-  return new (P || (P = Promise))(function(resolve3, reject) {
+  return new (P || (P = Promise))(function(resolve2, reject) {
     function fulfilled(value) {
       try {
         step(generator.next(value));
@@ -31487,7 +31468,7 @@ var __awaiter8 = function(thisArg, _arguments, P, generator) {
       }
     }
     function step(result) {
-      result.done ? resolve3(result.value) : adopt(result.value).then(fulfilled, rejected);
+      result.done ? resolve2(result.value) : adopt(result.value).then(fulfilled, rejected);
     }
     step((generator = generator.apply(thisArg, _arguments || [])).next());
   });
@@ -31500,14 +31481,14 @@ var __asyncValues = function(o) {
   }, i);
   function verb(n) {
     i[n] = o[n] && function(v) {
-      return new Promise(function(resolve3, reject) {
-        v = o[n](v), settle(resolve3, reject, v.done, v.value);
+      return new Promise(function(resolve2, reject) {
+        v = o[n](v), settle(resolve2, reject, v.done, v.value);
       });
     };
   }
-  function settle(resolve3, reject, d, v) {
+  function settle(resolve2, reject, d, v) {
     Promise.resolve(v).then(function(v2) {
-      resolve3({ value: v2, done: d });
+      resolve2({ value: v2, done: d });
     }, reject);
   }
 };
@@ -31704,11 +31685,11 @@ var DefaultGlobber = class _DefaultGlobber {
 // node_modules/@actions/glob/lib/glob.js
 var __awaiter9 = function(thisArg, _arguments, P, generator) {
   function adopt(value) {
-    return value instanceof P ? value : new P(function(resolve3) {
-      resolve3(value);
+    return value instanceof P ? value : new P(function(resolve2) {
+      resolve2(value);
     });
   }
-  return new (P || (P = Promise))(function(resolve3, reject) {
+  return new (P || (P = Promise))(function(resolve2, reject) {
     function fulfilled(value) {
       try {
         step(generator.next(value));
@@ -31724,7 +31705,7 @@ var __awaiter9 = function(thisArg, _arguments, P, generator) {
       }
     }
     function step(result) {
-      result.done ? resolve3(result.value) : adopt(result.value).then(fulfilled, rejected);
+      result.done ? resolve2(result.value) : adopt(result.value).then(fulfilled, rejected);
     }
     step((generator = generator.apply(thisArg, _arguments || [])).next());
   });
@@ -31749,10 +31730,10 @@ var CacheFilename;
   CacheFilename2["Zstd"] = "cache.tzst";
 })(CacheFilename || (CacheFilename = {}));
 var CompressionMethod;
-(function(CompressionMethod2) {
-  CompressionMethod2["Gzip"] = "gzip";
-  CompressionMethod2["ZstdWithoutLong"] = "zstd-without-long";
-  CompressionMethod2["Zstd"] = "zstd";
+(function(CompressionMethod3) {
+  CompressionMethod3["Gzip"] = "gzip";
+  CompressionMethod3["ZstdWithoutLong"] = "zstd-without-long";
+  CompressionMethod3["Zstd"] = "zstd";
 })(CompressionMethod || (CompressionMethod = {}));
 var ArchiveToolType;
 (function(ArchiveToolType2) {
@@ -31764,19 +31745,17 @@ var DefaultRetryDelay = 5e3;
 var SocketTimeout = 5e3;
 var GnuTarPathOnWindows = `${process.env["PROGRAMFILES"]}\\Git\\usr\\bin\\tar.exe`;
 var SystemTarPathOnWindows = `${process.env["SYSTEMDRIVE"]}\\Windows\\System32\\tar.exe`;
-var TarFilename = "cache.tar";
-var ManifestFilename = "manifest.txt";
 var CacheFileSizeLimit = 10 * Math.pow(1024, 3);
 var CacheReadDeniedMessagePrefix = "cache read denied:";
 
 // node_modules/@actions/cache/lib/internal/cacheUtils.js
 var __awaiter10 = function(thisArg, _arguments, P, generator) {
   function adopt(value) {
-    return value instanceof P ? value : new P(function(resolve3) {
-      resolve3(value);
+    return value instanceof P ? value : new P(function(resolve2) {
+      resolve2(value);
     });
   }
-  return new (P || (P = Promise))(function(resolve3, reject) {
+  return new (P || (P = Promise))(function(resolve2, reject) {
     function fulfilled(value) {
       try {
         step(generator.next(value));
@@ -31792,7 +31771,7 @@ var __awaiter10 = function(thisArg, _arguments, P, generator) {
       }
     }
     function step(result) {
-      result.done ? resolve3(result.value) : adopt(result.value).then(fulfilled, rejected);
+      result.done ? resolve2(result.value) : adopt(result.value).then(fulfilled, rejected);
     }
     step((generator = generator.apply(thisArg, _arguments || [])).next());
   });
@@ -31805,14 +31784,14 @@ var __asyncValues2 = function(o) {
   }, i);
   function verb(n) {
     i[n] = o[n] && function(v) {
-      return new Promise(function(resolve3, reject) {
-        v = o[n](v), settle(resolve3, reject, v.done, v.value);
+      return new Promise(function(resolve2, reject) {
+        v = o[n](v), settle(resolve2, reject, v.done, v.value);
       });
     };
   }
-  function settle(resolve3, reject, d, v) {
+  function settle(resolve2, reject, d, v) {
     Promise.resolve(v).then(function(v2) {
-      resolve3({ value: v2, done: d });
+      resolve2({ value: v2, done: d });
     }, reject);
   }
 };
@@ -31917,15 +31896,6 @@ function getCompressionMethod() {
 }
 function getCacheFileName(compressionMethod) {
   return compressionMethod === CompressionMethod.Gzip ? CacheFilename.Gzip : CacheFilename.Zstd;
-}
-function getGnuTarPathOnWindows() {
-  return __awaiter10(this, void 0, void 0, function* () {
-    if (fs3.existsSync(GnuTarPathOnWindows)) {
-      return GnuTarPathOnWindows;
-    }
-    const versionOutput = yield getVersion("tar");
-    return versionOutput.toLowerCase().includes("gnu tar") ? which("tar") : "";
-  });
 }
 function assertDefined(name, value) {
   if (value === void 0) {
@@ -33159,9 +33129,9 @@ function isStreamComplete(stream2) {
   if (stream2.readable === false) {
     return Promise.resolve();
   }
-  return new Promise((resolve3) => {
+  return new Promise((resolve2) => {
     const handler = () => {
-      resolve3();
+      resolve2();
       stream2.removeListener("close", handler);
       stream2.removeListener("end", handler);
       stream2.removeListener("error", handler);
@@ -33199,7 +33169,7 @@ var ReportTransform = class extends Transform {
     this.progressCallback = progressCallback;
   }
 };
-function createRequestLifecycle(request, options, isInsecure, resolve3, reject) {
+function createRequestLifecycle(request, options, isInsecure, resolve2, reject) {
   let clientRequest;
   let response;
   let requestDone = false;
@@ -33215,7 +33185,7 @@ function createRequestLifecycle(request, options, isInsecure, resolve3, reject) 
   };
   const onResponse = (incomingResponse) => {
     response = incomingResponse;
-    resolve3({
+    resolve2({
       response: incomingResponse,
       requestComplete,
       isRequestComplete: () => requestDone,
@@ -33415,8 +33385,8 @@ var NodeHttpClient = class {
   }
   makeRequest(request, abortController, body2) {
     const { options, isInsecure } = this.getRequestOptions(request);
-    return new Promise((resolve3, reject) => {
-      const { createRequest, rejectRequest, abortRequest } = createRequestLifecycle(request, options, isInsecure, resolve3, reject);
+    return new Promise((resolve2, reject) => {
+      const { createRequest, rejectRequest, abortRequest } = createRequestLifecycle(request, options, isInsecure, resolve2, reject);
       const req = createRequest();
       req.once("error", rejectRequest);
       abortController.signal.addEventListener("abort", () => abortRequest(req));
@@ -33426,8 +33396,8 @@ var NodeHttpClient = class {
   makeRequestWithExpectContinue(request, abortController, prepareBody, knownBodyLength) {
     const { options, isInsecure } = this.getRequestOptions(request);
     addExpectContinueFraming(options, knownBodyLength);
-    return new Promise((resolve3, reject) => {
-      const { createRequest, onResponse, rejectRequest, abortRequest } = createRequestLifecycle(request, options, isInsecure, resolve3, reject);
+    return new Promise((resolve2, reject) => {
+      const { createRequest, onResponse, rejectRequest, abortRequest } = createRequestLifecycle(request, options, isInsecure, resolve2, reject);
       createExpectContinueRequest({
         abortSignal: abortController.signal,
         bodyStream: isReadableStream(request.body) ? request.body : void 0,
@@ -33559,7 +33529,7 @@ function pipeResponseStream(source, destination, abortSignal) {
   return source.pipe(destination);
 }
 function streamToText(stream2) {
-  return new Promise((resolve3, reject) => {
+  return new Promise((resolve2, reject) => {
     const buffer3 = [];
     const cleanupFinished = finished(stream2, { writable: false }, onComplete);
     function onData(chunk) {
@@ -33579,7 +33549,7 @@ function streamToText(stream2) {
           code: RestError.PARSE_ERROR
         }));
       } else {
-        resolve3(Buffer.concat(buffer3).toString("utf8"));
+        resolve2(Buffer.concat(buffer3).toString("utf8"));
       }
     }
     stream2.on("data", onData);
@@ -33667,7 +33637,7 @@ function calculateRetryDelay(retryAttempt, config) {
 // node_modules/@typespec/ts-http-runtime/dist/esm/util/helpers.js
 var StandardAbortMessage = "The operation was aborted.";
 function delay(delayInMs, value, options) {
-  return new Promise((resolve3, reject) => {
+  return new Promise((resolve2, reject) => {
     let timer = void 0;
     let onAborted = void 0;
     const rejectOnAbort = () => {
@@ -33690,7 +33660,7 @@ function delay(delayInMs, value, options) {
     }
     timer = setTimeout(() => {
       removeListeners();
-      resolve3(value);
+      resolve2(value);
     }, delayInMs);
     if (options?.abortSignal) {
       options.abortSignal.addEventListener("abort", onAborted);
@@ -34455,7 +34425,7 @@ var AbortError2 = class extends Error {
 // node_modules/@azure/core-util/dist/esm/createAbortablePromise.js
 function createAbortablePromise(buildPromise, options) {
   const { cleanupBeforeAbort, abortSignal, abortErrorMsg } = options ?? {};
-  return new Promise((resolve3, reject) => {
+  return new Promise((resolve2, reject) => {
     function rejectOnAbort() {
       reject(new AbortError2(abortErrorMsg ?? "The operation was aborted."));
     }
@@ -34473,7 +34443,7 @@ function createAbortablePromise(buildPromise, options) {
     try {
       buildPromise((x) => {
         removeListeners();
-        resolve3(x);
+        resolve2(x);
       }, (x) => {
         removeListeners();
         reject(x);
@@ -34490,8 +34460,8 @@ var StandardAbortMessage2 = "The delay was aborted.";
 function delay2(timeInMs, options) {
   let token;
   const { abortSignal, abortErrorMsg } = options ?? {};
-  return createAbortablePromise((resolve3) => {
-    token = setTimeout(resolve3, timeInMs);
+  return createAbortablePromise((resolve2) => {
+    token = setTimeout(resolve2, timeInMs);
   }, {
     cleanupBeforeAbort: () => clearTimeout(token),
     abortSignal,
@@ -39803,21 +39773,21 @@ var Matcher = class {
    * @returns {string}
    */
   toString(separator, includeNamespace = true) {
-    const sep9 = separator || this.separator;
-    const isDefault = sep9 === this.separator && includeNamespace === true;
+    const sep8 = separator || this.separator;
+    const isDefault = sep8 === this.separator && includeNamespace === true;
     if (isDefault) {
       if (this._pathStringCache !== null) {
         return this._pathStringCache;
       }
       const result = this.path.map(
         (n) => n.namespace ? `${n.namespace}:${n.tag}` : n.tag
-      ).join(sep9);
+      ).join(sep8);
       this._pathStringCache = result;
       return result;
     }
     return this.path.map(
       (n) => includeNamespace && n.namespace ? `${n.namespace}:${n.tag}` : n.tag
-    ).join(sep9);
+    ).join(sep8);
   }
   /**
    * Get path as array of tag names.
@@ -41338,8 +41308,8 @@ function readStopNodeData(xmlData, tagName, i) {
           const nextLt = xmlData.indexOf("<", i + 1);
           if (nextLt === -1 || nextLt > nextGt) {
             const exp = xmlData.substring(i + 1, nextGt);
-            const sep9 = exp.search(/\s/);
-            const name = sep9 === -1 ? exp : exp.substring(0, sep9);
+            const sep8 = exp.search(/\s/);
+            const name = sep8 === -1 ? exp : exp.substring(0, sep8);
             if (name === tagName && exp[exp.length - 1] !== "/") openTagCount++;
             i = nextGt;
           }
@@ -42655,7 +42625,7 @@ var BufferScheduler = class {
    *
    */
   async do() {
-    return new Promise((resolve3, reject) => {
+    return new Promise((resolve2, reject) => {
       this.readable.on("data", (data) => {
         data = typeof data === "string" ? Buffer.from(data, this.encoding) : data;
         this.appendUnresolvedData(data);
@@ -42683,11 +42653,11 @@ var BufferScheduler = class {
         if (this.isStreamEnd && this.executingOutgoingHandlers === 0) {
           if (this.unresolvedLength > 0 && this.unresolvedLength < this.bufferSize) {
             const buffer3 = this.shiftBufferFromUnresolvedDataArray();
-            this.outgoingHandler(() => buffer3.getReadableStream(), buffer3.size, this.offset).then(resolve3).catch(reject);
+            this.outgoingHandler(() => buffer3.getReadableStream(), buffer3.size, this.offset).then(resolve2).catch(reject);
           } else if (this.unresolvedLength >= this.bufferSize) {
             return;
           } else {
-            resolve3();
+            resolve2();
           }
         }
       });
@@ -42799,8 +42769,8 @@ var NativeCRC64 = (() => {
     NativeCRC642 = NativeCRC642 || {};
     var Module = typeof NativeCRC642 != "undefined" ? NativeCRC642 : {};
     var readyPromiseResolve, readyPromiseReject;
-    Module["ready"] = new Promise(function(resolve3, reject) {
-      readyPromiseResolve = resolve3;
+    Module["ready"] = new Promise(function(resolve2, reject) {
+      readyPromiseResolve = resolve2;
       readyPromiseReject = reject;
     });
     ["_malloc", "_free", "_emscripten_bind_VoidPtr___destroy___0", "_emscripten_bind_Crc64Hash_Crc64Hash_0", "_emscripten_bind_Crc64Hash_OnAppend_2", "_emscripten_bind_Crc64Hash_OnFinal_3", "_emscripten_bind_Crc64Hash___destroy___0", "_fflush", "onRuntimeInitialized"].forEach((prop) => {
@@ -45336,7 +45306,7 @@ function getURLQueries(url2) {
   return queries;
 }
 async function delay3(timeInMs, aborter, abortError) {
-  return new Promise((resolve3, reject) => {
+  return new Promise((resolve2, reject) => {
     let timeout;
     const abortHandler = () => {
       if (timeout !== void 0) {
@@ -45348,7 +45318,7 @@ async function delay3(timeInMs, aborter, abortError) {
       if (aborter !== void 0) {
         aborter.removeEventListener("abort", abortHandler);
       }
-      resolve3();
+      resolve2();
     };
     timeout = setTimeout(resolveHandler, timeInMs);
     if (aborter !== void 0) {
@@ -63126,7 +63096,7 @@ var AvroReadableFromStream = class extends AvroReadable {
       this._position += chunk.length;
       return this.toUint8Array(chunk);
     } else {
-      return new Promise((resolve3, reject) => {
+      return new Promise((resolve2, reject) => {
         const cleanUp = () => {
           this._readable.removeListener("readable", readableCallback);
           this._readable.removeListener("error", rejectCallback);
@@ -63141,7 +63111,7 @@ var AvroReadableFromStream = class extends AvroReadable {
           if (callbackChunk) {
             this._position += callbackChunk.length;
             cleanUp();
-            resolve3(this.toUint8Array(callbackChunk));
+            resolve2(this.toUint8Array(callbackChunk));
           }
         };
         const rejectCallback = () => {
@@ -63787,8 +63757,8 @@ var Poller = class {
     this.stopped = true;
     this.pollProgressCallbacks = [];
     this.operation = operation;
-    this.promise = new Promise((resolve3, reject) => {
-      this.resolve = resolve3;
+    this.promise = new Promise((resolve2, reject) => {
+      this.resolve = resolve2;
       this.reject = reject;
     });
     this.promise.catch(() => {
@@ -64193,8 +64163,8 @@ var Batch = class {
       return Promise.resolve();
     }
     this.parallelExecute();
-    return new Promise((resolve3, reject) => {
-      this.emitter.on("finish", resolve3);
+    return new Promise((resolve2, reject) => {
+      this.emitter.on("finish", resolve2);
       this.emitter.on("error", (error2) => {
         this.state = BatchStates.Error;
         reject(error2);
@@ -64241,12 +64211,12 @@ import util3 from "node:util";
 async function streamToBuffer(stream2, buffer3, offset, end, encoding) {
   let pos = 0;
   const count = end - offset;
-  return new Promise((resolve3, reject) => {
+  return new Promise((resolve2, reject) => {
     const timeout = setTimeout(() => reject(new Error(`The operation cannot be completed in timeout.`)), REQUEST_TIMEOUT);
     stream2.on("readable", () => {
       if (pos >= count) {
         clearTimeout(timeout);
-        resolve3();
+        resolve2();
         return;
       }
       let chunk = stream2.read();
@@ -64265,7 +64235,7 @@ async function streamToBuffer(stream2, buffer3, offset, end, encoding) {
       if (pos < count) {
         reject(new Error(`Stream drains before getting enough data needed. Data read: ${pos}, data need: ${count}`));
       }
-      resolve3();
+      resolve2();
     });
     stream2.on("error", (msg) => {
       clearTimeout(timeout);
@@ -64274,7 +64244,7 @@ async function streamToBuffer(stream2, buffer3, offset, end, encoding) {
   });
 }
 async function readStreamToLocalFile(rs, file) {
-  return new Promise((resolve3, reject) => {
+  return new Promise((resolve2, reject) => {
     const ws = fs4.createWriteStream(file);
     rs.on("error", (err) => {
       reject(err);
@@ -64282,7 +64252,7 @@ async function readStreamToLocalFile(rs, file) {
     ws.on("error", (err) => {
       reject(err);
     });
-    ws.on("close", resolve3);
+    ws.on("close", resolve2);
     rs.pipe(ws);
   });
 }
@@ -65194,7 +65164,7 @@ var BlobClient = class _BlobClient extends StorageClient2 {
    * @returns The SAS URI consisting of the URI to the resource represented by this client, followed by the generated SAS token.
    */
   generateSasUrl(options) {
-    return new Promise((resolve3) => {
+    return new Promise((resolve2) => {
       if (!(this.credential instanceof StorageSharedKeyCredential)) {
         throw new RangeError("Can only generate the SAS when the client is initialized with a shared key credential");
       }
@@ -65205,7 +65175,7 @@ var BlobClient = class _BlobClient extends StorageClient2 {
         versionId: this._versionId,
         ...options
       }, this.credential).toString();
-      resolve3(appendToURLQuery(this.url, sas));
+      resolve2(appendToURLQuery(this.url, sas));
     });
   }
   /**
@@ -65244,7 +65214,7 @@ var BlobClient = class _BlobClient extends StorageClient2 {
    * @returns The SAS URI consisting of the URI to the resource represented by this client, followed by the generated SAS token.
    */
   generateUserDelegationSasUrl(options, userDelegationKey) {
-    return new Promise((resolve3) => {
+    return new Promise((resolve2) => {
       const sas = generateBlobSASQueryParameters({
         containerName: this._containerName,
         blobName: this._name,
@@ -65252,7 +65222,7 @@ var BlobClient = class _BlobClient extends StorageClient2 {
         versionId: this._versionId,
         ...options
       }, userDelegationKey, this.accountName).toString();
-      resolve3(appendToURLQuery(this.url, sas));
+      resolve2(appendToURLQuery(this.url, sas));
     });
   }
   /**
@@ -67009,11 +66979,11 @@ var RateLimitError = class extends Error {
 // node_modules/@actions/cache/lib/internal/uploadUtils.js
 var __awaiter11 = function(thisArg, _arguments, P, generator) {
   function adopt(value) {
-    return value instanceof P ? value : new P(function(resolve3) {
-      resolve3(value);
+    return value instanceof P ? value : new P(function(resolve2) {
+      resolve2(value);
     });
   }
-  return new (P || (P = Promise))(function(resolve3, reject) {
+  return new (P || (P = Promise))(function(resolve2, reject) {
     function fulfilled(value) {
       try {
         step(generator.next(value));
@@ -67029,7 +66999,7 @@ var __awaiter11 = function(thisArg, _arguments, P, generator) {
       }
     }
     function step(result) {
-      result.done ? resolve3(result.value) : adopt(result.value).then(fulfilled, rejected);
+      result.done ? resolve2(result.value) : adopt(result.value).then(fulfilled, rejected);
     }
     step((generator = generator.apply(thisArg, _arguments || [])).next());
   });
@@ -67153,11 +67123,11 @@ import * as util4 from "util";
 // node_modules/@actions/cache/lib/internal/requestUtils.js
 var __awaiter12 = function(thisArg, _arguments, P, generator) {
   function adopt(value) {
-    return value instanceof P ? value : new P(function(resolve3) {
-      resolve3(value);
+    return value instanceof P ? value : new P(function(resolve2) {
+      resolve2(value);
     });
   }
-  return new (P || (P = Promise))(function(resolve3, reject) {
+  return new (P || (P = Promise))(function(resolve2, reject) {
     function fulfilled(value) {
       try {
         step(generator.next(value));
@@ -67173,7 +67143,7 @@ var __awaiter12 = function(thisArg, _arguments, P, generator) {
       }
     }
     function step(result) {
-      result.done ? resolve3(result.value) : adopt(result.value).then(fulfilled, rejected);
+      result.done ? resolve2(result.value) : adopt(result.value).then(fulfilled, rejected);
     }
     step((generator = generator.apply(thisArg, _arguments || [])).next());
   });
@@ -67203,7 +67173,7 @@ function isRetryableStatusCode(statusCode) {
 }
 function sleep(milliseconds) {
   return __awaiter12(this, void 0, void 0, function* () {
-    return new Promise((resolve3) => setTimeout(resolve3, milliseconds));
+    return new Promise((resolve2) => setTimeout(resolve2, milliseconds));
   });
 }
 function retry(name_1, method_1, getStatusCode_1) {
@@ -67278,11 +67248,11 @@ function retryHttpClientResponse(name_1, method_1) {
 // node_modules/@actions/cache/lib/internal/downloadUtils.js
 var __awaiter13 = function(thisArg, _arguments, P, generator) {
   function adopt(value) {
-    return value instanceof P ? value : new P(function(resolve3) {
-      resolve3(value);
+    return value instanceof P ? value : new P(function(resolve2) {
+      resolve2(value);
     });
   }
-  return new (P || (P = Promise))(function(resolve3, reject) {
+  return new (P || (P = Promise))(function(resolve2, reject) {
     function fulfilled(value) {
       try {
         step(generator.next(value));
@@ -67298,7 +67268,7 @@ var __awaiter13 = function(thisArg, _arguments, P, generator) {
       }
     }
     function step(result) {
-      result.done ? resolve3(result.value) : adopt(result.value).then(fulfilled, rejected);
+      result.done ? resolve2(result.value) : adopt(result.value).then(fulfilled, rejected);
     }
     step((generator = generator.apply(thisArg, _arguments || [])).next());
   });
@@ -67577,8 +67547,8 @@ function downloadCacheStorageSDK(archiveLocation, archivePath, options) {
 }
 var promiseWithTimeout = (timeoutMs, promise) => __awaiter13(void 0, void 0, void 0, function* () {
   let timeoutHandle;
-  const timeoutPromise = new Promise((resolve3) => {
-    timeoutHandle = setTimeout(() => resolve3("timeout"), timeoutMs);
+  const timeoutPromise = new Promise((resolve2) => {
+    timeoutHandle = setTimeout(() => resolve2("timeout"), timeoutMs);
   });
   return Promise.race([promise, timeoutPromise]).then((result) => {
     clearTimeout(timeoutHandle);
@@ -67702,11 +67672,11 @@ function getUserAgentString2() {
 // node_modules/@actions/cache/lib/internal/cacheHttpClient.js
 var __awaiter14 = function(thisArg, _arguments, P, generator) {
   function adopt(value) {
-    return value instanceof P ? value : new P(function(resolve3) {
-      resolve3(value);
+    return value instanceof P ? value : new P(function(resolve2) {
+      resolve2(value);
     });
   }
-  return new (P || (P = Promise))(function(resolve3, reject) {
+  return new (P || (P = Promise))(function(resolve2, reject) {
     function fulfilled(value) {
       try {
         step(generator.next(value));
@@ -67722,7 +67692,7 @@ var __awaiter14 = function(thisArg, _arguments, P, generator) {
       }
     }
     function step(result) {
-      result.done ? resolve3(result.value) : adopt(result.value).then(fulfilled, rejected);
+      result.done ? resolve2(result.value) : adopt(result.value).then(fulfilled, rejected);
     }
     step((generator = generator.apply(thisArg, _arguments || [])).next());
   });
@@ -68599,11 +68569,11 @@ function maskSecretUrls(body2) {
 // node_modules/@actions/cache/lib/internal/shared/cacheTwirpClient.js
 var __awaiter15 = function(thisArg, _arguments, P, generator) {
   function adopt(value) {
-    return value instanceof P ? value : new P(function(resolve3) {
-      resolve3(value);
+    return value instanceof P ? value : new P(function(resolve2) {
+      resolve2(value);
     });
   }
-  return new (P || (P = Promise))(function(resolve3, reject) {
+  return new (P || (P = Promise))(function(resolve2, reject) {
     function fulfilled(value) {
       try {
         step(generator.next(value));
@@ -68619,7 +68589,7 @@ var __awaiter15 = function(thisArg, _arguments, P, generator) {
       }
     }
     function step(result) {
-      result.done ? resolve3(result.value) : adopt(result.value).then(fulfilled, rejected);
+      result.done ? resolve2(result.value) : adopt(result.value).then(fulfilled, rejected);
     }
     step((generator = generator.apply(thisArg, _arguments || [])).next());
   });
@@ -68748,7 +68718,7 @@ var CacheServiceClient = class {
   }
   sleep(milliseconds) {
     return __awaiter15(this, void 0, void 0, function* () {
-      return new Promise((resolve3) => setTimeout(resolve3, milliseconds));
+      return new Promise((resolve2) => setTimeout(resolve2, milliseconds));
     });
   }
   getExponentialRetryTimeMilliseconds(attempt) {
@@ -68768,230 +68738,1027 @@ function internalCacheTwirpClient(options) {
   return new CacheServiceClientJSON(client);
 }
 
-// node_modules/@actions/cache/lib/internal/tar.js
-import { existsSync as existsSync2, writeFileSync as writeFileSync2 } from "fs";
-import * as path10 from "path";
-var __awaiter16 = function(thisArg, _arguments, P, generator) {
-  function adopt(value) {
-    return value instanceof P ? value : new P(function(resolve3) {
-      resolve3(value);
-    });
-  }
-  return new (P || (P = Promise))(function(resolve3, reject) {
-    function fulfilled(value) {
-      try {
-        step(generator.next(value));
-      } catch (e) {
-        reject(e);
-      }
-    }
-    function rejected(value) {
-      try {
-        step(generator["throw"](value));
-      } catch (e) {
-        reject(e);
-      }
-    }
-    function step(result) {
-      result.done ? resolve3(result.value) : adopt(result.value).then(fulfilled, rejected);
-    }
-    step((generator = generator.apply(thisArg, _arguments || [])).next());
-  });
+// src/safe-tar.js
+import { AsyncLocalStorage } from "node:async_hooks";
+import { spawn as spawn2 } from "node:child_process";
+import fs7 from "node:fs";
+import os7 from "node:os";
+import path10 from "node:path";
+import zlib2 from "node:zlib";
+var CompressionMethod2 = {
+  Gzip: "gzip",
+  ZstdWithoutLong: "zstd-without-long",
+  Zstd: "zstd"
 };
+var ManifestFilename = "manifest.txt";
+var TarFilename = "cache.tar";
+var SystemTarPathOnWindows2 = "C:\\Windows\\System32\\tar.exe";
+var GnuTarPathOnWindows2 = "C:\\Program Files\\Git\\usr\\bin\\tar.exe";
+var MAX_META_BYTES = 16 * 1024 * 1024;
+var MAX_SYMLINK_DEPTH = 40;
+var O_NOFOLLOW = fs7.constants.O_NOFOLLOW ?? 0;
 var IS_WINDOWS8 = process.platform === "win32";
-function getTarPath() {
-  return __awaiter16(this, void 0, void 0, function* () {
-    switch (process.platform) {
-      case "win32": {
-        const gnuTar = yield getGnuTarPathOnWindows();
-        const systemTar = SystemTarPathOnWindows;
-        if (gnuTar) {
-          return { path: gnuTar, type: ArchiveToolType.GNU };
-        } else if (existsSync2(systemTar)) {
-          return { path: systemTar, type: ArchiveToolType.BSD };
-        }
-        break;
-      }
-      case "darwin": {
-        const gnuTar = yield which("gtar", false);
-        if (gnuTar) {
-          return { path: gnuTar, type: ArchiveToolType.GNU };
-        } else {
-          return {
-            path: yield which("tar", true),
-            type: ArchiveToolType.BSD
-          };
-        }
-      }
-      default:
-        break;
-    }
-    return {
-      path: yield which("tar", true),
-      type: ArchiveToolType.GNU
-    };
-  });
-}
-function getTarArgs(tarPath_1, compressionMethod_1, type_1) {
-  return __awaiter16(this, arguments, void 0, function* (tarPath, compressionMethod, type, archivePath = "") {
-    const args = [`"${tarPath.path}"`];
-    const cacheFileName = getCacheFileName(compressionMethod);
-    const tarFile = "cache.tar";
-    const workingDirectory = getWorkingDirectory();
-    const BSD_TAR_ZSTD = tarPath.type === ArchiveToolType.BSD && compressionMethod !== CompressionMethod.Gzip && IS_WINDOWS8;
-    switch (type) {
-      case "create":
-        args.push("--posix", "-cf", BSD_TAR_ZSTD ? tarFile : cacheFileName.replace(new RegExp(`\\${path10.sep}`, "g"), "/"), "--exclude", BSD_TAR_ZSTD ? tarFile : cacheFileName.replace(new RegExp(`\\${path10.sep}`, "g"), "/"), "-P", "-C", workingDirectory.replace(new RegExp(`\\${path10.sep}`, "g"), "/"), "--files-from", ManifestFilename);
-        break;
-      case "extract":
-        args.push("-xf", BSD_TAR_ZSTD ? tarFile : archivePath.replace(new RegExp(`\\${path10.sep}`, "g"), "/"), "-P", "-C", BSD_TAR_ZSTD ? quoteAbsolutePath(workingDirectory) : workingDirectory.replace(new RegExp(`\\${path10.sep}`, "g"), "/"));
-        break;
-      case "list":
-        args.push("-tf", BSD_TAR_ZSTD ? tarFile : archivePath.replace(new RegExp(`\\${path10.sep}`, "g"), "/"), "-P");
-        break;
-    }
-    if (tarPath.type === ArchiveToolType.GNU) {
-      switch (process.platform) {
-        case "win32":
-          args.push("--force-local");
-          break;
-        case "darwin":
-          args.push("--delay-directory-restore");
-          break;
-      }
-    }
-    return args;
-  });
-}
-function getCommands(compressionMethod_1, type_1) {
-  return __awaiter16(this, arguments, void 0, function* (compressionMethod, type, archivePath = "") {
-    let args;
-    const tarPath = yield getTarPath();
-    const tarArgs = yield getTarArgs(tarPath, compressionMethod, type, archivePath);
-    const compressionArgs = type !== "create" ? yield getDecompressionProgram(tarPath, compressionMethod, archivePath) : yield getCompressionProgram(tarPath, compressionMethod);
-    const BSD_TAR_ZSTD = tarPath.type === ArchiveToolType.BSD && compressionMethod !== CompressionMethod.Gzip && IS_WINDOWS8;
-    if (BSD_TAR_ZSTD && type !== "create") {
-      args = [[...compressionArgs].join(" "), [...tarArgs].join(" ")];
-    } else {
-      args = [[...tarArgs].join(" "), [...compressionArgs].join(" ")];
-    }
-    return {
-      commands: BSD_TAR_ZSTD ? args : [args.join(" ")],
-      requiresTempDirectory: BSD_TAR_ZSTD && type !== "create"
-    };
-  });
+var restorePathsStore = new AsyncLocalStorage();
+function withRestorePaths(paths, fn) {
+  return restorePathsStore.run(Array.isArray(paths) ? paths.slice() : [], fn);
 }
 function getWorkingDirectory() {
-  var _a2;
-  return (_a2 = process.env["GITHUB_WORKSPACE"]) !== null && _a2 !== void 0 ? _a2 : process.cwd();
+  return path10.resolve(process.env.GITHUB_WORKSPACE || process.cwd());
 }
-function quoteAbsolutePath(filePath) {
-  return `"${path10.resolve(filePath).replace(new RegExp(`\\${path10.sep}`, "g"), "/")}"`;
+function getCacheFileName2(compressionMethod) {
+  return compressionMethod === CompressionMethod2.Gzip ? "cache.tgz" : "cache.tzst";
 }
-function getDecompressionProgram(tarPath, compressionMethod, archivePath) {
-  return __awaiter16(this, void 0, void 0, function* () {
-    const BSD_TAR_ZSTD = tarPath.type === ArchiveToolType.BSD && compressionMethod !== CompressionMethod.Gzip && IS_WINDOWS8;
-    switch (compressionMethod) {
-      case CompressionMethod.Zstd:
-        return BSD_TAR_ZSTD ? [
-          "zstd -d --long=30 --force -o",
-          TarFilename,
-          quoteAbsolutePath(archivePath)
-        ] : [
-          "--use-compress-program",
-          IS_WINDOWS8 ? '"zstd -d --long=30"' : "unzstd --long=30"
-        ];
-      case CompressionMethod.ZstdWithoutLong:
-        return BSD_TAR_ZSTD ? ["zstd -d --force -o", TarFilename, quoteAbsolutePath(archivePath)] : ["--use-compress-program", IS_WINDOWS8 ? '"zstd -d"' : "unzstd"];
-      default:
-        return ["-z"];
-    }
-  });
+function resolveMarkerPath() {
+  return process.env.RUNNER_TEMP ? path10.resolve(process.env.RUNNER_TEMP, "runherd-cache") : "";
 }
-function getCompressionProgram(tarPath, compressionMethod) {
-  return __awaiter16(this, void 0, void 0, function* () {
-    const cacheFileName = getCacheFileName(compressionMethod);
-    const BSD_TAR_ZSTD = tarPath.type === ArchiveToolType.BSD && compressionMethod !== CompressionMethod.Gzip && IS_WINDOWS8;
-    switch (compressionMethod) {
-      case CompressionMethod.Zstd:
-        return BSD_TAR_ZSTD ? [
-          "zstd -T0 --long=30 --force -o",
-          cacheFileName.replace(new RegExp(`\\${path10.sep}`, "g"), "/"),
-          TarFilename
-        ] : [
-          "--use-compress-program",
-          IS_WINDOWS8 ? '"zstd -T0 --long=30"' : "zstdmt --long=30"
-        ];
-      case CompressionMethod.ZstdWithoutLong:
-        return BSD_TAR_ZSTD ? [
-          "zstd -T0 --force -o",
-          cacheFileName.replace(new RegExp(`\\${path10.sep}`, "g"), "/"),
-          TarFilename
-        ] : ["--use-compress-program", IS_WINDOWS8 ? '"zstd -T0"' : "zstdmt"];
-      default:
-        return ["-z"];
-    }
-  });
+function isFilesystemRoot(p) {
+  const resolved = path10.resolve(p);
+  return resolved === path10.parse(resolved).root;
 }
-function execCommands(commands, cwd) {
-  return __awaiter16(this, void 0, void 0, function* () {
-    for (const command of commands) {
-      try {
-        yield exec(command, void 0, {
-          cwd,
-          env: Object.assign(Object.assign({}, process.env), { MSYS: "winsymlinks:nativestrict" })
-        });
-      } catch (error2) {
-        throw new Error(`${command.split(" ")[0]} failed with error: ${error2 === null || error2 === void 0 ? void 0 : error2.message}`);
-      }
-    }
-  });
-}
-function execReadCommands(archivePath, compressionMethod, type) {
-  return __awaiter16(this, void 0, void 0, function* () {
-    const { commands, requiresTempDirectory } = yield getCommands(compressionMethod, type, archivePath);
-    const tempDirectory = requiresTempDirectory ? yield createTempDirectory() : void 0;
+function resolveRealPath(p) {
+  const target = path10.resolve(p);
+  const tail = [];
+  let current = target;
+  while (true) {
     try {
-      yield execCommands(commands, tempDirectory);
-    } finally {
-      if (tempDirectory) {
-        try {
-          yield rmRF(tempDirectory);
-        } catch (error2) {
-          debug(`Failed to delete temporary tar directory: ${error2}`);
+      const real = fs7.realpathSync(current);
+      return tail.length > 0 ? path10.join(real, ...tail.reverse()) : real;
+    } catch (error2) {
+      if (error2?.code !== "ENOENT" && error2?.code !== "ENOTDIR") {
+        return target;
+      }
+      const parent = path10.dirname(current);
+      if (parent === current) return target;
+      tail.push(path10.basename(current));
+      current = parent;
+    }
+  }
+}
+function isInsideOrEqual(candidate, base) {
+  if (candidate === base) return true;
+  const baseWithSep = base.endsWith(path10.sep) ? base : base + path10.sep;
+  return candidate.startsWith(baseWithSep);
+}
+function relativeIfInside(candidate, base) {
+  if (!isInsideOrEqual(candidate, base)) return null;
+  return candidate === base ? "" : candidate.slice(base.endsWith(path10.sep) ? base.length : base.length + 1);
+}
+function expandHome(p, home) {
+  if (p === "~") return home;
+  if (p.startsWith("~/") || IS_WINDOWS8 && p.startsWith("~\\")) {
+    return path10.join(home, p.slice(2));
+  }
+  return p;
+}
+function hasGlobMeta(p) {
+  return /[*?[\]{}]/.test(p);
+}
+function splitGlobPrefix(absPattern) {
+  const parsed = path10.parse(absPattern);
+  const rest = absPattern.slice(parsed.root.length);
+  const segments = rest.split(/[\\/]+/).filter(Boolean);
+  let i = 0;
+  while (i < segments.length && !hasGlobMeta(segments[i])) {
+    i++;
+  }
+  const prefix2 = i === 0 ? parsed.root : path10.join(parsed.root, ...segments.slice(0, i));
+  const pattern = segments.slice(i).join("/");
+  return { prefix: prefix2, pattern };
+}
+function globSegmentToRegex(seg) {
+  let re = "^";
+  for (let i = 0; i < seg.length; i++) {
+    const ch = seg[i];
+    if (ch === "\\" && i + 1 < seg.length) {
+      re += seg[++i].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    } else if (ch === "*") {
+      re += "[^/]*";
+    } else if (ch === "?") {
+      re += "[^/]";
+    } else if (ch === "[") {
+      let j = i + 1;
+      let body2 = "";
+      if (j < seg.length && (seg[j] === "!" || seg[j] === "^")) {
+        body2 += "^";
+        j++;
+      }
+      if (j < seg.length && seg[j] === "]") {
+        body2 += "\\]";
+        j++;
+      }
+      while (j < seg.length && seg[j] !== "]") {
+        const c = seg[j++];
+        if (c === "\\" && j < seg.length) {
+          body2 += "\\" + seg[j++];
+        } else {
+          body2 += c;
+        }
+      }
+      if (j < seg.length && seg[j] === "]") {
+        re += `[${body2}]`;
+        i = j;
+      } else {
+        re += "\\[";
+      }
+    } else {
+      re += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    }
+  }
+  return new RegExp(re + "$");
+}
+function matchGlobSegments(pathSegs, patSegs, pi, gi) {
+  if (gi === patSegs.length) return true;
+  if (patSegs[gi] === "**") {
+    if (matchGlobSegments(pathSegs, patSegs, pi, gi + 1)) return true;
+    if (pi < pathSegs.length) return matchGlobSegments(pathSegs, patSegs, pi + 1, gi);
+    return false;
+  }
+  if (pi === pathSegs.length) return false;
+  if (!globSegmentToRegex(patSegs[gi]).test(pathSegs[pi])) return false;
+  return matchGlobSegments(pathSegs, patSegs, pi + 1, gi + 1);
+}
+function matchGlobOrDescendant(relPath, pattern) {
+  if (!pattern || /[{}]/.test(pattern)) return true;
+  if (relPath === "") return true;
+  const pathSegs = relPath.split(path10.sep).filter(Boolean);
+  const patSegs = pattern.split("/").filter(Boolean);
+  if (patSegs.length === 0) return true;
+  if (matchGlobSegments(pathSegs, patSegs, 0, 0)) return true;
+  return isPossibleGlobAncestor(pathSegs, patSegs, 0, 0);
+}
+function isPossibleGlobAncestor(pathSegs, patSegs, pi, gi) {
+  if (pi === pathSegs.length) return true;
+  if (gi === patSegs.length) return true;
+  if (patSegs[gi] === "**") return true;
+  if (!globSegmentToRegex(patSegs[gi]).test(pathSegs[pi])) return false;
+  return isPossibleGlobAncestor(pathSegs, patSegs, pi + 1, gi + 1);
+}
+function buildAllowedRoots(declaredPaths, opts = {}) {
+  const ws = path10.resolve(opts.workspace || getWorkingDirectory());
+  const realWs = resolveRealPath(ws);
+  const home = path10.resolve(opts.home || os7.homedir());
+  const realHome = resolveRealPath(home);
+  const markerPath = opts.marker !== void 0 ? opts.marker : resolveMarkerPath();
+  const realMarker = markerPath ? resolveRealPath(markerPath) : "";
+  if (!declaredPaths || declaredPaths.length === 0) {
+    return {
+      ws,
+      realWs,
+      roots: [{ kind: "subtree", logical: ws, real: realWs, external: false, homeRel: null, pattern: "" }]
+    };
+  }
+  const roots = [];
+  for (const rawInput of declaredPaths) {
+    const raw = String(rawInput ?? "").trim();
+    if (!raw || raw.startsWith("!") || raw.startsWith("#")) continue;
+    const isTilde = raw === "~" || raw.startsWith("~/") || IS_WINDOWS8 && raw.startsWith("~\\");
+    const expanded = expandHome(raw, home);
+    const isAbsInput = path10.isAbsolute(raw) || isTilde;
+    const resolved = path10.resolve(ws, expanded);
+    if (hasGlobMeta(expanded)) {
+      const { prefix: prefix2, pattern } = splitGlobPrefix(resolved);
+      const realPrefix = resolveRealPath(prefix2);
+      if (isFilesystemRoot(prefix2) || isFilesystemRoot(realPrefix)) {
+        throw new Error(`Unsafe cache path root: ${raw}`);
+      }
+      const external2 = isAbsInput && !isInsideOrEqual(prefix2, ws) && !isInsideOrEqual(realPrefix, realWs);
+      if (!external2 && !isInsideOrEqual(realPrefix, realWs)) {
+        throw new Error(`Declared cache path escapes workspace via symlink: ${raw}`);
+      }
+      const homeRel2 = isTilde ? relativeIfInside(realPrefix, realHome) : null;
+      roots.push({ kind: "subtree", logical: prefix2, real: realPrefix, external: external2, homeRel: homeRel2, pattern });
+      continue;
+    }
+    const real = resolveRealPath(resolved);
+    if (isFilesystemRoot(resolved) || isFilesystemRoot(real)) {
+      throw new Error(`Unsafe cache path root: ${raw}`);
+    }
+    const isMarker = Boolean(markerPath && (resolved === markerPath || real === realMarker));
+    const external = isMarker || isAbsInput && !isInsideOrEqual(resolved, ws) && !isInsideOrEqual(real, realWs);
+    if (!external && !isInsideOrEqual(real, realWs)) {
+      throw new Error(`Declared cache path escapes workspace via symlink: ${raw}`);
+    }
+    const homeRel = isTilde && !isMarker ? relativeIfInside(real, realHome) : null;
+    roots.push({
+      kind: isMarker ? "file" : "subtree",
+      logical: resolved,
+      real,
+      external,
+      homeRel,
+      pattern: ""
+    });
+  }
+  roots.sort((a, b) => {
+    if (a.kind !== b.kind) return a.kind === "file" ? -1 : 1;
+    return b.logical.length - a.logical.length;
+  });
+  return { ws, realWs, roots };
+}
+function normalizeArchiveName(rawName) {
+  if (typeof rawName !== "string" || rawName.length === 0) {
+    throw new Error("Archive member has empty name");
+  }
+  if (rawName.includes("\0")) {
+    throw new Error("Archive member name contains NUL byte");
+  }
+  const slash = rawName.replace(/\\/g, "/");
+  if (!IS_WINDOWS8) {
+    if (/^[A-Za-z]:/.test(slash) || slash.startsWith("//")) {
+      throw new Error(`Archive member uses unsupported drive or UNC path: ${rawName}`);
+    }
+  }
+  const isAbs = slash.startsWith("/") || IS_WINDOWS8 && /^[A-Za-z]:\//.test(slash);
+  const normalized = path10.posix.normalize(slash);
+  if (normalized === "." || normalized === "./") return { normalized: ".", isAbs: false };
+  return { normalized: normalized.replace(/\/+$/, ""), isAbs };
+}
+function matchCandidateAgainstRoots(candidate, roots, { requireExternal = false } = {}) {
+  for (let i = 0; i < roots.length; i++) {
+    const root = roots[i];
+    if (requireExternal && !root.external) continue;
+    if (root.kind === "file") {
+      if (candidate === root.logical || candidate === root.real) {
+        return { rootIndex: i, root, rel: path10.basename(root.real), isRootSelf: true };
+      }
+      continue;
+    }
+    const rel = relativeIfInside(candidate, root.logical) ?? relativeIfInside(candidate, root.real);
+    if (rel === null) continue;
+    if (rel.split(path10.sep).includes("..")) continue;
+    if (root.pattern && !matchGlobOrDescendant(rel, root.pattern)) continue;
+    return { rootIndex: i, root, rel, isRootSelf: rel === "" };
+  }
+  return null;
+}
+function resolveArchiveMember(rawName, rootSet) {
+  const { ws, roots } = rootSet;
+  const { normalized, isAbs } = normalizeArchiveName(rawName);
+  if (normalized === ".") {
+    const match3 = matchCandidateAgainstRoots(ws, roots);
+    if (!match3) throw new Error(`Archive member escapes declared cache paths: ${rawName}`);
+    return match3;
+  }
+  if (isAbs) {
+    const candidate2 = path10.resolve(normalized);
+    const match3 = matchCandidateAgainstRoots(candidate2, roots, { requireExternal: true });
+    if (!match3) {
+      throw new Error(`Archive member uses absolute path outside declared locations: ${rawName}`);
+    }
+    return match3;
+  }
+  const candidate = path10.resolve(ws, normalized);
+  const direct = matchCandidateAgainstRoots(candidate, roots);
+  if (direct) return direct;
+  const segs = normalized.split("/");
+  let leadUp = 0;
+  while (leadUp < segs.length && segs[leadUp] === "..") leadUp++;
+  if (leadUp > 0) {
+    const tail = segs.slice(leadUp);
+    if (tail.length > 0 && !tail.includes("..") && !tail.includes(".")) {
+      const tailPosix = tail.join("/");
+      for (let i = 0; i < roots.length; i++) {
+        const root = roots[i];
+        if (!root.homeRel) continue;
+        const prefix2 = root.homeRel.replace(/\\/g, "/");
+        if (tailPosix === prefix2 || tailPosix.startsWith(prefix2 + "/")) {
+          const relPosix = tailPosix === prefix2 ? "" : tailPosix.slice(prefix2.length + 1);
+          const rel = relPosix ? relPosix.split("/").join(path10.sep) : "";
+          if (!root.pattern || matchGlobOrDescendant(rel, root.pattern)) {
+            return { rootIndex: i, root, rel, isRootSelf: rel === "" };
+          }
         }
       }
     }
+  }
+  throw new Error(`Archive member escapes declared cache paths: ${rawName}`);
+}
+function parseOctalOrBase256(buf, start, end) {
+  const first = buf[start];
+  if ((first & 128) !== 0) {
+    const neg = (first & 64) !== 0;
+    let value = BigInt(neg ? first | ~127 : first & 127);
+    for (let i = start + 1; i < end; i++) {
+      value = value << 8n | BigInt(buf[i]);
+    }
+    const num2 = Number(value);
+    if (!Number.isSafeInteger(num2)) {
+      throw new Error("Archive numeric field exceeds safe integer range");
+    }
+    return num2;
+  }
+  const str = buf.subarray(start, end).toString("ascii").replace(/\0.*$/, "").trim();
+  if (str === "") return 0;
+  if (!/^[0-7]+$/.test(str)) {
+    throw new Error(`Invalid octal field in tar header: ${JSON.stringify(str)}`);
+  }
+  const num = parseInt(str, 8);
+  if (!Number.isSafeInteger(num)) {
+    throw new Error("Archive numeric field exceeds safe integer range");
+  }
+  return num;
+}
+function readCString(buf, start, end) {
+  const slice = buf.subarray(start, end);
+  const nul = slice.indexOf(0);
+  return (nul === -1 ? slice : slice.subarray(0, nul)).toString("utf8");
+}
+function verifyHeaderChecksum(header) {
+  const expected = parseOctalOrBase256(header, 148, 156);
+  let unsigned = 0;
+  let signed = 0;
+  for (let i = 0; i < 512; i++) {
+    const b = i >= 148 && i < 156 ? 32 : header[i];
+    unsigned += b;
+    signed += b >= 128 ? b - 256 : b;
+  }
+  if (expected !== unsigned && expected !== signed) {
+    throw new Error("Invalid tar header checksum");
+  }
+}
+function isAllZero(buf) {
+  for (let i = 0; i < buf.length; i++) {
+    if (buf[i] !== 0) return false;
+  }
+  return true;
+}
+function parsePaxRecords(buf) {
+  const records = /* @__PURE__ */ Object.create(null);
+  let offset = 0;
+  while (offset < buf.length) {
+    const space = buf.indexOf(32, offset);
+    if (space === -1) throw new Error("Malformed PAX extended header");
+    const lenStr = buf.subarray(offset, space).toString("ascii");
+    const len = parseInt(lenStr, 10);
+    if (!/^\d+$/.test(lenStr) || len <= space - offset + 1 || offset + len > buf.length) {
+      throw new Error("Malformed PAX record length");
+    }
+    const end = offset + len;
+    if (buf[end - 1] !== 10) throw new Error("PAX record missing trailing newline");
+    const record = buf.subarray(space + 1, end - 1).toString("utf8");
+    const eq = record.indexOf("=");
+    if (eq === -1) throw new Error('PAX record missing "=" separator');
+    records[record.slice(0, eq)] = record.slice(eq + 1);
+    offset = end;
+  }
+  return records;
+}
+function ancestorKeys(rootIndex, rel) {
+  const keys = [];
+  const parts = rel.split(path10.sep).filter(Boolean);
+  for (let i = 1; i < parts.length; i++) {
+    keys.push(`${rootIndex}\0${parts.slice(0, i).join(path10.sep)}`);
+  }
+  return keys;
+}
+function stagePathFor(stageDir, rootIndex, rel) {
+  const base = path10.join(stageDir, String(rootIndex));
+  const full = rel ? path10.join(base, rel) : base;
+  if (!isInsideOrEqual(full, base)) {
+    throw new Error(`Staged path escapes staging directory: ${rel}`);
+  }
+  return full;
+}
+function ensureNoParentConflict(entries, rootIndex, rel) {
+  for (const key of ancestorKeys(rootIndex, rel)) {
+    const existing = entries.get(key);
+    if (existing && existing.type !== "dir") {
+      throw new Error(`Archive entry traverses non-directory entry: ${rel}`);
+    }
+  }
+}
+function hasDescendantEntry(dirSet, rootIndex, rel) {
+  return dirSet.has(`${rootIndex}\0${rel}`);
+}
+function recordParentDirs(dirSet, rootIndex, rel) {
+  for (const key of ancestorKeys(rootIndex, rel)) {
+    dirSet.add(key);
+  }
+}
+function validateLinks(entries, rootSet) {
+  const { ws, roots } = rootSet;
+  for (const entry of entries.values()) {
+    if (entry.type !== "hardlink") continue;
+    const target = resolveArchiveMember(entry.linkname, rootSet);
+    if (target.rootIndex !== entry.rootIndex) {
+      throw new Error(`Archive hardlink crosses declared cache roots: ${entry.rel} -> ${entry.linkname}`);
+    }
+    const targetKey = `${target.rootIndex}\0${target.rel}`;
+    const targetEntry = entries.get(targetKey);
+    if (!targetEntry || targetEntry.type !== "file") {
+      throw new Error(`Archive hardlink target is not an archived regular file: ${entry.rel} -> ${entry.linkname}`);
+    }
+    entry.targetRel = target.rel;
+  }
+  for (const entry of entries.values()) {
+    if (entry.type !== "symlink") continue;
+    const root = roots[entry.rootIndex];
+    if (root.kind === "file") {
+      throw new Error(`Archive symlink is not allowed for single-file cache target: ${entry.rel}`);
+    }
+    if (!entry.linkname || entry.linkname.includes("\0")) {
+      throw new Error(`Archive symlink has invalid target: ${entry.rel}`);
+    }
+    checkSymlinkTarget(entry, root, entries, entry.rel, entry.linkname, 0, ws);
+  }
+}
+function checkSymlinkTarget(origin, root, entries, currentRel, linkname, depth) {
+  if (depth > MAX_SYMLINK_DEPTH) {
+    throw new Error(`Archive symlink chain too deep: ${origin.rel}`);
+  }
+  const slashTarget = linkname.replace(/\\/g, "/");
+  if (!IS_WINDOWS8 && (/^[A-Za-z]:/.test(slashTarget) || slashTarget.startsWith("//"))) {
+    throw new Error(`Archive symlink uses unsupported target: ${origin.rel} -> ${linkname}`);
+  }
+  const baseDir = path10.dirname(path10.join(root.logical, currentRel));
+  const resolved = slashTarget.startsWith("/") ? path10.resolve(slashTarget) : path10.resolve(baseDir, slashTarget);
+  const rel = relativeIfInside(resolved, root.logical) ?? relativeIfInside(resolved, root.real);
+  if (rel === null) {
+    throw new Error(`Archive symlink escapes declared cache root: ${origin.rel} -> ${linkname}`);
+  }
+  const parts = rel.split(path10.sep).filter(Boolean);
+  for (let i = 1; i <= parts.length; i++) {
+    const prefixRel = parts.slice(0, i).join(path10.sep);
+    const next = entries.get(`${origin.rootIndex}\0${prefixRel}`);
+    if (next && next.type === "symlink") {
+      const remainder = parts.slice(i).join("/");
+      const combined = remainder ? `${next.linkname}/${remainder}` : next.linkname;
+      checkSymlinkTarget(origin, root, entries, prefixRel, combined, depth + 1);
+      return;
+    }
+  }
+}
+function ensureDirNoSymlink(targetDir, safeBase) {
+  const rel = relativeIfInside(targetDir, safeBase);
+  if (rel === null) {
+    throw new Error(`Directory escapes safe root: ${targetDir}`);
+  }
+  if (!fs7.existsSync(safeBase)) {
+    fs7.mkdirSync(safeBase, { recursive: true });
+  }
+  const baseStat = fs7.lstatSync(safeBase);
+  if (!baseStat.isDirectory()) {
+    throw new Error(`Cache root parent is not a directory: ${safeBase}`);
+  }
+  if (!rel) return;
+  let cur = safeBase;
+  for (const part of rel.split(path10.sep).filter(Boolean)) {
+    cur = path10.join(cur, part);
+    const st = fs7.lstatSync(cur, { throwIfNoEntry: false });
+    if (!st) {
+      fs7.mkdirSync(cur, { mode: 493 });
+    } else if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to traverse symlink at destination: ${cur}`);
+    } else if (!st.isDirectory()) {
+      throw new Error(`Destination path component is not a directory: ${cur}`);
+    }
+  }
+}
+function safeBaseForRoot(root, rootSet) {
+  if (!root.external && isInsideOrEqual(root.real, rootSet.realWs)) {
+    return rootSet.realWs;
+  }
+  if (root.kind === "file") {
+    return path10.dirname(root.real);
+  }
+  return root.real;
+}
+function copyFileNoFollow(src, dst, mode, mtime) {
+  const existing = fs7.lstatSync(dst, { throwIfNoEntry: false });
+  if (existing) {
+    if (existing.isDirectory()) {
+      throw new Error(`Refusing to overwrite directory with file: ${dst}`);
+    }
+    fs7.unlinkSync(dst);
+  }
+  const flags = fs7.constants.O_WRONLY | fs7.constants.O_CREAT | fs7.constants.O_EXCL | O_NOFOLLOW;
+  const inFd = fs7.openSync(src, fs7.constants.O_RDONLY);
+  let outFd;
+  try {
+    outFd = fs7.openSync(dst, flags, 384);
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    while (true) {
+      const n = fs7.readSync(inFd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      let written = 0;
+      while (written < n) {
+        written += fs7.writeSync(outFd, buf, written, n - written);
+      }
+    }
+    if (!IS_WINDOWS8) {
+      fs7.fchmodSync(outFd, mode & 511);
+    }
+    if (Number.isFinite(mtime) && mtime > 0) {
+      const dt = new Date(mtime * 1e3);
+      fs7.futimesSync(outFd, dt, dt);
+    }
+  } finally {
+    if (outFd !== void 0) fs7.closeSync(outFd);
+    fs7.closeSync(inFd);
+  }
+}
+function commitStaged(stageDir, entries, rootSet) {
+  const touchedRoots = /* @__PURE__ */ new Set();
+  for (const entry of entries.values()) {
+    touchedRoots.add(entry.rootIndex);
+  }
+  for (const rootIndex of touchedRoots) {
+    const root = rootSet.roots[rootIndex];
+    const safeBase = safeBaseForRoot(root, rootSet);
+    ensureDirNoSymlink(root.kind === "file" ? path10.dirname(root.real) : root.real, safeBase);
+  }
+  const dirs = [];
+  const files = [];
+  const hardlinks = [];
+  const symlinks = [];
+  for (const entry of entries.values()) {
+    if (entry.type === "dir") dirs.push(entry);
+    else if (entry.type === "file") files.push(entry);
+    else if (entry.type === "hardlink") hardlinks.push(entry);
+    else if (entry.type === "symlink") symlinks.push(entry);
+  }
+  dirs.sort((a, b) => a.rel.length - b.rel.length);
+  for (const d of dirs) {
+    const root = rootSet.roots[d.rootIndex];
+    if (!d.rel) continue;
+    const dest = path10.join(root.real, d.rel);
+    ensureDirNoSymlink(dest, root.real);
+    if (!IS_WINDOWS8) {
+      try {
+        fs7.chmodSync(dest, d.mode & 511 | 448);
+      } catch {
+      }
+    }
+  }
+  for (const f of files) {
+    const root = rootSet.roots[f.rootIndex];
+    const dest = root.kind === "file" ? root.real : path10.join(root.real, f.rel);
+    const safeBase = root.kind === "file" ? path10.dirname(root.real) : root.real;
+    ensureDirNoSymlink(path10.dirname(dest), safeBase);
+    const src = stagePathFor(stageDir, f.rootIndex, f.rel);
+    copyFileNoFollow(src, dest, f.mode, f.mtime);
+  }
+  for (const h of hardlinks) {
+    const root = rootSet.roots[h.rootIndex];
+    const dest = path10.join(root.real, h.rel);
+    const target = path10.join(root.real, h.targetRel);
+    ensureDirNoSymlink(path10.dirname(dest), root.real);
+    ensureDirNoSymlink(path10.dirname(target), root.real);
+    const targetStat = fs7.lstatSync(target);
+    if (!targetStat.isFile()) {
+      throw new Error(`Hardlink target is not a regular file: ${target}`);
+    }
+    const existing = fs7.lstatSync(dest, { throwIfNoEntry: false });
+    if (existing) {
+      if (existing.isDirectory()) throw new Error(`Refusing to overwrite directory with hardlink: ${dest}`);
+      fs7.unlinkSync(dest);
+    }
+    try {
+      fs7.linkSync(target, dest);
+    } catch {
+      copyFileNoFollow(target, dest, h.mode, h.mtime);
+    }
+  }
+  for (const s of symlinks) {
+    const root = rootSet.roots[s.rootIndex];
+    const dest = path10.join(root.real, s.rel);
+    ensureDirNoSymlink(path10.dirname(dest), root.real);
+    const existing = fs7.lstatSync(dest, { throwIfNoEntry: false });
+    if (existing) {
+      if (existing.isDirectory()) throw new Error(`Refusing to overwrite directory with symlink: ${dest}`);
+      fs7.unlinkSync(dest);
+    }
+    fs7.symlinkSync(s.linkname, dest);
+  }
+  if (!IS_WINDOWS8) {
+    dirs.sort((a, b) => b.rel.length - a.rel.length);
+    for (const d of dirs) {
+      if (!d.rel) continue;
+      const root = rootSet.roots[d.rootIndex];
+      const dest = path10.join(root.real, d.rel);
+      try {
+        fs7.chmodSync(dest, d.mode & 511);
+        if (Number.isFinite(d.mtime) && d.mtime > 0) {
+          const dt = new Date(d.mtime * 1e3);
+          fs7.utimesSync(dest, dt, dt);
+        }
+      } catch {
+      }
+    }
+  }
+}
+async function unpackAndValidateTarStream(stream2, stageDir, rootSet) {
+  const entries = /* @__PURE__ */ new Map();
+  const dirSet = /* @__PURE__ */ new Set();
+  let paxNext = /* @__PURE__ */ Object.create(null);
+  let gnuLongName = null;
+  let gnuLongLink = null;
+  let state3 = "header";
+  let pending = Buffer.alloc(0);
+  let remaining = 0;
+  let padBytes = 0;
+  let currentFd = void 0;
+  let metaChunks = [];
+  let metaType = "";
+  let sawZeroBlock = false;
+  let currentMeta = null;
+  const consume = async (chunk) => {
+    let off = 0;
+    while (off < chunk.length && state3 !== "done") {
+      if (state3 === "header") {
+        const need = 512 - pending.length;
+        const take = Math.min(need, chunk.length - off);
+        pending = pending.length === 0 && take === 512 ? chunk.subarray(off, off + 512) : Buffer.concat([pending, chunk.subarray(off, off + take)]);
+        off += take;
+        if (pending.length < 512) return;
+        const header = pending;
+        pending = Buffer.alloc(0);
+        if (isAllZero(header)) {
+          if (sawZeroBlock) {
+            state3 = "done";
+            return;
+          }
+          sawZeroBlock = true;
+          continue;
+        }
+        sawZeroBlock = false;
+        verifyHeaderChecksum(header);
+        const rawName = readCString(header, 0, 100);
+        const mode = parseOctalOrBase256(header, 100, 108);
+        const headerSize = parseOctalOrBase256(header, 124, 136);
+        const headerMtime = parseOctalOrBase256(header, 136, 148);
+        const rawType = header[156];
+        const typeChar = rawType === 0 ? "0" : String.fromCharCode(rawType);
+        const rawLink = readCString(header, 157, 257);
+        const magic = header.subarray(257, 263).toString("ascii");
+        const prefix2 = magic === "ustar\0" || magic === "ustar " ? readCString(header, 345, 500) : "";
+        const size = paxNext.size !== void 0 ? Number(paxNext.size) : headerSize;
+        if (!Number.isSafeInteger(size) || size < 0) {
+          throw new Error(`Invalid tar entry size: ${paxNext.size ?? headerSize}`);
+        }
+        padBytes = (512 - size % 512) % 512;
+        if (typeChar === "L" || typeChar === "K" || typeChar === "x" || typeChar === "g" || typeChar === "X") {
+          if (size > MAX_META_BYTES) {
+            throw new Error(`Tar metadata entry exceeds limit (${size} bytes)`);
+          }
+          metaType = typeChar;
+          metaChunks = [];
+          remaining = size;
+          state3 = remaining === 0 ? "skip" : "meta";
+          if (state3 === "skip") {
+            applyMeta(Buffer.alloc(0));
+            remaining = padBytes;
+            padBytes = 0;
+            state3 = remaining === 0 ? "header" : "skip";
+          }
+          continue;
+        }
+        const fullName = paxNext.path !== void 0 ? paxNext.path : gnuLongName !== null ? gnuLongName : prefix2 ? `${prefix2}/${rawName}` : rawName;
+        const fullLink = paxNext.linkpath !== void 0 ? paxNext.linkpath : gnuLongLink !== null ? gnuLongLink : rawLink;
+        const mtime = paxNext.mtime !== void 0 ? Number(paxNext.mtime) : headerMtime;
+        paxNext = /* @__PURE__ */ Object.create(null);
+        gnuLongName = null;
+        gnuLongLink = null;
+        const mapped = resolveArchiveMember(fullName, rootSet);
+        const key = `${mapped.rootIndex}\0${mapped.rel}`;
+        if (typeChar === "5") {
+          if (size !== 0) throw new Error(`Directory entry has non-zero size: ${fullName}`);
+          ensureNoParentConflict(entries, mapped.rootIndex, mapped.rel);
+          const existing = entries.get(key);
+          if (existing && existing.type !== "dir") {
+            throw new Error(`Archive directory collides with existing entry: ${fullName}`);
+          }
+          if (!existing) {
+            entries.set(key, { type: "dir", rootIndex: mapped.rootIndex, rel: mapped.rel, mode, mtime });
+          }
+          recordParentDirs(dirSet, mapped.rootIndex, mapped.rel);
+          dirSet.add(key);
+          fs7.mkdirSync(stagePathFor(stageDir, mapped.rootIndex, mapped.rel), { recursive: true });
+          remaining = padBytes;
+          padBytes = 0;
+          state3 = remaining === 0 ? "header" : "skip";
+          continue;
+        }
+        if (typeChar === "2") {
+          if (size !== 0) throw new Error(`Symlink entry has non-zero size: ${fullName}`);
+          if (mapped.isRootSelf && mapped.root.kind === "subtree") {
+            throw new Error(`Refusing symlink at cache root: ${fullName}`);
+          }
+          ensureNoParentConflict(entries, mapped.rootIndex, mapped.rel);
+          if (hasDescendantEntry(dirSet, mapped.rootIndex, mapped.rel)) {
+            throw new Error(`Archive symlink collides with directory: ${fullName}`);
+          }
+          const existing = entries.get(key);
+          if (existing && existing.type === "dir") {
+            throw new Error(`Archive symlink collides with directory: ${fullName}`);
+          }
+          entries.set(key, { type: "symlink", rootIndex: mapped.rootIndex, rel: mapped.rel, mode, mtime, linkname: fullLink });
+          recordParentDirs(dirSet, mapped.rootIndex, mapped.rel);
+          remaining = padBytes;
+          padBytes = 0;
+          state3 = remaining === 0 ? "header" : "skip";
+          continue;
+        }
+        if (typeChar === "1") {
+          if (size !== 0) throw new Error(`Hardlink entry has non-zero size: ${fullName}`);
+          if (mapped.isRootSelf && mapped.root.kind === "subtree") {
+            throw new Error(`Refusing hardlink at cache root: ${fullName}`);
+          }
+          ensureNoParentConflict(entries, mapped.rootIndex, mapped.rel);
+          if (hasDescendantEntry(dirSet, mapped.rootIndex, mapped.rel)) {
+            throw new Error(`Archive hardlink collides with directory: ${fullName}`);
+          }
+          entries.set(key, { type: "hardlink", rootIndex: mapped.rootIndex, rel: mapped.rel, mode, mtime, linkname: fullLink });
+          recordParentDirs(dirSet, mapped.rootIndex, mapped.rel);
+          remaining = padBytes;
+          padBytes = 0;
+          state3 = remaining === 0 ? "header" : "skip";
+          continue;
+        }
+        if (typeChar === "0") {
+          if (mapped.isRootSelf && mapped.root.kind === "subtree") {
+            throw new Error(`Refusing regular file replacing cache root directory: ${fullName}`);
+          }
+          ensureNoParentConflict(entries, mapped.rootIndex, mapped.rel);
+          if (hasDescendantEntry(dirSet, mapped.rootIndex, mapped.rel)) {
+            throw new Error(`Archive file collides with directory: ${fullName}`);
+          }
+          const existing = entries.get(key);
+          if (existing && existing.type === "dir") {
+            throw new Error(`Archive file collides with directory: ${fullName}`);
+          }
+          const stagedFile = stagePathFor(stageDir, mapped.rootIndex, mapped.rel);
+          fs7.mkdirSync(path10.dirname(stagedFile), { recursive: true });
+          if (existing) {
+            fs7.unlinkSync(stagedFile);
+          }
+          currentMeta = { key, entry: { type: "file", rootIndex: mapped.rootIndex, rel: mapped.rel, mode, mtime } };
+          currentFd = fs7.openSync(stagedFile, "w", 384);
+          entries.set(key, currentMeta.entry);
+          recordParentDirs(dirSet, mapped.rootIndex, mapped.rel);
+          remaining = size;
+          if (remaining === 0) {
+            fs7.closeSync(currentFd);
+            currentFd = void 0;
+            currentMeta = null;
+            remaining = padBytes;
+            padBytes = 0;
+            state3 = remaining === 0 ? "header" : "skip";
+          } else {
+            state3 = "file";
+          }
+          continue;
+        }
+        throw new Error(`Unsupported or unsafe tar entry type ${JSON.stringify(typeChar)}: ${fullName}`);
+      }
+      if (state3 === "meta") {
+        const take = Math.min(remaining, chunk.length - off);
+        metaChunks.push(chunk.subarray(off, off + take));
+        off += take;
+        remaining -= take;
+        if (remaining === 0) {
+          applyMeta(Buffer.concat(metaChunks));
+          metaChunks = [];
+          remaining = padBytes;
+          padBytes = 0;
+          state3 = remaining === 0 ? "header" : "skip";
+        }
+        continue;
+      }
+      if (state3 === "file") {
+        const take = Math.min(remaining, chunk.length - off);
+        let written = 0;
+        while (written < take) {
+          written += fs7.writeSync(currentFd, chunk, off + written, take - written);
+        }
+        off += take;
+        remaining -= take;
+        if (remaining === 0) {
+          fs7.closeSync(currentFd);
+          currentFd = void 0;
+          currentMeta = null;
+          remaining = padBytes;
+          padBytes = 0;
+          state3 = remaining === 0 ? "header" : "skip";
+        }
+        continue;
+      }
+      if (state3 === "skip") {
+        const take = Math.min(remaining, chunk.length - off);
+        off += take;
+        remaining -= take;
+        if (remaining === 0) {
+          state3 = "header";
+        }
+      }
+    }
+  };
+  const applyMeta = (buf) => {
+    if (metaType === "L") {
+      gnuLongName = buf.toString("utf8").replace(/\0+$/, "");
+    } else if (metaType === "K") {
+      gnuLongLink = buf.toString("utf8").replace(/\0+$/, "");
+    } else if (metaType === "x" || metaType === "X") {
+      Object.assign(paxNext, parsePaxRecords(buf));
+    } else if (metaType === "g") {
+      parsePaxRecords(buf);
+    }
+  };
+  try {
+    for await (const chunk of stream2) {
+      if (state3 === "done") continue;
+      await consume(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    if (state3 !== "done" && (state3 !== "header" || pending.length !== 0)) {
+      throw new Error("Unexpected end of tar archive");
+    }
+  } finally {
+    if (currentFd !== void 0) {
+      try {
+        fs7.closeSync(currentFd);
+      } catch {
+      }
+    }
+  }
+  return entries;
+}
+function runProcess(command, args, opts = {}) {
+  return new Promise((resolve2, reject) => {
+    const child2 = spawn2(command, args, {
+      cwd: opts.cwd,
+      env: { ...process.env, MSYS: "winsymlinks:nativestrict" },
+      stdio: opts.stdio || ["ignore", "pipe", "pipe"]
+    });
+    let stderr = "";
+    let stdout = "";
+    if (child2.stderr) {
+      child2.stderr.on("data", (chunk) => {
+        if (stderr.length < 4096) stderr += chunk.toString();
+        if (opts.onStderr) opts.onStderr(chunk);
+      });
+    }
+    if (child2.stdout && !opts.pipeStdout) {
+      child2.stdout.on("data", (chunk) => {
+        if (stdout.length < 4096) stdout += chunk.toString();
+        if (opts.onStdout) opts.onStdout(chunk);
+      });
+    }
+    child2.on("error", reject);
+    child2.on("close", (code) => {
+      if (code === 0) resolve2({ stdout, stderr });
+      else reject(new Error(`${command} exited with code ${code}${stderr.trim() ? `: ${stderr.trim()}` : ""}`));
+    });
   });
 }
-function listTar(archivePath, compressionMethod) {
-  return __awaiter16(this, void 0, void 0, function* () {
-    yield execReadCommands(archivePath, compressionMethod, "list");
+async function getTarInfo() {
+  if (process.platform === "win32") {
+    if (fs7.existsSync(GnuTarPathOnWindows2)) return { path: GnuTarPathOnWindows2, type: "gnu" };
+    try {
+      const { stdout } = await runProcess("tar", ["--version"]);
+      if (stdout.toLowerCase().includes("gnu tar")) {
+        return { path: await which("tar", true), type: "gnu" };
+      }
+    } catch {
+    }
+    if (fs7.existsSync(SystemTarPathOnWindows2)) return { path: SystemTarPathOnWindows2, type: "bsd" };
+  }
+  if (process.platform === "darwin") {
+    const gnuTar = await which("gtar", false);
+    if (gnuTar) return { path: gnuTar, type: "gnu" };
+    return { path: await which("tar", true), type: "bsd" };
+  }
+  return { path: await which("tar", true), type: "gnu" };
+}
+function getCompressionArgs(tarInfo, compressionMethod) {
+  if (compressionMethod === CompressionMethod2.Zstd) {
+    return ["--use-compress-program", IS_WINDOWS8 ? "zstd -T0 --long=30" : "zstdmt --long=30"];
+  }
+  if (compressionMethod === CompressionMethod2.ZstdWithoutLong) {
+    return ["--use-compress-program", IS_WINDOWS8 ? "zstd -T0" : "zstdmt"];
+  }
+  return ["-z"];
+}
+function getDecompressionArgs(compressionMethod) {
+  if (compressionMethod === CompressionMethod2.Zstd) {
+    return ["--use-compress-program", IS_WINDOWS8 ? "zstd -d --long=30" : "unzstd --long=30"];
+  }
+  if (compressionMethod === CompressionMethod2.ZstdWithoutLong) {
+    return ["--use-compress-program", IS_WINDOWS8 ? "zstd -d" : "unzstd"];
+  }
+  return ["-z"];
+}
+function needsAbsoluteFlag(sourceDirectories) {
+  return sourceDirectories.some((entry) => {
+    const slash = entry.replace(/\\/g, "/");
+    if (slash.startsWith("/") || /^[A-Za-z]:/.test(slash)) return true;
+    return slash.split("/").includes("..");
   });
 }
-function extractTar(archivePath, compressionMethod) {
-  return __awaiter16(this, void 0, void 0, function* () {
-    const workingDirectory = getWorkingDirectory();
-    yield mkdirP(workingDirectory);
-    yield execReadCommands(archivePath, compressionMethod, "extract");
+async function decompressAndUnpack(archivePath, compressionMethod, stageDir, rootSet) {
+  if (compressionMethod === CompressionMethod2.Gzip) {
+    const source = fs7.createReadStream(archivePath);
+    const gunzip = zlib2.createGunzip();
+    source.on("error", (err) => gunzip.destroy(err));
+    source.pipe(gunzip);
+    return unpackAndValidateTarStream(gunzip, stageDir, rootSet);
+  }
+  const zstdArgs = compressionMethod === CompressionMethod2.Zstd ? ["-d", "--long=30", "-c", archivePath] : ["-d", "-c", archivePath];
+  const child2 = spawn2("zstd", zstdArgs, { stdio: ["ignore", "pipe", "pipe"] });
+  let stderr = "";
+  child2.stderr.on("data", (chunk) => {
+    if (stderr.length < 4096) stderr += chunk.toString();
   });
+  const exitPromise = new Promise((resolve2, reject) => {
+    child2.on("error", reject);
+    child2.on("close", (code) => {
+      if (code === 0) resolve2();
+      else reject(new Error(`zstd failed with code ${code}${stderr.trim() ? `: ${stderr.trim()}` : ""}`));
+    });
+  });
+  let entries;
+  try {
+    entries = await unpackAndValidateTarStream(child2.stdout, stageDir, rootSet);
+  } catch (error2) {
+    child2.stdout.destroy();
+    child2.kill();
+    throw error2;
+  }
+  await exitPromise;
+  return entries;
 }
-function createTar(archiveFolder, sourceDirectories, compressionMethod) {
-  return __awaiter16(this, void 0, void 0, function* () {
-    writeFileSync2(path10.join(archiveFolder, ManifestFilename), sourceDirectories.join("\n"));
-    const { commands } = yield getCommands(compressionMethod, "create");
-    yield execCommands(commands, archiveFolder);
-  });
+async function listTar(archivePath, compressionMethod) {
+  const tarInfo = await getTarInfo();
+  const BSD_TAR_ZSTD = tarInfo.type === "bsd" && compressionMethod !== CompressionMethod2.Gzip && IS_WINDOWS8;
+  if (BSD_TAR_ZSTD) {
+    const tmp = fs7.mkdtempSync(path10.join(process.env.RUNNER_TEMP || os7.tmpdir(), "runherd-list-"));
+    try {
+      const zArgs = compressionMethod === CompressionMethod2.Zstd ? ["-d", "--long=30", "--force", "-o", TarFilename, archivePath] : ["-d", "--force", "-o", TarFilename, archivePath];
+      await runProcess("zstd", zArgs, { cwd: tmp });
+      await runProcess(tarInfo.path, ["-tf", TarFilename], { cwd: tmp, onStdout: (d) => info(d.toString().trimEnd()) });
+    } finally {
+      fs7.rmSync(tmp, { recursive: true, force: true });
+    }
+    return;
+  }
+  const args = ["-tf", archivePath, ...getDecompressionArgs(compressionMethod)];
+  if (tarInfo.type === "gnu" && IS_WINDOWS8) args.push("--force-local");
+  await runProcess(tarInfo.path, args, { onStdout: (d) => info(d.toString().trimEnd()) });
+}
+async function extractTar(archivePath, compressionMethod, declaredPathsOverride) {
+  const declaredPaths = declaredPathsOverride !== void 0 ? declaredPathsOverride : restorePathsStore.getStore();
+  const rootSet = buildAllowedRoots(declaredPaths);
+  const tempBase = process.env.RUNNER_TEMP || os7.tmpdir();
+  fs7.mkdirSync(tempBase, { recursive: true });
+  const stageDir = fs7.mkdtempSync(path10.join(tempBase, "runherd-extract-"));
+  try {
+    const entries = await decompressAndUnpack(archivePath, compressionMethod, stageDir, rootSet);
+    validateLinks(entries, rootSet);
+    commitStaged(stageDir, entries, rootSet);
+  } finally {
+    fs7.rmSync(stageDir, { recursive: true, force: true });
+  }
+}
+async function createTar(archiveFolder, sourceDirectories, compressionMethod) {
+  const tarInfo = await getTarInfo();
+  const workingDirectory = getWorkingDirectory();
+  const cacheFileName = getCacheFileName2(compressionMethod);
+  fs7.writeFileSync(path10.join(archiveFolder, ManifestFilename), sourceDirectories.join("\n"));
+  const BSD_TAR_ZSTD = tarInfo.type === "bsd" && compressionMethod !== CompressionMethod2.Gzip && IS_WINDOWS8;
+  const absFlag = needsAbsoluteFlag(sourceDirectories) ? ["-P"] : [];
+  if (BSD_TAR_ZSTD) {
+    const tarArgs = ["--posix", "-cf", TarFilename, "--exclude", TarFilename, ...absFlag, "-C", workingDirectory, "--files-from", ManifestFilename];
+    await runProcess(tarInfo.path, tarArgs, { cwd: archiveFolder });
+    const zArgs = compressionMethod === CompressionMethod2.Zstd ? ["-T0", "--long=30", "--force", "-o", cacheFileName, TarFilename] : ["-T0", "--force", "-o", cacheFileName, TarFilename];
+    await runProcess("zstd", zArgs, { cwd: archiveFolder });
+    return;
+  }
+  const args = [
+    "--posix",
+    "-cf",
+    cacheFileName,
+    "--exclude",
+    cacheFileName,
+    ...absFlag,
+    "-C",
+    workingDirectory,
+    "--files-from",
+    ManifestFilename
+  ];
+  if (tarInfo.type === "gnu") {
+    if (IS_WINDOWS8) args.push("--force-local");
+    else if (process.platform === "darwin") args.push("--delay-directory-restore");
+  }
+  args.push(...getCompressionArgs(tarInfo, compressionMethod));
+  await runProcess(tarInfo.path, args, { cwd: archiveFolder });
 }
 
 // node_modules/@actions/cache/lib/cache.js
-var __awaiter17 = function(thisArg, _arguments, P, generator) {
+var __awaiter16 = function(thisArg, _arguments, P, generator) {
   function adopt(value) {
-    return value instanceof P ? value : new P(function(resolve3) {
-      resolve3(value);
+    return value instanceof P ? value : new P(function(resolve2) {
+      resolve2(value);
     });
   }
-  return new (P || (P = Promise))(function(resolve3, reject) {
+  return new (P || (P = Promise))(function(resolve2, reject) {
     function fulfilled(value) {
       try {
         step(generator.next(value));
@@ -69007,7 +69774,7 @@ var __awaiter17 = function(thisArg, _arguments, P, generator) {
       }
     }
     function step(result) {
-      result.done ? resolve3(result.value) : adopt(result.value).then(fulfilled, rejected);
+      result.done ? resolve2(result.value) : adopt(result.value).then(fulfilled, rejected);
     }
     step((generator = generator.apply(thisArg, _arguments || [])).next());
   });
@@ -69074,7 +69841,7 @@ function isFeatureAvailable() {
   }
 }
 function restoreCache(paths_1, primaryKey_1, restoreKeys_1, options_1) {
-  return __awaiter17(this, arguments, void 0, function* (paths, primaryKey, restoreKeys, options, enableCrossOsArchive = false) {
+  return __awaiter16(this, arguments, void 0, function* (paths, primaryKey, restoreKeys, options, enableCrossOsArchive = false) {
     const cacheServiceVersion = getCacheServiceVersion();
     debug(`Cache service version: ${cacheServiceVersion}`);
     checkPaths(paths);
@@ -69094,7 +69861,7 @@ function restoreCache(paths_1, primaryKey_1, restoreKeys_1, options_1) {
   });
 }
 function restoreCacheV1(paths_1, primaryKey_1, restoreKeys_1, options_1) {
-  return __awaiter17(this, arguments, void 0, function* (paths, primaryKey, restoreKeys, options, enableCrossOsArchive = false) {
+  return __awaiter16(this, arguments, void 0, function* (paths, primaryKey, restoreKeys, options, enableCrossOsArchive = false) {
     var _a2;
     restoreKeys = restoreKeys || [];
     const keys = [primaryKey, ...restoreKeys];
@@ -69162,7 +69929,7 @@ function restoreCacheV1(paths_1, primaryKey_1, restoreKeys_1, options_1) {
   });
 }
 function restoreCacheV2(paths_1, primaryKey_1, restoreKeys_1, options_1) {
-  return __awaiter17(this, arguments, void 0, function* (paths, primaryKey, restoreKeys, options, enableCrossOsArchive = false) {
+  return __awaiter16(this, arguments, void 0, function* (paths, primaryKey, restoreKeys, options, enableCrossOsArchive = false) {
     var _a2;
     options = Object.assign(Object.assign({}, options), { useAzureSdk: true });
     restoreKeys = restoreKeys || [];
@@ -69244,7 +70011,7 @@ function restoreCacheV2(paths_1, primaryKey_1, restoreKeys_1, options_1) {
   });
 }
 function saveCache2(paths_1, key_1, options_1) {
-  return __awaiter17(this, arguments, void 0, function* (paths, key, options, enableCrossOsArchive = false) {
+  return __awaiter16(this, arguments, void 0, function* (paths, key, options, enableCrossOsArchive = false) {
     const cacheServiceVersion = getCacheServiceVersion();
     debug(`Cache service version: ${cacheServiceVersion}`);
     checkPaths(paths);
@@ -69265,7 +70032,7 @@ function saveCache2(paths_1, key_1, options_1) {
   });
 }
 function saveCacheV1(paths_1, key_1, options_1) {
-  return __awaiter17(this, arguments, void 0, function* (paths, key, options, enableCrossOsArchive = false) {
+  return __awaiter16(this, arguments, void 0, function* (paths, key, options, enableCrossOsArchive = false) {
     var _a2, _b, _c, _d, _e, _f;
     const compressionMethod = yield getCompressionMethod();
     let cacheId = -1;
@@ -69309,6 +70076,7 @@ function saveCacheV1(paths_1, key_1, options_1) {
       debug(`Saving Cache (ID: ${cacheId})`);
       yield saveCache(cacheId, archivePath, "", options);
     } catch (error2) {
+      cacheId = -1;
       const typedError = error2;
       if (typedError.name === ValidationError.name) {
         throw error2;
@@ -69332,7 +70100,7 @@ function saveCacheV1(paths_1, key_1, options_1) {
   });
 }
 function saveCacheV2(paths_1, key_1, options_1) {
-  return __awaiter17(this, arguments, void 0, function* (paths, key, options, enableCrossOsArchive = false) {
+  return __awaiter16(this, arguments, void 0, function* (paths, key, options, enableCrossOsArchive = false) {
     var _a2;
     options = Object.assign(Object.assign({}, options), { uploadChunkSize: 64 * 1024 * 1024, uploadConcurrency: 8, useAzureSdk: true });
     const compressionMethod = yield getCompressionMethod();
@@ -69420,9 +70188,17 @@ function saveCacheV2(paths_1, key_1, options_1) {
     return cacheId;
   });
 }
+
+// src/cache.js
+function restoreCache2(paths, primaryKey, restoreKeys, options, enableCrossOsArchive) {
+  return withRestorePaths(
+    paths,
+    () => restoreCache(paths, primaryKey, restoreKeys, options, enableCrossOsArchive)
+  );
+}
 export {
   isFeatureAvailable,
-  restoreCache,
+  restoreCache2 as restoreCache,
   saveCache2 as saveCache
 };
 /*! Bundled license information:
