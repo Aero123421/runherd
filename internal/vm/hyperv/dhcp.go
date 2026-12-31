@@ -60,6 +60,10 @@ func serveDHCP(ctx context.Context, conn net.PacketConn, l lease) {
 // none.
 func (l lease) answer(q []byte) ([]byte, netip.Addr) {
 	const fixed = 236 // bytes before the cookie
+	selfAddr, serverAddr := l.address.Addr().Unmap(), l.server.Unmap()
+	if !selfAddr.Is4() || !serverAddr.Is4() || len(l.mac) != 6 {
+		return nil, netip.Addr{}
+	}
 	if len(q) < fixed+len(dhcpCookie) || q[0] != 1 || q[1] != 1 || q[2] != 6 ||
 		!bytes.Equal(q[28:34], l.mac) || !bytes.Equal(q[fixed:fixed+4], dhcpCookie) {
 		return nil, netip.Addr{}
@@ -76,7 +80,7 @@ func (l lease) answer(q []byte) ([]byte, netip.Addr) {
 		options[o[0]] = o[2 : 2+int(o[1])]
 		o = o[2+int(o[1]):]
 	}
-	self, server := l.address.Addr().AsSlice(), l.server.AsSlice()
+	self, server := selfAddr.AsSlice(), serverAddr.AsSlice()
 	if s := options[optionServer]; s != nil && !bytes.Equal(s, server) {
 		return nil, netip.Addr{} // it chose another server
 	}
@@ -90,7 +94,11 @@ func (l lease) answer(q []byte) ([]byte, netip.Addr) {
 		kind = dhcpAck
 		// What it asks for is an option for a new address and a field for its own.
 		asked := options[optionRequested]
-		if asked == nil {
+		if asked != nil {
+			if len(asked) != 4 {
+				return nil, netip.Addr{}
+			}
+		} else {
 			asked = q[12:16]
 		}
 		if !bytes.Equal(asked, self) {
@@ -117,17 +125,24 @@ func (l lease) answer(q []byte) ([]byte, netip.Addr) {
 		add(optionRouter, server...)
 		var dns []byte
 		for _, d := range l.dns {
-			dns = append(dns, d.AsSlice()...)
+			d = d.Unmap()
+			if d.Is4() && len(dns) <= 248 {
+				dns = append(dns, d.AsSlice()...)
+			}
 		}
-		add(optionDNS, dns...)
-		add(optionMTU, binary.BigEndian.AppendUint16(nil, uint16(l.mtu))...)
+		if len(dns) > 0 {
+			add(optionDNS, dns...)
+		}
+		if l.mtu >= 68 && l.mtu <= 65535 {
+			add(optionMTU, binary.BigEndian.AppendUint16(nil, uint16(l.mtu))...)
+		}
 	}
 	a = append(a, optionEnd)
 	a = slices.Concat(a, make([]byte, max(0, 300-len(a)))) // BOOTP has a minimum
 
 	// The guest has no address yet, but this machine knows its MAC address, so the
 	// answer needs no broadcast unless the guest asks for one.
-	to := l.address.Addr()
+	to := selfAddr
 	if q[10]&0x80 != 0 || kind == dhcpNak {
 		to = netip.AddrFrom4([4]byte{255, 255, 255, 255})
 	}

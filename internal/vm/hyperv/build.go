@@ -121,7 +121,8 @@ func (b *Backend) follow(ctx context.Context, pipe string, out *os.File) {
 	}
 }
 
-// poweredOff waits until a VM does not run any more.
+// poweredOff waits until a VM powers off. A saved VM is treated as an error so
+// build does not convert a hibernated disk image as if shutdown succeeded.
 func (b *Backend) poweredOff(ctx context.Context, id string) error {
 	for failures := 0; ; {
 		select {
@@ -129,7 +130,7 @@ func (b *Backend) poweredOff(ctx context.Context, id string) error {
 			return ctx.Err()
 		case <-time.After(2 * time.Second):
 		}
-		states, err := b.states(ctx)
+		states, err := b.vmPowerStates(ctx)
 		if err != nil {
 			if failures++; failures > 10 {
 				return err
@@ -137,10 +138,15 @@ func (b *Backend) poweredOff(ctx context.Context, id string) error {
 			continue
 		}
 		failures = 0
-		if running, ok := states[id]; !ok {
+		state, ok := states[id]
+		if !ok {
 			return fmt.Errorf("the VM %s was removed while it ran", id)
-		} else if !running {
+		}
+		switch state {
+		case powerOff:
 			return nil
+		case powerSaved:
+			return fmt.Errorf("the VM %s was saved instead of powering off", id)
 		}
 	}
 }

@@ -278,6 +278,133 @@ function Get-PortRule($port) {
     $port.GetRelated('Msvm_EthernetSwitchPortExtendedAclSettingData', 'Msvm_EthernetPortSettingDataComponent', $null, $null, $null, $null, $false, $null)
 }
 
+function Get-PortRuleKey($rule) {
+    if ($rule -and $rule.InstanceID) { return [string]$rule.InstanceID }
+    if ($rule -and $rule.__PATH) { return [string]$rule.__PATH }
+    return ''
+}
+
+function Test-EmptyAclFilter($value) {
+    return (-not $value) -or ([string]$value -ieq 'ANY')
+}
+
+function Test-DenyAllGuardRule($rule) {
+    if (-not $rule) { return $false }
+    if ([int]$rule.Weight -lt 65000) { return $false }
+    if ([int]$rule.Action -ne 2) { return $false }
+    if ([int]$rule.Direction -notin 1, 2) { return $false }
+    if (([string]$rule.RemoteIPAddress) -notin '0.0.0.0/0', '::/0') { return $false }
+    if ([bool]$rule.Stateful) { return $false }
+    return (Test-EmptyAclFilter $rule.LocalIPAddress) -and
+        (Test-EmptyAclFilter $rule.LocalPort) -and
+        (Test-EmptyAclFilter $rule.RemotePort) -and
+        (Test-EmptyAclFilter $rule.Protocol)
+}
+
+function Test-GuardCoverage($guards, [int]$minWeight) {
+    $seen = @{}
+    foreach ($g in @($guards)) {
+        if (-not (Test-DenyAllGuardRule $g)) { continue }
+        if ([int]$g.Weight -le $minWeight) { continue }
+        $key = "$([int]$g.Direction)|$([string]$g.RemoteIPAddress)"
+        $seen[$key] = $true
+    }
+    foreach ($needed in '1|0.0.0.0/0', '2|0.0.0.0/0', '1|::/0', '2|::/0') {
+        if (-not $seen.ContainsKey($needed)) { return $false }
+    }
+    return $true
+}
+
+function Select-GuardWeights($existingRules, [int]$minWeight) {
+    $usedWeights = @{}
+    foreach ($r in @($existingRules)) {
+        if ($null -ne $r) { $usedWeights[[int]$r.Weight] = $true }
+    }
+    $floor = [Math]::Max(65000, $minWeight + 1)
+    $picked = @()
+    for ($w = 65535; $w -ge $floor -and $picked.Count -lt 4; $w--) {
+        if (-not $usedWeights.ContainsKey($w)) { $picked += $w }
+    }
+    if ($picked.Count -lt 4) {
+        throw "cannot safely replace Hyper-V port rules: fewer than 4 unused guard weights above $minWeight"
+    }
+    return $picked
+}
+
+function New-GuardRuleInstances($class, $weights) {
+    $specs = @(
+        @{ Direction = 1; Action = 2; RemoteIPAddress = '0.0.0.0/0'; Weight = $weights[0] },
+        @{ Direction = 2; Action = 2; RemoteIPAddress = '0.0.0.0/0'; Weight = $weights[1] },
+        @{ Direction = 1; Action = 2; RemoteIPAddress = '::/0'; Weight = $weights[2] },
+        @{ Direction = 2; Action = 2; RemoteIPAddress = '::/0'; Weight = $weights[3] }
+    )
+    @(foreach ($spec in $specs) {
+        $setting = $class.CreateInstance()
+        $setting.Direction = $spec.Direction
+        $setting.Action = $spec.Action
+        $setting.RemoteIPAddress = $spec.RemoteIPAddress
+        $setting.Weight = $spec.Weight
+        $setting.GetText([Management.TextFormat]::WmiDtd20)
+    })
+}
+
+function New-PortRuleInstances($class, $ruleList, [int]$startWeight) {
+    $weight = $startWeight
+    @(foreach ($rule in $ruleList) {
+        $setting = $class.CreateInstance()
+        foreach ($p in $rule.PSObject.Properties) { $setting.($p.Name) = $p.Value }
+        $setting.Weight = $weight--
+        $setting.GetText([Management.TextFormat]::WmiDtd20)
+    })
+}
+
+function Remove-PortRuleWithRetry($service, $port, $targets, [int]$maxAttempts = 3) {
+    $targetList = @($targets | Where-Object { $null -ne $_ })
+    if ($targetList.Count -eq 0) { return }
+    $remainingKeys = @{}
+    foreach ($t in $targetList) {
+        $k = Get-PortRuleKey $t
+        if ($k) { $remainingKeys[$k] = $true }
+    }
+    if ($remainingKeys.Count -eq 0) {
+        $lastErr = $null
+        for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+            try {
+                $remove = $service.GetMethodParameters('RemoveFeatureSettings')
+                $remove.FeatureSettings = [string[]]@($targetList | ForEach-Object { $_.__PATH })
+                Wait-Result ($service.InvokeMethod('RemoveFeatureSettings', $remove, $null))
+                return
+            } catch {
+                $lastErr = $_
+                if ($attempt -lt $maxAttempts) { Start-Sleep -Milliseconds 50 }
+            }
+        }
+        throw "failed to remove $($targetList.Count) Hyper-V port rule(s) after $maxAttempts attempts: $($lastErr.Exception.Message)"
+    }
+    $lastErr = $null
+    $stillThere = $targetList
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        $current = @(Get-PortRule $port | Where-Object { $null -ne $_ })
+        $remaining = @($current | Where-Object { $remainingKeys.ContainsKey((Get-PortRuleKey $_)) })
+        if ($remaining.Count -eq 0) { return }
+        try {
+            $remove = $service.GetMethodParameters('RemoveFeatureSettings')
+            $remove.FeatureSettings = [string[]]@($remaining | ForEach-Object { $_.__PATH })
+            Wait-Result ($service.InvokeMethod('RemoveFeatureSettings', $remove, $null))
+            $lastErr = $null
+        } catch {
+            $lastErr = $_
+        }
+        $after = @(Get-PortRule $port | Where-Object { $null -ne $_ })
+        $stillThere = @($after | Where-Object { $remainingKeys.ContainsKey((Get-PortRuleKey $_)) })
+        if ($stillThere.Count -eq 0) { return }
+        if ($attempt -lt $maxAttempts) { Start-Sleep -Milliseconds 50 }
+    }
+    $msg = "failed to remove $($stillThere.Count) Hyper-V port rule(s) after $maxAttempts attempts"
+    if ($lastErr) { $msg = "$msg`: $($lastErr.Exception.Message)" }
+    throw $msg
+}
+
 # Replaces all rules on the port of a VM. Add-VMNetworkAdapterExtendedAcl takes one rule
 # per call and some time for each. This is the interface below it, which takes all at once.
 function Set-PortRule($id, $rules) {
@@ -293,39 +420,94 @@ function Set-PortRule($id, $rules) {
     if (-not $port) { throw 'the VM has no network adapter' }
 
     # The rule with the largest weight decides, so the first of the list needs the largest.
-    # New rules get a thousand weights that no old one uses. They all exist before the old
-    # ones go, so that the port is never without a complete set.
+    # Always place new rules in a slot strictly higher than the highest currently used slot
+    # so revoked rules never outrank new ones while old rules are removed. When slot 64 is
+    # reached (or rules exist at weights >= 65000), install top-priority deny-all guard
+    # rules first, remove old rules, add the new set at slot 1, verify, then remove guards.
     $ruleList = @($rules | Where-Object { $null -ne $_ })
     if ($ruleList.Count -gt 1000) {
         throw "Hyper-V supports at most 1000 port rules per batch (got $($ruleList.Count))"
     }
     $old = @(Get-PortRule $port | Where-Object { $null -ne $_ })
-    $used = @($old | ForEach-Object { [int][Math]::Floor([double]$_.Weight / 1000) })
-    $slot = 1..64 | Where-Object { $used -notcontains $_ } | Select-Object -First 1
-    if (-not $slot) {
-        throw 'no unused Hyper-V port rule weight slot is available'
-    }
-    $slotBase = 1000 * [int]$slot
-    $weight = $slotBase + 999
-    if ($weight -gt 65535 -or ($ruleList.Count -gt 0 -and ($weight - $ruleList.Count + 1) -lt $slotBase)) {
-        throw "Hyper-V port rule weight range out of bounds (start=$weight, count=$($ruleList.Count))"
-    }
+    if ($old.Count -eq 0 -and $ruleList.Count -eq 0) { return }
+
     $class = [wmiclass]"\\.\${hyperv}:Msvm_EthernetSwitchPortExtendedAclSettingData"
-    $new = @(foreach ($rule in $ruleList) {
-        $setting = $class.CreateInstance()
-        foreach ($p in $rule.PSObject.Properties) { $setting.($p.Name) = $p.Value }
-        $setting.Weight = $weight--
-        $setting.GetText([Management.TextFormat]::WmiDtd20)
-    })
-    $add = $service.GetMethodParameters('AddFeatureSettings')
-    $add.AffectedConfiguration = $port.__PATH
-    $add.FeatureSettings = [string[]]$new
-    Wait-Result ($service.InvokeMethod('AddFeatureSettings', $add, $null))
-    if ($old.Count -gt 0) {
-        $remove = $service.GetMethodParameters('RemoveFeatureSettings')
-        $remove.FeatureSettings = [string[]]@($old | ForEach-Object { $_.__PATH })
-        Wait-Result ($service.InvokeMethod('RemoveFeatureSettings', $remove, $null))
+    $hasHigh = @($old | Where-Object { [int]$_.Weight -ge 65000 }).Count -gt 0
+    $usedSlots = @($old | Where-Object { [int]$_.Weight -lt 65000 } | ForEach-Object { [int][Math]::Floor([double]$_.Weight / 1000) } | Sort-Object -Unique)
+    $maxUsed = if ($usedSlots.Count -gt 0) { [int]$usedSlots[-1] } else { 0 }
+
+    if ((-not $hasHigh) -and ($maxUsed -lt 64)) {
+        $slot = $maxUsed + 1
+        if (-not $slot) {
+            throw 'no unused Hyper-V port rule weight slot is available'
+        }
+        $slotBase = 1000 * [int]$slot
+        $weight = $slotBase + 999
+        if ($weight -gt 65535 -or ($ruleList.Count -gt 0 -and ($weight - $ruleList.Count + 1) -lt $slotBase)) {
+            throw "Hyper-V port rule weight range out of bounds (start=$weight, count=$($ruleList.Count))"
+        }
+        if ($ruleList.Count -gt 0) {
+            $new = New-PortRuleInstances $class $ruleList $weight
+            $add = $service.GetMethodParameters('AddFeatureSettings')
+            $add.AffectedConfiguration = $port.__PATH
+            $add.FeatureSettings = [string[]]$new
+            Wait-Result ($service.InvokeMethod('AddFeatureSettings', $add, $null))
+        }
+        if ($old.Count -gt 0) {
+            Remove-PortRuleWithRetry $service $port $old
+        }
+        $count = @(Get-PortRule $port | Where-Object { $null -ne $_ }).Count
+        if ($count -ne $ruleList.Count) { throw "Hyper-V has $count rules for the network instead of $($ruleList.Count)" }
+        return
     }
+
+    # Capacity or high-weight rule path: fail-closed deny-all guard swap.
+    $oldGuards = @($old | Where-Object { Test-DenyAllGuardRule $_ })
+    $oldNonGuard = @($old | Where-Object { -not (Test-DenyAllGuardRule $_) })
+    $maxNonGuard = 0
+    foreach ($r in $oldNonGuard) {
+        if ([int]$r.Weight -gt $maxNonGuard) { $maxNonGuard = [int]$r.Weight }
+    }
+    $activeGuards = @()
+    if (Test-GuardCoverage $oldGuards $maxNonGuard) {
+        $activeGuards = $oldGuards
+    } else {
+        $guardWeights = Select-GuardWeights $old $maxNonGuard
+        $guardText = New-GuardRuleInstances $class $guardWeights
+        $addGuard = $service.GetMethodParameters('AddFeatureSettings')
+        $addGuard.AffectedConfiguration = $port.__PATH
+        $addGuard.FeatureSettings = [string[]]$guardText
+        Wait-Result ($service.InvokeMethod('AddFeatureSettings', $addGuard, $null))
+
+        $afterGuard = @(Get-PortRule $port | Where-Object { $null -ne $_ })
+        $activeGuards = @($afterGuard | Where-Object { Test-DenyAllGuardRule $_ })
+        if (-not (Test-GuardCoverage $activeGuards $maxNonGuard)) {
+            throw 'Hyper-V did not install all temporary deny-all guard rules'
+        }
+    }
+    if ($oldNonGuard.Count -gt 0) {
+        Remove-PortRuleWithRetry $service $port $oldNonGuard
+    }
+    if ($ruleList.Count -gt 0) {
+        $slot = 1
+        $slotBase = 1000 * [int]$slot
+        $weight = $slotBase + 999
+        if ($weight -gt 65535 -or ($weight - $ruleList.Count + 1) -lt $slotBase) {
+            throw "Hyper-V port rule weight range out of bounds (start=$weight, count=$($ruleList.Count))"
+        }
+        $new = New-PortRuleInstances $class $ruleList $weight
+        $add = $service.GetMethodParameters('AddFeatureSettings')
+        $add.AffectedConfiguration = $port.__PATH
+        $add.FeatureSettings = [string[]]$new
+        Wait-Result ($service.InvokeMethod('AddFeatureSettings', $add, $null))
+
+        $afterNew = @(Get-PortRule $port | Where-Object { $null -ne $_ })
+        $newCount = @($afterNew | Where-Object { -not (Test-DenyAllGuardRule $_) }).Count
+        if ($newCount -ne $ruleList.Count) {
+            throw "Hyper-V has $newCount rules for the network instead of $($ruleList.Count); keeping deny-all guard rules"
+        }
+    }
+    Remove-PortRuleWithRetry $service $port $activeGuards
     $count = @(Get-PortRule $port | Where-Object { $null -ne $_ }).Count
     if ($count -ne $ruleList.Count) { throw "Hyper-V has $count rules for the network instead of $($ruleList.Count)" }
 }

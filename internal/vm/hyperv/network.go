@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"reflect"
@@ -151,11 +152,17 @@ func hasAddr(prefixes []netip.Prefix, addr netip.Addr) bool {
 }
 
 // policyFor builds the guest network policy for the current DNS mode.
+var errTooManyNetworks = errors.New("network.allow_private and network.block: Hyper-V machines can handle up to 200 networks")
+
+func (b *Backend) failClosedPolicy(localDNS bool) policy {
+	return policy{subnet: b.subnet, host: b.host, port: b.port, localDNS: localDNS, failClosed: true}
+}
+
 func (b *Backend) policyFor(s surroundings, localDNS bool) (policy, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if len(b.reach.Allow)+len(b.reach.Block) > 200 && !b.Network.Unprotected {
-		return policy{}, errors.New("network.allow_private and network.block: Hyper-V machines can handle up to 200 networks")
+		return policy{}, errTooManyNetworks
 	}
 	reach := cloneReach(b.reach)
 	if reach.AllowProxy != nil {
@@ -230,19 +237,34 @@ func (b *Backend) enforce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	var policyErr error
 	wantLocal, err := b.policyFor(s, true)
 	if err != nil {
-		return err
+		if !errors.Is(err, errTooManyNetworks) {
+			return err
+		}
+		policyErr = err
+		wantLocal = b.failClosedPolicy(true)
 	}
 	wantDirect, err := b.policyFor(s, false)
 	if err != nil {
-		return err
+		if !errors.Is(err, errTooManyNetworks) {
+			return err
+		}
+		policyErr = err
+		wantDirect = b.failClosedPolicy(false)
 	}
 	b.mu.Lock()
 	beforeLocal, beforeDirect := b.enforcedLocal, b.enforcedDirect
-	hasLocal, hasDirect := false, false
+	hasLocal, hasDirect, hasStale := false, false, false
 	for id, r := range b.vms {
 		if _, broken := b.broken[id]; broken {
+			continue
+		}
+		if !b.subnetContainsGuest(r.Address) {
+			if !b.staleClosed[id] {
+				hasStale = true
+			}
 			continue
 		}
 		if r.LocalDNS {
@@ -260,21 +282,22 @@ func (b *Backend) enforce(ctx context.Context) error {
 	}
 	b.mu.Unlock()
 
-	if beforeDirect != nil && s.uplink == nil {
+	if !wantDirect.failClosed && beforeDirect != nil && !beforeDirect.failClosed && s.uplink == nil {
 		// Without a connection there are no DNS servers. Legacy direct-DNS guests
 		// still have the previous ones and need them again when it is back.
 		wantDirect.dns = beforeDirect.dns
 	}
 	needLocal := hasLocal && (beforeLocal == nil || !reflect.DeepEqual(*beforeLocal, wantLocal))
 	needDirect := hasDirect && (beforeDirect == nil || !reflect.DeepEqual(*beforeDirect, wantDirect))
-	if !needLocal && !needDirect {
-		return nil
+	if !needLocal && !needDirect && !hasStale {
+		return policyErr
 	}
 
 	b.starting.Lock()
 	defer b.starting.Unlock()
 	b.mu.Lock()
 	vms := make(map[string]record, len(b.vms))
+	staleDone := maps.Clone(b.staleClosed)
 	for id, r := range b.vms {
 		if _, broken := b.broken[id]; broken {
 			continue
@@ -289,8 +312,22 @@ func (b *Backend) enforce(ctx context.Context) error {
 	}
 	b.mu.Unlock()
 
-	var localErr, directErr error
+	var localErr, directErr, staleErr error
+	var newlyClosed []string
 	for id, r := range vms {
+		if !b.subnetContainsGuest(r.Address) {
+			if staleDone[id] {
+				continue
+			}
+			p := b.failClosedPolicy(r.LocalDNS)
+			in := protectRequest{vmTarget: b.targetFor(id, r, true), Rules: p.rules(r.Address, false)}
+			if e := b.shell.call(ctx, time.Minute, "protect", in, nil); e != nil {
+				staleErr = errors.Join(staleErr, fmt.Errorf("cannot isolate stale-subnet VM %s: %w", id, e))
+			} else {
+				newlyClosed = append(newlyClosed, id)
+			}
+			continue
+		}
 		if r.LocalDNS && !needLocal {
 			continue
 		}
@@ -318,8 +355,11 @@ func (b *Backend) enforce(ctx context.Context) error {
 	if needDirect && directErr == nil {
 		b.enforcedDirect = &wantDirect
 	}
+	for _, id := range newlyClosed {
+		b.staleClosed[id] = true
+	}
 	b.mu.Unlock()
-	return errors.Join(localErr, directErr)
+	return errors.Join(policyErr, localErr, directErr, staleErr)
 }
 
 func (b *Backend) reopenPending() error {

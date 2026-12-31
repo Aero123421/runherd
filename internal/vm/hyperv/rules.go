@@ -37,13 +37,14 @@ const icmp = "1"
 
 // policy is what all guests may reach.
 type policy struct {
-	subnet   netip.Prefix // of the guests and the host
-	host     netip.Addr
-	port     int // the guest port of the host
-	localDNS bool
-	dns      []netip.Addr
-	reach    api.Reach
-	own      []netip.Prefix // addresses of this machine that are public or allowed, with their networks
+	subnet     netip.Prefix // of the guests and the host
+	host       netip.Addr
+	port       int // the guest port of the host
+	localDNS   bool
+	failClosed bool
+	dns        []netip.Addr
+	reach      api.Reach
+	own        []netip.Prefix // addresses of this machine that are public or allowed, with their networks
 }
 
 // rules returns the port ACLs of the guest with the given address. A guest whose
@@ -59,6 +60,13 @@ func (p policy) rules(guest netip.Addr, dhcp bool) []rule {
 	add(rule{Direction: outbound, Action: allow, Protocol: "TCP", LocalIPAddress: self, RemoteIPAddress: host, RemotePort: strconv.Itoa(p.port)})
 	// Go's connections send a sign of life every 15 seconds, so an hour is ample.
 	add(rule{Direction: inbound, Action: allow, Protocol: "TCP", LocalIPAddress: self, RemoteIPAddress: host, Stateful: true, IdleSessionTimeout: 3600})
+	if p.failClosed {
+		for _, direction := range []int{outbound, inbound} {
+			add(rule{Direction: direction, Action: deny, RemoteIPAddress: "0.0.0.0/0"})
+			add(rule{Direction: direction, Action: deny, RemoteIPAddress: "::/0"})
+		}
+		return list
+	}
 	// Routers on the way say that a packet is too large. Without that, connections
 	// hang where the internet has a smaller MTU than this machine.
 	add(rule{Direction: inbound, Action: allow, Protocol: icmp, LocalIPAddress: self})

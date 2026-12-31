@@ -25,11 +25,27 @@ import (
 )
 
 const (
-	defaultDNSPort = 53
-	maxDNSQueries  = 256
-	maxDNSPacket   = 1232
-	upstreamTTL    = 2 * time.Second
+	defaultDNSPort          = 53
+	maxDNSQueries           = 256
+	maxDNSPacket            = 1232
+	upstreamTTL             = 2 * time.Second
+	defaultDNSUDPRate       = 100
+	defaultDNSUDPBurst      = 200
+	defaultMaxDNSTCPConns   = 64
+	defaultMaxGuestTCPConns = 16
+	defaultMaxDNSTCPQueries = 64
+	defaultDNSTCPIdle       = 10 * time.Second
+	dnsTCPReadTimeout       = 5 * time.Second
+	dnsTCPWriteTimeout      = 5 * time.Second
+	maxTrackedDNSGuests     = 1024
+	dnsGuestTTL             = 2 * time.Minute
 )
+
+type dnsGuestState struct {
+	busy int
+	lim  *rate.Limiter
+	last time.Time
+}
 
 // dnsForwarder answers guest DNS queries on the agent's internal switch address
 // (host:53) and forwards them to the host's current upstream resolvers. Guests keep
@@ -46,10 +62,16 @@ type dnsForwarder struct {
 	reach       func() api.Reach
 	complain    rate.Sometimes
 
-	// Optional hooks for tests.
-	serverAddrs func() []string
-	retryFn     func(context.Context, func() error) error
-	activateFn  func(*dns.Server) error
+	// Optional hooks/overrides for tests.
+	serverAddrs      func() []string
+	retryFn          func(context.Context, func() error) error
+	activateFn       func(*dns.Server) error
+	udpRate          rate.Limit
+	udpBurst         int
+	maxTCPConns      int
+	maxGuestTCPConns int
+	maxTCPQueries    int
+	tcpIdleTimeout   time.Duration
 
 	// Guarded by mu.
 	mu      sync.Mutex
@@ -67,7 +89,7 @@ type dnsForwarder struct {
 
 	// Guarded by stateMu.
 	stateMu      sync.Mutex
-	busy         map[netip.Addr]int
+	guests       map[netip.Addr]*dnsGuestState
 	cachedAt     time.Time
 	cachedLook   surroundings
 	cachedHave   bool
@@ -93,10 +115,16 @@ func newDNSForwarder(ctx context.Context, b *Backend, port int) *dnsForwarder {
 			defer b.mu.Unlock()
 			return cloneReach(b.reach)
 		},
-		complain: rate.Sometimes{Interval: time.Minute},
-		ctx:      fctx,
-		cancel:   cancel,
-		busy:     map[netip.Addr]int{},
+		complain:         rate.Sometimes{Interval: time.Minute},
+		udpRate:          defaultDNSUDPRate,
+		udpBurst:         defaultDNSUDPBurst,
+		maxTCPConns:      defaultMaxDNSTCPConns,
+		maxGuestTCPConns: defaultMaxGuestTCPConns,
+		maxTCPQueries:    defaultMaxDNSTCPQueries,
+		tcpIdleTimeout:   defaultDNSTCPIdle,
+		ctx:              fctx,
+		cancel:           cancel,
+		guests:           map[netip.Addr]*dnsGuestState{},
 	}
 	d.mu.Lock()
 	d.onExit = func() {
@@ -213,6 +241,66 @@ func (d *dnsForwarder) startServerGen(s *dns.Server, proto, addr string, gen uin
 	}
 }
 
+type limitedTCPListener struct {
+	net.Listener
+	mu       sync.Mutex
+	total    int
+	maxTotal int
+	perGuest map[netip.Addr]int
+	maxGuest int
+}
+
+func newLimitedTCPListener(inner net.Listener, maxTotal, maxGuest int) *limitedTCPListener {
+	return &limitedTCPListener{
+		Listener: inner,
+		maxTotal: maxTotal,
+		maxGuest: maxGuest,
+		perGuest: map[netip.Addr]int{},
+	}
+}
+
+type limitedConn struct {
+	net.Conn
+	release func()
+}
+
+func (c *limitedConn) Close() error {
+	err := c.Conn.Close()
+	c.release()
+	return err
+}
+
+func (l *limitedTCPListener) Accept() (net.Conn, error) {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		var guest netip.Addr
+		if ap, err := netip.ParseAddrPort(c.RemoteAddr().String()); err == nil {
+			guest = ap.Addr().Unmap()
+		}
+		l.mu.Lock()
+		if (l.maxTotal > 0 && l.total >= l.maxTotal) || (l.maxGuest > 0 && l.perGuest[guest] >= l.maxGuest) {
+			l.mu.Unlock()
+			_ = c.Close()
+			continue
+		}
+		l.total++
+		l.perGuest[guest]++
+		l.mu.Unlock()
+		release := sync.OnceFunc(func() {
+			l.mu.Lock()
+			l.total--
+			if l.perGuest[guest]--; l.perGuest[guest] == 0 {
+				delete(l.perGuest, guest)
+			}
+			l.mu.Unlock()
+		})
+		return &limitedConn{Conn: c, release: release}, nil
+	}
+}
+
 // reopen starts (or restarts after switch loss) the UDP and TCP DNS listeners.
 func (d *dnsForwarder) reopen() error {
 	d.mu.Lock()
@@ -271,7 +359,31 @@ func (d *dnsForwarder) reopen() error {
 		UDPSize:        dns.MaxMsgSize,
 		DecorateReader: func(r dns.Reader) dns.Reader { return dnsReader{r} },
 	}
-	tcpSrv := &dns.Server{Listener: tcpListener, Handler: d}
+	maxTotal := d.maxTCPConns
+	if maxTotal <= 0 {
+		maxTotal = defaultMaxDNSTCPConns
+	}
+	maxGuest := d.maxGuestTCPConns
+	if maxGuest <= 0 {
+		maxGuest = defaultMaxGuestTCPConns
+	}
+	maxQueries := d.maxTCPQueries
+	if maxQueries <= 0 {
+		maxQueries = defaultMaxDNSTCPQueries
+	}
+	idleTimeout := d.tcpIdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = defaultDNSTCPIdle
+	}
+	limitedListener := newLimitedTCPListener(tcpListener, maxTotal, maxGuest)
+	tcpSrv := &dns.Server{
+		Listener:      limitedListener,
+		Handler:       d,
+		MaxTCPQueries: maxQueries,
+		ReadTimeout:   dnsTCPReadTimeout,
+		WriteTimeout:  dnsTCPWriteTimeout,
+		IdleTimeout:   func() time.Duration { return idleTimeout },
+	}
 	if err := d.startServerGen(udpSrv, "UDP", addr, gen); err != nil {
 		_ = packets.Close()
 		_ = tcpListener.Close()
@@ -454,19 +566,49 @@ func (d *dnsForwarder) ServeDNS(w dns.ResponseWriter, q *dns.Msg) {
 		return
 	}
 	from, _ := netip.ParseAddrPort(w.RemoteAddr().String())
-	guest := from.Addr()
+	guest := from.Addr().Unmap()
+	_, isUDP := w.RemoteAddr().(*net.UDPAddr)
+	now := time.Now()
 	d.stateMu.Lock()
-	if d.busy[guest] >= maxDNSQueries {
+	gs := d.guests[guest]
+	if gs == nil {
+		if len(d.guests) >= maxTrackedDNSGuests {
+			for addr, s := range d.guests {
+				if s.busy == 0 && now.Sub(s.last) > dnsGuestTTL {
+					delete(d.guests, addr)
+				}
+			}
+		}
+		if len(d.guests) >= maxTrackedDNSGuests {
+			d.stateMu.Unlock()
+			return
+		}
+		r := d.udpRate
+		if r <= 0 {
+			r = defaultDNSUDPRate
+		}
+		burst := d.udpBurst
+		if burst <= 0 {
+			burst = defaultDNSUDPBurst
+		}
+		gs = &dnsGuestState{lim: rate.NewLimiter(r, burst), last: now}
+		d.guests[guest] = gs
+	}
+	gs.last = now
+	if isUDP && !gs.lim.AllowN(now, 1) {
 		d.stateMu.Unlock()
 		return
 	}
-	d.busy[guest]++
+	if gs.busy >= maxDNSQueries {
+		d.stateMu.Unlock()
+		return
+	}
+	gs.busy++
 	d.stateMu.Unlock()
 	defer func() {
 		d.stateMu.Lock()
-		if d.busy[guest]--; d.busy[guest] == 0 {
-			delete(d.busy, guest)
-		}
+		gs.busy--
+		gs.last = time.Now()
 		d.stateMu.Unlock()
 	}()
 	a := d.answer(q)
@@ -476,7 +618,7 @@ func (d *dnsForwarder) ServeDNS(w dns.ResponseWriter, q *dns.Msg) {
 		size = min(max(size, int(o.UDPSize())), maxDNSPacket)
 		a.SetEdns0(maxDNSPacket, o.Do())
 	}
-	if _, ok := w.RemoteAddr().(*net.UDPAddr); ok {
+	if isUDP {
 		a.Truncate(size)
 	}
 	_ = w.WriteMsg(a)
@@ -518,6 +660,26 @@ func (d *dnsForwarder) answer(q *dns.Msg) *dns.Msg {
 		}
 	}
 	reach := d.reach()
+	filterHints := func(kv *[]dns.SVCBKeyValue) {
+		*kv = slices.DeleteFunc(*kv, func(entry dns.SVCBKeyValue) bool {
+			switch h := entry.(type) {
+			case *dns.SVCBIPv4Hint:
+				h.Hint = slices.DeleteFunc(h.Hint, func(ip net.IP) bool {
+					addr, ok := netip.AddrFromSlice(ip)
+					return !ok || d.hidden(addr, s, reach)
+				})
+				return len(h.Hint) == 0
+			case *dns.SVCBIPv6Hint:
+				h.Hint = slices.DeleteFunc(h.Hint, func(ip net.IP) bool {
+					addr, ok := netip.AddrFromSlice(ip)
+					return !ok || d.hidden(addr, s, reach)
+				})
+				return len(h.Hint) == 0
+			default:
+				return false
+			}
+		})
+	}
 	hide := func(rr dns.RR) bool {
 		var ip net.IP
 		switch rr := rr.(type) {
@@ -525,6 +687,12 @@ func (d *dnsForwarder) answer(q *dns.Msg) *dns.Msg {
 			ip = rr.A
 		case *dns.AAAA:
 			ip = rr.AAAA
+		case *dns.SVCB:
+			filterHints(&rr.Value)
+			return false
+		case *dns.HTTPS:
+			filterHints(&rr.Value)
+			return false
 		default:
 			return false
 		}
@@ -532,12 +700,16 @@ func (d *dnsForwarder) answer(q *dns.Msg) *dns.Msg {
 		return !ok || d.hidden(addr, s, reach)
 	}
 	a.Answer = slices.DeleteFunc(a.Answer, hide)
+	a.Ns = slices.DeleteFunc(a.Ns, hide)
 	a.Extra = slices.DeleteFunc(a.Extra, hide)
 	return a
 }
 
 // hidden reports whether a guest is denied access to addr under the Hyper-V port ACLs.
 func (d *dnsForwarder) hidden(addr netip.Addr, s surroundings, reach api.Reach) bool {
+	if len(reach.Allow)+len(reach.Block) > 200 {
+		return true
+	}
 	addr = addr.Unmap()
 	if !addr.Is4() {
 		return true

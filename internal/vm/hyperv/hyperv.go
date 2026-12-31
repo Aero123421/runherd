@@ -89,6 +89,7 @@ type Backend struct {
 	mu             sync.Mutex
 	vms            map[string]record
 	broken         map[string]error // VM IDs whose vm.json is unreadable or invalid
+	staleClosed    map[string]bool  // out-of-subnet VM IDs already given fail-closed ACLs
 	next           uint32           // which address a guest gets, see nth
 	port           int              // the guest port
 	dnsPort        int              // defaults to 53; tests may override
@@ -307,6 +308,43 @@ const prefix = "runherd-"
 // validName is for IDs of VMs and names of images, which become file names.
 var validName = regexp.MustCompile(`^[a-z0-9]([a-z0-9._-]{0,62}[a-z0-9])?$`)
 
+// validBase restricts record.Base to a single safe filename inside hyperv/images.
+var validBase = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._@-]{0,190}[A-Za-z0-9]$`)
+
+func validBaseName(name string) bool {
+	return validBase.MatchString(name) && !strings.Contains(name, "..")
+}
+
+// subnetContainsGuest reports whether addr is a usable guest IPv4 address within
+// the backend's current subnet (excluding network, host, and broadcast addresses).
+func (b *Backend) subnetContainsGuest(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	if !addr.Is4() || !b.subnet.Contains(addr) {
+		return false
+	}
+	if addr == b.subnet.Addr() || addr == b.host {
+		return false
+	}
+	if b.subnet.Bits() <= 30 {
+		netBytes := b.subnet.Addr().As4()
+		addrBytes := addr.As4()
+		first := binary.BigEndian.Uint32(netBytes[:])
+		last := first | (^uint32(0) >> b.subnet.Bits())
+		if binary.BigEndian.Uint32(addrBytes[:]) == last {
+			return false
+		}
+	}
+	return true
+}
+
+type vmPower uint8
+
+const (
+	powerOff vmPower = iota
+	powerRunning
+	powerSaved
+)
+
 // The template says whose signature secure boot accepts: Microsoft's own for Windows,
 // and the one that Microsoft gives to the boot loaders of others.
 var templates = map[api.Platform]string{
@@ -328,7 +366,7 @@ func newBackend(o Options, sys system) (*Backend, error) {
 	b := &Backend{
 		Options: o, sys: sys, shell: newShell(sys.powershell, sys.bind, o.Log),
 		subnet: subnet.Masked(), host: subnet.Masked().Addr().Next(), port: api.GuestPort,
-		vms: map[string]record{}, broken: map[string]error{}, next: rand.Uint32(),
+		vms: map[string]record{}, broken: map[string]error{}, staleClosed: map[string]bool{}, next: rand.Uint32(),
 	}
 	b.images = &images{b: b, poke: make(chan struct{}, 1), bases: map[string]base{}, failures: map[string]failure{}}
 	entries, err := os.ReadDir(b.path("vms"))
@@ -349,6 +387,9 @@ func newBackend(o Options, sys system) (*Backend, error) {
 		}
 		if exists {
 			b.vms[e.Name()] = r
+			if !b.subnetContainsGuest(r.Address) && b.Log != nil {
+				b.Log.Warn("VM belongs to a different subnet and will be treated as stopped", "vm", e.Name(), "address", r.Address, "subnet", b.subnet)
+			}
 		}
 	}
 	return b, nil
@@ -380,6 +421,9 @@ func (b *Backend) readRecordFile(id string) (record, bool, error) {
 			return r, true, fmt.Errorf("record %s has invalid VM GUID %q", recordPath, r.VMID)
 		}
 		r.VMID = g
+	}
+	if r.Base != "" && !validBaseName(r.Base) {
+		return r, true, fmt.Errorf("record %s has invalid base image name %q", recordPath, r.Base)
 	}
 	return r, true, nil
 }
@@ -507,6 +551,9 @@ func (b *Backend) Start(ctx context.Context, s vm.Spec) (err error) {
 	if s.Resources.DiskGiB < 0 || s.Resources.DiskGiB > maxVHDXBytes>>30 {
 		return fmt.Errorf("disk size %d GiB is out of range for VHDX", s.Resources.DiskGiB)
 	}
+	if !validBaseName(r.Base) {
+		return fmt.Errorf("invalid base image name %q", r.Base)
+	}
 	m.Parent = b.path("images", r.Base)
 	parent, err := disk.Stat(m.Parent)
 	if err != nil {
@@ -598,7 +645,9 @@ func (b *Backend) create(id, image string) (r record, err error) {
 	defer b.mu.Unlock()
 	used := map[netip.Addr]bool{}
 	for _, other := range b.vms {
-		used[other.Address] = true
+		if b.subnetContainsGuest(other.Address) {
+			used[other.Address] = true
+		}
 	}
 	for range len(used) + 1 {
 		b.next++ // so that an address is not used again soon
@@ -613,6 +662,9 @@ func (b *Backend) create(id, image string) (r record, err error) {
 		base, ok := b.images.bases[image]
 		if !ok {
 			return r, fmt.Errorf("the image %q is not ready", image)
+		}
+		if !validBaseName(base.file) {
+			return r, fmt.Errorf("invalid base image name %q", base.file)
 		}
 		r.Base = base.file
 	}
@@ -712,7 +764,30 @@ func (b *Backend) List(ctx context.Context) ([]vm.State, error) {
 
 // states returns only Hyper-V VMs verified to belong to this backend, and whether they run.
 // Unrelated VMs that merely share the runherd- name prefix are never adopted.
+// VMs from a previous subnet are reported as stopped so the agent replaces them instead
+// of keeping an unreachable VM occupying a slot.
 func (b *Backend) states(ctx context.Context) (map[string]bool, error) {
+	power, err := b.vmPowerStates(ctx)
+	if err != nil {
+		return nil, err
+	}
+	b.mu.Lock()
+	records := maps.Clone(b.vms)
+	b.mu.Unlock()
+	out := make(map[string]bool, len(power))
+	for id, p := range power {
+		if r, ok := records[id]; ok && !b.subnetContainsGuest(r.Address) {
+			out[id] = false
+			continue
+		}
+		out[id] = p == powerRunning
+	}
+	return out, nil
+}
+
+// vmPowerStates returns the detailed power state (off, running, saved) for each
+// ownership-verified VM.
+func (b *Backend) vmPowerStates(ctx context.Context) (map[string]vmPower, error) {
 	b.reloadBroken()
 	b.mu.Lock()
 	records := maps.Clone(b.vms)
@@ -792,9 +867,18 @@ func (b *Backend) states(ctx context.Context) (map[string]bool, error) {
 
 	// Msvm_ComputerSystem.EnabledState: 3 is off, 6 saved. All others take up
 	// memory, also a VM that Hyper-V paused because the disk is full.
-	isRunning := func(state int) bool { return state != 3 && state != 6 }
+	powerOf := func(state int) vmPower {
+		switch state {
+		case 3:
+			return powerOff
+		case 6:
+			return powerSaved
+		default:
+			return powerRunning
+		}
+	}
 
-	states := map[string]bool{}
+	states := map[string]vmPower{}
 	consumed := map[string]bool{}
 
 	// First pass: authoritative GUID records (even if ElementName was renamed).
@@ -816,7 +900,7 @@ func (b *Backend) states(ctx context.Context) (map[string]bool, error) {
 				return nil, fmt.Errorf("cannot list the VMs: VM %s (%s) is missing path metadata", id, g)
 			}
 			if verifyListedOwnership(v, t) {
-				states[id] = isRunning(v.State)
+				states[id] = powerOf(v.State)
 				consumed[g] = true
 			}
 			break
@@ -846,7 +930,7 @@ func (b *Backend) states(ctx context.Context) (map[string]bool, error) {
 		}
 		if len(matches) == 1 {
 			g, _ := parseGUID(matches[0].ID)
-			states[id] = isRunning(matches[0].State)
+			states[id] = powerOf(matches[0].State)
 			consumed[g] = true
 			b.backfillVMID(id, r, g)
 		}
@@ -874,8 +958,8 @@ func (b *Backend) states(ctx context.Context) (map[string]bool, error) {
 			if normPath(v.Path) == "" {
 				return nil, fmt.Errorf("cannot list the VMs: VM %s referencing %s is missing path metadata", v.ID, id)
 			}
-			if isRunning(v.State) {
-				states[id] = true
+			if powerOf(v.State) == powerRunning {
+				states[id] = powerRunning
 				break
 			}
 		}
@@ -899,12 +983,12 @@ func (b *Backend) states(ctx context.Context) (map[string]bool, error) {
 					if normPath(v.Path) == "" {
 						return nil, fmt.Errorf("cannot list the VMs: VM %s referencing %s is missing path metadata", v.ID, id)
 					}
-					if isRunning(v.State) {
-						states[id] = true
+					if powerOf(v.State) == powerRunning {
+						states[id] = powerRunning
 						break
 					}
 					if _, seen := states[id]; !seen {
-						states[id] = false
+						states[id] = powerOff
 					}
 				}
 			}
@@ -927,10 +1011,10 @@ func (b *Backend) states(ctx context.Context) (map[string]bool, error) {
 		var matchedGUID string
 		if len(matches) == 1 {
 			matchedGUID, _ = parseGUID(matches[0].ID)
-			states[id] = isRunning(matches[0].State)
+			states[id] = powerOf(matches[0].State)
 			consumed[matchedGUID] = true
 		}
-		if !states[id] {
+		if states[id] != powerRunning {
 			dir := b.path("vms", id)
 			for _, v := range vms {
 				if vg, ok := parseGUID(v.ID); ok && vg == matchedGUID {
@@ -940,7 +1024,7 @@ func (b *Backend) states(ctx context.Context) (map[string]bool, error) {
 					if normPath(v.Path) == "" {
 						return nil, fmt.Errorf("cannot list the VMs: VM %s referencing %s is missing path metadata", v.ID, id)
 					}
-					states[id] = true
+					states[id] = powerRunning
 					break
 				}
 			}
@@ -964,6 +1048,7 @@ func (b *Backend) Destroy(ctx context.Context, id string) error {
 	defer b.mu.Unlock()
 	delete(b.vms, id)
 	delete(b.broken, id)
+	delete(b.staleClosed, id)
 	return nil
 }
 
@@ -1090,6 +1175,9 @@ func (b *Backend) Dial(ctx context.Context, id string, port int) (net.Conn, erro
 	r, ok := b.record(id)
 	if !ok {
 		return nil, fmt.Errorf("there is no VM %s", id)
+	}
+	if !b.subnetContainsGuest(r.Address) {
+		return nil, fmt.Errorf("VM %s belongs to a different subnet (%s, current %s)", id, r.Address, b.subnet)
 	}
 	return (&net.Dialer{}).DialContext(ctx, "tcp4", netip.AddrPortFrom(r.Address, uint16(port)).String())
 }
