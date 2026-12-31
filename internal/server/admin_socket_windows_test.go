@@ -92,6 +92,28 @@ func TestAdminSocketWindowsPeerPID(t *testing.T) {
 	}
 }
 
+func TestAdminSocketWindowsPeerPIDResult(t *testing.T) {
+	for _, tc := range []struct {
+		pid, returned uint32
+		err           error
+		want          uint32
+	}{
+		{42, 4, nil, 42},
+		{42, 0, nil, 42},
+		{0, 0, nil, 0},
+		{0, 4, nil, 0},
+		{42, 2, nil, 0},
+		{42, 8, nil, 0},
+		{42, 0, windows.ERROR_ACCESS_DENIED, 0},
+		{42, 4, windows.ERROR_INVALID_HANDLE, 0},
+	} {
+		got, err := adminWindowsPeerPIDResult(tc.pid, tc.returned, tc.err)
+		if got != tc.want || (err != nil) != (tc.want == 0) || (tc.err != nil && !errors.Is(err, tc.err)) {
+			t.Errorf("pid=%d bytes=%d err=%v: got (%d, %v), want pid %d", tc.pid, tc.returned, tc.err, got, err, tc.want)
+		}
+	}
+}
+
 func TestAdminSocketWindowsPeerVerification(t *testing.T) {
 	svcSID := adminWindowsVirtualServiceSID(adminWindowsServiceName)
 	otherSID := mustSID(t, "S-1-5-21-1000-2000-3000-1002")

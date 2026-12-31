@@ -508,10 +508,16 @@ func adminWindowsPeerPID(c net.Conn) (uint32, error) {
 	}); err != nil {
 		return 0, fmt.Errorf("query local peer pid: %w", err)
 	}
+	return adminWindowsPeerPIDResult(pid, ret, ioctlEr)
+}
+
+func adminWindowsPeerPIDResult(pid, ret uint32, ioctlEr error) (uint32, error) {
 	if ioctlEr != nil {
 		return 0, fmt.Errorf("query local peer pid: %w", ioctlEr)
 	}
-	if ret != uint32(unsafe.Sizeof(pid)) || pid == 0 {
+	// Windows Server 2025 can fill the zero-initialized DWORD and report
+	// success with zero bytes returned. Require a nonzero PID either way.
+	if pid == 0 || (ret != 0 && ret != uint32(unsafe.Sizeof(pid))) {
 		return 0, fmt.Errorf("local peer pid was unavailable (returned %d bytes, nonzero PID %t)", ret, pid != 0)
 	}
 	return pid, nil
