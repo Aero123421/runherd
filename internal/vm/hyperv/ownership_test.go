@@ -298,9 +298,10 @@ func TestInvalidGUIDRecordSkippedByEnforceAndYield(t *testing.T) {
 		t.Fatal("expected corrupt record in b.broken")
 	}
 
-	// With only the broken record, Configure and Yield succeed without targeting it.
-	if err := b.Configure(t.Context(), api.Reach{}); err != nil {
-		t.Fatalf("Configure() poisoned by broken record: %v", err)
+	// With only the broken record, Configure must fail closed without targeting it,
+	// while Yield still skips the broken record.
+	if err := b.Configure(t.Context(), api.Reach{}); err == nil || !strings.Contains(err.Error(), "corrupt") {
+		t.Fatalf("Configure() with broken record = %v, want error naming corrupt", err)
 	}
 	if got := m.requests(t, "protect"); len(got) != 0 {
 		t.Fatalf("protect called for broken record: %s", got)
@@ -313,11 +314,12 @@ func TestInvalidGUIDRecordSkippedByEnforceAndYield(t *testing.T) {
 	}
 
 	// With healthy local-DNS and direct-DNS VMs alongside the broken record,
-	// only healthy VMs are targeted and their isolation policies are recorded.
+	// healthy VMs still get updated rules, the broken VM is never targeted,
+	// enforced caches are NOT marked complete, and Configure returns an error.
 	writeRecord(t, b, "healthy-local", record{Address: netip.MustParseAddr("127.77.0.3"), VMID: testGUID1, Owner: "tok-l", LocalDNS: true})
 	writeRecord(t, b, "healthy-direct", record{Address: netip.MustParseAddr("127.77.0.4"), VMID: testGUID2, Owner: "tok-d", LocalDNS: false})
-	if err := b.Configure(t.Context(), api.Reach{Block: prefixes("130.92.0.0/16")}); err != nil {
-		t.Fatalf("Configure() failed with healthy + broken VMs: %v", err)
+	if err := b.Configure(t.Context(), api.Reach{Block: prefixes("130.92.0.0/16")}); err == nil || !strings.Contains(err.Error(), "corrupt") {
+		t.Fatalf("Configure() with healthy + broken VMs = %v, want error naming corrupt", err)
 	}
 	protectReqs := m.requests(t, "protect")
 	if len(protectReqs) != 2 {
@@ -350,8 +352,12 @@ func TestInvalidGUIDRecordSkippedByEnforceAndYield(t *testing.T) {
 	b.mu.Lock()
 	enforcedLocal, enforcedDirect := b.enforcedLocal != nil, b.enforcedDirect != nil
 	b.mu.Unlock()
-	if !enforcedLocal || !enforcedDirect {
-		t.Fatalf("expected enforced policies recorded after healthy-only protect: local=%v direct=%v", enforcedLocal, enforcedDirect)
+	if enforcedLocal || enforcedDirect {
+		t.Fatalf("expected enforced policies NOT recorded while broken record exists: local=%v direct=%v", enforcedLocal, enforcedDirect)
+	}
+	// Repeating Configure with the same reach still reports the broken record (no false success).
+	if err := b.Configure(t.Context(), api.Reach{Block: prefixes("130.92.0.0/16")}); err == nil || !strings.Contains(err.Error(), "corrupt") {
+		t.Fatalf("repeated Configure() with broken record = %v, want error naming corrupt", err)
 	}
 
 	if err := b.Yield(t.Context(), true); err != nil {
@@ -926,12 +932,19 @@ func TestBrokenRecordRecoversWithoutDestroy(t *testing.T) {
 		t.Fatal("expected transient record in b.broken at startup")
 	}
 
-	// Configure while broken updates only healthy and caches enforcedLocal.
-	if err := b.Configure(t.Context(), api.Reach{Block: prefixes("130.92.0.0/16")}); err != nil {
-		t.Fatalf("Configure while broken failed: %v", err)
+	// Configure while broken updates only healthy, does NOT cache enforcedLocal,
+	// and returns an error naming the broken record.
+	if err := b.Configure(t.Context(), api.Reach{Block: prefixes("130.92.0.0/16")}); err == nil || !strings.Contains(err.Error(), id) {
+		t.Fatalf("Configure while broken = %v, want error naming %s", err, id)
 	}
 	if len(m.requests(t, "protect")) != 1 {
 		t.Fatalf("expected 1 protect request while broken, got %d", len(m.requests(t, "protect")))
+	}
+	b.mu.Lock()
+	cached := b.enforcedLocal != nil
+	b.mu.Unlock()
+	if cached {
+		t.Fatal("enforcedLocal must not be cached while a broken record exists")
 	}
 
 	// Recover vm.json on disk without calling Destroy.

@@ -75,6 +75,19 @@ func isDuplicateNode(err error) bool {
 		strings.Contains(d, "is already in use")
 }
 
+func validSerial(serial string) error {
+	if len(serial) == 0 || len(serial) > 20 {
+		return fmt.Errorf("invalid disk serial %q: must be 1 to 20 ASCII letters or digits", serial)
+	}
+	for i := range len(serial) {
+		c := serial[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+			return fmt.Errorf("invalid disk serial %q: must be 1 to 20 ASCII letters or digits", serial)
+		}
+	}
+	return nil
+}
+
 func newFDOpaque(serial string) string {
 	var buf [8]byte
 	_, _ = rand.Read(buf[:])
@@ -123,6 +136,7 @@ func uncertainError(origErr, reconcileErr error) error {
 type attachAttempt struct {
 	opaque             string
 	nodeName           string
+	attachedName       string
 	fdsetID            int
 	fdSent             bool
 	fdKnown            bool
@@ -347,11 +361,18 @@ func (m *monitor) removeFDSet(id int) error {
 }
 
 func (m *monitor) deleteOrphanNodes(serial string) error {
+	return m.deleteOrphanNodesExcept(serial, "")
+}
+
+func (m *monitor) deleteOrphanNodesExcept(serial, keepNode string) error {
 	var nodes []blockNodeInfo
 	if err := m.do("query-named-block-nodes", nil, nil, &nodes); err != nil {
 		return err
 	}
 	for _, n := range nodes {
+		if keepNode != "" && n.NodeName == keepNode {
+			continue
+		}
 		if isOrphanNodeForSerial(n.NodeName, serial) {
 			if err := m.deleteNode(n.NodeName); err != nil {
 				return err
@@ -362,6 +383,10 @@ func (m *monitor) deleteOrphanNodes(serial string) error {
 }
 
 func (m *monitor) removeOrphanFDs(exactOpaque, prefixOpaque string, excludeID int) error {
+	return m.removeOrphanFDsExceptNode(exactOpaque, prefixOpaque, excludeID, "")
+}
+
+func (m *monitor) removeOrphanFDsExceptNode(exactOpaque, prefixOpaque string, excludeID int, skipReferencedBy string) error {
 	var nodes []blockNodeInfo
 	if err := m.do("query-named-block-nodes", nil, nil, &nodes); err != nil {
 		return err
@@ -385,15 +410,23 @@ func (m *monitor) removeOrphanFDs(exactOpaque, prefixOpaque string, excludeID in
 		if !matched {
 			continue
 		}
-		referenced := false
+		referencedByOther := false
+		referencedBySkip := false
 		for _, n := range nodes {
 			if n.referencesFDSet(fs.ID) {
-				referenced = true
-				break
+				if skipReferencedBy != "" && n.NodeName == skipReferencedBy {
+					referencedBySkip = true
+				} else {
+					referencedByOther = true
+					break
+				}
 			}
 		}
-		if referenced {
+		if referencedByOther {
 			return fmt.Errorf("fdset %d is still referenced by a block node", fs.ID)
+		}
+		if referencedBySkip {
+			continue
 		}
 		if err := m.removeFDSet(fs.ID); err != nil {
 			return err
@@ -408,6 +441,9 @@ func (m *monitor) attach(d vm.Disk) error {
 }
 
 func (m *monitor) attachAttempt(d vm.Disk, attempt *attachAttempt) error {
+	if err := validSerial(d.Serial); err != nil {
+		return err
+	}
 	if err := m.ctx.Err(); err != nil {
 		return err
 	}
@@ -419,10 +455,20 @@ func (m *monitor) attachAttempt(d vm.Disk, attempt *attachAttempt) error {
 
 	// Disks are named after their port and serial.
 	used, bySerial, err := m.listPeripherals()
-	if _, ok := bySerial[d.Serial]; ok {
+	if attachedName, ok := bySerial[d.Serial]; ok {
 		attempt.attached = true
+		attempt.attachedName = attachedName
 		if err != nil {
 			return err
+		}
+		if attempt.cleanOrphans && !attempt.orphansCleaned {
+			if err := m.deleteOrphanNodesExcept(d.Serial, attachedName); err != nil {
+				return err
+			}
+			if err := m.removeOrphanFDsExceptNode("", "runherd:"+d.Serial+":", -1, attachedName); err != nil {
+				return err
+			}
+			attempt.orphansCleaned = true
 		}
 		return m.ctx.Err()
 	}
@@ -510,6 +556,7 @@ func (m *monitor) attachAttempt(d vm.Disk, attempt *attachAttempt) error {
 	if replied && !isQMPError(err) {
 		// QEMU returned success for device_add even if ctx expired concurrently.
 		attempt.attached = true
+		attempt.attachedName = name
 		return err
 	}
 	if replied && isQMPError(err) {
@@ -592,10 +639,47 @@ func reconcileWithMonitor(rm *monitor, d vm.Disk, attempt *attachAttempt, origEr
 	}
 	if attachedName, ok := bySerial[d.Serial]; ok {
 		attempt.attached = true
+		attempt.attachedName = attachedName
+		nodeClean := true
+		var cleanupErrs []error
 		if attempt.nodeSent && attempt.nodeName != "" && attempt.nodeName != attachedName && !attempt.nodeDefiniteFail && !attempt.nodeCleaned {
-			if err := rm.deleteNode(attempt.nodeName); err == nil && attempt.fdKnown && !attempt.fdRemoved {
-				_ = rm.removeFDSet(attempt.fdsetID)
+			if err := rm.deleteNode(attempt.nodeName); err != nil {
+				nodeClean = false
+				cleanupErrs = append(cleanupErrs, fmt.Errorf("reconcile blockdev-del %s: %w", attempt.nodeName, err))
+			} else {
+				attempt.nodeCleaned = true
 			}
+		}
+		if attempt.cleanOrphans && !attempt.orphansCleaned {
+			if err := rm.deleteOrphanNodesExcept(d.Serial, attachedName); err != nil {
+				nodeClean = false
+				cleanupErrs = append(cleanupErrs, fmt.Errorf("reconcile orphan nodes: %w", err))
+			}
+		}
+		if nodeClean {
+			if attempt.fdKnown && !attempt.fdRemoved && attempt.nodeName != "" && attempt.nodeName != attachedName {
+				if err := rm.removeFDSet(attempt.fdsetID); err != nil {
+					cleanupErrs = append(cleanupErrs, fmt.Errorf("reconcile remove-fd %d: %w", attempt.fdsetID, err))
+				} else {
+					attempt.fdRemoved = true
+				}
+			} else if attempt.fdSent && !attempt.nodeSent && !attempt.fdRemoved && attempt.opaque != "" {
+				if err := rm.removeOrphanFDsExceptNode(attempt.opaque, "", -1, attachedName); err != nil {
+					cleanupErrs = append(cleanupErrs, fmt.Errorf("reconcile orphan fd: %w", err))
+				} else {
+					attempt.fdRemoved = true
+				}
+			}
+			if attempt.cleanOrphans && !attempt.orphansCleaned {
+				if err := rm.removeOrphanFDsExceptNode("", "runherd:"+d.Serial+":", -1, attachedName); err != nil {
+					cleanupErrs = append(cleanupErrs, fmt.Errorf("reconcile orphan fds: %w", err))
+				} else {
+					attempt.orphansCleaned = true
+				}
+			}
+		}
+		if len(cleanupErrs) > 0 {
+			return errors.Join(origErr, errors.Join(cleanupErrs...), vm.ErrAttached, vm.ErrAttachUncertain)
 		}
 		if errors.Is(origErr, context.Canceled) || errors.Is(origErr, context.DeadlineExceeded) {
 			return errors.Join(origErr, vm.ErrAttached)

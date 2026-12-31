@@ -52,6 +52,16 @@ func newShell(command func() *exec.Cmd, bind func(*os.Process) (func() error, er
 	return &shell{command: command, bind: bind, log: log, slots: make(chan struct{}, sessions), killWait: defaultKillWait}
 }
 
+func (s *shell) close() {
+	s.mu.Lock()
+	idle := s.idle
+	s.idle = nil
+	s.mu.Unlock()
+	for _, p := range idle {
+		p.kill()
+	}
+}
+
 // call runs a function of the script with in as its argument and stores what it
 // returns in out, which may be nil. When the time is over or ctx ends, the process
 // is given up, but Hyper-V may still finish what it was told to do.

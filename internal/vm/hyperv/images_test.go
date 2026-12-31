@@ -201,6 +201,17 @@ func TestPruneDefersForUnknownOrCorruptVM(t *testing.T) {
 		}
 	})
 
+	t.Run("build record without base does not block pruning", func(t *testing.T) {
+		b, m := setup(t)
+		writeRecord(t, b, "build-1", record{Address: netip.MustParseAddr("127.77.0.10"), VMID: testGUID1, Owner: "tok", Build: true})
+		b = openBackend(t, b.Options, m)
+		b.images.bases["linux-x64"] = base{file: newFile, digest: "new"}
+		b.images.prune([]api.ImageSpec{{Name: "linux-x64"}})
+		if exists(b, oldFile) || exists(b, unusedFile) || !exists(b, newFile) {
+			t.Fatalf("expected build record not to block pruning: old=%v unused=%v new=%v", exists(b, oldFile), exists(b, unusedFile), exists(b, newFile))
+		}
+	})
+
 	for _, tc := range []struct {
 		name    string
 		corrupt func(t *testing.T, b *Backend)
@@ -241,6 +252,12 @@ func TestPruneDefersForUnknownOrCorruptVM(t *testing.T) {
 				if err := os.Mkdir(b.path("vms", "vm-1"), 0o700); err != nil {
 					t.Fatal(err)
 				}
+			},
+		},
+		{
+			name: "non-build record missing base",
+			corrupt: func(t *testing.T, b *Backend) {
+				writeRecord(t, b, "vm-1", record{Address: netip.MustParseAddr("127.77.0.10"), VMID: testGUID1, Owner: "tok"})
 			},
 		},
 		{

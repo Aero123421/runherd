@@ -651,3 +651,130 @@ func TestQMPAddFDRequiresSetID(t *testing.T) {
 		}
 	}
 }
+
+func TestQMPSerialValidation(t *testing.T) {
+	s, b, path := newFakeQMPServer(t)
+	badSerials := []string{"", "a:b", "a-b", "a/b", "../a", "s 1", "123456789012345678901"}
+	for _, serial := range badSerials {
+		if err := b.Attach(t.Context(), "vm1", vm.Disk{Serial: serial, Path: path}); err == nil {
+			t.Errorf("Attach accepted invalid serial %q", serial)
+		}
+	}
+	if len(s.connCmds(0)) != 0 {
+		t.Fatalf("invalid serial should fail before connecting to QMP, cmds=%v", s.connCmds(0))
+	}
+	m, err := connect(t.Context(), s.sock, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.close()
+	if err := m.greet(); err != nil {
+		t.Fatal(err)
+	}
+	for _, serial := range badSerials {
+		if err := m.attach(vm.Disk{Serial: serial, Path: path}); err == nil {
+			t.Errorf("monitor.attach accepted invalid serial %q", serial)
+		}
+	}
+	m.close()
+	// Boundary valid serials (1 char and 20 chars) succeed.
+	for _, serial := range []string{"A", "AbCd0123456789012345"} {
+		if err := b.Attach(t.Context(), "vm1", vm.Disk{Serial: serial, Path: path}); err != nil {
+			t.Errorf("Attach rejected valid serial %q: %v", serial, err)
+		}
+	}
+}
+
+func TestQMPAlreadyAttachedCleansOrphansAndPreservesUncertainOnFailure(t *testing.T) {
+	t.Run("uncertain retry when already attached cleans orphan node and fdset while keeping live device", func(t *testing.T) {
+		s, b, path := newFakeQMPServer(t)
+		s.mu.Lock()
+		s.fdsets[1] = fakeFD{ID: 1, Opaque: "runherd:s1:live"}
+		s.fdsets[2] = fakeFD{ID: 2, Opaque: "runherd:s1:orphan"}
+		s.nodes["port0-s1"] = fakeBlockNode{NodeName: "port0-s1", File: "/dev/fdset/1"}
+		s.nodes["port1-s1"] = fakeBlockNode{NodeName: "port1-s1", File: "/dev/fdset/2"}
+		s.peripherals["port0-s1"] = true
+		s.mu.Unlock()
+		b.setAttachUncertain(b.guests["vm1"], "s1", true)
+
+		if err := b.Attach(t.Context(), "vm1", vm.Disk{Serial: "s1", Path: path}); err != nil {
+			t.Fatalf("Attach err = %v, want nil", err)
+		}
+		if b.isAttachUncertain(b.guests["vm1"], "s1") {
+			t.Fatal("expected uncertain cleared after orphan cleanup succeeded")
+		}
+		if p, n, f := s.state(); p != 1 || n != 1 || f != 1 {
+			t.Fatalf("state = periphs:%d nodes:%d fdsets:%d, want 1,1,1", p, n, f)
+		}
+	})
+
+	t.Run("uncertain retry when already attached keeps uncertain if orphan cleanup fails", func(t *testing.T) {
+		s, b, path := newFakeQMPServer(t)
+		s.mu.Lock()
+		s.fdsets[1] = fakeFD{ID: 1, Opaque: "runherd:s1:live"}
+		s.fdsets[2] = fakeFD{ID: 2, Opaque: "runherd:s1:orphan"}
+		s.nodes["port0-s1"] = fakeBlockNode{NodeName: "port0-s1", File: "/dev/fdset/1"}
+		s.nodes["port1-s1"] = fakeBlockNode{NodeName: "port1-s1", File: "/dev/fdset/2"}
+		s.peripherals["port0-s1"] = true
+		s.mu.Unlock()
+		b.setAttachUncertain(b.guests["vm1"], "s1", true)
+
+		s.setHandler(func(_ int, conn *net.UnixConn, cmd qmpCmd, _ *fakeQMPServer) bool {
+			if cmd.Execute == "blockdev-del" && cmd.Arguments["node-name"] == "port1-s1" {
+				writeQMP(conn, `{"error":{"class":"GenericError","desc":"Node 'port1-s1' is busy"}}`)
+				return true
+			}
+			return false
+		})
+		err := b.Attach(t.Context(), "vm1", vm.Disk{Serial: "s1", Path: path})
+		if !errors.Is(err, vm.ErrAttached) || !errors.Is(err, vm.ErrAttachUncertain) {
+			t.Fatalf("Attach err = %v, want ErrAttached + ErrAttachUncertain", err)
+		}
+		if !b.isAttachUncertain(b.guests["vm1"], "s1") {
+			t.Fatal("expected uncertain preserved when orphan cleanup failed")
+		}
+	})
+
+	t.Run("reconcile already attached keeps uncertain when orphan deleteNode or removeFDSet fails", func(t *testing.T) {
+		for _, failCmd := range []string{"blockdev-del", "remove-fd"} {
+			t.Run(failCmd, func(t *testing.T) {
+				s, b, _ := newFakeQMPServer(t)
+				s.mu.Lock()
+				s.peripherals["port0-s1"] = true
+				s.nodes["port0-s1"] = fakeBlockNode{NodeName: "port0-s1", File: "/dev/fdset/1"}
+				s.nodes["port1-s1"] = fakeBlockNode{NodeName: "port1-s1", File: "/dev/fdset/2"}
+				s.fdsets[1] = fakeFD{ID: 1, Opaque: "runherd:s1:live"}
+				s.fdsets[2] = fakeFD{ID: 2, Opaque: "runherd:s1:orphan"}
+				s.mu.Unlock()
+				s.setHandler(func(_ int, conn *net.UnixConn, cmd qmpCmd, _ *fakeQMPServer) bool {
+					if cmd.Execute == failCmd {
+						writeQMP(conn, `{"error":{"class":"GenericError","desc":"busy"}}`)
+						return true
+					}
+					return false
+				})
+				rm, err := connect(t.Context(), s.sock, time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer rm.close()
+				if err := rm.greet(); err != nil {
+					t.Fatal(err)
+				}
+				attempt := &attachAttempt{
+					opaque:   "runherd:s1:orphan",
+					nodeName: "port1-s1",
+					nodeSent: true,
+					fdSent:   true,
+					fdKnown:  true,
+					fdsetID:  2,
+				}
+				err = reconcileWithMonitor(rm, vm.Disk{Serial: "s1"}, attempt, errors.New("transport drop"))
+				if !errors.Is(err, vm.ErrAttached) || !errors.Is(err, vm.ErrAttachUncertain) {
+					t.Fatalf("reconcile err = %v, want ErrAttached + ErrAttachUncertain", err)
+				}
+				_ = b
+			})
+		}
+	})
+}

@@ -446,7 +446,9 @@ exit 0
 echo "FWC:$*" >> %q
 case "$*" in
   *"--query-interface=rh+"*)
-    if grep -q "TRUSTED" %q 2>/dev/null; then exit 0; fi
+    while IFS= read -r line; do
+      if [ "$line" = "TRUSTED" ]; then exit 0; fi
+    done < %q
     exit 1
     ;;
   *"--add-interface=rh+"*)
@@ -733,4 +735,198 @@ func bytesHasOption(opts []byte, code, val byte) bool {
 		i += 2 + int(opts[i+1])
 	}
 	return false
+}
+
+func TestFirewalldOwnershipPersistsAndIptablesErrorsReported(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	logFile := filepath.Join(dir, "fw.log")
+	state := filepath.Join(dir, "state")
+	must(t, os.Mkdir(bin, 0o700))
+
+	nftScript := fmt.Sprintf(`#!/bin/sh
+echo "NFT:$*" >> %q
+if [ -f %q ]; then cat %q; fi
+exit 0
+`, logFile, state, state)
+	fwScript := fmt.Sprintf(`#!/bin/sh
+echo "FWC:$*" >> %q
+case "$*" in
+  *"--query-interface=rh+"*)
+    while IFS= read -r line; do
+      if [ "$line" = "TRUSTED" ]; then exit 0; fi
+    done < %q
+    exit 1
+    ;;
+  *"--add-interface=rh+"*)
+    echo "TRUSTED" >> %q
+    exit 0
+    ;;
+  *"--remove-interface=rh+"*)
+    echo "REMOVED" >> %q
+    exit 0
+    ;;
+esac
+exit 0
+`, logFile, state, state, state)
+	iptFailScript := "#!/bin/sh\necho 'xtables lock busy' >&2\nexit 4\n"
+	must(t, os.WriteFile(filepath.Join(bin, "nft"), []byte(nftScript), 0o755))
+	must(t, os.WriteFile(filepath.Join(bin, "firewall-cmd"), []byte(fwScript), 0o755))
+	must(t, os.WriteFile(filepath.Join(bin, "iptables"), []byte(iptFailScript), 0o755))
+	t.Setenv("PATH", bin)
+
+	// iptables present but failing must be reported by leaveOthersWith.
+	iptErr, fwErr := leaveOthersWith(false)
+	if iptErr == nil || !strings.Contains(iptErr.Error(), "could not list iptables rules") {
+		t.Fatalf("expected iptables list error, got iptErr=%v fwErr=%v", iptErr, fwErr)
+	}
+
+	// firewalld ownership marker persists across restart.
+	must(t, os.WriteFile(state, []byte("table inet firewalld {}\n"), 0o600))
+	saved := filepath.Join(dir, "reach.json")
+	n1, err := New(config.AgentNetwork{Subnet: "10.213.0.0/16"}, saved, slog.New(slog.DiscardHandler))
+	must(t, err)
+	n1.coexist()
+	if !n1.firewalldAdded.Load() {
+		t.Fatal("expected n1.firewalldAdded=true")
+	}
+	if _, err := os.Stat(n1.firewalldStatePath()); err != nil {
+		t.Fatalf("expected firewalld.owned persisted: %v", err)
+	}
+
+	// Simulate restart: new Network instance loads ownership marker.
+	n2, err := New(config.AgentNetwork{Subnet: "10.213.0.0/16"}, saved, slog.New(slog.DiscardHandler))
+	must(t, err)
+	if !n2.firewalldAdded.Load() {
+		t.Fatal("expected restarted Network to retain firewalldAdded=true from marker")
+	}
+	n2.coexist()
+	// Remove iptables from PATH to verify missing iptables is NOT an error.
+	must(t, os.Remove(filepath.Join(bin, "iptables")))
+	iptErr, fwErr = leaveOthersWith(false)
+	if iptErr != nil || fwErr != nil {
+		t.Fatalf("missing iptables must not fail: iptErr=%v fwErr=%v", iptErr, fwErr)
+	}
+	_ = n2.Leave()
+	if n2.firewalldAdded.Load() {
+		t.Fatal("expected firewalldAdded cleared after Leave")
+	}
+	if _, err := os.Stat(n2.firewalldStatePath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected firewalld.owned removed after Leave, got %v", err)
+	}
+	logged, _ := os.ReadFile(logFile)
+	if !strings.Contains(string(logged), "--remove-interface=rh+") {
+		t.Fatalf("expected restarted Leave to remove owned firewalld interface, got:\n%s", logged)
+	}
+
+	// Symlink ownership marker must not be trusted.
+	target := filepath.Join(dir, "owned-target")
+	must(t, os.WriteFile(target, []byte("owned\n"), 0o600))
+	must(t, os.Symlink(target, n2.firewalldStatePath()))
+	n3, err := New(config.AgentNetwork{Subnet: "10.213.0.0/16"}, saved, slog.New(slog.DiscardHandler))
+	must(t, err)
+	if n3.firewalldAdded.Load() {
+		t.Fatal("symlink firewalld ownership marker must not be trusted")
+	}
+}
+
+func TestLeaveBlocksSetOpenAndSkipsNftOnClose(t *testing.T) {
+	origByName, origAdd, origDel, origCT := linkByName, linkAdd, linkDel, conntrackDelete
+	t.Cleanup(func() { linkByName, linkAdd, linkDel, conntrackDelete = origByName, origAdd, origDel, origCT })
+
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	logFile := filepath.Join(dir, "nft.log")
+	must(t, os.Mkdir(bin, 0o700))
+	must(t, os.WriteFile(filepath.Join(bin, "nft"), []byte(fmt.Sprintf("#!/bin/sh\necho \"$*\" >> %q\nexit 0\n", logFile)), 0o755))
+	t.Setenv("PATH", bin)
+
+	n, err := New(config.AgentNetwork{Subnet: "10.213.0.0/16"}, filepath.Join(dir, "reach.json"), slog.New(slog.DiscardHandler))
+	must(t, err)
+	n.guests[5] = true
+	n.ports = ports{Guest: 7470, DNSUDP: 5300, DNSTCP: 5301}
+	_ = n.Leave()
+	if n.ports != (ports{}) {
+		t.Fatalf("expected ports cleared on Leave, got %+v", n.ports)
+	}
+	must(t, os.WriteFile(logFile, nil, 0o600))
+
+	if err := n.Set(api.Reach{}); !errors.Is(err, errNetworkLeft) {
+		t.Fatalf("Set after Leave = %v, want errNetworkLeft", err)
+	}
+	linkAdd = func(netlink.Link) error {
+		t.Fatal("Open after Leave must not create TAP link")
+		return nil
+	}
+	if _, err := n.Open(6, 1000, 1); !errors.Is(err, errNetworkLeft) {
+		t.Fatalf("Open after Leave = %v, want errNetworkLeft", err)
+	}
+	n.mu.Lock()
+	upErr := n.up()
+	n.mu.Unlock()
+	if !errors.Is(upErr, errNetworkLeft) {
+		t.Fatalf("up after Leave = %v, want errNetworkLeft", upErr)
+	}
+
+	var deleted bool
+	var flushed []netip.Addr
+	linkByName = func(name string) (netlink.Link, error) {
+		return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name, Index: 12}}, nil
+	}
+	linkDel = func(netlink.Link) error {
+		deleted = true
+		return nil
+	}
+	conntrackDelete = func(_ netlink.ConntrackTableType, _ netlink.InetFamily, filters ...netlink.CustomConntrackFilter) (uint, error) {
+		if len(filters) == 1 {
+			if ip, ok := filters[0].(connectionsOf); ok {
+				if a, ok := netip.AddrFromSlice(ip); ok {
+					flushed = append(flushed, a)
+				}
+			}
+		}
+		return 0, nil
+	}
+	must(t, n.Close(5))
+	if !deleted || n.guests[5] || len(flushed) != 1 || flushed[0] != n.address(5) {
+		t.Fatalf("Close after Leave did not clean TAP/conntrack/guest: deleted=%v guest=%v flushed=%v", deleted, n.guests[5], flushed)
+	}
+	if after, _ := os.ReadFile(logFile); len(after) != 0 {
+		t.Fatalf("Set/Open/Close after Leave invoked nft:\n%s", after)
+	}
+}
+
+func TestOutOfRangeGuestNumberRejected(t *testing.T) {
+	origByName, origDel, origCT := linkByName, linkDel, conntrackDelete
+	t.Cleanup(func() { linkByName, linkDel, conntrackDelete = origByName, origDel, origCT })
+
+	linkByName = func(string) (netlink.Link, error) {
+		t.Fatal("linkByName must not be called for out-of-range guest number")
+		return nil, nil
+	}
+	linkDel = func(netlink.Link) error {
+		t.Fatal("linkDel must not be called for out-of-range guest number")
+		return nil
+	}
+	conntrackDelete = func(netlink.ConntrackTableType, netlink.InetFamily, ...netlink.CustomConntrackFilter) (uint, error) {
+		t.Fatal("conntrackDelete must not be called for out-of-range guest number or address")
+		return 0, nil
+	}
+
+	n, err := New(config.AgentNetwork{Subnet: "10.214.0.0/24"}, filepath.Join(t.TempDir(), "reach.json"), slog.New(slog.DiscardHandler))
+	must(t, err)
+	n.listing = "ok"
+	n.Restore(0)
+	n.Restore(n.Max() + 1)
+	if len(n.guests) != 0 || n.listing != "ok" {
+		t.Fatalf("out-of-range Restore modified state: guests=%v listing=%q", n.guests, n.listing)
+	}
+	for _, bad := range []int{-1, 0, n.Max() + 1, 500} {
+		if err := n.Close(bad); err == nil {
+			t.Errorf("Close(%d) succeeded, want error", bad)
+		}
+	}
+	n.flushConntrack(netip.MustParseAddr("10.214.1.1"))
+	n.flushConntrack(n.host)
+	n.flushConntrack(netip.Addr{})
 }

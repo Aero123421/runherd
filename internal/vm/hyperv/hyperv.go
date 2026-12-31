@@ -86,22 +86,24 @@ type Backend struct {
 	probed  time.Time
 	facts   facts
 
-	mu             sync.Mutex
-	vms            map[string]record
-	broken         map[string]error // VM IDs whose vm.json is unreadable or invalid
-	staleClosed    map[string]bool  // out-of-subnet VM IDs already given fail-closed ACLs
-	next           uint32           // which address a guest gets, see nth
-	port           int              // the guest port
-	dnsPort        int              // defaults to 53; tests may override
-	reach          api.Reach
-	enforcedLocal  *policy // rules for VMs using the host DNS proxy
-	enforcedDirect *policy // rules for legacy VMs using direct upstream DNS
-	noNAT          error
-	listener       *listener
-	dns            *dnsForwarder
-	reopenListener bool
-	reopenDNS      bool
-	yielding       bool
+	mu              sync.Mutex
+	vms             map[string]record
+	broken          map[string]error  // VM IDs whose vm.json is unreadable or invalid
+	staleClosed     map[string]string // out-of-subnet VM ID -> host MAC already given fail-closed ACLs
+	next            uint32            // which address a guest gets, see nth
+	port            int               // the guest port
+	dnsPort         int               // defaults to 53; tests may override
+	reach           api.Reach
+	enforcedLocal   *policy // rules for VMs using the host DNS proxy (nil while any record is broken)
+	enforcedDirect  *policy // rules for legacy VMs using direct upstream DNS (nil while any record is broken)
+	protectedLocal  *policy // last policy applied to all healthy in-subnet local-DNS VMs
+	protectedDirect *policy // last policy applied to all healthy in-subnet direct-DNS VMs
+	noNAT           error
+	listener        *listener
+	dns             *dnsForwarder
+	reopenListener  bool
+	reopenDNS       bool
+	yielding        bool
 }
 
 // record is what has to be known about a VM after a restart of the agent. It is on
@@ -366,7 +368,7 @@ func newBackend(o Options, sys system) (*Backend, error) {
 	b := &Backend{
 		Options: o, sys: sys, shell: newShell(sys.powershell, sys.bind, o.Log),
 		subnet: subnet.Masked(), host: subnet.Masked().Addr().Next(), port: api.GuestPort,
-		vms: map[string]record{}, broken: map[string]error{}, staleClosed: map[string]bool{}, next: rand.Uint32(),
+		vms: map[string]record{}, broken: map[string]error{}, staleClosed: map[string]string{}, next: rand.Uint32(),
 	}
 	b.images = &images{b: b, poke: make(chan struct{}, 1), bases: map[string]base{}, failures: map[string]failure{}}
 	entries, err := vm.ReadStateDir(b.path("vms"))
@@ -468,10 +470,13 @@ func (b *Backend) reloadBroken() {
 		}
 		b.vms[id] = diskRec
 		delete(b.broken, id)
+		delete(b.staleClosed, id)
 		if diskRec.LocalDNS {
 			b.enforcedLocal = nil
+			b.protectedLocal = nil
 		} else {
 			b.enforcedDirect = nil
+			b.protectedDirect = nil
 		}
 		b.mu.Unlock()
 	}
@@ -496,6 +501,18 @@ func (b *Backend) Name() string { return "hyperv" }
 
 // Images implements vm.Backend.
 func (b *Backend) Images() vm.Images { return b.images }
+
+// Close releases host resources owned by the backend, such as idle PowerShell
+// workers and the Windows job object handle. It is safe to call more than once.
+func (b *Backend) Close() error {
+	if b.shell != nil {
+		b.shell.close()
+	}
+	if c, ok := b.sys.(io.Closer); ok {
+		return c.Close()
+	}
+	return nil
+}
 
 // Attach implements vm.Backend. Hyper-V cannot use raw files as disks.
 func (b *Backend) Attach(context.Context, string, vm.Disk) error { return vm.ErrUnsupported }
@@ -1104,10 +1121,13 @@ func (b *Backend) remove(ctx context.Context, id string) error {
 		}
 		b.vms[id] = diskRec
 		delete(b.broken, id)
+		delete(b.staleClosed, id)
 		if diskRec.LocalDNS {
 			b.enforcedLocal = nil
+			b.protectedLocal = nil
 		} else {
 			b.enforcedDirect = nil
+			b.protectedDirect = nil
 		}
 		b.mu.Unlock()
 		r, hasRecord = diskRec, true
@@ -1172,7 +1192,13 @@ func (b *Backend) record(id string) (record, bool) {
 // Dial implements vm.Backend.
 func (b *Backend) Dial(ctx context.Context, id string, port int) (net.Conn, error) {
 	b.reloadBroken()
-	r, ok := b.record(id)
+	b.mu.Lock()
+	brokenErr := b.broken[id]
+	r, ok := b.vms[id]
+	b.mu.Unlock()
+	if brokenErr != nil {
+		return nil, fmt.Errorf("cannot dial VM %s: %w", id, brokenErr)
+	}
 	if !ok {
 		return nil, fmt.Errorf("there is no VM %s", id)
 	}

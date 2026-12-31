@@ -44,6 +44,27 @@ func TestScriptSetPortRuleContracts(t *testing.T) {
 		"Hyper-V did not install all temporary deny-all guard rules",
 		"keeping deny-all guard rules",
 		"failed to remove $($stillThere.Count) Hyper-V port rule(s) after $maxAttempts attempts",
+		"keeping previous rules",
+		"function Assert-NoReferencingVMFor($a, [string]$verb)",
+		"Assert-NoReferencingVMFor $a 'update network rules for'",
+		"function Set-VMNetworkProtection([string]$vmId, [string]$hostMac, $rules)",
+		"Set-VMNetworkProtection $vmId $a.hostMac $a.rules",
+		"Set-VMNetworkProtection $found.id $a.hostMac $a.rules",
+		"Set-VMNetworkAdapter -VM $vm -MacAddressSpoofing Off -DhcpGuard On -RouterGuard On -ErrorAction Stop",
+		"Get-VMNetworkAdapterAcl -VM $vm -ErrorAction Stop",
+		"function Get-ManagedRemoteMac($entry)",
+		"Get-ObjProp $entry 'IsMacAddress'",
+		"Get-ObjProp $entry 'IsRemote'",
+		"Get-ObjProp $entry 'RemoteAddress'",
+		"Get-ObjProp $entry 'LocalAddress'",
+		"Get-ObjProp $entry 'AclType'",
+		"Get-ObjProp $entry 'Applicability'",
+		"function Add-MissingMacAcls($vm, $entries, $specs)",
+		"function Assert-RequiredMacAcls($entries, $specs, [string]$guid)",
+		"Remove-VMNetworkAdapterAcl -InputObject $entry -Confirm:$false -ErrorAction Stop",
+		"Hyper-V did not apply required MAC ACL for VM $guid",
+		"unexpected MAC ACL(s) for VM $guid",
+		"$wantGuid -and $info.id -eq $wantGuid",
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("script.ps1 missing Set-PortRule contract: %s", want)
@@ -759,5 +780,318 @@ func TestBuildRejectsSavedState(t *testing.T) {
 	err = b.poweredOff(ctx, id)
 	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "saved") {
 		t.Fatalf("expected poweredOff to reject Saved state, got %v", err)
+	}
+}
+
+func TestProtectScriptOrderAndHostMAC(t *testing.T) {
+	// verify normal slot validates new rules before removing old rules.
+	normalStart := strings.Index(script, "if ((-not $hasHigh) -and ($maxUsed -lt 64))")
+	guardStart := strings.Index(script, "# Capacity or high-weight rule path:")
+	if normalStart < 0 || guardStart <= normalStart {
+		t.Fatalf("could not locate Set-PortRule normal slot block")
+	}
+	normalBlock := script[normalStart:guardStart]
+	addIdx := strings.Index(normalBlock, "InvokeMethod('AddFeatureSettings'")
+	verifyIdx := strings.Index(normalBlock, "keeping previous rules")
+	removeIdx := strings.Index(normalBlock, "Remove-PortRuleWithRetry $service $port $old")
+	if addIdx < 0 || verifyIdx <= addIdx || removeIdx <= verifyIdx {
+		t.Fatalf("Set-PortRule normal slot order wrong: add=%d verify=%d remove=%d", addIdx, verifyIdx, removeIdx)
+	}
+
+	// protect sends hostMac and re-protects when the host switch adapter MAC changes.
+	b, m := testBackend(t)
+	const id = "vm-1"
+	writeRecord(t, b, id, record{Address: netip.MustParseAddr("127.77.0.10"), VMID: testGUID1, Owner: "tok", LocalDNS: true, Base: "linux-x64@one.vhdx"})
+	const staleID = "stale-1"
+	writeRecord(t, b, staleID, record{Address: netip.MustParseAddr("10.213.0.10"), VMID: testGUID2, Owner: "tok-s", LocalDNS: true, Base: "linux-x64@one.vhdx"})
+
+	if err := b.Configure(t.Context(), api.Reach{}); err != nil {
+		t.Fatal(err)
+	}
+	reqs := m.requests(t, "protect")
+	if len(reqs) != 2 {
+		t.Fatalf("expected 2 initial protect calls (normal + stale), got %d", len(reqs))
+	}
+	for _, raw := range reqs {
+		var pr protectRequest
+		if err := json.Unmarshal(raw, &pr); err != nil {
+			t.Fatal(err)
+		}
+		if pr.HostMAC != "00-15-5D-01-02-03" {
+			t.Fatalf("protect %s HostMAC = %q, want 00-15-5D-01-02-03", pr.Name, pr.HostMAC)
+		}
+	}
+
+	// Same host MAC does not churn.
+	if err := b.Configure(t.Context(), api.Reach{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(m.requests(t, "protect")); got != 2 {
+		t.Fatalf("expected no duplicate protect calls, got %d", got)
+	}
+
+	// Rotating the virtual switch adapter MAC re-protects both normal and stale-subnet VMs.
+	rotated := inner
+	rotated.MAC = net.HardwareAddr{0, 0x15, 0x5d, 4, 5, 6}
+	m.setAdapters(lan, rotated)
+	if err := b.Configure(t.Context(), api.Reach{}); err != nil {
+		t.Fatal(err)
+	}
+	reqs = m.requests(t, "protect")
+	if len(reqs) != 4 {
+		t.Fatalf("expected re-protect for both VMs after host MAC change, got %d total", len(reqs))
+	}
+	for _, raw := range reqs[2:] {
+		var pr protectRequest
+		if err := json.Unmarshal(raw, &pr); err != nil {
+			t.Fatal(err)
+		}
+		if pr.HostMAC != "00-15-5D-04-05-06" {
+			t.Fatalf("re-protect %s HostMAC = %q, want 00-15-5D-04-05-06", pr.Name, pr.HostMAC)
+		}
+	}
+
+	// Missing/invalid host MAC fails closed without caching enforced*.
+	b2, m2 := testBackend(t)
+	writeRecord(t, b2, "vm-2", record{Address: netip.MustParseAddr("127.77.0.12"), VMID: testGUID1, Owner: "tok-2", LocalDNS: true, Base: "linux-x64@one.vhdx"})
+	badMAC := inner
+	badMAC.MAC = nil
+	m2.setAdapters(lan, badMAC)
+	if err := b2.Configure(t.Context(), api.Reach{}); err == nil || !strings.Contains(err.Error(), "host MAC") {
+		t.Fatalf("expected error for missing host MAC, got %v", err)
+	}
+	if len(m2.requests(t, "protect")) != 0 {
+		t.Fatalf("protect should not be called without valid host MAC")
+	}
+	b2.mu.Lock()
+	cached := b2.enforcedLocal != nil
+	b2.mu.Unlock()
+	if cached {
+		t.Fatal("enforcedLocal must not be cached when host MAC is invalid")
+	}
+}
+
+func TestStaleClosedTracksHostMACWithoutEnforcedCache(t *testing.T) {
+	b, m := testBackend(t)
+	writeRecord(t, b, "healthy-1", record{Address: netip.MustParseAddr("127.77.0.10"), VMID: testGUID1, Owner: "tok-h", LocalDNS: true, Base: "linux-x64@one.vhdx"})
+	writeRecord(t, b, "stale-1", record{Address: netip.MustParseAddr("10.213.0.10"), VMID: testGUID2, Owner: "tok-s", LocalDNS: true, Base: "linux-x64@one.vhdx"})
+
+	if err := b.Configure(t.Context(), api.Reach{}); err != nil {
+		t.Fatalf("initial Configure failed: %v", err)
+	}
+	b.mu.Lock()
+	// Simulate enforcedLocal/enforcedDirect/protected* being nil (e.g. healthy protect failed
+	// or was invalidated) while stale-1 was already closed with the initial host MAC.
+	b.enforcedLocal = nil
+	b.enforcedDirect = nil
+	b.protectedLocal = nil
+	b.protectedDirect = nil
+	staleMAC := b.staleClosed["stale-1"]
+	b.mu.Unlock()
+	if staleMAC != "00-15-5D-01-02-03" {
+		t.Fatalf("staleClosed[stale-1] = %q, want 00-15-5D-01-02-03", staleMAC)
+	}
+
+	// Same host MAC must not churn stale-1 even when enforced* are nil.
+	if err := b.Configure(t.Context(), api.Reach{}); err != nil {
+		t.Fatalf("Configure with same MAC failed: %v", err)
+	}
+	staleCount := func() []string {
+		var macs []string
+		for _, raw := range m.requests(t, "protect") {
+			var pr protectRequest
+			if err := json.Unmarshal(raw, &pr); err != nil {
+				t.Fatal(err)
+			}
+			if pr.Name == "runherd-stale-1" {
+				macs = append(macs, pr.HostMAC)
+			}
+		}
+		return macs
+	}
+	if got := staleCount(); !slices.Equal(got, []string{"00-15-5D-01-02-03"}) {
+		t.Fatalf("stale-1 protect HostMACs with unchanged MAC = %v, want [00-15-5D-01-02-03]", got)
+	}
+
+	// Rotating the host MAC must re-protect stale-1 even though enforced* are nil.
+	b.mu.Lock()
+	b.enforcedLocal = nil
+	b.enforcedDirect = nil
+	b.protectedLocal = nil
+	b.protectedDirect = nil
+	b.mu.Unlock()
+	rotated := inner
+	rotated.MAC = net.HardwareAddr{0, 0x15, 0x5d, 7, 8, 9}
+	m.setAdapters(lan, rotated)
+
+	if err := b.Configure(t.Context(), api.Reach{}); err != nil {
+		t.Fatalf("Configure after MAC rotation failed: %v", err)
+	}
+	if got := staleCount(); !slices.Equal(got, []string{"00-15-5D-01-02-03", "00-15-5D-07-08-09"}) {
+		t.Fatalf("stale-1 protect HostMACs = %v, want [00-15-5D-01-02-03 00-15-5D-07-08-09]", got)
+	}
+
+	// Invalid host MAC must fail closed even when stale-1 was previously closed.
+	badMAC := inner
+	badMAC.MAC = nil
+	m.setAdapters(lan, badMAC)
+	if err := b.Configure(t.Context(), api.Reach{}); err == nil || !strings.Contains(err.Error(), "host MAC") {
+		t.Fatalf("expected host MAC error with invalid MAC, got %v", err)
+	}
+}
+
+func TestBrokenRecordNoChurnAndTracksMACRotation(t *testing.T) {
+	b, m := testBackend(t)
+	brokenDir := b.path("vms", "broken-1")
+	if err := os.Mkdir(brokenDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(brokenDir, "vm.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b = openBackend(t, b.Options, m)
+	writeRecord(t, b, "healthy-local", record{Address: netip.MustParseAddr("127.77.0.10"), VMID: testGUID1, Owner: "tok-l", LocalDNS: true, Base: "linux-x64@one.vhdx"})
+	writeRecord(t, b, "healthy-direct", record{Address: netip.MustParseAddr("127.77.0.11"), VMID: testGUID2, Owner: "tok-d", LocalDNS: false, Base: "linux-x64@one.vhdx"})
+	writeRecord(t, b, "stale-1", record{Address: netip.MustParseAddr("10.213.0.10"), VMID: "33333333-3333-3333-3333-333333333333", Owner: "tok-s", LocalDNS: true, Base: "linux-x64@one.vhdx"})
+
+	reach1 := api.Reach{Block: prefixes("130.92.0.0/16")}
+	// First Configure protects healthy + stale, keeps enforced* nil, and returns error naming broken-1.
+	if err := b.Configure(t.Context(), reach1); err == nil || !strings.Contains(err.Error(), "broken-1") {
+		t.Fatalf("Configure #1 = %v, want error naming broken-1", err)
+	}
+	if got := len(m.requests(t, "protect")); got != 3 {
+		t.Fatalf("Configure #1 protect count = %d, want 3", got)
+	}
+	b.mu.Lock()
+	if b.enforcedLocal != nil || b.enforcedDirect != nil {
+		b.mu.Unlock()
+		t.Fatal("enforcedLocal/Direct must stay nil while broken-1 exists")
+	}
+	b.mu.Unlock()
+
+	// Repeating Configure with same reach & host MAC must keep failing without re-protecting healthy or stale VMs.
+	if err := b.Configure(t.Context(), reach1); err == nil || !strings.Contains(err.Error(), "broken-1") {
+		t.Fatalf("Configure #2 = %v, want error naming broken-1", err)
+	}
+	if got := len(m.requests(t, "protect")); got != 3 {
+		t.Fatalf("Configure #2 churned protect calls: got %d total, want 3", got)
+	}
+
+	// Rotating the host MAC while broken-1 still exists must re-protect healthy local, healthy direct, and stale-1.
+	rotated := inner
+	rotated.MAC = net.HardwareAddr{0, 0x15, 0x5d, 9, 8, 7}
+	m.setAdapters(lan, rotated)
+	if err := b.Configure(t.Context(), reach1); err == nil || !strings.Contains(err.Error(), "broken-1") {
+		t.Fatalf("Configure #3 (MAC rotation) = %v, want error naming broken-1", err)
+	}
+	reqs := m.requests(t, "protect")
+	if len(reqs) != 6 {
+		t.Fatalf("Configure #3 protect count = %d total, want 6", len(reqs))
+	}
+	seenRotated := map[string]bool{}
+	for _, raw := range reqs[3:] {
+		var pr protectRequest
+		if err := json.Unmarshal(raw, &pr); err != nil {
+			t.Fatal(err)
+		}
+		if pr.HostMAC != "00-15-5D-09-08-07" {
+			t.Fatalf("rotated protect %s HostMAC = %q, want 00-15-5D-09-08-07", pr.Name, pr.HostMAC)
+		}
+		seenRotated[pr.Name] = true
+	}
+	if !seenRotated["runherd-healthy-local"] || !seenRotated["runherd-healthy-direct"] || !seenRotated["runherd-stale-1"] {
+		t.Fatalf("missing VM on MAC rotation: %v", seenRotated)
+	}
+
+	// Repeating Configure after rotation must not churn.
+	if err := b.Configure(t.Context(), reach1); err == nil || !strings.Contains(err.Error(), "broken-1") {
+		t.Fatalf("Configure #4 = %v, want error naming broken-1", err)
+	}
+	if got := len(m.requests(t, "protect")); got != 6 {
+		t.Fatalf("Configure #4 churned protect calls: got %d total, want 6", got)
+	}
+
+	// Changing reach re-protects only healthy VMs (stale-1 already has the new host MAC).
+	reach2 := api.Reach{Block: prefixes("198.51.100.0/24")}
+	if err := b.Configure(t.Context(), reach2); err == nil || !strings.Contains(err.Error(), "broken-1") {
+		t.Fatalf("Configure #5 = %v, want error naming broken-1", err)
+	}
+	reqs = m.requests(t, "protect")
+	if len(reqs) != 8 {
+		t.Fatalf("Configure #5 protect count = %d total, want 8", len(reqs))
+	}
+	for _, raw := range reqs[6:] {
+		var pr protectRequest
+		if err := json.Unmarshal(raw, &pr); err != nil {
+			t.Fatal(err)
+		}
+		if pr.Name == "runherd-stale-1" {
+			t.Fatalf("stale-1 unexpectedly re-protected on reach-only change")
+		}
+	}
+}
+
+func TestDialRejectsBrokenRecord(t *testing.T) {
+	b, m := testBackend(t)
+	const id = "broken-dial"
+	dir := b.path("vms", id)
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	recordPath := filepath.Join(dir, "vm.json")
+	if err := os.WriteFile(recordPath, []byte(`{"address":"127.77.0.20","vm_id":"not-a-guid","owner":"tok"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b = openBackend(t, b.Options, m)
+	guest, err := net.Listen("tcp4", "127.77.0.20:0")
+	if err != nil {
+		t.Skip(err)
+	}
+	defer guest.Close()
+	port := guest.Addr().(*net.TCPAddr).Port
+
+	if _, err := b.Dial(t.Context(), id, port); err == nil || !strings.Contains(err.Error(), "invalid VM GUID") {
+		t.Fatalf("Dial() on broken record = %v, want invalid VM GUID error", err)
+	}
+
+	// Once vm.json is repaired, Dial recovers automatically.
+	if err := os.WriteFile(recordPath, []byte(`{"address":"127.77.0.20","vm_id":"`+testGUID1+`","owner":"tok"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := b.Dial(t.Context(), id, port)
+	if err != nil {
+		t.Fatalf("Dial() after record repair failed: %v", err)
+	}
+	_ = c.Close()
+}
+
+type closerMachine struct {
+	*machineForTest
+	mu     sync.Mutex
+	closes int
+}
+
+func (c *closerMachine) Close() error {
+	c.mu.Lock()
+	c.closes++
+	c.mu.Unlock()
+	return nil
+}
+
+func TestBackendCloseIdempotent(t *testing.T) {
+	b, m := testBackend(t)
+	cm := &closerMachine{machineForTest: m}
+	b.sys = cm
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cm.mu.Lock()
+	closes := cm.closes
+	cm.mu.Unlock()
+	if closes != 2 {
+		t.Fatalf("expected sys.Close forwarded, got %d", closes)
 	}
 }

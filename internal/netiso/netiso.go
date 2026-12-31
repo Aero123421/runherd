@@ -123,6 +123,13 @@ func New(c config.AgentNetwork, file string, log *slog.Logger) (*Network, error)
 		// Fail closed: a corrupt or unreadable policy file may have contained Block rules.
 		n.reach = api.Reach{Block: []netip.Prefix{allIPv4}}
 	}
+	if statePath := n.firewalldStatePath(); statePath != "" {
+		if _, _, ferr := readRegularFile(statePath); ferr == nil {
+			n.firewalldAdded.Store(true)
+		} else if !errors.Is(ferr, os.ErrNotExist) {
+			log.Warn("cannot read firewalld ownership state", "path", statePath, "error", ferr)
+		}
+	}
 	n.publishPolicy()
 	return n, nil
 }
@@ -189,9 +196,14 @@ func (n *Network) Listen(ctx context.Context, port int) (net.Listener, error) {
 	return l, nil
 }
 
+var errNetworkLeft = errors.New("the network for guests has already been closed")
+
 // up puts everything in place that does not belong to one guest, as far as it is
 // missing. The rules come first, so that nothing is open without them.
 func (n *Network) up() error {
+	if n.left {
+		return errNetworkLeft
+	}
 	near, local, err := hostNetworks()
 	if err != nil {
 		return fmt.Errorf("cannot find out which networks this machine is in: %w", err)
@@ -361,41 +373,67 @@ func mayHaveStaleSaved(kept bool, prev, next api.Reach) bool {
 	return !slices.Equal(prev.Block, next.Block)
 }
 
-func clearReachFile(path string) error {
-	info, err := os.Lstat(path)
+var failClosedReachJSON = []byte(`{"block":["0.0.0.0/0"]}`)
+
+func unionPrefixes(a, b []netip.Prefix) []netip.Prefix {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	out := make([]netip.Prefix, 0, len(a)+len(b))
+	for _, p := range a {
+		if !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	for _, p := range b {
+		if !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func failCloseReachInPlace(path string, expected os.FileInfo) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|unix.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("%s is not a regular file", path)
-	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC|unix.O_NOFOLLOW, 0o600)
+	finfo, err := f.Stat()
 	if err != nil {
+		_ = f.Close()
 		return err
 	}
-	_, err = f.Write([]byte("{}"))
+	if !finfo.Mode().IsRegular() || (expected != nil && !os.SameFile(expected, finfo)) {
+		_ = f.Close()
+		return fmt.Errorf("%s changed while failing closed reach file", path)
+	}
+	var writeErr error
+	if _, err = f.Write(failClosedReachJSON); err == nil {
+		err = f.Truncate(int64(len(failClosedReachJSON)))
+	} else {
+		// Disk may be full; truncate to 0 bytes so New() still fails closed.
+		writeErr = err
+		if _, serr := f.Seek(0, io.SeekStart); serr != nil {
+			writeErr = errors.Join(writeErr, serr)
+		}
+		if terr := f.Truncate(0); terr != nil {
+			writeErr = errors.Join(writeErr, terr)
+		}
+		err = nil
+	}
 	if err == nil {
 		err = f.Sync()
 	}
-	return errors.Join(err, f.Close())
-}
-
-func removeStaleReach(path string) error {
-	rmErr := os.Remove(path)
-	if rmErr == nil {
-		if syncErr := syncDir(filepath.Dir(path)); syncErr != nil {
-			return fmt.Errorf("cannot sync directory after removing stale reach file: %w", syncErr)
-		}
-		return nil
+	if cerr := f.Close(); err == nil {
+		err = cerr
 	}
-	if errors.Is(rmErr, os.ErrNotExist) {
-		return nil
+	if writeErr != nil {
+		return errors.Join(writeErr, err)
 	}
-	wrapped := fmt.Errorf("cannot remove stale reach file: %w", rmErr)
-	if clearErr := clearReachFile(path); clearErr != nil {
-		return errors.Join(wrapped, fmt.Errorf("cannot clear stale reach file: %w", clearErr))
+	if err != nil {
+		return err
 	}
-	return wrapped
+	return syncDir(filepath.Dir(path))
 }
 
 func readRegularFile(path string) ([]byte, os.FileInfo, error) {
@@ -457,22 +495,40 @@ func writeReachInPlace(path string, expected os.FileInfo, data []byte) (writeErr
 func sanitizeStaleReach(path string, next api.Reach) error {
 	raw, info, err := readRegularFile(path)
 	if errors.Is(err, os.ErrNotExist) {
+		// Nothing on disk; write fail-closed if next has Block rules so a restart
+		// does not treat a missing file as open internet.
+		if len(next.Block) == 0 {
+			return nil
+		}
+		data, merr := json.Marshal(api.Reach{Block: next.Block})
+		if merr != nil {
+			return merr
+		}
+		if _, werr := writeReachFile(path, data); werr != nil {
+			return fmt.Errorf("cannot sanitize stale reach file: %w", werr)
+		}
 		return nil
+	}
+	if err != nil {
+		// Keep non-regular files (symlinks, directories) in place so New() keeps failing closed.
+		return fmt.Errorf("cannot sanitize stale reach file: %w", err)
 	}
 	var onDisk api.Reach
-	if err != nil || json.Unmarshal(raw, &onDisk) != nil {
-		return removeStaleReach(path)
-	}
-	staleAllow := len(onDisk.Allow) > 0 && (!slices.Equal(onDisk.Allow, next.Allow) || !slices.Equal(onDisk.Block, next.Block))
-	staleProxy := onDisk.AllowProxy != nil && (!sameAddrPort(onDisk.AllowProxy, next.AllowProxy) || !vm.ProxyEndpoint(onDisk.AllowProxy, next.Block))
-	if !staleAllow && !staleProxy {
-		// No stale Allow or AllowProxy on disk; keep existing Block rules intact.
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' || json.Unmarshal(trimmed, &onDisk) != nil {
+		if ferr := failCloseReachInPlace(path, info); ferr != nil {
+			return fmt.Errorf("cannot sanitize stale reach file: %w", ferr)
+		}
 		return nil
 	}
-	if len(onDisk.Block) == 0 {
-		return removeStaleReach(path)
+	mergedBlock := unionPrefixes(onDisk.Block, next.Block)
+	staleBlock := !slices.Equal(onDisk.Block, mergedBlock)
+	staleAllow := len(onDisk.Allow) > 0 && (!slices.Equal(onDisk.Allow, next.Allow) || !slices.Equal(onDisk.Block, next.Block))
+	staleProxy := onDisk.AllowProxy != nil && (!sameAddrPort(onDisk.AllowProxy, next.AllowProxy) || !vm.ProxyEndpoint(onDisk.AllowProxy, mergedBlock))
+	if !staleAllow && !staleProxy && !staleBlock {
+		return nil
 	}
-	safe := api.Reach{Block: onDisk.Block}
+	safe := api.Reach{Block: mergedBlock}
 	if !staleAllow {
 		safe.Allow = onDisk.Allow
 	}
@@ -481,11 +537,18 @@ func sanitizeStaleReach(path string, next api.Reach) error {
 	}
 	data, err := json.Marshal(safe)
 	if err != nil {
-		return removeStaleReach(path)
+		if ferr := failCloseReachInPlace(path, info); ferr != nil {
+			return fmt.Errorf("cannot sanitize stale reach file: %w", ferr)
+		}
+		return nil
 	}
 	writeErr, syncErr := writeReachInPlace(path, info, data)
 	if writeErr != nil {
-		return errors.Join(fmt.Errorf("cannot sanitize stale reach file: %w", writeErr), removeStaleReach(path))
+		wrapped := fmt.Errorf("cannot sanitize stale reach file: %w", writeErr)
+		if ferr := failCloseReachInPlace(path, info); ferr != nil {
+			return errors.Join(wrapped, fmt.Errorf("cannot fail-close stale reach file: %w", ferr))
+		}
+		return wrapped
 	}
 	return syncErr
 }
@@ -495,6 +558,9 @@ func sanitizeStaleReach(path string, next api.Reach) error {
 func (n *Network) Set(r api.Reach) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.left {
+		return errNetworkLeft
+	}
 	if n.kept && n.listing != "" && n.allowedProxy() == n.loadedProxy && slices.Equal(r.Allow, n.reach.Allow) && slices.Equal(r.Block, n.reach.Block) && sameAddrPort(r.AllowProxy, n.reach.AllowProxy) {
 		return nil
 	}
@@ -540,6 +606,10 @@ func (n *Network) InUse(number int) bool {
 // of the interface; it goes away when nobody has one of them open any more.
 func (n *Network) Open(number, uid, queues int) ([]*os.File, error) {
 	n.mu.Lock()
+	if n.left {
+		n.mu.Unlock()
+		return nil, errNetworkLeft
+	}
 	if err := n.up(); err != nil {
 		n.mu.Unlock()
 		return nil, err
@@ -631,8 +701,15 @@ func uplinkMTU() int {
 // Restore admits a guest that has outlived the agent. The next call of another
 // method brings the rules up to date.
 func (n *Network) Restore(number int) {
+	if number < 1 || number > n.Max() {
+		n.log.Warn("ignoring out-of-range guest number during restore", "number", number, "max", n.Max(), "subnet", n.subnet)
+		return
+	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.left {
+		return
+	}
 	n.guests[number] = true
 	n.listing = ""
 	n.gen++
@@ -641,6 +718,9 @@ func (n *Network) Restore(number int) {
 // Close removes everything about a guest's link. It does not matter whether the
 // link was opened by this process, or whether it is still there.
 func (n *Network) Close(number int) error {
+	if number < 1 || number > n.Max() {
+		return fmt.Errorf("guest number %d is outside subnet %s (1..%d)", number, n.subnet, n.Max())
+	}
 	n.mu.Lock()
 	addr, linkRemoved, err := n.removeLocked(number)
 	n.mu.Unlock()
@@ -651,6 +731,9 @@ func (n *Network) Close(number int) error {
 }
 
 func (n *Network) removeLocked(number int) (addr netip.Addr, linkRemoved bool, err error) {
+	if number < 1 || number > n.Max() {
+		return netip.Addr{}, false, fmt.Errorf("guest number %d is outside subnet %s (1..%d)", number, n.subnet, n.Max())
+	}
 	var gone netlink.LinkNotFoundError
 	link, lerr := linkByName(LinkName(number))
 	if lerr == nil {
@@ -662,8 +745,10 @@ func (n *Network) removeLocked(number int) (addr netip.Addr, linkRemoved bool, e
 	if n.guests[number] {
 		delete(n.guests, number)
 		n.gen++
-		if cerr := n.change(n.element("delete", number)); cerr != nil {
-			return n.address(number), true, cerr
+		if !n.left {
+			if cerr := n.change(n.element("delete", number)); cerr != nil {
+				return n.address(number), true, cerr
+			}
 		}
 	}
 	return n.address(number), true, nil
@@ -692,6 +777,9 @@ func (n *Network) rollbackTapLocked(number, createdIndex int) (addr netip.Addr, 
 // flushConntrack removes stale kernel connection tracking entries for addr.
 // Callers must not hold n.mu so slow conntrack dumps never block DNS or other guests.
 func (n *Network) flushConntrack(addr netip.Addr) {
+	if !addr.Is4() || !n.subnet.Contains(addr) || addr == n.host {
+		return
+	}
 	// The kernel remembers open connections for days. Its table would fill up, and
 	// stray packets would reach the next guest with this address.
 	ip := connectionsOf(addr.AsSlice())
@@ -730,13 +818,22 @@ func (n *Network) Leave() error {
 	n.left = true
 	n.listing = ""
 	n.loadedProxy = netip.AddrPort{}
+	n.ports = ports{}
 	n.gen++
 	_, err := run(noRules, "nft", "-f", "-")
 	iptErr, fwErr := leaveOthersWith(n.firewalldAdded.Load())
+	var stateErr error
 	if fwErr == nil {
 		n.firewalldAdded.Store(false)
+		if statePath := n.firewalldStatePath(); statePath != "" {
+			if rmErr := os.Remove(statePath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				stateErr = fmt.Errorf("cannot remove firewalld ownership state: %w", rmErr)
+			} else if rmErr == nil {
+				stateErr = syncDir(filepath.Dir(statePath))
+			}
+		}
 	}
-	return errors.Join(err, removeHost(), iptErr, fwErr)
+	return errors.Join(err, removeHost(), iptErr, fwErr, stateErr)
 }
 
 // watch calls repair when a rule or an address of this machine has changed, and

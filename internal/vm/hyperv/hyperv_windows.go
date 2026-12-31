@@ -41,7 +41,7 @@ func New(o Options) (*Backend, error) {
 	if err != nil {
 		return nil, err
 	}
-	b, err := newBackend(o, thisMachine{job})
+	b, err := newBackend(o, &thisMachine{job: job})
 	if err != nil {
 		_ = windows.CloseHandle(job)
 		return nil, err
@@ -49,13 +49,35 @@ func New(o Options) (*Backend, error) {
 	return b, nil
 }
 
-type thisMachine struct{ job windows.Handle }
+type thisMachine struct {
+	mu  sync.Mutex
+	job windows.Handle
+}
 
-func (m thisMachine) bind(p *os.Process) (func() error, error) {
+func (m *thisMachine) Close() error {
+	m.mu.Lock()
+	job := m.job
+	m.job = 0
+	m.mu.Unlock()
+	if job == 0 || job == windows.InvalidHandle {
+		return nil
+	}
+	return os.NewSyscallError("CloseHandle", windows.CloseHandle(job))
+}
+
+func (m *thisMachine) bind(p *os.Process) (func() error, error) {
+	m.mu.Lock()
+	job := m.job
+	if job == 0 || job == windows.InvalidHandle {
+		m.mu.Unlock()
+		return nil, errors.New("Hyper-V backend is closed")
+	}
 	var err error
-	if e := p.WithHandle(func(h uintptr) { err = windows.AssignProcessToJobObject(m.job, windows.Handle(h)) }); e != nil {
+	if e := p.WithHandle(func(h uintptr) { err = windows.AssignProcessToJobObject(job, windows.Handle(h)) }); e != nil {
+		m.mu.Unlock()
 		return nil, e
 	}
+	m.mu.Unlock()
 	if err != nil {
 		return nil, os.NewSyscallError("AssignProcessToJobObject", err)
 	}
@@ -90,7 +112,7 @@ func (m thisMachine) bind(p *os.Process) (func() error, error) {
 const bootstrap = `$in = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false)); ` +
 	`. ([ScriptBlock]::Create((ConvertFrom-Json ($in.ReadLine())).script))`
 
-func (thisMachine) powershell() *exec.Cmd {
+func (*thisMachine) powershell() *exec.Cmd {
 	system, err := windows.GetSystemDirectory()
 	cmd := exec.Command(filepath.Join(system, `WindowsPowerShell\v1.0\powershell.exe`),
 		"-NoLogo", "-NoProfile", "-NonInteractive", "-InputFormat", "None", "-OutputFormat", "Text", "-ExecutionPolicy", "Bypass", "-Command", bootstrap)
@@ -130,7 +152,7 @@ func dnsAddr(sa windows.SocketAddress, ipv6IfIndex uint32) (netip.Addr, bool) {
 	return netip.Addr{}, false
 }
 
-func (thisMachine) adapters() (list []adapter, uplink int, err error) {
+func (*thisMachine) adapters() (list []adapter, uplink int, err error) {
 	var first *windows.IpAdapterAddresses
 	for size := uint32(16 << 10); ; {
 		buf := make([]byte, size)
@@ -173,7 +195,7 @@ func (thisMachine) adapters() (list []adapter, uplink int, err error) {
 	return list, int(index), nil
 }
 
-func (thisMachine) share(path string) error {
+func (*thisMachine) share(path string) error {
 	// S-1-5-83-0 are all virtual machines. The list replaces the previous one, to
 	// which Hyper-V may have added an entry for every VM.
 	sd, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)(A;;GR;;;S-1-5-83-0)")
@@ -191,7 +213,7 @@ func (thisMachine) share(path string) error {
 	return nil
 }
 
-func (thisMachine) pipe(path string) (io.ReadCloser, error) {
+func (*thisMachine) pipe(path string) (io.ReadCloser, error) {
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, err

@@ -264,14 +264,16 @@ func TestAllowProxySetReload(t *testing.T) {
 		t.Fatalf("unexpected nft call for unchanged AllowProxy:\n%s", got)
 	}
 
-	// Revoking AllowProxy when reach.json cannot be written still removes the stale
-	// reach file on disk (so restart does not revive it) and flushes the proxy set.
+	// Revoking AllowProxy when reach.json cannot be written still clears the stale
+	// allow_proxy in place (never deleting the file) and flushes the proxy set.
 	must(t, os.Mkdir(saved+".new", 0o700))
 	if err := n.Set(api.Reach{}); err == nil {
 		t.Fatal("expected persistence error when reach.json.new is blocked")
 	}
-	if _, err := os.Stat(saved); !os.IsNotExist(err) {
-		t.Fatalf("stale reach.json should have been removed on persistence failure, got err=%v", err)
+	rawSaved, err := os.ReadFile(saved)
+	must(t, err)
+	if strings.TrimSpace(string(rawSaved)) != "{}" {
+		t.Fatalf("expected sanitized empty reach object {}, got %q", string(rawSaved))
 	}
 	restarted, _ := plain(t, "10.213.0.0/16", saved)
 	if restarted.reach.AllowProxy != nil {
@@ -303,8 +305,8 @@ func TestAllowProxySetReload(t *testing.T) {
 	}
 	must(t, os.Remove(failFile))
 
-	// If reach.json cannot be removed either (non-empty directory), Set reports the
-	// removal failure while keeping kept=false and still updating nft rules.
+	// If reach.json cannot be sanitized either (non-empty directory), Set reports the
+	// sanitization failure while keeping kept=false and still updating nft rules.
 	unremovable := filepath.Join(dir, "reach-dir")
 	must(t, os.Mkdir(unremovable, 0o700))
 	must(t, os.WriteFile(filepath.Join(unremovable, "keep"), []byte("x"), 0o600))
@@ -312,11 +314,11 @@ func TestAllowProxySetReload(t *testing.T) {
 	n2.near = networks("10.0.5.0/24")
 	n2.local = []netip.Addr{netip.MustParseAddr("10.0.5.10")}
 	n2.listing = "initial"
-	err := n2.Set(api.Reach{})
-	if err == nil || !strings.Contains(err.Error(), "cannot remove stale reach file") {
-		t.Fatalf("expected stale reach removal error, got %v", err)
+	err = n2.Set(api.Reach{})
+	if err == nil || !strings.Contains(err.Error(), "cannot sanitize stale reach file") {
+		t.Fatalf("expected stale reach sanitize error, got %v", err)
 	}
 	if n2.kept {
-		t.Fatal("n2.kept must remain false when stale reach removal fails")
+		t.Fatal("n2.kept must remain false when stale reach sanitization fails")
 	}
 }

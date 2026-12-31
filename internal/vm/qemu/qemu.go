@@ -67,11 +67,10 @@ type Backend struct {
 	scan             func() (map[int]*survivor, error)
 	observe          func(*os.Process, procIdent) (processState, error)
 	closeNet         func(int) error
-
-	mu     sync.Mutex
-	guests map[string]*guest
-	last   int  // the number that was given out last
-	yield  bool // see Yield
+	mu               sync.Mutex
+	guests           map[string]*guest
+	last             int  // the number that was given out last
+	yield            bool // see Yield
 }
 
 var _ interface {
@@ -151,6 +150,8 @@ func (b *Backend) observeProc(p *os.Process, ident procIdent) (processState, err
 	return observeProcess(p, ident, "/proc")
 }
 
+var restoreNetwork = func(n *netiso.Network, number int) { n.Restore(number) }
+
 func (b *Backend) closeNetwork(number int) error {
 	if b.closeNet != nil {
 		return b.closeNet(number)
@@ -180,7 +181,14 @@ func New(o Options) (*Backend, error) {
 }
 
 func newBackend(o Options, scan func() (map[int]*survivor, error), observe func(*os.Process, procIdent) (processState, error)) (*Backend, error) {
-	network, err := netiso.New(o.Network, filepath.Join(o.Dir, "reach.json"), o.Log)
+	dir, err := filepath.Abs(o.Dir)
+	if err != nil {
+		return nil, err
+	}
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	}
+	network, err := netiso.New(o.Network, filepath.Join(dir, "reach.json"), o.Log)
 	if err != nil {
 		return nil, err
 	}
@@ -189,12 +197,12 @@ func newBackend(o Options, scan func() (map[int]*survivor, error), observe func(
 	}
 	// Starting anywhere keeps numbers from being used again soon after a restart.
 	b := &Backend{
-		dir: o.Dir, images: o.Images, nested: o.Nested, log: o.Log, net: network,
+		dir: dir, images: o.Images, nested: o.Nested, log: o.Log, net: network,
 		guests: map[string]*guest{}, last: rand.IntN(network.Max()),
 		scan: scan, observe: observe,
 	}
 
-	entries, err := os.ReadDir(o.Dir)
+	entries, err := os.ReadDir(dir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
@@ -234,39 +242,40 @@ func newBackend(o Options, scan func() (map[int]*survivor, error), observe func(
 			bad = append(bad, badEntry{g: g, err: err})
 			continue
 		}
-		if r.Number < 0 || r.Number > maxVMNumber {
+		if r.Number < 1 || r.Number > maxVMNumber {
 			bad = append(bad, badEntry{g: g, err: fmt.Errorf("invalid VM number %d", r.Number)})
 			continue
 		}
-		if r.Number > 0 {
-			if s := running[r.Number]; s != nil {
-				if dirID := s.vmDirID(o.Dir); dirID != "" && dirID != g.id {
-					// Another directory owns the open files of this survivor.
-					// Keep g.number at 0 so Destroy cannot close the live VM's TAP.
-					g.unverified = true
-					g.recoverErr = fmt.Errorf("process %d for VM number %d uses directory %s instead of %s", s.ident.pid, r.Number, dirID, g.id)
-					o.Log.Error("cannot match a running VM to its directory", "vm", g.id, "pid", s.ident.pid, "dir", dirID)
-				} else {
-					delete(running, r.Number)
-					claimed[r.Number] = g
-					g.number = r.Number
-					g.qemu, g.ident, g.extras = s.proc, s.ident, s.extraProcs()
-					if s.fdErr != nil {
-						o.Log.Warn("could not inspect open files of a running VM", "vm", g.id, "pid", s.ident.pid, "error", s.fdErr)
-					}
-					if g.lost = r.Number > network.Max() || r.Address != network.Guest(r.Number).Address; !g.lost {
-						network.Restore(g.number)
-					}
-				}
-			} else if owner := claimed[r.Number]; owner != nil {
-				// Another VM already claimed the running process for this number.
+		if s := running[r.Number]; s != nil {
+			if dirID := s.vmDirID(dir); dirID != "" && dirID != g.id {
+				// Another directory owns the open files of this survivor.
 				// Keep g.number at 0 so Destroy cannot close the live VM's TAP.
 				g.unverified = true
-				g.recoverErr = fmt.Errorf("process %d for VM number %d is already matched to directory %s instead of %s", owner.ident.pid, r.Number, owner.id, g.id)
-				o.Log.Error("cannot match a running VM to its directory", "vm", g.id, "pid", owner.ident.pid, "dir", owner.id)
+				g.recoverErr = fmt.Errorf("process %d for VM number %d uses directory %s instead of %s", s.ident.pid, r.Number, dirID, g.id)
+				o.Log.Error("cannot match a running VM to its directory", "vm", g.id, "pid", s.ident.pid, "dir", dirID)
 			} else {
+				delete(running, r.Number)
+				claimed[r.Number] = g
 				g.number = r.Number
+				g.qemu, g.ident, g.extras = s.proc, s.ident, s.extraProcs()
+				if s.fdErr != nil {
+					o.Log.Warn("could not inspect open files of a running VM", "vm", g.id, "pid", s.ident.pid, "error", s.fdErr)
+				}
+				if g.lost = r.Number > network.Max() || r.Address != network.Guest(r.Number).Address; !g.lost {
+					restoreNetwork(network, g.number)
+				}
 			}
+		} else if owner := claimed[r.Number]; owner != nil {
+			// Another VM already claimed the running process for this number.
+			// Keep g.number at 0 so Destroy cannot close the live VM's TAP.
+			g.unverified = true
+			g.recoverErr = fmt.Errorf("process %d for VM number %d is already matched to directory %s instead of %s", owner.ident.pid, r.Number, owner.id, g.id)
+			o.Log.Error("cannot match a running VM to its directory", "vm", g.id, "pid", owner.ident.pid, "dir", owner.id)
+		} else if r.Number <= network.Max() {
+			g.number = r.Number
+		} else {
+			g.lost = true
+			o.Log.Warn("ignoring out-of-range VM number for stopped VM", "vm", g.id, "number", r.Number, "max", network.Max())
 		}
 		b.guests[g.id] = g
 	}
@@ -280,6 +289,9 @@ func newBackend(o Options, scan func() (map[int]*survivor, error), observe func(
 			g.number = number
 			g.qemu, g.ident, g.extras = s.proc, s.ident, s.extraProcs()
 			g.unrecoverable = true
+			if g.lost = number < 1 || number > network.Max(); !g.lost {
+				restoreNetwork(network, number)
+			}
 			return true
 		}
 		return false
@@ -505,6 +517,9 @@ func (b *Backend) find(id string) (*guest, error) {
 
 // Attach implements vm.Backend. Attaching a disk again does nothing.
 func (b *Backend) Attach(ctx context.Context, id string, d vm.Disk) error {
+	if err := validSerial(d.Serial); err != nil {
+		return err
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -562,6 +577,19 @@ func (b *Backend) Attach(ctx context.Context, id string, d vm.Disk) error {
 	m.close()
 
 	if attempt.attached {
+		needCleanup := (attempt.cleanOrphans && !attempt.orphansCleaned) ||
+			(attempt.nodeSent && attempt.nodeName != "" && attempt.nodeName != attempt.attachedName && !attempt.nodeDefiniteFail && !attempt.nodeCleaned) ||
+			(attempt.fdKnown && !attempt.fdRemoved && attempt.nodeName != "" && attempt.nodeName != attempt.attachedName)
+		if needCleanup {
+			err = b.reconcileAttach(socket, d, attempt, err)
+		}
+		if errors.Is(err, vm.ErrAttachUncertain) {
+			b.setAttachUncertain(g, d.Serial, true)
+			if !errors.Is(err, vm.ErrAttached) {
+				return errors.Join(err, vm.ErrAttached)
+			}
+			return err
+		}
 		b.setAttachUncertain(g, d.Serial, false)
 		if err == nil {
 			err = ctx.Err()
@@ -584,10 +612,10 @@ func (b *Backend) Attach(ctx context.Context, id string, d vm.Disk) error {
 		err = uncertainError(err, nil)
 	}
 	switch {
-	case errors.Is(err, vm.ErrAttached):
-		b.setAttachUncertain(g, d.Serial, false)
 	case errors.Is(err, vm.ErrAttachUncertain):
 		b.setAttachUncertain(g, d.Serial, true)
+	case errors.Is(err, vm.ErrAttached):
+		b.setAttachUncertain(g, d.Serial, false)
 	default:
 		if attempt.attached && err != nil {
 			b.setAttachUncertain(g, d.Serial, false)
@@ -631,16 +659,20 @@ func (b *Backend) Yield(_ context.Context, yield bool) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.yield = yield
-	var pids []int
+	var idents []procIdent
 	for _, g := range b.guests {
 		if g.qemu != nil && b.observeLocked(g) == processRunning {
-			pids = append(pids, g.qemu.Pid)
+			if g.ident.pid > 0 && g.ident.startTime > 0 {
+				idents = append(idents, g.ident)
+			}
 			for _, extra := range g.extras {
-				pids = append(pids, extra.proc.Pid)
+				if extra.ident.pid > 0 && extra.ident.startTime > 0 {
+					idents = append(idents, extra.ident)
+				}
 			}
 		}
 	}
-	return prioritize(pids, yield)
+	return prioritize(idents, yield)
 }
 
 // valid keeps names of VMs from meaning another directory.
@@ -833,14 +865,20 @@ func (b *Backend) boot(g *guest, m *machine) error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("cannot start QEMU: %w", err)
 	}
+	ident, identErr := captureProcIdent("/proc", cmd.Process.Pid, g.number)
 	b.mu.Lock()
 	done := make(chan struct{})
 	g.qemu, g.owned, g.done = cmd.Process, true, done
+	if identErr == nil {
+		g.ident = ident
+	}
 	b.mu.Unlock()
 	go b.reap(g, cmd.Process, done)
 	// The agent is protected from being ended when memory runs out, and QEMU has
 	// inherited that. A VM should go before anything else on this machine.
-	if err := os.WriteFile(fmt.Sprintf("/proc/%d/oom_score_adj", cmd.Process.Pid), []byte("500"), 0); err != nil {
+	if identErr != nil {
+		b.log.Warn("other programs may be ended before a new VM when memory runs out", "vm", g.id, "error", identErr)
+	} else if err := writeOOMScoreAdj("/proc", ident, "500"); err != nil {
 		b.log.Warn("other programs may be ended before a new VM when memory runs out", "vm", g.id, "error", err)
 	}
 	socket.Close()
@@ -853,7 +891,9 @@ func (b *Backend) boot(g *guest, m *machine) error {
 	defer b.mu.Unlock()
 	g.starting = false
 	if b.yield {
-		if err := prioritize([]int{cmd.Process.Pid}, true); err != nil {
+		if identErr != nil {
+			b.log.Warn("a new VM gets in the way of the owner of this machine", "vm", g.id, "error", identErr)
+		} else if err := prioritize([]procIdent{ident}, true); err != nil {
 			b.log.Warn("a new VM gets in the way of the owner of this machine", "vm", g.id, "error", err)
 		}
 	}
@@ -877,7 +917,7 @@ func (b *Backend) Destroy(_ context.Context, id string) error {
 	b.mu.Lock()
 	number := g.number
 	b.mu.Unlock()
-	if number > 0 {
+	if number > 0 && (b.net == nil || number <= b.net.Max()) {
 		if err := b.closeNetwork(number); err != nil {
 			return err
 		}
@@ -1043,6 +1083,7 @@ func (b *Backend) confirmNoSurvivor(g *guest) (matched bool, err error) {
 	for num, s := range found {
 		if s.usesDir(g.dir) {
 			delete(found, num)
+			lost := b.net != nil && (num < 1 || num > b.net.Max())
 			b.mu.Lock()
 			g.number = num
 			g.qemu, g.ident, g.extras = s.proc, s.ident, s.extraProcs()
@@ -1050,8 +1091,12 @@ func (b *Backend) confirmNoSurvivor(g *guest) (matched bool, err error) {
 			g.unverified = false
 			g.vmJSONReadErr = false
 			g.recoverErr = nil
+			g.lost = lost
 			b.guests[g.id] = g
 			b.mu.Unlock()
+			if b.net != nil && !lost {
+				restoreNetwork(b.net, num)
+			}
 			return true, nil
 		}
 		if s.hasUnknownFiles() && unknownPID == 0 {
@@ -1079,18 +1124,23 @@ func (b *Backend) confirmNoSurvivor(g *guest) (matched bool, err error) {
 						return false, fmt.Errorf("cannot verify VM %s before deletion: VM number %d is already assigned to %s", g.id, r.Number, owner.id)
 					}
 					delete(found, r.Number)
+					lost := b.net != nil && r.Number > b.net.Max()
 					g.number = r.Number
 					g.qemu, g.ident, g.extras = s.proc, s.ident, s.extraProcs()
 					g.unrecoverable = true
 					g.unverified = false
 					g.vmJSONReadErr = false
 					g.recoverErr = nil
+					g.lost = lost
 					b.guests[g.id] = g
 					b.mu.Unlock()
+					if b.net != nil && !lost {
+						restoreNetwork(b.net, r.Number)
+					}
 					return true, nil
 				}
 				b.mu.Lock()
-				if b.numberOwnerLocked(g, r.Number) == nil {
+				if b.numberOwnerLocked(g, r.Number) == nil && (b.net == nil || r.Number <= b.net.Max()) {
 					g.number = r.Number
 				}
 				b.mu.Unlock()

@@ -80,7 +80,7 @@ func TestReachSaveFailurePreservesBlockAndClearsStaleProxy(t *testing.T) {
 	}
 
 	// 2. When Block changes and AllowProxy is now blocked, both Allow and
-	// AllowProxy must be cleared on disk while keeping existing Block.
+	// AllowProxy must be cleared on disk while keeping both prior and new Block.
 	must(t, os.WriteFile(saved, raw, 0o600))
 	n = newNet()
 	if err := n.Set(api.Reach{AllowProxy: &proxy, Block: networks("203.0.113.0/24", "10.0.5.0/24")}); err == nil {
@@ -90,12 +90,12 @@ func TestReachSaveFailurePreservesBlockAndClearsStaleProxy(t *testing.T) {
 	if restarted.reach.AllowProxy != nil || len(restarted.reach.Allow) != 0 {
 		t.Fatalf("expected stale Allow and AllowProxy cleared, got %+v", restarted.reach)
 	}
-	if !samePrefixes(restarted.reach.Block, networks("203.0.113.0/24")) {
-		t.Fatalf("expected existing Block preserved, got %v", restarted.reach.Block)
+	if !samePrefixes(restarted.reach.Block, networks("203.0.113.0/24", "10.0.5.0/24")) {
+		t.Fatalf("expected prior and new Block preserved, got %v", restarted.reach.Block)
 	}
 
-	// 3. Adding a new Block when there is no stale Allow or AllowProxy must not
-	// delete the existing Block file.
+	// 3. Adding a new Block when there is no stale Allow or AllowProxy must persist
+	// both prior and new Block rules instead of dropping the new Block.
 	blockOnly, err := json.Marshal(api.Reach{Block: networks("203.0.113.0/24")})
 	must(t, err)
 	must(t, os.WriteFile(saved, blockOnly, 0o600))
@@ -104,21 +104,73 @@ func TestReachSaveFailurePreservesBlockAndClearsStaleProxy(t *testing.T) {
 		t.Fatal("expected persistence error")
 	}
 	restarted = newNet()
-	if !samePrefixes(restarted.reach.Block, networks("203.0.113.0/24")) {
-		t.Fatalf("expected existing Block preserved on Block-only save failure, got %v", restarted.reach.Block)
+	if !samePrefixes(restarted.reach.Block, networks("203.0.113.0/24", "198.51.100.0/24")) {
+		t.Fatalf("expected prior and new Block preserved on Block-only save failure, got %v", restarted.reach.Block)
 	}
 
-	// 4. Corrupt reach file is still removed on save failure.
-	must(t, os.WriteFile(saved, []byte("{broken"), 0o600))
+	// 4. Removing Allow while adding Block with empty on-disk Block must clear Allow,
+	// keep the file, and persist the new Block (never delete into open internet).
+	allowOnly, err := json.Marshal(api.Reach{Allow: networks("10.1.0.0/16")})
+	must(t, err)
+	must(t, os.WriteFile(saved, allowOnly, 0o600))
 	n = newNet()
-	if n.kept {
-		t.Fatal("New must leave kept=false when reach file is corrupt")
+	if err := n.Set(api.Reach{Block: networks("198.51.100.0/24")}); err == nil {
+		t.Fatal("expected persistence error")
 	}
+	restarted = newNet()
+	if len(restarted.reach.Allow) != 0 || !samePrefixes(restarted.reach.Block, networks("198.51.100.0/24")) {
+		t.Fatalf("expected Allow cleared and new Block persisted, got %+v", restarted.reach)
+	}
+
+	// 5. Narrowing Block on save failure preserves prior Block restrictions (union).
+	twoBlocks, err := json.Marshal(api.Reach{Block: networks("203.0.113.0/24", "198.51.100.0/24")})
+	must(t, err)
+	must(t, os.WriteFile(saved, twoBlocks, 0o600))
+	n = newNet()
 	if err := n.Set(api.Reach{Block: networks("203.0.113.0/24")}); err == nil {
 		t.Fatal("expected persistence error")
 	}
-	if _, err := os.Stat(saved); !os.IsNotExist(err) {
-		t.Fatalf("corrupt reach file should have been removed, got err=%v", err)
+	restarted = newNet()
+	if !samePrefixes(restarted.reach.Block, networks("203.0.113.0/24", "198.51.100.0/24")) {
+		t.Fatalf("expected prior Block restrictions preserved on save failure, got %v", restarted.reach.Block)
+	}
+
+	// 6. Corrupt and null reach files are replaced with fail-closed 0.0.0.0/0, never deleted.
+	for _, bad := range []string{"{broken", "null\n", "[]"} {
+		must(t, os.WriteFile(saved, []byte(bad), 0o600))
+		n = newNet()
+		if n.kept {
+			t.Fatalf("New must leave kept=false for %q", bad)
+		}
+		if err := n.Set(api.Reach{Block: networks("203.0.113.0/24")}); err == nil {
+			t.Fatalf("expected persistence error for %q", bad)
+		}
+		restarted = newNet()
+		if !samePrefixes(restarted.reach.Block, []netip.Prefix{allIPv4}) {
+			t.Fatalf("expected fail-closed block for %q, got %v", bad, restarted.reach.Block)
+		}
+	}
+
+	// 7. Symlink reach file is kept in place (not followed or deleted) so New keeps failing closed.
+	target := filepath.Join(dir, "target.json")
+	must(t, os.WriteFile(target, []byte(`{"allow":["10.1.0.0/16"]}`), 0o600))
+	must(t, os.Remove(saved))
+	must(t, os.Symlink(target, saved))
+	n = newNet()
+	if err := n.Set(api.Reach{}); err == nil {
+		t.Fatal("expected persistence error for symlink reach file")
+	}
+	if _, err := os.Lstat(saved); err != nil {
+		t.Fatalf("symlink reach file must not be deleted: %v", err)
+	}
+	restarted = newNet()
+	if !samePrefixes(restarted.reach.Block, []netip.Prefix{allIPv4}) {
+		t.Fatalf("expected fail-closed block for symlink reach file, got %v", restarted.reach.Block)
+	}
+	targetBytes, err := os.ReadFile(target)
+	must(t, err)
+	if string(targetBytes) != `{"allow":["10.1.0.0/16"]}` {
+		t.Fatalf("symlink target was modified: %s", targetBytes)
 	}
 }
 

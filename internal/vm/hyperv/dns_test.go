@@ -447,3 +447,69 @@ func TestDNSForwarderCanceledContextRace(t *testing.T) {
 		}
 	}
 }
+
+func TestDNSMalformedQuestionCountRateLimited(t *testing.T) {
+	b, _ := testBackend(t)
+	d := newDNSForwarder(t.Context(), b, 0)
+	defer d.close()
+	d.udpRate = 0.001 // effectively no refill during test
+	d.udpBurst = 2
+
+	udpAddr := &net.UDPAddr{IP: net.IPv4(127, 77, 0, 10), Port: 53000}
+	send := func(q *dns.Msg) *dns.Msg {
+		w := &captureDNSWriter{remote: udpAddr}
+		d.ServeDNS(w, q)
+		return w.msg
+	}
+
+	// Zero-question query consumes token 1 and gets FORMERR.
+	q0 := new(dns.Msg)
+	if resp := send(q0); resp == nil || resp.Rcode != dns.RcodeFormatError {
+		t.Fatalf("0-question query #1: got %v, want FORMERR", resp)
+	}
+	// Two-question query consumes token 2 and gets FORMERR.
+	q2 := new(dns.Msg)
+	q2.Question = []dns.Question{
+		{Name: "a.example.", Qtype: dns.TypeA, Qclass: dns.ClassINET},
+		{Name: "b.example.", Qtype: dns.TypeA, Qclass: dns.ClassINET},
+	}
+	if resp := send(q2); resp == nil || resp.Rcode != dns.RcodeFormatError {
+		t.Fatalf("2-question query #2: got %v, want FORMERR", resp)
+	}
+	// Third malformed query exceeds burst and must be dropped without response.
+	if resp := send(q0); resp != nil {
+		t.Fatalf("0-question query #3: expected rate-limited drop, got %v", resp)
+	}
+	// Subsequent valid query from the same guest must also be rate-limited.
+	qValid := new(dns.Msg).SetQuestion(api.CacheHost+".", dns.TypeA)
+	if resp := send(qValid); resp != nil {
+		t.Fatalf("valid query after malformed burst: expected rate-limited drop, got %v", resp)
+	}
+
+	// A different guest with an exhausted busy slot also drops malformed queries.
+	other := netip.MustParseAddr("127.77.0.11")
+	d.stateMu.Lock()
+	d.guests[other] = &dnsGuestState{busy: maxDNSQueries, last: time.Now(), lim: d.guests[netip.MustParseAddr("127.77.0.10")].lim}
+	d.stateMu.Unlock()
+	w := &captureDNSWriter{remote: &net.TCPAddr{IP: net.IPv4(127, 77, 0, 11), Port: 53001}}
+	d.ServeDNS(w, q0)
+	if w.msg != nil {
+		t.Fatalf("malformed TCP query over busy limit should be dropped, got %v", w.msg)
+	}
+}
+
+type captureDNSWriter struct {
+	remote net.Addr
+	msg    *dns.Msg
+}
+
+func (w *captureDNSWriter) LocalAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(127, 77, 0, 1), Port: 53}
+}
+func (w *captureDNSWriter) RemoteAddr() net.Addr        { return w.remote }
+func (w *captureDNSWriter) WriteMsg(m *dns.Msg) error   { w.msg = m; return nil }
+func (w *captureDNSWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (w *captureDNSWriter) Close() error                { return nil }
+func (w *captureDNSWriter) TsigStatus() error           { return nil }
+func (w *captureDNSWriter) TsigTimersOnly(bool)         {}
+func (w *captureDNSWriter) Hijack()                     {}

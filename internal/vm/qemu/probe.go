@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -145,12 +146,46 @@ var firmwarePaths = []string{
 	"/usr/share/edk2/aarch64/QEMU_EFI.fd", "/usr/share/edk2/aarch64/QEMU_EFI.silent.fd",
 }
 
-func firmware() (string, error) { return findFirmware(firmwarePaths) }
+func firmware() (string, error) { return findFirmwareWith(firmwarePaths, os.Geteuid() == 0) }
 
-func findFirmware(paths []string) (string, error) {
+func findFirmware(paths []string) (string, error) { return findFirmwareWith(paths, false) }
+
+func checkFirmwareTraverse(path string) error {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	for dir := filepath.Dir(abs); ; dir = filepath.Dir(dir) {
+		st, err := os.Stat(dir)
+		if err != nil {
+			return err
+		}
+		if st.Mode().Perm()&0o001 == 0 {
+			return fmt.Errorf("directory %s is not traversable by QEMU VM users (mode %04o)", dir, st.Mode().Perm())
+		}
+		if dir == filepath.Dir(dir) {
+			break
+		}
+	}
+	return nil
+}
+
+func findFirmwareWith(paths []string, checkTraverse bool) (string, error) {
 	var problems []error
 	for _, path := range paths {
-		f, err := os.Open(path)
+		realPath, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				problems = append(problems, fmt.Errorf("%s: %w", path, err))
+			}
+			continue
+		}
+		realPath, err = filepath.Abs(realPath)
+		if err != nil {
+			problems = append(problems, fmt.Errorf("%s: %w", path, err))
+			continue
+		}
+		f, err := os.Open(realPath)
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
 				problems = append(problems, fmt.Errorf("%s: %w", path, err))
@@ -173,6 +208,11 @@ func findFirmware(paths []string) (string, error) {
 			problems = append(problems, fmt.Errorf("%s is empty", path))
 			continue
 		}
+		if st.Mode().Perm()&0o004 == 0 {
+			_ = f.Close()
+			problems = append(problems, fmt.Errorf("%s is not readable by QEMU VM users (mode %04o)", path, st.Mode().Perm()))
+			continue
+		}
 		var buf [1]byte
 		if n, err := f.Read(buf[:]); err != nil || n == 0 {
 			_ = f.Close()
@@ -183,7 +223,13 @@ func findFirmware(paths []string) (string, error) {
 			continue
 		}
 		_ = f.Close()
-		return path, nil
+		if checkTraverse {
+			if err := checkFirmwareTraverse(realPath); err != nil {
+				problems = append(problems, fmt.Errorf("%s: %w", realPath, err))
+				continue
+			}
+		}
+		return realPath, nil
 	}
 	base := errors.New("the firmware for VMs is missing, install the package qemu-efi-aarch64 (Debian, Ubuntu) or edk2-aarch64 (Fedora, Red Hat, Arch)")
 	if len(problems) > 0 {

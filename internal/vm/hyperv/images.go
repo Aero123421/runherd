@@ -223,7 +223,9 @@ func (i *images) prune(wanted []api.ImageSpec) {
 	defer i.b.mu.Unlock()
 	keep := map[string]bool{}
 	for _, r := range i.b.vms {
-		keep[r.Base] = true
+		if r.Base != "" {
+			keep[r.Base] = true
+		}
 	}
 	for name, base := range i.bases {
 		if slices.ContainsFunc(wanted, func(s api.ImageSpec) bool { return s.Name == name }) {
@@ -252,6 +254,11 @@ func (i *images) prune(wanted []api.ImageSpec) {
 func (i *images) hasUnknownVM() bool {
 	if len(i.b.broken) > 0 {
 		return true
+	}
+	for _, r := range i.b.vms {
+		if !r.Build && r.Base == "" {
+			return true
+		}
 	}
 	vmEntries, err := vm.ReadStateDir(i.b.path("vms"))
 	if err != nil {

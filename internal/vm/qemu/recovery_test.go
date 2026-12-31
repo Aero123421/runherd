@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/netiso"
 )
 
 func testLogger() (*slog.Logger, *strings.Builder) {
@@ -165,9 +166,154 @@ func TestFindFirmware(t *testing.T) {
 	if _, err := findFirmware([]string{subdir, empty}); err == nil || !strings.Contains(err.Error(), "not a regular file") || !strings.Contains(err.Error(), "empty") {
 		t.Fatalf("invalid firmware candidates: %v", err)
 	}
+	realGood, err := filepath.EvalSymlinks(good)
+	must(t, err)
 	got, err := findFirmware([]string{missing, subdir, empty, link})
-	if err != nil || got != link {
-		t.Fatalf("findFirmware = (%q, %v), want (%q, nil)", got, err, link)
+	if err != nil || got != realGood {
+		t.Fatalf("findFirmware = (%q, %v), want (%q, nil)", got, err, realGood)
+	}
+
+	// Non-world-readable firmware must be rejected even if readable by root/owner.
+	secret := filepath.Join(dir, "secret.fd")
+	must(t, os.WriteFile(secret, []byte("UEFI"), 0o600))
+	if _, err := findFirmware([]string{secret}); err == nil || !strings.Contains(err.Error(), "not readable by QEMU VM users") {
+		t.Fatalf("non-world-readable firmware accepted: %v", err)
+	}
+
+	// With traversal check enabled, parent dir without other-execute must be rejected.
+	if _, err := findFirmwareWith([]string{good}, true); err == nil || !strings.Contains(err.Error(), "not traversable") {
+		t.Fatalf("firmware in non-traversable dir accepted: %v", err)
+	}
+	pubDir, err := os.MkdirTemp("", "fw-pub-*")
+	must(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(pubDir) })
+	must(t, os.Chmod(pubDir, 0o755))
+	pubFW := filepath.Join(pubDir, "fw.fd")
+	must(t, os.WriteFile(pubFW, []byte("UEFI"), 0o644))
+	realPubFW, err := filepath.EvalSymlinks(pubFW)
+	must(t, err)
+	if got, err := findFirmwareWith([]string{pubFW}, true); err != nil || got != realPubFW {
+		t.Fatalf("findFirmwareWith traversable = (%q, %v), want (%q, nil)", got, err, realPubFW)
+	}
+
+	// Symlink in non-traversable dir pointing to traversable target resolves and returns realPath.
+	privLink := filepath.Join(dir, "priv-link.fd")
+	must(t, os.Symlink(pubFW, privLink))
+	if got, err := findFirmwareWith([]string{privLink}, true); err != nil || got != realPubFW {
+		t.Fatalf("findFirmwareWith privLink->pubFW = (%q, %v), want (%q, nil)", got, err, realPubFW)
+	}
+
+	// Symlink chain through non-traversable intermediate dir resolves to traversable realPath.
+	pubLink := filepath.Join(pubDir, "pub-link.fd")
+	must(t, os.Symlink(privLink, pubLink))
+	if got, err := findFirmwareWith([]string{pubLink}, true); err != nil || got != realPubFW {
+		t.Fatalf("findFirmwareWith pubLink->privLink->pubFW = (%q, %v), want (%q, nil)", got, err, realPubFW)
+	}
+
+	// Symlink in traversable dir pointing to non-traversable target must be rejected.
+	badTargetLink := filepath.Join(pubDir, "bad-target-link.fd")
+	must(t, os.Symlink(good, badTargetLink))
+	if _, err := findFirmwareWith([]string{badTargetLink}, true); err == nil || !strings.Contains(err.Error(), "not traversable") {
+		t.Fatalf("symlink to non-traversable firmware accepted: %v", err)
+	}
+}
+
+func TestPrioritizeAndOOMScoreVerifyIdentity(t *testing.T) {
+	procDir := t.TempDir()
+	// Valid VM process 100 (UID userBase+5, starttime 777) with two threads.
+	p100 := writeFakeProcEntry(t, procDir, 100, userBase+5, 'S', 777, nil)
+	must(t, os.MkdirAll(filepath.Join(p100, "task", "100"), 0o700))
+	must(t, os.MkdirAll(filepath.Join(p100, "task", "102"), 0o700))
+	must(t, os.WriteFile(filepath.Join(p100, "oom_score_adj"), []byte("0"), 0o600))
+
+	// Spoofed userspace vhost-100 (unprivileged, has VmSize).
+	pSpoof := writeFakeProcEntry(t, procDir, 200, 1000, 'S', 111, nil)
+	must(t, os.WriteFile(filepath.Join(pSpoof, "comm"), []byte("vhost-100\n"), 0o600))
+	must(t, os.WriteFile(filepath.Join(pSpoof, "status"), []byte("Name:\tvhost-100\nPPid:\t1\nUid:\t1000\t1000\t1000\t1000\nVmSize:\t4096 kB\n"), 0o600))
+
+	// Spoofed root userspace vhost-100 (UID 0, PPid 2, still has VmSize).
+	pRootSpoof := writeFakeProcEntry(t, procDir, 201, 0, 'S', 112, nil)
+	must(t, os.WriteFile(filepath.Join(pRootSpoof, "comm"), []byte("vhost-100\n"), 0o600))
+	must(t, os.WriteFile(filepath.Join(pRootSpoof, "status"), []byte("Name:\tvhost-100\nPPid:\t2\nUid:\t0\t0\t0\t0\nVmSize:\t4096 kB\n"), 0o600))
+
+	// Real kernel thread vhost-100 (UID 0, PPid 2, no VmSize).
+	pKthread := writeFakeProcEntry(t, procDir, 202, 0, 'S', 113, nil)
+	must(t, os.WriteFile(filepath.Join(pKthread, "comm"), []byte("vhost-100\n"), 0o600))
+	must(t, os.WriteFile(filepath.Join(pKthread, "status"), []byte("Name:\tvhost-100\nPPid:\t2\nUid:\t0\t0\t0\t0\n"), 0o600))
+
+	// PID reused with wrong starttime or UID.
+	pReused := writeFakeProcEntry(t, procDir, 300, userBase+6, 'S', 888, nil)
+	must(t, os.MkdirAll(filepath.Join(pReused, "task", "300"), 0o700))
+	must(t, os.WriteFile(filepath.Join(pReused, "oom_score_adj"), []byte("0"), 0o600))
+	pReusedKthread := writeFakeProcEntry(t, procDir, 301, 0, 'S', 114, nil)
+	must(t, os.WriteFile(filepath.Join(pReusedKthread, "comm"), []byte("vhost-300\n"), 0o600))
+	must(t, os.WriteFile(filepath.Join(pReusedKthread, "status"), []byte("Name:\tvhost-300\nPPid:\t2\nUid:\t0\t0\t0\t0\n"), 0o600))
+
+	seen := map[int]int{}
+	must(t, prioritizeIn(procDir, []procIdent{
+		{pid: 100, number: 5, startTime: 777},
+		{pid: 300, number: 6, startTime: 999}, // wrong starttime
+		{pid: 300, number: 5, startTime: 888}, // wrong VM UID
+		{pid: 300, number: 6, startTime: 0},   // missing starttime
+	}, func(tid int) error {
+		seen[tid]++
+		return nil
+	}))
+	for _, want := range []int{100, 102, 202} {
+		if seen[want] == 0 {
+			t.Errorf("expected thread %d to be prioritized, seen=%v", want, seen)
+		}
+	}
+	for _, forbid := range []int{200, 201, 300, 301} {
+		if seen[forbid] != 0 {
+			t.Errorf("thread %d must not be prioritized, seen=%v", forbid, seen)
+		}
+	}
+
+	// writeOOMScoreAdj refuses mismatched identity and writes when matching.
+	if err := writeOOMScoreAdj(procDir, procIdent{pid: 300, number: 6, startTime: 999}, "500"); err == nil {
+		t.Fatal("expected writeOOMScoreAdj error on wrong starttime")
+	}
+	if got, _ := os.ReadFile(filepath.Join(pReused, "oom_score_adj")); string(got) != "0" {
+		t.Fatalf("oom_score_adj modified despite wrong starttime: %q", got)
+	}
+	must(t, writeOOMScoreAdj(procDir, procIdent{pid: 100, number: 5, startTime: 777}, "500"))
+	if got, _ := os.ReadFile(filepath.Join(p100, "oom_score_adj")); string(got) != "500" {
+		t.Fatalf("oom_score_adj not written for verified process: %q", got)
+	}
+	if _, err := captureProcIdent(procDir, 100, 9); err == nil {
+		t.Fatal("captureProcIdent accepted mismatched VM number")
+	}
+	if ident, err := captureProcIdent(procDir, 100, 5); err != nil || ident.startTime != 777 {
+		t.Fatalf("captureProcIdent = (%+v, %v), want starttime 777", ident, err)
+	}
+}
+
+func TestRelativeAndSymlinkVMDirNormalized(t *testing.T) {
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real-vms")
+	vmDir := filepath.Join(realDir, "vm-rel")
+	must(t, os.MkdirAll(vmDir, 0o700))
+	must(t, os.WriteFile(filepath.Join(vmDir, "disk.qcow2"), []byte("keep"), 0o600))
+	linkDir := filepath.Join(base, "link-vms")
+	must(t, os.Symlink(realDir, linkDir))
+
+	p := startSleep(t)
+	t.Chdir(base)
+	log, _ := testLogger()
+	for _, input := range []string{"real-vms", "link-vms"} {
+		b, err := newBackend(testOptions(input, "10.213.0.0/16", log), func() (map[int]*survivor, error) {
+			return map[int]*survivor{
+				2: {ident: procIdent{pid: p.Pid, number: 2}, proc: p, files: []string{filepath.Join(vmDir, "disk.qcow2")}},
+			}, nil
+		}, nil)
+		must(t, err)
+		if b.dir != realDir {
+			t.Fatalf("input %q normalized to %q, want %q", input, b.dir, realDir)
+		}
+		if b.guests["vm-rel"] == nil || b.guests["vm-rel"].qemu != p {
+			t.Fatalf("input %q failed to recover vm-rel from absolute /proc fd path: %+v", input, b.guests["vm-rel"])
+		}
 	}
 }
 
@@ -883,6 +1029,67 @@ func TestConflictingStaleVMJSONDoesNotCloseLiveVMTAP(t *testing.T) {
 		must(t, b.Destroy(context.Background(), "vm-d"))
 		if len(*closed) != 1 || (*closed)[0] != 5 {
 			t.Fatalf("Destroy(vm-d) closed %v, want [5]", *closed)
+		}
+	})
+
+	t.Run("matchByDir restores network lease for in-range number and marks out-of-range lost", func(t *testing.T) {
+		origRestore := restoreNetwork
+		var restored []int
+		restoreNetwork = func(n *netiso.Network, number int) {
+			restored = append(restored, number)
+			n.Restore(number)
+		}
+		t.Cleanup(func() { restoreNetwork = origRestore })
+
+		dir := t.TempDir()
+		corruptDir := filepath.Join(dir, "corrupt")
+		zeroDir := filepath.Join(dir, "zero")
+		emptyObjDir := filepath.Join(dir, "empty-obj")
+		oorDir := filepath.Join(dir, "oor-run")
+		oorStoppedDir := filepath.Join(dir, "oor-stop")
+		for _, d := range []string{corruptDir, zeroDir, emptyObjDir, oorDir, oorStoppedDir} {
+			must(t, os.MkdirAll(d, 0o700))
+		}
+		must(t, os.WriteFile(filepath.Join(corruptDir, "vm.json"), []byte("{"), 0o600))
+		must(t, os.WriteFile(filepath.Join(zeroDir, "vm.json"), []byte(`{"number":0}`), 0o600))
+		must(t, os.WriteFile(filepath.Join(emptyObjDir, "vm.json"), []byte(`{}`), 0o600))
+		must(t, os.WriteFile(filepath.Join(oorDir, "vm.json"), []byte("{"), 0o600))
+		must(t, os.WriteFile(filepath.Join(oorStoppedDir, "vm.json"), []byte(`{"number":301,"address":"10.213.1.46/32"}`), 0o600))
+
+		p2, p3, p4, p300 := startSleep(t), startSleep(t), startSleep(t), startSleep(t)
+		log, _ := testLogger()
+		b, err := newBackend(testOptions(dir, "10.214.0.0/24", log), func() (map[int]*survivor, error) {
+			return map[int]*survivor{
+				2:   {ident: procIdent{pid: p2.Pid, number: 2}, proc: p2, files: []string{filepath.Join(corruptDir, "disk.qcow2")}},
+				3:   {ident: procIdent{pid: p3.Pid, number: 3}, proc: p3, files: []string{filepath.Join(zeroDir, "disk.qcow2")}},
+				4:   {ident: procIdent{pid: p4.Pid, number: 4}, proc: p4, files: []string{filepath.Join(emptyObjDir, "disk.qcow2")}},
+				300: {ident: procIdent{pid: p300.Pid, number: 300}, proc: p300, files: []string{filepath.Join(oorDir, "disk.qcow2")}},
+			}, nil
+		}, nil)
+		must(t, err)
+		for _, id := range []string{"corrupt", "zero", "empty-obj"} {
+			if b.guests[id] == nil || b.guests[id].qemu == nil || b.guests[id].lost {
+				t.Fatalf("expected %s recovered and not lost, got %+v", id, b.guests[id])
+			}
+		}
+		if b.guests["oor-run"] == nil || !b.guests["oor-run"].lost {
+			t.Fatalf("expected oor-run marked lost, got %+v", b.guests["oor-run"])
+		}
+		if b.guests["oor-stop"] == nil || b.guests["oor-stop"].number != 0 || !b.guests["oor-stop"].lost {
+			t.Fatalf("expected oor-stop number cleared and marked lost, got %+v", b.guests["oor-stop"])
+		}
+		wantRestored := map[int]bool{2: true, 3: true, 4: true}
+		gotRestored := map[int]bool{}
+		for _, n := range restored {
+			gotRestored[n] = true
+		}
+		if len(gotRestored) != len(wantRestored) || !gotRestored[2] || !gotRestored[3] || !gotRestored[4] || gotRestored[300] {
+			t.Fatalf("restored numbers = %v, want {2,3,4} without 300", restored)
+		}
+		closed := recordClose(b)
+		must(t, b.Destroy(context.Background(), "oor-stop"))
+		if len(*closed) != 0 {
+			t.Fatalf("Destroy(oor-stop) closed out-of-range numbers %v", *closed)
 		}
 	})
 

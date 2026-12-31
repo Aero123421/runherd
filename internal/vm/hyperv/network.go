@@ -154,6 +154,25 @@ func hasAddr(prefixes []netip.Prefix, addr netip.Addr) bool {
 // policyFor builds the guest network policy for the current DNS mode.
 var errTooManyNetworks = errors.New("network.allow_private and network.block: Hyper-V machines can handle up to 200 networks")
 
+func hostLinkMAC(s surroundings) string {
+	if s.link == nil || len(s.link.MAC) != 6 {
+		return ""
+	}
+	allZero, allFF := true, true
+	for _, b := range s.link.MAC {
+		if b != 0 {
+			allZero = false
+		}
+		if b != 0xff {
+			allFF = false
+		}
+	}
+	if allZero || allFF {
+		return ""
+	}
+	return windowsMAC(s.link.MAC)
+}
+
 func (b *Backend) failClosedPolicy(localDNS bool) policy {
 	return policy{subnet: b.subnet, host: b.host, port: b.port, localDNS: localDNS, failClosed: true}
 }
@@ -171,7 +190,7 @@ func (b *Backend) policyFor(s surroundings, localDNS bool) (policy, error) {
 			reach.AllowProxy = nil
 		}
 	}
-	p := policy{subnet: b.subnet, host: b.host, port: b.port, localDNS: localDNS, reach: reach}
+	p := policy{subnet: b.subnet, host: b.host, port: b.port, localDNS: localDNS, hostMAC: hostLinkMAC(s), reach: reach}
 	if localDNS {
 		p.dns = []netip.Addr{b.host}
 	} else {
@@ -218,7 +237,8 @@ func (b *Backend) Configure(ctx context.Context, r api.Reach) error {
 
 type protectRequest struct {
 	vmTarget
-	Rules []rule `json:"rules"`
+	HostMAC string `json:"hostMac,omitempty"`
+	Rules   []rule `json:"rules"`
 }
 
 // enforce brings the rules of all VMs up to date and refreshes upstream DNS servers.
@@ -237,6 +257,7 @@ func (b *Backend) enforce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	hostMAC := hostLinkMAC(s)
 	var policyErr error
 	wantLocal, err := b.policyFor(s, true)
 	if err != nil {
@@ -245,6 +266,7 @@ func (b *Backend) enforce(ctx context.Context) error {
 		}
 		policyErr = err
 		wantLocal = b.failClosedPolicy(true)
+		wantLocal.hostMAC = hostMAC
 	}
 	wantDirect, err := b.policyFor(s, false)
 	if err != nil {
@@ -253,26 +275,35 @@ func (b *Backend) enforce(ctx context.Context) error {
 		}
 		policyErr = err
 		wantDirect = b.failClosedPolicy(false)
+		wantDirect.hostMAC = hostMAC
 	}
 	b.mu.Lock()
-	beforeLocal, beforeDirect := b.enforcedLocal, b.enforcedDirect
-	hasLocal, hasDirect, hasStale := false, false, false
+	brokenIDs := slices.Sorted(maps.Keys(b.broken))
+	var brokenErr error
+	if len(brokenIDs) > 0 {
+		brokenErr = fmt.Errorf("cannot enforce network policy on VM(s) with invalid vm.json: %s", strings.Join(brokenIDs, ", "))
+		b.enforcedLocal = nil
+		b.enforcedDirect = nil
+	}
+	beforeLocal, beforeDirect := b.protectedLocal, b.protectedDirect
+	hasActualLocal, hasActualDirect, hasStale := false, false, false
 	for id, r := range b.vms {
 		if _, broken := b.broken[id]; broken {
 			continue
 		}
 		if !b.subnetContainsGuest(r.Address) {
-			if !b.staleClosed[id] {
+			if hostMAC == "" || b.staleClosed[id] != hostMAC {
 				hasStale = true
 			}
 			continue
 		}
 		if r.LocalDNS {
-			hasLocal = true
+			hasActualLocal = true
 		} else {
-			hasDirect = true
+			hasActualDirect = true
 		}
 	}
+	hasLocal, hasDirect := hasActualLocal, hasActualDirect
 	if !hasLocal && !hasDirect {
 		if dnsSrv != nil {
 			hasLocal = true
@@ -290,37 +321,87 @@ func (b *Backend) enforce(ctx context.Context) error {
 	needLocal := hasLocal && (beforeLocal == nil || !reflect.DeepEqual(*beforeLocal, wantLocal))
 	needDirect := hasDirect && (beforeDirect == nil || !reflect.DeepEqual(*beforeDirect, wantDirect))
 	if !needLocal && !needDirect && !hasStale {
-		return policyErr
+		if brokenErr == nil {
+			b.mu.Lock()
+			if len(b.broken) == 0 {
+				if hasLocal && b.enforcedLocal == nil && b.protectedLocal != nil && reflect.DeepEqual(*b.protectedLocal, wantLocal) {
+					b.enforcedLocal = b.protectedLocal
+				}
+				if hasDirect && b.enforcedDirect == nil && b.protectedDirect != nil && reflect.DeepEqual(*b.protectedDirect, wantDirect) {
+					b.enforcedDirect = b.protectedDirect
+				}
+			}
+			b.mu.Unlock()
+		}
+		return errors.Join(policyErr, brokenErr)
 	}
 
 	b.starting.Lock()
 	defer b.starting.Unlock()
 	b.mu.Lock()
+	brokenIDs = slices.Sorted(maps.Keys(b.broken))
+	if len(brokenIDs) > 0 {
+		brokenErr = fmt.Errorf("cannot enforce network policy on VM(s) with invalid vm.json: %s", strings.Join(brokenIDs, ", "))
+	} else {
+		brokenErr = nil
+	}
 	vms := make(map[string]record, len(b.vms))
 	staleDone := maps.Clone(b.staleClosed)
+	hasActualLocal, hasActualDirect = false, false
 	for id, r := range b.vms {
 		if _, broken := b.broken[id]; broken {
 			continue
 		}
 		vms[id] = r
+		if b.subnetContainsGuest(r.Address) {
+			if r.LocalDNS {
+				hasActualLocal = true
+			} else {
+				hasActualDirect = true
+			}
+		}
 	}
-	if needLocal {
+	if needLocal || brokenErr != nil {
 		b.enforcedLocal = nil
 	}
-	if needDirect {
+	if needDirect || brokenErr != nil {
 		b.enforcedDirect = nil
 	}
+	if needLocal {
+		b.protectedLocal = nil
+	}
+	if needDirect {
+		b.protectedDirect = nil
+	}
 	b.mu.Unlock()
+
+	needAnyProtect := false
+	for id, r := range vms {
+		if !b.subnetContainsGuest(r.Address) {
+			if hostMAC == "" || staleDone[id] != hostMAC {
+				needAnyProtect = true
+				break
+			}
+			continue
+		}
+		if (r.LocalDNS && needLocal) || (!r.LocalDNS && needDirect) {
+			needAnyProtect = true
+			break
+		}
+	}
+	if needAnyProtect && hostMAC == "" {
+		return errors.Join(policyErr, brokenErr, errors.New("cannot enforce network policy: the network of the guests has no valid host MAC address"))
+	}
 
 	var localErr, directErr, staleErr error
 	var newlyClosed []string
 	for id, r := range vms {
 		if !b.subnetContainsGuest(r.Address) {
-			if staleDone[id] {
+			if staleDone[id] == hostMAC {
 				continue
 			}
 			p := b.failClosedPolicy(r.LocalDNS)
-			in := protectRequest{vmTarget: b.targetFor(id, r, true), Rules: p.rules(r.Address, false)}
+			in := protectRequest{vmTarget: b.targetFor(id, r, true), HostMAC: hostMAC, Rules: p.rules(r.Address, false)}
 			if e := b.shell.call(ctx, time.Minute, "protect", in, nil); e != nil {
 				staleErr = errors.Join(staleErr, fmt.Errorf("cannot isolate stale-subnet VM %s: %w", id, e))
 			} else {
@@ -338,7 +419,7 @@ func (b *Backend) enforce(ctx context.Context) error {
 		if r.LocalDNS {
 			p = wantLocal
 		}
-		in := protectRequest{vmTarget: b.targetFor(id, r, true), Rules: p.rules(r.Address, r.Build)}
+		in := protectRequest{vmTarget: b.targetFor(id, r, true), HostMAC: hostMAC, Rules: p.rules(r.Address, r.Build)}
 		if e := b.shell.call(ctx, time.Minute, "protect", in, nil); e != nil {
 			wrapped := fmt.Errorf("cannot change what VM %s may reach: %w", id, e)
 			if r.LocalDNS {
@@ -349,17 +430,33 @@ func (b *Backend) enforce(ctx context.Context) error {
 		}
 	}
 	b.mu.Lock()
-	if needLocal && localErr == nil {
-		b.enforcedLocal = &wantLocal
+	brokenNow := len(b.broken) > 0
+	if needLocal && localErr == nil && (hasActualLocal || (brokenErr == nil && !brokenNow)) {
+		b.protectedLocal = &wantLocal
 	}
-	if needDirect && directErr == nil {
-		b.enforcedDirect = &wantDirect
+	if needDirect && directErr == nil && (hasActualDirect || (brokenErr == nil && !brokenNow)) {
+		b.protectedDirect = &wantDirect
+	}
+	if brokenErr == nil && !brokenNow {
+		if needLocal && localErr == nil {
+			b.enforcedLocal = &wantLocal
+		}
+		if needDirect && directErr == nil {
+			b.enforcedDirect = &wantDirect
+		}
+	} else {
+		b.enforcedLocal = nil
+		b.enforcedDirect = nil
 	}
 	for _, id := range newlyClosed {
-		b.staleClosed[id] = true
+		if _, ok := b.vms[id]; ok {
+			if _, isBroken := b.broken[id]; !isBroken {
+				b.staleClosed[id] = hostMAC
+			}
+		}
 	}
 	b.mu.Unlock()
-	return errors.Join(policyErr, localErr, directErr, staleErr)
+	return errors.Join(policyErr, brokenErr, localErr, directErr, staleErr)
 }
 
 func (b *Backend) reopenPending() error {

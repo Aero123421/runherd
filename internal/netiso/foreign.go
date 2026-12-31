@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -26,17 +27,24 @@ import (
 // ours is what tells our rules for iptables from others.
 const ours = "-m comment --comment runherd "
 
+func (n *Network) firewalldStatePath() string {
+	if n.saved == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(n.saved), "firewalld.owned")
+}
+
 func (n *Network) coexist() {
-	coexistWith(n.log, &n.firewalldAdded)
+	coexistWithState(n.log, &n.firewalldAdded, n.firewalldStatePath())
 }
 
 // coexist lets guests through the firewalls that can be told to: iptables, which
 // Docker and ufw use, and firewalld. Both forget it when they are reloaded.
 func coexist(log *slog.Logger) {
-	coexistWith(log, nil)
+	coexistWithState(log, nil, "")
 }
 
-func coexistWith(log *slog.Logger, firewalldAdded *atomic.Bool) {
+func coexistWithState(log *slog.Logger, firewalldAdded *atomic.Bool, firewalldState string) {
 	const (
 		from  = "-i rh+ " + ours + "-j ACCEPT"
 		to    = "-o rh+ " + ours + "-j ACCEPT"
@@ -84,6 +92,11 @@ func coexistWith(log *slog.Logger, firewalldAdded *atomic.Bool) {
 				log.Error("could not let guests through firewalld", "error", err)
 			} else if firewalldAdded != nil {
 				firewalldAdded.Store(true)
+				if firewalldState != "" {
+					if _, werr := writeReachFile(firewalldState, []byte("owned\n")); werr != nil {
+						log.Error("could not save firewalld ownership state", "path", firewalldState, "error", werr)
+					}
+				}
 			}
 		}
 	}
@@ -91,12 +104,20 @@ func coexistWith(log *slog.Logger, firewalldAdded *atomic.Bool) {
 
 // leaveOthersWith removes the rules added by coexist.
 func leaveOthersWith(removeFirewalld bool) (iptErr, fwErr error) {
-	have, _ := run("", "iptables", "-w", "5", "-S") // fails without iptables
-	for line := range strings.Lines(have) {
-		if rule, ok := strings.CutPrefix(line, "-A "); ok && strings.Contains(rule, ours) {
-			_, e := run("", "iptables", append([]string{"-w", "5", "-D"}, strings.Fields(rule)...)...)
-			iptErr = errors.Join(iptErr, e)
+	if _, err := exec.LookPath("iptables"); err == nil {
+		have, err := run("", "iptables", "-w", "5", "-S")
+		if err != nil && !errors.Is(err, exec.ErrNotFound) {
+			iptErr = fmt.Errorf("could not list iptables rules: %w", err)
+		} else {
+			for line := range strings.Lines(have) {
+				if rule, ok := strings.CutPrefix(line, "-A "); ok && strings.Contains(rule, ours) {
+					_, e := run("", "iptables", append([]string{"-w", "5", "-D"}, strings.Fields(rule)...)...)
+					iptErr = errors.Join(iptErr, e)
+				}
+			}
 		}
+	} else if !errors.Is(err, exec.ErrNotFound) {
+		iptErr = fmt.Errorf("could not locate iptables: %w", err)
 	}
 	if removeFirewalld {
 		if _, e := run("", "nft", "list", "table", "inet", "firewalld"); e == nil {

@@ -560,11 +560,6 @@ func (d *dnsForwarder) snapshot(force bool) ([]string, surroundings, bool) {
 }
 
 func (d *dnsForwarder) ServeDNS(w dns.ResponseWriter, q *dns.Msg) {
-	if len(q.Question) != 1 {
-		a := new(dns.Msg).SetRcode(q, dns.RcodeFormatError)
-		_ = w.WriteMsg(a)
-		return
-	}
 	from, _ := netip.ParseAddrPort(w.RemoteAddr().String())
 	guest := from.Addr().Unmap()
 	_, isUDP := w.RemoteAddr().(*net.UDPAddr)
@@ -611,6 +606,11 @@ func (d *dnsForwarder) ServeDNS(w dns.ResponseWriter, q *dns.Msg) {
 		gs.last = time.Now()
 		d.stateMu.Unlock()
 	}()
+	if len(q.Question) != 1 {
+		a := new(dns.Msg).SetRcode(q, dns.RcodeFormatError)
+		_ = w.WriteMsg(a)
+		return
+	}
 	a := d.answer(q)
 	a.Compress = true
 	size := dns.MinMsgSize

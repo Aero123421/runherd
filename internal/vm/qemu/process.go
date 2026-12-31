@@ -391,47 +391,153 @@ func observeProcFS(procDir string, ident procIdent) (processState, error) {
 	return processRunning, nil
 }
 
-// prioritize gives all threads of the processes the lowest priority for CPU and
-// disk, or the normal one. Threads that they start later inherit it.
-func prioritize(pids []int, low bool) error {
-	policy, io := unix.SCHED_NORMAL, 0
-	if low {
-		policy, io = unix.SCHED_IDLE, 3<<13 // see ioprio_set(2)
+// captureProcIdent records the verified VM UID and starttime for pid.
+func captureProcIdent(procDir string, pid, number int) (procIdent, error) {
+	if pid <= 0 || number <= 0 || number > maxVMNumber {
+		return procIdent{}, fmt.Errorf("invalid process %d for VM number %d", pid, number)
 	}
-	var problems []error
-	set := func(thread int) {
+	n, err := ownerFromProc(procDir, pid)
+	if err != nil {
+		return procIdent{}, err
+	}
+	if n != number {
+		return procIdent{}, fmt.Errorf("process %d belongs to VM %d, expected %d", pid, n, number)
+	}
+	state, startTime, err := procStat(procDir, pid)
+	if err != nil {
+		return procIdent{}, err
+	}
+	if startTime == 0 || state == 'Z' || state == 'X' {
+		return procIdent{}, fmt.Errorf("process %d is not active", pid)
+	}
+	return procIdent{pid: pid, number: number, startTime: startTime}, nil
+}
+
+// verifyProcIdent confirms pid still belongs to the recorded VM UID and starttime.
+func verifyProcIdent(procDir string, ident procIdent) error {
+	if ident.pid <= 0 || ident.number <= 0 || ident.number > maxVMNumber || ident.startTime == 0 {
+		return errors.New("missing verified process identity")
+	}
+	n, err := ownerFromProc(procDir, ident.pid)
+	if err != nil {
+		return err
+	}
+	if n != ident.number {
+		return fmt.Errorf("process %d belongs to VM %d, expected %d", ident.pid, n, ident.number)
+	}
+	state, startTime, err := procStat(procDir, ident.pid)
+	if err != nil {
+		return err
+	}
+	if startTime != ident.startTime || state == 'Z' || state == 'X' {
+		return fmt.Errorf("process %d identity changed", ident.pid)
+	}
+	return nil
+}
+
+// writeOOMScoreAdj opens /proc/<pid>/oom_score_adj first so the kernel binds the fd
+// to the task_struct, then verifies UID and starttime before writing.
+func writeOOMScoreAdj(procDir string, ident procIdent, value string) error {
+	if ident.pid <= 0 || ident.number <= 0 || ident.startTime == 0 {
+		return errors.New("missing verified process identity")
+	}
+	f, err := os.OpenFile(filepath.Join(procDir, strconv.Itoa(ident.pid), "oom_score_adj"), os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	if err := verifyProcIdent(procDir, ident); err != nil {
+		_ = f.Close()
+		return err
+	}
+	_, werr := f.Write([]byte(value))
+	return errors.Join(werr, f.Close())
+}
+
+// isKernelThread reports whether tid looks like a Linux kernel thread (root-owned,
+// parented to kthreadd PID 2, and without a userspace mm/VmSize).
+func isKernelThread(procDir string, tid int) bool {
+	text, err := os.ReadFile(filepath.Join(procDir, strconv.Itoa(tid), "status"))
+	if err != nil {
+		return false
+	}
+	s := string(text)
+	uidOK := strings.Contains(s, "\nUid:\t0\t0\t0\t0\n") || strings.Contains(s, "\nUid:\t0\t0\t0\t0\r\n")
+	ppidOK := strings.Contains(s, "\nPPid:\t2\n") || strings.Contains(s, "\nPPid:\t2\r\n")
+	noVM := !strings.Contains(s, "\nVmSize:")
+	return uidOK && ppidOK && noVM
+}
+
+// prioritize gives all threads of the verified VM processes the lowest priority
+// for CPU and disk, or the normal one. Threads that they start later inherit it.
+func prioritize(idents []procIdent, low bool) error {
+	policy, ioPrio := unix.SCHED_NORMAL, 0
+	if low {
+		policy, ioPrio = unix.SCHED_IDLE, 3<<13 // see ioprio_set(2)
+	}
+	set := func(thread int) error {
 		err := unix.SchedSetAttr(thread, &unix.SchedAttr{Policy: uint32(policy)}, 0)
 		if err == nil {
-			if _, _, e := unix.Syscall(unix.SYS_IOPRIO_SET, 1, uintptr(thread), uintptr(io)); e != 0 {
+			if _, _, e := unix.Syscall(unix.SYS_IOPRIO_SET, 1, uintptr(thread), uintptr(ioPrio)); e != 0 {
 				err = e
 			}
 		}
-		if err != nil && !errors.Is(err, unix.ESRCH) { // it has ended
+		return err
+	}
+	return prioritizeIn("/proc", idents, set)
+}
+
+func prioritizeIn(procDir string, idents []procIdent, set func(int) error) error {
+	var problems []error
+	apply := func(thread int) {
+		if err := set(thread); err != nil && !errors.Is(err, unix.ESRCH) {
 			problems = append(problems, fmt.Errorf("cannot change the priority of thread %d: %w", thread, err))
 		}
 	}
-	// Linux before 6.4 has separate processes for the network of VMs, which are
-	// named after the ID of the owner.
-	network := map[string]bool{}
-	for _, pid := range pids {
-		network["vhost-"+strconv.Itoa(pid)] = true
+	// Linux before 6.4 has separate kernel threads for the network of VMs, which
+	// are named after the ID of the owner.
+	network := map[string]procIdent{}
+	for _, ident := range idents {
+		if verifyProcIdent(procDir, ident) != nil {
+			continue
+		}
+		network["vhost-"+strconv.Itoa(ident.pid)] = ident
+		alive := true
 		for range 2 { // again for threads that have started meanwhile
-			threads, _ := os.ReadDir(fmt.Sprintf("/proc/%d/task", pid))
+			if !alive || verifyProcIdent(procDir, ident) != nil {
+				break
+			}
+			threads, _ := os.ReadDir(filepath.Join(procDir, strconv.Itoa(ident.pid), "task"))
 			for _, t := range threads {
-				if thread, err := strconv.Atoi(t.Name()); err == nil {
-					set(thread)
+				thread, err := strconv.Atoi(t.Name())
+				if err != nil {
+					continue
 				}
+				if verifyProcIdent(procDir, ident) != nil {
+					alive = false
+					break
+				}
+				apply(thread)
 			}
 		}
 	}
-	names, _ := filepath.Glob("/proc/[0-9]*/comm")
+	if len(network) == 0 {
+		return errors.Join(problems...)
+	}
+	names, _ := filepath.Glob(filepath.Join(procDir, "[0-9]*", "comm"))
 	for _, file := range names {
 		name, _ := os.ReadFile(file)
-		if network[strings.TrimSpace(string(name))] {
-			if thread, err := strconv.Atoi(filepath.Base(filepath.Dir(file))); err == nil {
-				set(thread)
-			}
+		owner, ok := network[strings.TrimSpace(string(name))]
+		if !ok {
+			continue
 		}
+		thread, err := strconv.Atoi(filepath.Base(filepath.Dir(file)))
+		if err != nil {
+			continue
+		}
+		if !isKernelThread(procDir, thread) || verifyProcIdent(procDir, owner) != nil {
+			continue
+		}
+		apply(thread)
 	}
 	return errors.Join(problems...)
 }

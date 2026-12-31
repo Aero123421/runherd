@@ -42,6 +42,7 @@ type policy struct {
 	port       int // the guest port of the host
 	localDNS   bool
 	failClosed bool
+	hostMAC    string
 	dns        []netip.Addr
 	reach      api.Reach
 	own        []netip.Prefix // addresses of this machine that are public or allowed, with their networks

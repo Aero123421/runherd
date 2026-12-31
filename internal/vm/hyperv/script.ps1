@@ -176,28 +176,37 @@ function Get-VMInfoIfPresent($cs) {
 }
 
 # Throws unless Hyper-V affirmatively confirms that no registered VM references
-# the target directory, disk, or ownership note (and no VM has incomplete path metadata).
-function Assert-NoReferencingVM($a) {
+# the target directory, disk, ownership note, or recorded GUID (and no VM has
+# incomplete path metadata).
+function Assert-NoReferencingVMFor($a, [string]$verb) {
     $targetId = Get-TargetVMId $a
+    $wantGuid = if ($a -and $a.id) { Convert-Guid ([string]$a.id) } else { '' }
     foreach ($cs in @(Get-AllVMs)) {
         $info = Get-VMInfoIfPresent $cs
         if (-not $info) { continue }
         if (-not $info.path) {
-            throw "refusing to remove '$($a.name)': VM $($info.id) ('$($info.name)') has incomplete ownership metadata"
+            throw "refusing to $verb '$($a.name)': VM $($info.id) ('$($info.name)') has incomplete ownership metadata"
+        }
+        if ($wantGuid -and $info.id -eq $wantGuid) {
+            throw "refusing to $verb '$($a.name)': VM $($info.id) ('$($info.name)') matches recorded GUID"
         }
         if (Test-PathWithinDir $info.path $a.directory) {
-            throw "refusing to remove '$($a.name)': unverified VM $($info.id) ('$($info.name)') references directory '$($a.directory)'"
+            throw "refusing to $verb '$($a.name)': unverified VM $($info.id) ('$($info.name)') references directory '$($a.directory)'"
         }
         if (Test-AnyDiskWithinDir $info.disks $a.directory $a.disk) {
-            throw "refusing to remove '$($a.name)': unverified VM $($info.id) ('$($info.name)') references disk in '$($a.directory)'"
+            throw "refusing to $verb '$($a.name)': unverified VM $($info.id) ('$($info.name)') references disk in '$($a.directory)'"
         }
         if ($a.notes -and (Test-NoteLine $info.notes $a.notes)) {
-            throw "refusing to remove '$($a.name)': unverified VM $($info.id) ('$($info.name)') carries ownership note"
+            throw "refusing to $verb '$($a.name)': unverified VM $($info.id) ('$($info.name)') carries ownership note"
         }
         if ($targetId -and (Test-NotePrefix $info.notes "runherd:v1:id=$($targetId):")) {
-            throw "refusing to remove '$($a.name)': unverified VM $($info.id) ('$($info.name)') carries ownership note for '$targetId'"
+            throw "refusing to $verb '$($a.name)': unverified VM $($info.id) ('$($info.name)') carries ownership note for '$targetId'"
         }
     }
+}
+
+function Assert-NoReferencingVM($a) {
+    Assert-NoReferencingVMFor $a 'remove'
 }
 
 function Test-VMOwnership($info, $a) {
@@ -447,11 +456,26 @@ function Set-PortRule($id, $rules) {
             throw "Hyper-V port rule weight range out of bounds (start=$weight, count=$($ruleList.Count))"
         }
         if ($ruleList.Count -gt 0) {
+            $oldKeys = @{}
+            foreach ($o in $old) {
+                $k = Get-PortRuleKey $o
+                if ($k) { $oldKeys[$k] = $true }
+            }
+            $minNewWeight = $weight - $ruleList.Count + 1
             $new = New-PortRuleInstances $class $ruleList $weight
             $add = $service.GetMethodParameters('AddFeatureSettings')
             $add.AffectedConfiguration = $port.__PATH
             $add.FeatureSettings = [string[]]$new
             Wait-Result ($service.InvokeMethod('AddFeatureSettings', $add, $null))
+
+            $afterAdd = @(Get-PortRule $port | Where-Object { $null -ne $_ })
+            $addedCount = @($afterAdd | Where-Object {
+                $k = Get-PortRuleKey $_
+                ((-not $k) -or (-not $oldKeys.ContainsKey($k))) -and [int]$_.Weight -ge $minNewWeight -and [int]$_.Weight -le $weight
+            }).Count
+            if ($addedCount -ne $ruleList.Count) {
+                throw "Hyper-V has $addedCount new rules for the network instead of $($ruleList.Count); keeping previous rules"
+            }
         }
         if ($old.Count -gt 0) {
             Remove-PortRuleWithRetry $service $port $old
@@ -510,6 +534,258 @@ function Set-PortRule($id, $rules) {
     Remove-PortRuleWithRetry $service $port $activeGuards
     $count = @(Get-PortRule $port | Where-Object { $null -ne $_ }).Count
     if ($count -ne $ruleList.Count) { throw "Hyper-V has $count rules for the network instead of $($ruleList.Count)" }
+}
+
+function Format-NormMac([string]$mac) {
+    if (-not $mac) { return '' }
+    return ($mac.Trim() -replace '[-:]', '').ToUpperInvariant()
+}
+
+function Format-HyphenMac([string]$normMac) {
+    if ($normMac -eq 'ANY') { return 'ANY' }
+    if ($normMac -notmatch '^[0-9A-F]{12}$') { return $normMac }
+    return ($normMac -replace '(..)(?!$)', '$1-')
+}
+
+function Test-ObjProp($obj, [string]$name) {
+    if ($null -eq $obj) { return $false }
+    if ($obj -is [System.Collections.IDictionary]) { return $obj.Contains($name) }
+    return ($null -ne $obj.PSObject.Properties[$name])
+}
+
+function Get-ObjProp($obj, [string]$name) {
+    if ($null -eq $obj) { return $null }
+    if ($obj -is [System.Collections.IDictionary]) {
+        if ($obj.Contains($name)) { return $obj[$name] }
+        return $null
+    }
+    $p = $obj.PSObject.Properties[$name]
+    if ($null -eq $p) { return $null }
+    return $p.Value
+}
+
+function Test-IsTrue($val) {
+    if ($val -is [bool]) { return $val }
+    if ($null -eq $val) { return $false }
+    return (([string]$val).Trim() -ieq 'True')
+}
+
+function Get-AclAction($entry) {
+    $raw = Get-ObjProp $entry 'Action'
+    if ($null -eq $raw) { return '' }
+    switch (([string]$raw).Trim().ToUpperInvariant()) {
+        'ALLOW' { return 'Allow' }
+        '1'     { return 'Allow' }
+        'DENY'  { return 'Deny' }
+        '2'     { return 'Deny' }
+        'METER' { return 'Meter' }
+        '3'     { return 'Meter' }
+        default { return '' }
+    }
+}
+
+function Get-AclDirections($entry) {
+    $raw = Get-ObjProp $entry 'Direction'
+    if ($null -eq $raw) { return @() }
+    switch (([string]$raw).Trim().ToUpperInvariant()) {
+        'INBOUND'  { return @('Inbound') }
+        '1'        { return @('Inbound') }
+        'OUTBOUND' { return @('Outbound') }
+        '2'        { return @('Outbound') }
+        'BOTH'     { return @('Inbound', 'Outbound') }
+        '3'        { return @('Inbound', 'Outbound') }
+        default    { return @() }
+    }
+}
+
+function Test-AclPrefixLen($val, [int[]]$allowed) {
+    if ($null -eq $val) { return $true }
+    $s = ([string]$val).Trim()
+    if (-not $s) { return $true }
+    $n = 0
+    if (-not [int]::TryParse($s, [ref]$n)) { return $false }
+    return ($allowed -contains $n)
+}
+
+function Test-AclWildcardMac([string]$norm, $prefixLen) {
+    if ($norm -notin 'ANY', '*', '000000000000') { return $false }
+    return (Test-AclPrefixLen $prefixLen @(0))
+}
+
+# Returns the normalized remote MAC ('ANY' or 12 uppercase hex chars) when entry is
+# a managed remote-MAC Allow/Deny ACL, or '' for unrelated rules (IP, Meter, local,
+# template, masked, or ambiguous entries). Supports VMNetworkAdapterAclSetting
+# (RemoteAddress/LocalAddress/IsMacAddress/IsRemote), cmdlet-parameter-shaped objects
+# (RemoteMacAddress/LocalMacAddress/RemoteIPAddress/LocalIPAddress), and CIM
+# Msvm_EthernetSwitchPortAclSettingData (AclType/Applicability).
+function Get-ManagedRemoteMac($entry) {
+    if (-not $entry) { return '' }
+    if (Test-IsTrue (Get-ObjProp $entry 'IsTemplate')) { return '' }
+
+    $action = Get-AclAction $entry
+    if ($action -notin 'Allow', 'Deny') { return '' }
+    if (@(Get-AclDirections $entry).Count -eq 0) { return '' }
+
+    $remIp = Get-ObjProp $entry 'RemoteIPAddress'
+    if ($null -ne $remIp -and ([string]$remIp).Trim() -ne '') { return '' }
+    $locIp = Get-ObjProp $entry 'LocalIPAddress'
+    if ($null -ne $locIp -and ([string]$locIp).Trim() -ne '') { return '' }
+
+    $hasIsMac = Test-ObjProp $entry 'IsMacAddress'
+    $isMacVal = Get-ObjProp $entry 'IsMacAddress'
+    if ($hasIsMac -and -not (Test-IsTrue $isMacVal)) { return '' }
+
+    $hasAclType = Test-ObjProp $entry 'AclType'
+    $aclTypeVal = Get-ObjProp $entry 'AclType'
+    $aclTypeStr = if ($null -ne $aclTypeVal) { ([string]$aclTypeVal).Trim().ToUpperInvariant() } else { '' }
+    if ($hasAclType -and $aclTypeStr -notin '1', 'MAC') { return '' }
+
+    $hasIsRemote = Test-ObjProp $entry 'IsRemote'
+    $isRemoteVal = Get-ObjProp $entry 'IsRemote'
+    if ($hasIsRemote -and -not (Test-IsTrue $isRemoteVal)) { return '' }
+
+    $hasApp = Test-ObjProp $entry 'Applicability'
+    $appVal = Get-ObjProp $entry 'Applicability'
+    $appStr = if ($null -ne $appVal) { ([string]$appVal).Trim().ToUpperInvariant() } else { '' }
+    if ($hasApp -and $appStr -notin '2', 'REMOTE') { return '' }
+
+    $locPrefix = Get-ObjProp $entry 'LocalAddressPrefixLength'
+    $locMacRaw = Get-ObjProp $entry 'LocalMacAddress'
+    if ($null -ne $locMacRaw -and ([string]$locMacRaw).Trim() -ne '') {
+        if (-not (Test-AclWildcardMac (Format-NormMac ([string]$locMacRaw)) $locPrefix)) { return '' }
+    }
+    $locAddrRaw = Get-ObjProp $entry 'LocalAddress'
+    if ($null -ne $locAddrRaw -and ([string]$locAddrRaw).Trim() -ne '') {
+        if (-not (Test-AclWildcardMac (Format-NormMac ([string]$locAddrRaw)) $locPrefix)) { return '' }
+    }
+
+    $remMacRaw = Get-ObjProp $entry 'RemoteMacAddress'
+    $remAddrRaw = Get-ObjProp $entry 'RemoteAddress'
+    $remMacStr = if ($null -ne $remMacRaw) { ([string]$remMacRaw).Trim() } else { '' }
+    $remAddrStr = if ($null -ne $remAddrRaw) { ([string]$remAddrRaw).Trim() } else { '' }
+    if ($remMacStr -and $remAddrStr) {
+        if ((Format-NormMac $remMacStr) -ne (Format-NormMac $remAddrStr)) { return '' }
+    }
+    $raw = if ($remMacStr) { $remMacStr } else { $remAddrStr }
+    if (-not $raw) { return '' }
+
+    $norm = Format-NormMac $raw
+    $remPrefix = Get-ObjProp $entry 'RemoteAddressPrefixLength'
+    $confirmedMac = ($hasIsMac -and (Test-IsTrue $isMacVal)) -or ($hasAclType -and $aclTypeStr -in '1', 'MAC')
+    if (Test-AclWildcardMac $norm $remPrefix) {
+        if (-not ($confirmedMac -or $remMacStr -or $norm -eq '000000000000')) { return '' }
+        return 'ANY'
+    }
+    if ($norm -match '^[0-9A-F]{12}$') {
+        if (-not (Test-AclPrefixLen $remPrefix @(48))) { return '' }
+        return $norm
+    }
+    return ''
+}
+
+function Test-MacAclEntry($entry) {
+    return [bool](Get-ManagedRemoteMac $entry)
+}
+
+function Test-MacAclCovers($entry, [string]$wantMac, [string]$wantDir, [string]$wantAction) {
+    $gotMac = Get-ManagedRemoteMac $entry
+    if (-not $gotMac) { return $false }
+    if ((Get-AclAction $entry) -ne $wantAction) { return $false }
+    if ((Get-AclDirections $entry) -notcontains $wantDir) { return $false }
+    $normWant = if ($wantMac -eq 'ANY') { 'ANY' } else { Format-NormMac $wantMac }
+    return $gotMac -eq $normWant
+}
+
+function Test-MacAclRequired($entry, $required) {
+    $gotMac = Get-ManagedRemoteMac $entry
+    if (-not $gotMac) { return $false }
+    $gotAction = Get-AclAction $entry
+    $dirs = @(Get-AclDirections $entry)
+    if ($dirs.Count -eq 0) { return $false }
+    foreach ($d in $dirs) {
+        if (-not $required.ContainsKey("$gotMac|$d|$gotAction")) { return $false }
+    }
+    return $true
+}
+
+function Add-MissingMacAcls($vm, $entries, $specs) {
+    $added = $false
+    foreach ($spec in $specs) {
+        $missingDirs = @($spec.Directions | Where-Object {
+            $dir = $_
+            @($entries | Where-Object { Test-MacAclCovers $_ $spec.NormMac $dir $spec.Action }).Count -eq 0
+        })
+        if ($missingDirs.Count -eq 0) { continue }
+        if ($missingDirs.Count -eq 2) {
+            $null = Add-VMNetworkAdapterAcl -VM $vm -RemoteMacAddress $spec.RemoteMacAddress -Direction 'Both' -Action $spec.Action -ErrorAction Stop
+        } else {
+            foreach ($dir in $missingDirs) {
+                $null = Add-VMNetworkAdapterAcl -VM $vm -RemoteMacAddress $spec.RemoteMacAddress -Direction $dir -Action $spec.Action -ErrorAction Stop
+            }
+        }
+        $added = $true
+    }
+    return $added
+}
+
+function Assert-RequiredMacAcls($entries, $specs, [string]$guid) {
+    foreach ($spec in $specs) {
+        foreach ($dir in $spec.Directions) {
+            if (@($entries | Where-Object { Test-MacAclCovers $_ $spec.NormMac $dir $spec.Action }).Count -eq 0) {
+                throw "Hyper-V did not apply required MAC ACL for VM $guid"
+            }
+        }
+    }
+}
+
+# Applies L2 adapter guards, MAC ACLs, and extended port ACLs idempotently to a VM.
+# Missing required MAC ACLs are added and verified before any stale MAC ACLs are removed.
+function Set-VMNetworkProtection([string]$vmId, [string]$hostMac, $rules) {
+    $guid = Convert-Guid $vmId
+    if (-not $guid) { throw "invalid VM id '$vmId'" }
+    $normHostMac = Format-NormMac $hostMac
+    if ($normHostMac -notmatch '^[0-9A-F]{12}$' -or $normHostMac -eq '000000000000' -or $normHostMac -eq 'FFFFFFFFFFFF') {
+        throw "invalid host MAC address '$hostMac'"
+    }
+    $fmtHostMac = Format-HyphenMac $normHostMac
+    $vm = Get-VM -Id $guid -ErrorAction Stop
+    Set-VMNetworkAdapter -VM $vm -MacAddressSpoofing Off -DhcpGuard On -RouterGuard On -ErrorAction Stop
+
+    # A guest exchanges frames with this machine only. The most exact address decides.
+    $specs = @(
+        @{ RemoteMacAddress = 'ANY'; NormMac = 'ANY'; Directions = @('Inbound', 'Outbound'); Action = 'Deny' },
+        @{ RemoteMacAddress = $fmtHostMac; NormMac = $normHostMac; Directions = @('Inbound', 'Outbound'); Action = 'Allow' },
+        @{ RemoteMacAddress = 'FF-FF-FF-FF-FF-FF'; NormMac = 'FFFFFFFFFFFF'; Directions = @('Outbound'); Action = 'Allow' }
+    )
+    $required = @{}
+    foreach ($spec in $specs) {
+        foreach ($dir in $spec.Directions) {
+            $required["$($spec.NormMac)|$dir|$($spec.Action)"] = $true
+        }
+    }
+
+    $existing = @(Get-VMNetworkAdapterAcl -VM $vm -ErrorAction Stop | Where-Object { Test-MacAclEntry $_ })
+    $added = Add-MissingMacAcls $vm $existing $specs
+    $afterAdd = if ($added) { @(Get-VMNetworkAdapterAcl -VM $vm -ErrorAction Stop | Where-Object { Test-MacAclEntry $_ }) } else { $existing }
+    Assert-RequiredMacAcls $afterAdd $specs $guid
+
+    $stale = @($afterAdd | Where-Object { -not (Test-MacAclRequired $_ $required) })
+    foreach ($entry in $stale) {
+        $null = Remove-VMNetworkAdapterAcl -InputObject $entry -Confirm:$false -ErrorAction Stop
+    }
+
+    if ($stale.Count -gt 0) {
+        $afterRemove = @(Get-VMNetworkAdapterAcl -VM $vm -ErrorAction Stop | Where-Object { Test-MacAclEntry $_ })
+        $readded = Add-MissingMacAcls $vm $afterRemove $specs
+        $final = if ($readded) { @(Get-VMNetworkAdapterAcl -VM $vm -ErrorAction Stop | Where-Object { Test-MacAclEntry $_ }) } else { $afterRemove }
+        Assert-RequiredMacAcls $final $specs $guid
+        $remainingStale = @($final | Where-Object { -not (Test-MacAclRequired $_ $required) })
+        if ($remainingStale.Count -gt 0) {
+            throw "Hyper-V still has $($remainingStale.Count) unexpected MAC ACL(s) for VM $guid"
+        }
+    }
+
+    Set-PortRule $guid $rules
 }
 
 # Lets VMs run only while nothing else needs the processors, or like everything else again.
@@ -803,12 +1079,7 @@ $functions = @{
             $createdNeighbor = $true
             Set-VMNetworkAdapter -VM $vm -StaticMacAddress ($a.mac -replace '-')
             if (-not $a.unprotected) {
-                Set-VMNetworkAdapter -VM $vm -MacAddressSpoofing Off -DhcpGuard On -RouterGuard On
-                # A guest exchanges frames with this machine only. The most exact address decides.
-                Add-VMNetworkAdapterAcl -VM $vm -RemoteMacAddress ANY -Direction Both -Action Deny
-                Add-VMNetworkAdapterAcl -VM $vm -RemoteMacAddress $a.hostMac -Direction Both -Action Allow
-                Add-VMNetworkAdapterAcl -VM $vm -RemoteMacAddress FF-FF-FF-FF-FF-FF -Direction Outbound -Action Allow
-                Set-PortRule $vmId $a.rules
+                Set-VMNetworkProtection $vmId $a.hostMac $a.rules
             }
             Start-VM -VM $vm
             if ($a.weight -lt 100) {
@@ -864,11 +1135,16 @@ $functions = @{
         }
     }
 
-    # Replaces the rules of a verified VM, if it exists.
+    # Replaces the L2 protection and port rules of a verified VM. If no matching
+    # owned VM is found, confirms no Hyper-V VM references the target before succeeding.
     protect = {
         param($a)
         $found = Select-OwnedVM $a
-        if ($found) { Set-PortRule $found.id $a.rules }
+        if (-not $found) {
+            Assert-NoReferencingVMFor $a 'update network rules for'
+        } else {
+            Set-VMNetworkProtection $found.id $a.hostMac $a.rules
+        }
         @{}
     }
 
