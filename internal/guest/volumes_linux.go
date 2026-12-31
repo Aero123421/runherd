@@ -52,13 +52,41 @@ type volumes struct {
 	pathLocks map[string]*pathLock
 	workDir   string // trusted runner _work directory on the host
 
-	agent    *httpjson.Client
-	log      *slog.Logger
-	dir      string // on the VM's own disk, for what is written on top of volumes
-	sysBlock string // where the kernel describes disks
-	dev      string // where it has the disks themselves
-	unusable error  // why volumes do not work in this VM
-	count    atomic.Int64
+	agent     *httpjson.Client
+	log       *slog.Logger
+	dir       string // on the VM's own disk, for what is written on top of volumes
+	sysBlock  string // where the kernel describes disks
+	dev       string // where it has the disks themselves
+	mkfsErofs string // resolved absolute path to mkfs.erofs
+	unusable  error  // why volumes do not work in this VM
+	count     atomic.Int64
+}
+
+func probeVolumeSyscalls() error {
+	rootFD, err := unix.Open("/", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("open /: %w", err)
+	}
+	fd, err := unix.Openat2(rootFD, ".", &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: resolveBeneathNoSymlinks,
+	})
+	_ = unix.Close(rootFD)
+	if err == nil {
+		_ = unix.Close(fd)
+	} else if errors.Is(err, unix.ENOSYS) {
+		return errors.New("the kernel lacks openat2")
+	}
+	if _, err := unix.OpenTree(-1, "", 0); errors.Is(err, unix.ENOSYS) {
+		return errors.New("the kernel lacks open_tree")
+	}
+	if err := unix.MoveMount(-1, "", -1, "", 0); errors.Is(err, unix.ENOSYS) {
+		return errors.New("the kernel lacks move_mount")
+	}
+	if _, err := unix.PidfdOpen(-1, 0); errors.Is(err, unix.ENOSYS) {
+		return errors.New("the kernel lacks pidfd_open")
+	}
+	return nil
 }
 
 func newVolumes(agent string, token api.Secret, log *slog.Logger) *volumes {
@@ -74,13 +102,19 @@ func newVolumes(agent string, token api.Secret, log *slog.Logger) *volumes {
 		dev:       "/dev",
 		pathLocks: make(map[string]*pathLock),
 	}
-	switch _, err := exec.LookPath("mkfs.erofs"); {
+	mkfsPath, mkfsOK := systemBinaryPath("mkfs.erofs")
+	switch {
 	case os.Geteuid() != 0:
 		v.unusable = errors.New("the guest helper does not run as root")
-	case err != nil:
-		v.unusable = errors.New("the image lacks mkfs.erofs (package erofs-utils)")
+	case !mkfsOK:
+		v.unusable = errors.New("the image lacks mkfs.erofs in standard system directories (package erofs-utils)")
 	case !hasFilesystem("erofs"), !hasFilesystem("overlay"):
 		v.unusable = errors.New("the kernel lacks EROFS or overlayfs")
+	default:
+		v.mkfsErofs = mkfsPath
+		if err := probeVolumeSyscalls(); err != nil {
+			v.unusable = err
+		}
 	}
 	return v
 }
@@ -729,7 +763,14 @@ func (v *volumes) save(ctx context.Context, token api.Secret, q VolumeRequest) (
 	// large files alike. Extended attributes stay out, because overlayfs would act on
 	// some of them. Passing /proc/self/fd/3/. keeps mkfs.erofs pinned to the
 	// validated directory inode without re-resolving path components.
-	cmd := exec.CommandContext(ctx, "mkfs.erofs", "--quiet", "-zlz4", "-C65536", "-x-1", image.Name(), "/proc/self/fd/3/.")
+	mkfs := v.mkfsErofs
+	if mkfs == "" {
+		var ok bool
+		if mkfs, ok = systemBinaryPath("mkfs.erofs"); !ok {
+			return SaveResponse{}, errors.New("mkfs.erofs not found in standard system directories")
+		}
+	}
+	cmd := exec.CommandContext(ctx, mkfs, "--quiet", "-zlz4", "-C65536", "-x-1", image.Name(), "/proc/self/fd/3/.")
 	cmd.ExtraFiles = []*os.File{dirFile}
 	out, err := cmd.CombinedOutput()
 	if err != nil {

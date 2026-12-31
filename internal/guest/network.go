@@ -68,7 +68,7 @@ func nameAgent(ctx context.Context, address string) error {
 		return err
 	}
 	// On macOS the helper runs as the user who is logged in, who may become root.
-	cmd := exec.CommandContext(ctx, "sudo", "-n", "tee", path)
+	cmd := exec.CommandContext(ctx, "/usr/bin/sudo", "-n", "/usr/bin/tee", path)
 	cmd.Stdin = bytes.NewReader(data)
 	return cmd.Run()
 }

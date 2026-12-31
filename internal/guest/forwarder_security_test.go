@@ -287,6 +287,7 @@ func (fn roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { ret
 
 func TestForwarderRejectsDotSegments(t *testing.T) {
 	f := testForwarder(t, "http://10.213.0.1:7470")
+	f.github.Store(&github{origin: &url.URL{Scheme: "https", Host: "results-receiver.actions.githubusercontent.com", Path: "/"}})
 	for _, target := range []string{
 		"/_runherd/../_runherd/upstream",
 		"/_runherd/%2e%2e/upstream",
@@ -295,6 +296,11 @@ func TestForwarderRejectsDotSegments(t *testing.T) {
 		"/_apis/artifactcache/%2e%2e/secret",
 		"/_apis/artifactcache/a%5cb",
 		"/twirp/github.actions.results.api.v1.CacheService/../other",
+		"/../secret",
+		"/%2e%2e/secret",
+		"/a/./b",
+		"/a%5cb",
+		"/a\\b",
 	} {
 		req := httptest.NewRequest(http.MethodGet, target, nil)
 		rec := httptest.NewRecorder()
@@ -302,6 +308,31 @@ func TestForwarderRejectsDotSegments(t *testing.T) {
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("%s: status = %d, want 400", target, rec.Code)
 		}
+	}
+
+	// validateServerURL and validateResultsURL also reject unsafe base paths.
+	for _, raw := range []string{
+		"https://ghes.corp.internal:8443/base/../other",
+		"https://ghes.corp.internal:8443/base/%2e%2e/other",
+		"https://ghes.corp.internal:8443/base/./other",
+		"https://ghes.corp.internal:8443/base/a%5cb",
+		"https://ghes.corp.internal:8443/base\\other",
+	} {
+		if _, err := validateServerURL(raw); err == nil {
+			t.Errorf("validateServerURL(%q): expected error", raw)
+		}
+		server, _ := url.Parse("https://ghes.corp.internal:8443")
+		if _, _, err := validateResultsURL(raw, server, "http://127.0.0.1:7471"); err == nil {
+			t.Errorf("validateResultsURL(%q): expected error", raw)
+		}
+	}
+	// Legitimate base path remains accepted.
+	if _, err := validateServerURL("https://ghes.corp.internal:8443/_services/pipelines/abc/"); err != nil {
+		t.Errorf("validateServerURL valid base path failed: %v", err)
+	}
+	server, _ := url.Parse("https://ghes.corp.internal:8443")
+	if _, _, err := validateResultsURL("https://ghes.corp.internal:8443/_services/pipelines/abc/", server, "http://127.0.0.1:7471"); err != nil {
+		t.Errorf("validateResultsURL valid base path failed: %v", err)
 	}
 }
 

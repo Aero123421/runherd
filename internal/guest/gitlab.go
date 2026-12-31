@@ -10,7 +10,6 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -127,18 +126,8 @@ func (h *Helper) authorize(key string) error {
 	if err != nil {
 		return err
 	}
-	dir := filepath.Join(home, ".ssh")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := authorizeKeys(home, key, h.account); err != nil {
 		return err
-	}
-	file := filepath.Join(dir, "authorized_keys")
-	if err := replaceFile(file, []byte(key+"\n"), 0o600); err != nil {
-		return err
-	}
-	if h.account != nil {
-		if err := errors.Join(h.account.own(dir), h.account.own(file)); err != nil {
-			return err
-		}
 	}
 	return authorizeAdministrators(key)
 }

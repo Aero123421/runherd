@@ -88,7 +88,7 @@ func ownConsole(*exec.Cmd) {}
 
 // prepareRunnerCmd places the runner in its own process group so cancelling ctx
 // terminates the runner and every descendant process in that group.
-func prepareRunnerCmd(cmd *exec.Cmd) (cleanup func(), attach func(*os.Process)) {
+func prepareRunnerCmd(cmd *exec.Cmd) (cleanup func(), attach func(*os.Process) error, err error) {
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
@@ -125,5 +125,5 @@ func prepareRunnerCmd(cmd *exec.Cmd) (cleanup func(), attach func(*os.Process)) 
 			}
 		}
 		stopOnce.Do(func() { close(done) })
-	}, func(*os.Process) {}
+	}, func(*os.Process) error { return nil }, nil
 }

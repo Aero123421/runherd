@@ -13,8 +13,6 @@ import (
 	"github.com/Aero123421/runherd/internal/httpjson"
 )
 
-const refuseFallbackWait = time.Minute
-
 // Refuse keeps a job from running whose job-started hook has failed. The error of
 // the hook does not do that: GitHub's runner goes on with every step that has the
 // condition always(). When the runner is told to stop, it skips those as well,
@@ -26,12 +24,14 @@ func Refuse(ctx context.Context, log io.Writer, reason error) error {
 
 // RefuseForState behaves like Refuse, and when stopping the runner fails it
 // also notifies the agent via /guest/v1/exited so a start-hook communication
-// failure does not leave the VM running until the job deadline.
+// failure does not leave the VM running until the job deadline. Even if the
+// agent cannot be notified, it waits until ctx ends so the runner never runs
+// always() steps of a refused job.
 func RefuseForState(ctx context.Context, log io.Writer, statePath string, reason error) error {
-	return refuseWith(ctx, log, statePath, reason, stopRunner, refuseFallbackWait)
+	return refuseWith(ctx, log, statePath, reason, stopRunner)
 }
 
-func refuseWith(ctx context.Context, log io.Writer, statePath string, reason error, stopFn func(context.Context) error, fallbackWait time.Duration) error {
+func refuseWith(ctx context.Context, log io.Writer, statePath string, reason error, stopFn func(context.Context) error) error {
 	// GitHub shows this in the summary of the workflow run, too.
 	fmt.Fprintf(log, "::error title=Runherd::%s\n", strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A").Replace(reason.Error()))
 	if err := stopFn(ctx); err != nil {
@@ -40,19 +40,7 @@ func refuseWith(ctx context.Context, log io.Writer, statePath string, reason err
 		if len(msg) > 1000 {
 			msg = strings.ToValidUTF8(msg[:1000], "")
 		}
-		if reportRefusalExited(ctx, statePath, msg) {
-			<-ctx.Done()
-			return errors.New("this job may not run")
-		}
-		if fallbackWait > 0 {
-			t := time.NewTimer(fallbackWait)
-			defer t.Stop()
-			select {
-			case <-ctx.Done():
-			case <-t.C:
-			}
-			return errors.New("this job may not run")
-		}
+		reportRefusalExited(ctx, statePath, msg)
 	}
 	<-ctx.Done()
 	return errors.New("this job may not run")

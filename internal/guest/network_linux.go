@@ -168,7 +168,11 @@ func claimCard(ctx context.Context, n api.GuestNetwork) error {
 }
 
 func networkdState(ctx context.Context) (string, error) {
-	cmd := exec.CommandContext(ctx, "systemctl", "is-active", "systemd-networkd.service")
+	bin, ok := systemBinaryPath("systemctl")
+	if !ok {
+		return "", errors.New("systemctl not found in standard system directories")
+	}
+	cmd := exec.CommandContext(ctx, bin, "is-active", "systemd-networkd.service")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -191,7 +195,11 @@ func parseNetworkdState(state string) (running, known bool) {
 }
 
 func linkSetupState(ctx context.Context, name string) (string, error) {
-	out, err := exec.CommandContext(ctx, "networkctl", "list", "--no-legend", "--full", name).Output()
+	bin, ok := systemBinaryPath("networkctl")
+	if !ok {
+		return "", errors.New("networkctl not found in standard system directories")
+	}
+	out, err := exec.CommandContext(ctx, bin, "list", "--no-legend", "--full", name).Output()
 	if err != nil {
 		return "", fmt.Errorf("networkctl list %s: %w", name, err)
 	}
@@ -274,7 +282,11 @@ func tellResolved(ctx context.Context, n api.GuestNetwork) error {
 }
 
 func hasResolvedDNS(ctx context.Context, name string, want []string) bool {
-	out, err := exec.CommandContext(ctx, "resolvectl", "dns", name).Output()
+	bin, ok := systemBinaryPath("resolvectl")
+	if !ok {
+		return false
+	}
+	out, err := exec.CommandContext(ctx, bin, "dns", name).Output()
 	if err != nil {
 		return false
 	}

@@ -19,4 +19,6 @@ func (a *account) use(*exec.Cmd) {}
 
 func (a *account) own(string) error { return nil }
 
+func accountOwnerInfo(*account) (uid, gid int, chown bool) { return 0, 0, false }
+
 func (a *account) setEnvironment(context.Context, []string) error { return nil }

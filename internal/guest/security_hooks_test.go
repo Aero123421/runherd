@@ -240,6 +240,28 @@ func TestApplyJobEventAllowlistAndPayloads(t *testing.T) {
 			wantFork:  true,
 		},
 		{
+			name:  "check_run nested check_suite fork pull_request detected",
+			event: "check_run",
+			repo:  "MyOrg/Repo",
+			ref:   "refs/heads/main",
+			eventPath: func(t *testing.T) string {
+				return write(t, `{"repository":{"full_name":"MyOrg/Repo"},"check_run":{"pull_requests":[],"check_suite":{"pull_requests":[{"head":{"repo":{"full_name":"fork/repo"}}}]}}}`)
+			},
+			wantHead: "fork/repo",
+			wantFork: true,
+		},
+		{
+			name:  "check_run nested check_suite base pull_request allowed",
+			event: "check_run",
+			repo:  "MyOrg/Repo",
+			ref:   "refs/heads/main",
+			eventPath: func(t *testing.T) string {
+				return write(t, `{"repository":{"full_name":"MyOrg/Repo"},"check_run":{"check_suite":{"pull_requests":[{"head":{"repo":{"full_name":"myorg/repo"}}}]}}}`)
+			},
+			wantHead: "myorg/repo",
+			wantFork: false,
+		},
+		{
 			name:  "check_suite fork pull_request detected",
 			event: "check_suite",
 			repo:  "MyOrg/Repo",
@@ -346,7 +368,10 @@ func TestHookProgramCopiesWhenSeparateUserCannotTraverse(t *testing.T) {
 		program:   privBin,
 		account:   &account{},
 	}
-	got := h.hookProgram()
+	got, err := h.hookProgram()
+	if err != nil {
+		t.Fatalf("hookProgram() error: %v", err)
+	}
 	want := filepath.Join(stateDir, "bin", exe("runherd-guest"))
 	if got != want {
 		t.Fatalf("hookProgram() = %q, want %q", got, want)
@@ -380,11 +405,52 @@ func TestHookProgramCopiesWhenSeparateUserCannotTraverse(t *testing.T) {
 		program:   privBin,
 		account:   &account{},
 	}
-	if got := hSym.hookProgram(); got != privBin {
-		t.Fatalf("hookProgram() with symlinked bin = %q, want %q", got, privBin)
+	if got, err := hSym.hookProgram(); err != nil || got != privBin {
+		t.Fatalf("hookProgram() with symlinked bin = %q, %v; want %q, nil", got, err, privBin)
 	}
 	if _, err := os.Stat(filepath.Join(targetDir, exe("runherd-guest"))); err == nil {
 		t.Fatal("hookProgram() followed symlinked StateDir/bin")
+	}
+
+	// Never return a path inside runner/externals even if account==nil or copy fails.
+	extBin := filepath.Join(runnerDir, "externals", exe("runherd-guest"))
+	if err := os.WriteFile(extBin, []byte("fake-ext-bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hExtNoState := &Helper{
+		RunnerDir: runnerDir,
+		program:   extBin,
+	}
+	if got, err := hExtNoState.hookProgram(); err == nil {
+		t.Fatalf("hookProgram() inside externals with no state dir = %q, nil; want error", got)
+	}
+	hExtFail := &Helper{
+		RunnerDir: runnerDir,
+		StateDir:  symState,
+		program:   extBin,
+	}
+	if got, err := hExtFail.hookProgram(); err == nil {
+		t.Fatalf("hookProgram() inside externals with failed copy = %q, nil; want error", got)
+	}
+	extLink := filepath.Join(dir, "link-to-ext")
+	if err := os.Symlink(extBin, extLink); err != nil {
+		t.Fatal(err)
+	}
+	hExtLink := &Helper{
+		RunnerDir: runnerDir,
+		StateDir:  symState,
+		program:   extLink,
+	}
+	if got, err := hExtLink.hookProgram(); err == nil {
+		t.Fatalf("hookProgram() symlinked into externals with failed copy = %q, nil; want error", got)
+	}
+	hExtCopy := &Helper{
+		RunnerDir: runnerDir,
+		StateDir:  stateDir,
+		program:   extBin,
+	}
+	if got, err := hExtCopy.hookProgram(); err != nil || got != want {
+		t.Fatalf("hookProgram() copying out of externals = %q, %v; want %q, nil", got, err, want)
 	}
 
 	// Do not copy when program is already world-executable outside externals.
@@ -404,8 +470,8 @@ func TestHookProgramCopiesWhenSeparateUserCannotTraverse(t *testing.T) {
 		account:   &account{},
 	}
 	if worldExecutable(pubBin) {
-		if got := hPub.hookProgram(); got != pubBin {
-			t.Fatalf("hookProgram() for world-exec = %q, want %q", got, pubBin)
+		if got, err := hPub.hookProgram(); err != nil || got != pubBin {
+			t.Fatalf("hookProgram() for world-exec = %q, %v; want %q, nil", got, err, pubBin)
 		}
 		if _, err := os.Stat(filepath.Join(pubState, "bin", exe("runherd-guest"))); err == nil {
 			t.Fatal("hookProgram() unnecessarily copied world-executable binary")
@@ -510,7 +576,7 @@ func TestRefuseForStateNotifiesAgentWhenStopFails(t *testing.T) {
 	go func() {
 		done <- refuseWith(ctx, &logBuf, statePath, errors.New("agent timeout"), func(context.Context) error {
 			return errors.New("no runner")
-		}, 50*time.Millisecond)
+		})
 	}()
 
 	select {
@@ -535,17 +601,31 @@ func TestRefuseForStateNotifiesAgentWhenStopFails(t *testing.T) {
 	}
 }
 
-func TestRefuseForStateFallsBackWhenBootstrapUnreadable(t *testing.T) {
+func TestRefuseForStateWaitsWhenBootstrapUnreadable(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	var logBuf bytes.Buffer
-	start := time.Now()
-	err := refuseWith(t.Context(), &logBuf, filepath.Join(t.TempDir(), "missing.json"), errors.New("boom"), func(context.Context) error {
-		return errors.New("no runner")
-	}, 50*time.Millisecond)
-	if err == nil {
-		t.Fatal("expected non-nil error")
+	done := make(chan error, 1)
+	go func() {
+		done <- refuseWith(ctx, &logBuf, filepath.Join(t.TempDir(), "missing.json"), errors.New("boom"), func(context.Context) error {
+			return errors.New("no runner")
+		})
+	}()
+	// Even when stop fails and bootstrap cannot be read, refuseWith must stay
+	// alive until ctx ends so the runner never executes always() steps.
+	select {
+	case err := <-done:
+		t.Fatalf("refuseWith exited early on unreadable bootstrap before ctx cancel: %v", err)
+	case <-time.After(150 * time.Millisecond):
 	}
-	if time.Since(start) > 2*time.Second {
-		t.Fatalf("refuseWith hung on unreadable bootstrap: %v", time.Since(start))
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected non-nil error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("refuseWith did not return after ctx cancel")
 	}
 }
 

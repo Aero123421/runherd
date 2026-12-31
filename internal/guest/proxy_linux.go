@@ -130,7 +130,11 @@ func hasSystemd() bool {
 }
 
 func captureSystemdProxyEnv(ctx context.Context) (map[string]string, error) {
-	out, err := exec.CommandContext(ctx, "systemctl", "show-environment").Output()
+	bin, ok := systemBinaryPath("systemctl")
+	if !ok {
+		return nil, errors.New("systemctl not found in standard system directories")
+	}
+	out, err := exec.CommandContext(ctx, bin, "show-environment").Output()
 	if err != nil {
 		// Do not include stdout/stderr because systemctl show-environment may contain secrets.
 		return nil, fmt.Errorf("systemctl show-environment: %w", err)

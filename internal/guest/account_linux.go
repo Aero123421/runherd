@@ -70,6 +70,13 @@ func (a *account) own(path string) error {
 	return os.Lchown(path, int(a.credential.Uid), int(a.credential.Gid))
 }
 
+func accountOwnerInfo(a *account) (uid, gid int, chown bool) {
+	if a == nil {
+		return 0, 0, false
+	}
+	return int(a.credential.Uid), int(a.credential.Gid), true
+}
+
 // setEnvironment sets variables for everything that starts from now on: the job's
 // user, sudo and SSH read them from the file, Docker and other services get them
 // from systemd.

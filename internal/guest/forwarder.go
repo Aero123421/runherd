@@ -560,18 +560,22 @@ func hasDotSegment(p string) bool {
 	return false
 }
 
-func hasUnsafePath(r *http.Request, normalized string) bool {
-	if hasDotSegment(normalized) || hasDotSegment(r.URL.Path) || hasDotSegment(r.URL.RawPath) {
+func hasUnsafeURLPath(path, rawPath string) bool {
+	if hasDotSegment(path) || hasDotSegment(rawPath) {
 		return true
 	}
-	if strings.Contains(normalized, `\`) || strings.Contains(r.URL.RawPath, `\`) {
+	if strings.Contains(path, `\`) || strings.Contains(rawPath, `\`) {
 		return true
 	}
-	lowerRaw := strings.ToLower(r.URL.RawPath)
+	lowerRaw := strings.ToLower(rawPath)
 	if strings.Contains(lowerRaw, "%2e") || strings.Contains(lowerRaw, "%5c") {
 		return true
 	}
 	return false
+}
+
+func hasUnsafePath(r *http.Request, normalized string) bool {
+	return hasDotSegment(normalized) || strings.Contains(normalized, `\`) || hasUnsafeURLPath(r.URL.Path, r.URL.RawPath)
 }
 
 func agentTransport() *http.Transport {
@@ -621,6 +625,10 @@ func (f *forwarder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case f.github.Load() == nil:
 		http.Error(w, "Runherd does not know yet where to pass this request on to", http.StatusBadGateway)
 	default:
+		if hasUnsafePath(r, path) {
+			http.Error(w, "invalid path", http.StatusBadRequest)
+			return
+		}
 		// An answer may begin before the request has ended. HTTP/2 always allows that.
 		_ = http.NewResponseController(w).EnableFullDuplex()
 		f.toGitHub.ServeHTTP(w, r)
@@ -672,6 +680,9 @@ func validateServerURL(raw string) (*url.URL, error) {
 	if u.User != nil || u.Fragment != "" || u.RawFragment != "" || u.RawQuery != "" {
 		return nil, errors.New("server_url must not contain userinfo, query, or fragment")
 	}
+	if hasUnsafeURLPath(u.Path, u.RawPath) {
+		return nil, errors.New("server_url contains an unsafe path")
+	}
 	if _, err := effectivePort(u); err != nil {
 		return nil, errors.New("server_url has an invalid port")
 	}
@@ -705,6 +716,9 @@ func validateResultsURL(raw string, server *url.URL, selfURL string) (*url.URL, 
 	}
 	if u.User != nil || u.Fragment != "" || u.RawFragment != "" || u.RawQuery != "" {
 		return nil, false, errors.New("results_url must not contain userinfo, query, or fragment")
+	}
+	if hasUnsafeURLPath(u.Path, u.RawPath) {
+		return nil, false, errors.New("results_url contains an unsafe path")
 	}
 	rPort, err := effectivePort(u)
 	if err != nil {

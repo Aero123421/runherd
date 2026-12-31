@@ -13,18 +13,35 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-var kernel = windows.NewLazySystemDLL("kernel32.dll")
+var (
+	kernel = windows.NewLazySystemDLL("kernel32.dll")
+	ntdll  = windows.NewLazySystemDLL("ntdll.dll")
+
+	procNtResumeProcess = ntdll.NewProc("NtResumeProcess")
+)
+
+const processSuspendResume = 0x0800
 
 // stopRunner presses Ctrl-C on the runner's console.
 func stopRunner(context.Context) error {
-	pid, err := runnerPID()
+	pid, wantCreated, err := runnerPID()
 	if err != nil {
 		return err
+	}
+	// Re-verify process creation time right before attaching.
+	if created, err := processCreationTime(pid); err != nil || created != wantCreated {
+		return errNoRunner
 	}
 	// A process has one console at most, and the runner gives every step its own.
 	_, _, _ = kernel.NewProc("FreeConsole").Call()
 	if ok, _, err := kernel.NewProc("AttachConsole").Call(uintptr(pid)); ok == 0 {
 		return fmt.Errorf("AttachConsole: %w", err)
+	}
+	// Re-verify creation time after AttachConsole so a PID recycled in the window
+	// does not receive a Ctrl-C intended for the runner.
+	if created, err := processCreationTime(pid); err != nil || created != wantCreated {
+		_, _, _ = kernel.NewProc("FreeConsole").Call()
+		return errNoRunner
 	}
 	// Now this process is on that console too, but has to stay: once it ends, the
 	// next step may begin.
@@ -47,10 +64,10 @@ func processCreationTime(pid uint32) (uint64, error) {
 	return uint64(created.HighDateTime)<<32 | uint64(created.LowDateTime), nil
 }
 
-func runnerPID() (uint32, error) {
+func runnerPID() (uint32, uint64, error) {
 	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
-		return 0, fmt.Errorf("list the processes: %w", err)
+		return 0, 0, fmt.Errorf("list the processes: %w", err)
 	}
 	defer func() { _ = windows.CloseHandle(snapshot) }()
 	processes := map[uint32]windows.ProcessEntry32{}
@@ -61,7 +78,7 @@ func runnerPID() (uint32, error) {
 	selfPID := uint32(os.Getpid())
 	childCreated, err := processCreationTime(selfPID)
 	if err != nil {
-		return 0, fmt.Errorf("read current process time: %w", err)
+		return 0, 0, fmt.Errorf("read current process time: %w", err)
 	}
 	seen := map[uint32]bool{selfPID: true}
 	pid := uint32(os.Getppid())
@@ -69,20 +86,20 @@ func runnerPID() (uint32, error) {
 		seen[pid] = true
 		p, ok := processes[pid]
 		if !ok {
-			return 0, errNoRunner
+			return 0, 0, errNoRunner
 		}
 		created, err := processCreationTime(pid)
 		if err != nil || created > childCreated {
 			// A parent that started after its child is a reused PID.
-			return 0, errNoRunner
+			return 0, 0, errNoRunner
 		}
 		if strings.EqualFold(windows.UTF16ToString(p.ExeFile[:]), listener+".exe") {
-			return pid, nil
+			return pid, created, nil
 		}
 		childCreated = created
 		pid = p.ParentProcessID
 	}
-	return 0, errNoRunner
+	return 0, 0, errNoRunner
 }
 
 // ownConsole gives a program a console that this one does not share, so that Ctrl-C
@@ -93,13 +110,14 @@ func ownConsole(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
 }
 
-// prepareRunnerCmd attaches the runner to a Job Object configured with
-// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so cancellation and cleanup terminate the
-// runner together with all descendant processes.
-func prepareRunnerCmd(cmd *exec.Cmd) (cleanup func(), attach func(*os.Process)) {
+// prepareRunnerCmd starts the runner suspended, assigns it to a Job Object
+// configured with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, and then resumes it so
+// no early child process can escape job containment. Setup or assignment errors
+// fail closed instead of silently degrading.
+func prepareRunnerCmd(cmd *exec.Cmd) (cleanup func(), attach func(*os.Process) error, err error) {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
-		return func() {}, func(*os.Process) {}
+		return nil, nil, fmt.Errorf("create job object: %w", err)
 	}
 	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{
 		BasicLimitInformation: windows.JOBOBJECT_BASIC_LIMIT_INFORMATION{
@@ -113,8 +131,13 @@ func prepareRunnerCmd(cmd *exec.Cmd) (cleanup func(), attach func(*os.Process)) 
 		uint32(unsafe.Sizeof(info)),
 	); err != nil {
 		_ = windows.CloseHandle(job)
-		return func() {}, func(*os.Process) {}
+		return nil, nil, fmt.Errorf("configure job object: %w", err)
 	}
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.CreationFlags |= windows.CREATE_SUSPENDED
+
 	var mu sync.Mutex
 	assigned := false
 	closed := false
@@ -135,26 +158,41 @@ func prepareRunnerCmd(cmd *exec.Cmd) (cleanup func(), attach func(*os.Process)) 
 		}
 		return cmd.Process.Kill()
 	}
-	attach = func(p *os.Process) {
+	attach = func(p *os.Process) error {
 		if p == nil {
-			return
+			return os.ErrProcessDone
 		}
-		ph, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(p.Pid))
+		ph, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE|processSuspendResume, false, uint32(p.Pid))
 		if err != nil {
-			return
+			_ = p.Kill()
+			return fmt.Errorf("open runner process %d for job assignment: %w", p.Pid, err)
 		}
 		defer func() { _ = windows.CloseHandle(ph) }()
 		mu.Lock()
-		defer mu.Unlock()
 		if closed {
-			return
+			mu.Unlock()
+			_ = p.Kill()
+			return os.ErrProcessDone
 		}
-		if err := windows.AssignProcessToJobObject(job, ph); err == nil {
-			assigned = true
-			if canceled {
-				_ = windows.TerminateJobObject(job, 1)
-			}
+		if err := windows.AssignProcessToJobObject(job, ph); err != nil {
+			mu.Unlock()
+			_ = windows.TerminateProcess(ph, 1)
+			return fmt.Errorf("assign runner process %d to job object: %w", p.Pid, err)
 		}
+		assigned = true
+		wasCanceled := canceled
+		if wasCanceled {
+			_ = windows.TerminateJobObject(job, 1)
+		}
+		mu.Unlock()
+		if wasCanceled {
+			return context.Canceled
+		}
+		if status, _, _ := procNtResumeProcess.Call(uintptr(ph)); status != 0 {
+			_ = windows.TerminateJobObject(job, 1)
+			return fmt.Errorf("resume runner process %d: NTSTATUS 0x%x", p.Pid, uint32(status))
+		}
+		return nil
 	}
 	cleanup = func() {
 		mu.Lock()
@@ -162,11 +200,15 @@ func prepareRunnerCmd(cmd *exec.Cmd) (cleanup func(), attach func(*os.Process)) 
 			mu.Unlock()
 			return
 		}
+		shouldTerminate := canceled && assigned
 		closed = true
 		h := job
 		job = 0
 		mu.Unlock()
+		if shouldTerminate {
+			_ = windows.TerminateJobObject(h, 1)
+		}
 		_ = windows.CloseHandle(h)
 	}
-	return cleanup, attach
+	return cleanup, attach, nil
 }

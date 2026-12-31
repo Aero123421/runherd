@@ -91,12 +91,16 @@ func findRunnerInProc(procDir string, selfPID, firstPPID int, target string) (in
 	return 0, procStatInfo{}, errNoRunner
 }
 
+func matchesProcStat(cur, want procStatInfo) bool {
+	return cur.comm == want.comm && cur.ppid == want.ppid && cur.startTime == want.startTime
+}
+
 func signalVerifiedRunner(procDir string, pid int, want procStatInfo) error {
 	fd, err := unix.PidfdOpen(pid, 0)
 	if err == nil {
 		defer func() { _ = unix.Close(fd) }()
 		cur, readErr := readProcStat(procDir, pid)
-		if readErr != nil || cur.comm != want.comm || cur.startTime != want.startTime {
+		if readErr != nil || !matchesProcStat(cur, want) {
 			return errNoRunner
 		}
 		return unix.PidfdSendSignal(fd, syscall.SIGINT, nil, 0)
@@ -105,7 +109,7 @@ func signalVerifiedRunner(procDir string, pid int, want procStatInfo) error {
 		return err
 	}
 	cur, readErr := readProcStat(procDir, pid)
-	if readErr != nil || cur.comm != want.comm || cur.startTime != want.startTime {
+	if readErr != nil || !matchesProcStat(cur, want) {
 		return errNoRunner
 	}
 	return syscall.Kill(pid, syscall.SIGINT)

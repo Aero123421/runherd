@@ -43,14 +43,16 @@ func (h *Helper) writeHooks() (hookPaths, error) {
 			return strings.ReplaceAll(s, "'", "''")
 		}
 	}
-	program := h.hookProgram()
+	program, err := h.hookProgram()
+	if err != nil {
+		return hookPaths{}, err
+	}
 	state := h.statePath()
 	write := func(event string) (string, error) {
 		path := filepath.Join(h.StateDir, fmt.Sprintf(name, event))
 		return path, replaceFile(path, fmt.Appendf(nil, body, quote(program), event, quote(state)), 0o755)
 	}
 	var p hookPaths
-	var err error
 	p.started, err = write("started")
 	if err == nil {
 		p.completed, err = write("completed")
@@ -263,6 +265,9 @@ func applyJobEventLimit(r *api.JobReport, eventPath string, limit int64) {
 		} `json:"workflow_run"`
 		CheckRun *struct {
 			PullRequests []*eventPullRef `json:"pull_requests"`
+			CheckSuite   *struct {
+				PullRequests []*eventPullRef `json:"pull_requests"`
+			} `json:"check_suite"`
 		} `json:"check_run"`
 		CheckSuite *struct {
 			PullRequests []*eventPullRef `json:"pull_requests"`
@@ -308,6 +313,9 @@ func applyJobEventLimit(r *api.JobReport, eventPath string, limit int64) {
 	}
 	if event.CheckRun != nil {
 		heads = appendPullRefHeads(heads, event.CheckRun.PullRequests, r)
+		if event.CheckRun.CheckSuite != nil {
+			heads = appendPullRefHeads(heads, event.CheckRun.CheckSuite.PullRequests, r)
+		}
 	}
 	if event.CheckSuite != nil {
 		heads = appendPullRefHeads(heads, event.CheckSuite.PullRequests, r)

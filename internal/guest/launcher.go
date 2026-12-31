@@ -194,7 +194,7 @@ func replaceLink(target, path string) error {
 			return err
 		}
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := renameFile(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
@@ -223,7 +223,7 @@ func replaceFile(path string, data []byte, mode fs.FileMode) error {
 	if err := os.Chmod(tmp, mode); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := renameFile(tmp, path); err != nil {
 		return err
 	}
 	remove = false
@@ -255,7 +255,7 @@ func copyProgram(from, to string) error {
 	if err := os.Chmod(tmp, 0o755); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, to); err != nil {
+	if err := renameFile(tmp, to); err != nil {
 		return err
 	}
 	remove = false

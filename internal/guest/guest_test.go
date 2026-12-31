@@ -721,6 +721,51 @@ func TestGitLabSetupFailureReported(t *testing.T) {
 	}
 }
 
+func TestGitLabProxyFailureReportedFailClosed(t *testing.T) {
+	exited := make(chan api.RunnerExitedRequest, 1)
+	agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/guest/v1/hello":
+			w.WriteHeader(http.StatusNoContent)
+		case "/guest/v1/assignment":
+			_ = json.NewEncoder(w).Encode(api.GuestAssignment{
+				Proxy:      &api.Proxy{URL: "http://proxy.example:8080\ninjected=1"},
+				Assignment: api.Assignment{GitLab: &api.GitLabAssignment{AuthorizedKey: "ssh-ed25519 AAAA test"}},
+			})
+		case "/guest/v1/exited":
+			var report api.RunnerExitedRequest
+			_ = json.NewDecoder(r.Body).Decode(&report)
+			select {
+			case exited <- report:
+			default:
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer agent.Close()
+	dir := t.TempDir()
+	h := &Helper{
+		Boot:      api.Bootstrap{Version: 1, Instance: "i", AgentURL: agent.URL, Token: "tok"},
+		RunnerDir: dir,
+		StateDir:  filepath.Join(dir, "state"),
+		Log:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	err := h.Run(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "set the proxy") {
+		t.Fatalf("Helper.Run error = %v, want proxy setup failure", err)
+	}
+	select {
+	case report := <-exited:
+		if report.ExitCode == 0 || !strings.Contains(report.Output, "set the proxy") {
+			t.Fatalf("unexpected exited report: %+v", report)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected /guest/v1/exited report for GitLab proxy failure")
+	}
+}
+
 func TestGitLabListeningDoesNotReportFailure(t *testing.T) {
 	// Simulate completed SSH setup without modifying any account's SSH files.
 	setup := func(context.Context) error { return nil }

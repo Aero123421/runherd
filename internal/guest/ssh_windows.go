@@ -33,8 +33,15 @@ func startSSH(context.Context) error {
 // administrators, instead of in their home directories. It ignores the file if
 // anybody else could change it.
 func authorizeAdministrators(key string) error {
-	file := filepath.Join(os.Getenv("ProgramData"), "ssh", "administrators_authorized_keys")
-	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+	dir := filepath.Join(os.Getenv("ProgramData"), "ssh")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	if err := rejectReparseDir(dir); err != nil {
+		return err
+	}
+	file := filepath.Join(dir, "administrators_authorized_keys")
+	if err := rejectReparseFileIfExists(file); err != nil {
 		return err
 	}
 	if err := replaceFile(file, []byte(key+"\n"), 0o600); err != nil {

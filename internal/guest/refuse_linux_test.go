@@ -61,4 +61,19 @@ func TestFindRunnerInProc(t *testing.T) {
 	if _, _, err := findRunnerInProc(procCycle, 300, 200, "Runner.Listener"); err == nil {
 		t.Fatal("expected cycle error")
 	}
+
+	// matchesProcStat must check comm, ppid, and startTime.
+	want := procStatInfo{comm: "Runner.Listener", ppid: 1, startTime: 100}
+	if !matchesProcStat(want, want) {
+		t.Fatal("expected identical procStatInfo to match")
+	}
+	if matchesProcStat(procStatInfo{comm: "Runner.Listener", ppid: 2, startTime: 100}, want) {
+		t.Fatal("expected ppid mismatch to be rejected")
+	}
+	if matchesProcStat(procStatInfo{comm: "Runner.Listener", ppid: 1, startTime: 101}, want) {
+		t.Fatal("expected startTime mismatch to be rejected")
+	}
+	if matchesProcStat(procStatInfo{comm: "other", ppid: 1, startTime: 100}, want) {
+		t.Fatal("expected comm mismatch to be rejected")
+	}
 }

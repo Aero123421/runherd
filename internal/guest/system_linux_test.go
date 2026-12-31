@@ -268,7 +268,9 @@ func TestSetEnvironmentWithRestoreSystemd(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Setenv("SYSTEMCTL_LOG", logFile)
-		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		oldBins := systemBinDirs
+		systemBinDirs = []string{binDir}
+		t.Cleanup(func() { systemBinDirs = oldBins })
 		return logFile
 	}
 	setupPaths := func(t *testing.T, origEnv string) string {

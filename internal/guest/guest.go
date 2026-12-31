@@ -139,6 +139,11 @@ func (h *Helper) Run(ctx context.Context) error {
 		}
 		if err != nil {
 			h.problem("set the proxy", err)
+			if a.Assignment.GitLab != nil {
+				setupErr := fmt.Errorf("set the proxy: %w", err)
+				h.reportGitLabFailure(ctx, setupErr)
+				return setupErr
+			}
 		}
 	}
 	switch {
@@ -276,24 +281,52 @@ func (h *Helper) statePath() string { return filepath.Join(h.StateDir, "bootstra
 // hookProgram returns the path hooks invoke. It prefers the helper's own
 // executable (read-only medium on VMs) and never selects runner/externals. When
 // running as root for a separate job user whose executable lives in a directory
-// that user cannot traverse, it installs a root-owned copy under StateDir/bin.
-func (h *Helper) hookProgram() string {
+// that user cannot traverse, or when the executable lives inside externals, it
+// installs a copy under StateDir/bin. If a path inside externals cannot be
+// copied to a safe location, it fails closed with an error.
+func (h *Helper) hookProgram() (string, error) {
 	prog := h.program
 	externals := filepath.Join(h.RunnerDir, "externals")
-	if h.account == nil || h.StateDir == "" {
-		return prog
+	inExternals := h.isUnderExternals(prog, externals)
+	if !inExternals {
+		if h.account == nil || h.StateDir == "" {
+			return prog, nil
+		}
+		if worldExecutable(prog) {
+			return prog, nil
+		}
 	}
-	if !pathWithin(prog, externals) && worldExecutable(prog) {
-		return prog
+	if h.StateDir == "" {
+		return "", errors.New("hook binary is inside runner/externals and no state directory is configured")
 	}
 	dst, err := h.installHookProgram(prog)
 	if err != nil {
+		if inExternals {
+			return "", fmt.Errorf("copy hook binary outside runner/externals: %w", err)
+		}
 		if h.Log != nil {
 			h.Log.Warn("could not copy hook binary outside runner externals", "error", err)
 		}
-		return prog
+		return prog, nil
 	}
-	return dst
+	if h.isUnderExternals(dst, externals) {
+		return "", errors.New("copied hook binary resolved inside runner/externals")
+	}
+	return dst, nil
+}
+
+func (h *Helper) isUnderExternals(path, externals string) bool {
+	if path == "" || externals == "" {
+		return false
+	}
+	path, errP := filepath.Abs(path)
+	externals, errE := filepath.Abs(externals)
+	if errP != nil || errE != nil || pathWithin(path, externals) {
+		return true
+	}
+	evalPath, errP := filepath.EvalSymlinks(path)
+	evalExt, errE := filepath.EvalSymlinks(externals)
+	return errP == nil && errE == nil && pathWithin(evalPath, evalExt)
 }
 
 func pathWithin(path, dir string) bool {
@@ -368,7 +401,11 @@ func (h *Helper) runGitHub(ctx context.Context, config api.Secret, out *runnerOu
 	if h.account != nil {
 		h.account.use(cmd)
 	}
-	cleanup, attach := prepareRunnerCmd(cmd)
+	cleanup, attach, err := prepareRunnerCmd(cmd)
+	if err != nil {
+		h.Log.Error("could not prepare runner containment", "error", err)
+		return 1
+	}
 	defer cleanup()
 	cmd.Env = append(cmd.Env,
 		"ACTIONS_RUNNER_INPUT_JITCONFIG="+config.Reveal(),
@@ -379,7 +416,12 @@ func (h *Helper) runGitHub(ctx context.Context, config api.Secret, out *runnerOu
 		h.Log.Error("could not run the runner", "error", err)
 		return 1
 	}
-	attach(cmd.Process)
+	if err = attach(cmd.Process); err != nil {
+		h.Log.Error("could not contain the runner process", "error", err)
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return 1
+	}
 	err = cmd.Wait()
 	if out != nil {
 		out.flush(stdoutFlushTimeout)
