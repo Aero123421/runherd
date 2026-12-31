@@ -1,21 +1,55 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
 )
 
 func TestUnit(t *testing.T) {
-	d := Definition{Role: Agent, Args: []string{"--config", "/etc/100%/a.yaml"}}
-	if u := unit("/opt/my tools/runherd", d); !strings.Contains(u, `ExecStart="/opt/my tools/runherd" agent --config /etc/100%%/a.yaml`+"\n") || !strings.Contains(u, "KillMode=process\n") {
-		t.Errorf("the agent's unit is wrong:\n%s", u)
+	d := Definition{Role: Agent, Args: []string{"--config", "/etc/100%/a.yaml"}, Writable: []string{"/srv/my data"}}
+	u := unit("/opt/my tools/runherd", d)
+	for _, want := range []string{
+		`ExecStart="/opt/my tools/runherd" agent --config /etc/100%%/a.yaml` + "\n",
+		"KillMode=process\n",
+		`RequiresMountsFor="/srv/my data"` + "\n",
+		`ReadWritePaths="-/srv/my data"` + "\n",
+		"ProtectSystem=strict\n",
+		"ProtectHome=yes\n",
+		"PrivateTmp=yes\n",
+		"NoNewPrivileges=yes\n",
+		"CapabilityBoundingSet=",
+		"DevicePolicy=closed\n",
+		"DeviceAllow=/dev/kvm rw\n",
+		"DeviceAllow=/dev/vhost-net rw\n",
+		"DeviceAllow=/dev/net/tun rw\n",
+	} {
+		if !strings.Contains(u, want) {
+			t.Errorf("agent unit missing %q:\n%s", want, u)
+		}
+	}
+	if home := unit("/bin/true", Definition{Role: Agent, Writable: []string{"/home/alice/vms"}}); strings.Contains(home, "ProtectHome=yes") {
+		t.Errorf("agent unit hid /home when writable path is in /home:\n%s", home)
+	}
+	for _, bad := range []Definition{
+		{Role: Agent, Args: []string{"--config\nUser=root"}},
+		{Role: Server, Writable: []string{"/srv/data\r\nExecStart=/bin/sh"}},
+		{Role: Server, Files: []string{"/etc/runherd/a\x00b"}},
+	} {
+		if _, err := renderUnit("/bin/true", bad); err == nil {
+			t.Errorf("expected control-character rejection for %+v", bad)
+		}
+	}
+	if _, err := renderUnit("/bin/true\nX=1", Definition{Role: Server}); err == nil {
+		t.Errorf("expected control-character rejection for executable path")
 	}
 	if _, err := exec.LookPath("systemd-analyze"); err != nil {
 		t.Skip(err)
@@ -24,8 +58,8 @@ func TestUnit(t *testing.T) {
 	for _, r := range Roles {
 		files[r.name()+".service"] = unit("/bin/true", Definition{Role: r, Writable: []string{"/srv/my data"}})
 	}
-	if u := files["runherd-server.service"]; !strings.Contains(u, `ReadWritePaths="-/srv/my data"`+"\n") {
-		t.Errorf("a directory that is gone keeps the server from starting:\n%s", u)
+	if u := files["runherd-server.service"]; !strings.Contains(u, `ReadWritePaths="-/srv/my data"`+"\n") || !strings.Contains(u, `RequiresMountsFor="/srv/my data"`+"\n") {
+		t.Errorf("server unit missing writable or mount requirement:\n%s", u)
 	}
 	for name, text := range files {
 		path := filepath.Join(t.TempDir(), name)
@@ -36,6 +70,197 @@ func TestUnit(t *testing.T) {
 		if err != nil || strings.Contains(string(out), path) {
 			t.Errorf("%s: %v: %s", name, err, out)
 		}
+	}
+}
+
+func TestRootOnly(t *testing.T) {
+	if rootOnly("/tmp") || rootOnly("relative/bin") || rootOnly("/usr/bin/../bin/true") {
+		t.Error("unsafe path accepted by rootOnly")
+	}
+	for _, bin := range []string{systemctlBin(), useraddBin(), testBin(), journalctlBin()} {
+		if !filepath.IsAbs(bin) {
+			t.Errorf("system binary is not absolute: %q", bin)
+		}
+	}
+	uid := uint32(os.Geteuid())
+	tmp := t.TempDir()
+	bin := filepath.Join(tmp, "runherd")
+	if err := os.WriteFile(bin, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat("/usr/bin/env"); err == nil && !rootOnly("/usr/bin/env") {
+		t.Error("expected /usr/bin/env to pass rootOnly")
+	}
+	if _, err := os.Stat("/bin/sh"); err == nil && !rootOnly("/bin/sh") {
+		t.Error("expected /bin/sh to pass rootOnly")
+	}
+	if uid != 0 && rootOnlyFor(bin, uid) {
+		t.Errorf("file under world-writable /tmp passed rootOnlyFor: %s", bin)
+	}
+	if uid != 0 && rootOnly(bin) {
+		t.Errorf("user-owned file passed rootOnly: %s", bin)
+	}
+	if rootOnlyFor(filepath.Join(tmp, "a", "..", "runherd"), uid) {
+		t.Error("path containing .. passed rootOnlyFor")
+	}
+	if rootOnlyFor(bin+"\x00", uid) {
+		t.Error("path containing NUL passed rootOnlyFor")
+	}
+	link := filepath.Join(tmp, "link")
+	if err := os.Symlink(link, link); err != nil {
+		t.Fatal(err)
+	}
+	if rootOnlyFor(link, uid) {
+		t.Error("symlink loop passed rootOnlyFor")
+	}
+}
+
+func TestRemoveService(t *testing.T) {
+	setup := func(t *testing.T, r Role) (string, string, string) {
+		t.Helper()
+		dir := t.TempDir()
+		u := filepath.Join(dir, r.name()+".service")
+		if err := os.WriteFile(u, []byte("[Unit]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		s := filepath.Join(dir, sliceName)
+		if r == Agent {
+			if err := os.WriteFile(s, []byte("[Slice]\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir, u, s
+	}
+
+	t.Run("stop failure keeps unit and slice", func(t *testing.T) {
+		dir, u, s := setup(t, Agent)
+		var calls []string
+		err := removeService(t.Context(), Agent, dir, func(_ context.Context, args ...string) error {
+			calls = append(calls, strings.Join(args, " "))
+			return errors.New("stop failed")
+		}, func(context.Context, Role) (State, error) {
+			return State{Detail: "inactive (dead)"}, nil
+		})
+		if err == nil || !slices.Equal(calls, []string{"stop runherd-agent.service"}) {
+			t.Fatalf("got err=%v calls=%v", err, calls)
+		}
+		if _, statErr := os.Stat(u); statErr != nil {
+			t.Errorf("unit removed after stop failure: %v", statErr)
+		}
+		if _, statErr := os.Stat(s); statErr != nil {
+			t.Errorf("slice removed after stop failure: %v", statErr)
+		}
+	})
+
+	t.Run("still active after stop keeps unit", func(t *testing.T) {
+		dir, u, s := setup(t, Agent)
+		var calls []string
+		err := removeService(t.Context(), Agent, dir, func(_ context.Context, args ...string) error {
+			calls = append(calls, strings.Join(args, " "))
+			return nil
+		}, func(context.Context, Role) (State, error) {
+			return State{Running: true, Detail: "active (running)"}, nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "still active") || !slices.Equal(calls, []string{"stop runherd-agent.service"}) {
+			t.Fatalf("got err=%v calls=%v", err, calls)
+		}
+		if _, statErr := os.Stat(u); statErr != nil {
+			t.Errorf("unit removed while active: %v", statErr)
+		}
+		if _, statErr := os.Stat(s); statErr != nil {
+			t.Errorf("slice removed while active: %v", statErr)
+		}
+	})
+
+	t.Run("deactivating after stop keeps unit", func(t *testing.T) {
+		dir, u, _ := setup(t, Server)
+		err := removeService(t.Context(), Server, dir, func(context.Context, ...string) error {
+			return nil
+		}, func(context.Context, Role) (State, error) {
+			return State{Running: false, Detail: "deactivating (stop-sigterm)"}, nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "deactivating") {
+			t.Fatalf("got %v", err)
+		}
+		if _, statErr := os.Stat(u); statErr != nil {
+			t.Errorf("unit removed while deactivating: %v", statErr)
+		}
+	})
+
+	t.Run("disable failure keeps unit", func(t *testing.T) {
+		dir, u, _ := setup(t, Server)
+		var calls []string
+		err := removeService(t.Context(), Server, dir, func(_ context.Context, args ...string) error {
+			calls = append(calls, strings.Join(args, " "))
+			if args[0] == "disable" {
+				return errors.New("disable failed")
+			}
+			return nil
+		}, func(context.Context, Role) (State, error) {
+			return State{Detail: "inactive (dead)"}, nil
+		})
+		if err == nil || !slices.Equal(calls, []string{"stop runherd-server.service", "disable runherd-server.service"}) {
+			t.Fatalf("got err=%v calls=%v", err, calls)
+		}
+		if _, statErr := os.Stat(u); statErr != nil {
+			t.Errorf("unit removed after disable failure: %v", statErr)
+		}
+	})
+
+	t.Run("happy path order", func(t *testing.T) {
+		dir, u, s := setup(t, Agent)
+		var calls []string
+		err := removeService(t.Context(), Agent, dir, func(_ context.Context, args ...string) error {
+			calls = append(calls, strings.Join(args, " "))
+			return nil
+		}, func(context.Context, Role) (State, error) {
+			return State{Detail: "inactive (dead)"}, nil
+		})
+		want := []string{"stop runherd-agent.service", "disable runherd-agent.service", "daemon-reload"}
+		if err != nil || !slices.Equal(calls, want) {
+			t.Fatalf("got err=%v calls=%v, want %v", err, calls, want)
+		}
+		for _, p := range []string{u, s} {
+			if _, statErr := os.Stat(p); !errors.Is(statErr, fs.ErrNotExist) {
+				t.Errorf("%s still exists: %v", p, statErr)
+			}
+		}
+	})
+}
+
+func TestWriteAtomic(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "runherd-server.service")
+	if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAtomic(path, []byte("new-content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != "new-content" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	st, err := os.Stat(path)
+	if err != nil || st.Mode().Perm() != 0o644 {
+		t.Fatalf("got mode %v, %v", st.Mode().Perm(), err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("unexpected temp files left behind: %v, %v", entries, err)
+	}
+}
+
+func TestLetWriteModeNoCreateData(t *testing.T) {
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "unmounted")
+	as := &syscall.Credential{Uid: uint32(os.Geteuid()), Gid: uint32(os.Getegid())}
+	err := letWriteMode(t.Context(), as, missing, []string{missing}, false)
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("got %v, want ErrNotExist", err)
+	}
+	if _, statErr := os.Stat(missing); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Fatalf("letWriteMode created missing data dir on restart: %v", statErr)
 	}
 }
 

@@ -26,20 +26,71 @@ const (
 
 // unit is the text of the systemd unit.
 func unit(program string, d Definition) string {
+	text, err := renderUnit(program, d)
+	if err != nil {
+		panic(err)
+	}
+	return text
+}
+
+func validateUnitValue(label, s string) error {
+	if strings.ContainsAny(s, "\r\n\x00") {
+		return fmt.Errorf("%s contains control characters", label)
+	}
+	return nil
+}
+
+func validateUnitDef(d Definition) error {
+	for _, a := range d.Args {
+		if err := validateUnitValue("service argument", a); err != nil {
+			return err
+		}
+	}
+	for _, dir := range d.Writable {
+		if err := validateUnitValue("writable path", dir); err != nil {
+			return err
+		}
+	}
+	for _, f := range d.Files {
+		if err := validateUnitValue("file path", f); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func inHomeDir(dir string) bool {
+	for _, home := range []string{"/home/", "/root/", "/run/user/"} {
+		if strings.HasPrefix(dir+"/", home) {
+			return true
+		}
+	}
+	return false
+}
+
+// renderUnit builds and validates the text of the systemd unit.
+func renderUnit(program string, d Definition) (string, error) {
+	if err := validateUnitValue("executable path", program); err != nil {
+		return "", err
+	}
+	if err := validateUnitDef(d); err != nil {
+		return "", err
+	}
 	exec := quote(program) + " " + string(d.Role)
 	for _, a := range d.Args {
 		exec += " " + quote(a)
 	}
+	var mounts, writable string
+	for _, dir := range d.Writable {
+		mounts += "RequiresMountsFor=" + quote(dir) + "\n"
+		writable += "ReadWritePaths=" + quote("-"+dir) + "\n" // it starts without them as well
+	}
 	if d.Role == Server {
-		var writable string
-		for _, dir := range d.Writable {
-			writable += "ReadWritePaths=" + quote("-"+dir) + "\n" // it starts without them as well
-		}
 		return `[Unit]
 Description=Runherd server
 After=network-online.target postgresql.service
 Wants=network-online.target
-StartLimitIntervalSec=0
+` + mounts + `StartLimitIntervalSec=0
 
 [Service]
 ExecStart=` + exec + `
@@ -75,17 +126,24 @@ SystemCallFilter=@system-service
 
 [Install]
 WantedBy=multi-user.target
-`
+`, nil
 	}
 	// The agent needs root for KVM, network interfaces and the firewall. It
 	// starts VMs as users without any rights. KillMode leaves them alone when the
 	// agent is restarted or updated, OOMPolicy when memory runs out and one of them
 	// has to go.
+	protectHome := "ProtectHome=yes\n"
+	for _, dir := range d.Writable {
+		if inHomeDir(dir) {
+			protectHome = ""
+			break
+		}
+	}
 	return `[Unit]
 Description=Runherd agent
 After=network-online.target nftables.service docker.service
 Wants=network-online.target
-StartLimitIntervalSec=0
+` + mounts + `StartLimitIntervalSec=0
 
 [Service]
 ExecStart=` + exec + `
@@ -96,14 +154,31 @@ OOMPolicy=continue
 Slice=` + sliceName + `
 StateDirectory=runherd/agent
 StateDirectoryMode=0700
-UMask=0077
+` + writable + `UMask=0077
 LimitNOFILE=1048576
 TasksMax=infinity
 OOMScoreAdjust=-500
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_SYS_ADMIN CAP_SYS_NICE CAP_SYS_RESOURCE CAP_KILL CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
+DevicePolicy=closed
+DeviceAllow=/dev/kvm rw
+DeviceAllow=/dev/vhost-net rw
+DeviceAllow=/dev/net/tun rw
+ProtectSystem=strict
+` + protectHome + `ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+PrivateTmp=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=multi-user.target
-`
+`, nil
 }
 
 // slice makes the agent and its VMs step back when others need the CPU or a disk
@@ -129,8 +204,24 @@ func quote(s string) string {
 	return s
 }
 
+// systemBin picks the first existing absolute path from a fixed trusted list
+// so privileged commands are never resolved through PATH.
+func systemBin(paths ...string) string {
+	for _, p := range paths {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return paths[0]
+}
+
+func systemctlBin() string  { return systemBin("/usr/bin/systemctl", "/bin/systemctl") }
+func useraddBin() string    { return systemBin("/usr/sbin/useradd", "/sbin/useradd") }
+func testBin() string       { return systemBin("/usr/bin/test", "/bin/test") }
+func journalctlBin() string { return systemBin("/usr/bin/journalctl", "/bin/journalctl") }
+
 func systemctl(ctx context.Context, args ...string) error {
-	_, err := output(ctx, "systemctl", args...)
+	_, err := output(ctx, systemctlBin(), args...)
 	return err
 }
 
@@ -147,9 +238,65 @@ func Allowed() error {
 }
 
 // rootOnly reports whether nobody else can replace the program at path.
-func rootOnly(path string) bool {
-	for _, dir := range []string{"/usr/", "/opt/", "/bin/", "/sbin/", "/nix/store/"} {
-		if strings.HasPrefix(path, dir) {
+func rootOnly(path string) bool { return rootOnlyFor(path, 0) }
+
+func safeRootOwner(info fs.FileInfo, ownerUID uint32) bool {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && st.Uid == ownerUID
+}
+
+func rootOnlyFor(path string, ownerUID uint32) bool {
+	const maxHops = 16
+	cur := path
+	for range maxHops {
+		if cur == "" || !filepath.IsAbs(cur) || strings.ContainsRune(cur, 0) {
+			return false
+		}
+		parts := strings.Split(cur, "/")[1:]
+		prefix := "/"
+		info, err := os.Lstat(prefix)
+		if err != nil || !safeRootOwner(info, ownerUID) || !info.IsDir() || info.Mode().Perm()&0o022 != 0 {
+			return false
+		}
+		restarted := false
+		for i, part := range parts {
+			if part == "" || part == "." || part == ".." {
+				return false
+			}
+			next := filepath.Join(prefix, part)
+			info, err = os.Lstat(next)
+			if err != nil || !safeRootOwner(info, ownerUID) {
+				return false
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				target, err := os.Readlink(next)
+				if err != nil {
+					return false
+				}
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(prefix, target)
+				} else {
+					target = filepath.Clean(target)
+				}
+				rest := strings.Join(parts[i+1:], "/")
+				if rest != "" {
+					cur = target + "/" + rest
+				} else {
+					cur = target
+				}
+				restarted = true
+				break
+			}
+			if i < len(parts)-1 {
+				if !info.IsDir() || info.Mode().Perm()&0o022 != 0 {
+					return false
+				}
+			} else if !info.Mode().IsRegular() || info.Mode().Perm()&0o022 != 0 {
+				return false
+			}
+			prefix = next
+		}
+		if !restarted {
 			return true
 		}
 	}
@@ -157,7 +304,14 @@ func rootOnly(path string) bool {
 }
 
 func install(ctx context.Context, d Definition) error {
+	if err := validateUnitDef(d); err != nil {
+		return err
+	}
 	program, err := place("/usr/local/bin", "runherd", rootOnly)
+	if err != nil {
+		return err
+	}
+	text, err := renderUnit(program, d)
 	if err != nil {
 		return err
 	}
@@ -169,24 +323,26 @@ func install(ctx context.Context, d Definition) error {
 		if err := letRead(settingsDir, int(as.Gid), d.Files); err != nil {
 			return err
 		}
-		if err := letWrite(ctx, as, stateDir, d.Writable); err != nil {
+		if err := letWriteMode(ctx, as, stateDir, d.Writable, !d.keepStart); err != nil {
 			return err
 		}
 	}
 	if d.Role == Agent {
-		if err := os.WriteFile(unitDir+sliceName, []byte(slice), 0o644); err != nil {
+		if err := writeAtomic(unitDir+sliceName, []byte(slice), 0o644); err != nil {
 			return err
 		}
 	}
 	name := d.Role.name() + ".service"
-	if err := os.WriteFile(unitDir+name, []byte(unit(program, d)), 0o644); err != nil {
+	if err := writeAtomic(unitDir+name, []byte(text), 0o644); err != nil {
 		return err
 	}
 	if err := systemctl(ctx, "daemon-reload"); err != nil {
 		return err
 	}
-	if err := systemctl(ctx, "enable", name); err != nil {
-		return err
+	if !d.keepStart {
+		if err := systemctl(ctx, "enable", name); err != nil {
+			return err
+		}
 	}
 	return systemctl(ctx, "restart", name)
 }
@@ -195,7 +351,7 @@ func install(ctx context.Context, d Definition) error {
 func account(ctx context.Context) (*syscall.Credential, error) {
 	u, err := user.Lookup(Account)
 	if unknown := user.UnknownUserError(""); errors.As(err, &unknown) {
-		if _, err := output(ctx, "useradd", "--system", "--user-group", "--no-create-home", "--home-dir", "/var/lib/runherd", "--shell", "/usr/sbin/nologin", Account); err != nil {
+		if _, err := output(ctx, useraddBin(), "--system", "--user-group", "--no-create-home", "--home-dir", "/var/lib/runherd", "--shell", "/usr/sbin/nologin", Account); err != nil {
 			return nil, err
 		}
 		u, err = user.Lookup(Account)
@@ -254,9 +410,14 @@ const stateDir = "/var/lib/runherd/server" // StateDirectory in the unit
 // it can write to all of them. Only the usual directory certainly has no other use,
 // so it takes that one from whoever made it.
 func letWrite(ctx context.Context, as *syscall.Credential, usual string, dirs []string) error {
+	return letWriteMode(ctx, as, usual, dirs, true)
+}
+
+func letWriteMode(ctx context.Context, as *syscall.Credential, usual string, dirs []string, createData bool) error {
 	for i, dir := range dirs {
 		err := writable(ctx, as, dir, i == 0)
-		if errors.Is(err, fs.ErrNotExist) || err != nil && dir == usual {
+		mayCreate := (errors.Is(err, fs.ErrNotExist) && (createData || i != 0)) || (err != nil && dir == usual && (createData || !errors.Is(err, fs.ErrNotExist)))
+		if mayCreate {
 			if err = private.Dir(dir); err == nil {
 				err = os.Lchown(dir, int(as.Uid), int(as.Gid))
 			}
@@ -317,10 +478,8 @@ func check(ctx context.Context, d Definition) error {
 // writable finds out whether the server can write to a directory. The one for its data
 // has to belong to it, because it closes that one to everybody else.
 func writable(ctx context.Context, as *syscall.Credential, dir string, data bool) error {
-	for _, home := range []string{"/home/", "/root/", "/run/user/"} { // see ProtectHome above
-		if strings.HasPrefix(dir+"/", home) {
-			return fmt.Errorf("the server has no access to home directories, choose another place than %s", dir)
-		}
+	if inHomeDir(dir) { // see ProtectHome above
+		return fmt.Errorf("the server has no access to home directories, choose another place than %s", dir)
 	}
 	if _, err := os.Stat(dir); err != nil {
 		return err
@@ -329,7 +488,7 @@ func writable(ctx context.Context, as *syscall.Credential, dir string, data bool
 	if data {
 		needs, lacks = "-O", "does not own"
 	}
-	cmd := exec.CommandContext(ctx, "test", needs, dir)
+	cmd := exec.CommandContext(ctx, testBin(), needs, dir)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: as}
 	err := cmd.Run()
 	if _, ok := errors.AsType[*exec.ExitError](err); ok {
@@ -341,23 +500,56 @@ func writable(ctx context.Context, as *syscall.Credential, dir string, data bool
 
 func lastWords(ctx context.Context, r Role) string {
 	// Nothing from before this start: a program that cannot be run at all says nothing.
-	out, _ := output(ctx, "journalctl", "--no-pager", "--output=cat", "--lines=1", "--since=-3s", "_SYSTEMD_UNIT="+r.name()+".service")
+	out, _ := output(ctx, journalctlBin(), "--no-pager", "--output=cat", "--lines=1", "--since=-3s", "_SYSTEMD_UNIT="+r.name()+".service")
 	return strings.TrimSpace(out)
 }
 
-// Remove stops the service and forgets it. Data stays.
+func isStopped(s State) bool {
+	return !s.Running && (strings.HasPrefix(s.Detail, "inactive ") || strings.HasPrefix(s.Detail, "failed "))
+}
+
+// Remove stops the service, verifies it is stopped, disables it, and only then
+// removes its unit definition. Data stays.
 func Remove(ctx context.Context, r Role) error {
+	return removeService(ctx, r, unitDir, systemctl, Status)
+}
+
+func removeService(
+	ctx context.Context,
+	r Role,
+	dir string,
+	run func(context.Context, ...string) error,
+	status func(context.Context, Role) (State, error),
+) error {
 	name := r.name() + ".service"
-	if _, err := os.Stat(unitDir + name); errors.Is(err, fs.ErrNotExist) {
+	unitPath := filepath.Join(dir, name)
+	if _, err := os.Stat(unitPath); errors.Is(err, fs.ErrNotExist) {
 		return ErrNotInstalled
+	} else if err != nil {
+		return err
 	}
-	err := errors.Join(systemctl(ctx, "disable", "--now", name), os.Remove(unitDir+name))
+	if err := run(ctx, "stop", name); err != nil {
+		return err
+	}
+	s, err := status(ctx, r)
+	if err != nil {
+		return err
+	}
+	if !isStopped(s) {
+		return fmt.Errorf("%s is still %s", name, s.Detail)
+	}
+	if err := run(ctx, "disable", name); err != nil {
+		return err
+	}
+	if err := os.Remove(unitPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
 	if r == Agent {
-		if e := os.Remove(unitDir + sliceName); !errors.Is(e, fs.ErrNotExist) {
-			err = errors.Join(err, e)
+		if e := os.Remove(filepath.Join(dir, sliceName)); e != nil && !errors.Is(e, fs.ErrNotExist) {
+			return e
 		}
 	}
-	return errors.Join(err, systemctl(ctx, "daemon-reload"))
+	return run(ctx, "daemon-reload")
 }
 
 func start(ctx context.Context, r Role) error { return systemctl(ctx, "start", r.name()+".service") }
@@ -367,7 +559,7 @@ func Stop(ctx context.Context, r Role) error { return systemctl(ctx, "stop", r.n
 
 // Status asks the system about the service.
 func Status(ctx context.Context, r Role) (State, error) {
-	out, err := output(ctx, "systemctl", "show", "--property=LoadState,ActiveState,SubState", r.name()+".service")
+	out, err := output(ctx, systemctlBin(), "show", "--property=LoadState,ActiveState,SubState", r.name()+".service")
 	if err != nil {
 		return State{}, err
 	}

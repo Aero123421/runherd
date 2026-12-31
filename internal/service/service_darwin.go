@@ -19,7 +19,10 @@ import (
 // VMs need the keychain of a user who is logged in, and Tart keeps images in that
 // user's home. On a Mac without a screen, automatic login has to be switched on.
 
-const prefix = "dev.runherd."
+const (
+	prefix       = "dev.runherd."
+	launchctlBin = "/bin/launchctl"
+)
 
 type location struct{ domain, plist, logs string }
 
@@ -105,6 +108,8 @@ func plist(program string, d Definition, logs string) string {
 	<true/>
 	<key>ExitTimeOut</key>
 	<integer>45</integer>
+	<key>Umask</key>
+	<integer>63</integer>
 	<key>ProcessType</key>
 	<string>Interactive</string>
 	<key>StandardOutPath</key>
@@ -117,7 +122,7 @@ func plist(program string, d Definition, logs string) string {
 }
 
 func launchctl(ctx context.Context, args ...string) error {
-	_, err := output(ctx, "launchctl", args...)
+	_, err := output(ctx, launchctlBin, args...)
 	return err
 }
 
@@ -126,10 +131,11 @@ func install(ctx context.Context, d Definition) error {
 	if err != nil {
 		return err
 	}
-	for _, dir := range []string{filepath.Dir(p.plist), p.logs} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return err
-		}
+	if err := os.MkdirAll(filepath.Dir(p.plist), 0o755); err != nil {
+		return err
+	}
+	if err := private.Own(p.logs); err != nil {
+		return err
 	}
 	for _, dir := range d.Writable {
 		if err := private.Dir(dir); err != nil {
@@ -141,27 +147,33 @@ func install(ctx context.Context, d Definition) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(p.plist, []byte(plist(program, d, p.logs)), 0o644); err != nil {
+	if err := writeAtomic(p.plist, []byte(plist(program, d, p.logs)), 0o644); err != nil {
 		return err
 	}
 	if err := bootout(ctx, p, d.Role); err != nil { // an older one
 		return err
 	}
-	return load(ctx, p, d.Role)
+	return loadWith(ctx, p, d.Role, !d.keepStart, launchctl)
 }
 
 // load starts a service now and at every login.
 func load(ctx context.Context, p location, r Role) error {
+	return loadWith(ctx, p, r, true, launchctl)
+}
+
+func loadWith(ctx context.Context, p location, r Role, enable bool, run func(context.Context, ...string) error) error {
 	target := p.domain + "/" + r.name()
-	// launchd refuses what somebody has switched off, until it is switched on again.
-	if err := launchctl(ctx, "enable", target); err != nil {
-		return err
+	if enable {
+		// launchd refuses what somebody has switched off, until it is switched on again.
+		if err := run(ctx, "enable", target); err != nil {
+			return err
+		}
 	}
 	for try := 0; ; try++ {
-		if launchctl(ctx, "print", target) == nil {
+		if run(ctx, "print", target) == nil {
 			return nil // it is there already
 		}
-		err := launchctl(ctx, "bootstrap", p.domain, p.plist)
+		err := run(ctx, "bootstrap", p.domain, p.plist)
 		if err == nil {
 			return nil
 		}
@@ -176,12 +188,16 @@ func load(ctx context.Context, p location, r Role) error {
 // bootout stops a service if it runs and waits until launchd has let go of it.
 // Before that, launchd refuses to take it in again.
 func bootout(ctx context.Context, p location, r Role) error {
+	return bootoutWith(ctx, p, r, launchctl)
+}
+
+func bootoutWith(ctx context.Context, p location, r Role, run func(context.Context, ...string) error) error {
 	target := p.domain + "/" + r.name()
-	loaded := func() bool { return launchctl(ctx, "print", target) == nil }
+	loaded := func() bool { return run(ctx, "print", target) == nil }
 	if !loaded() {
 		return nil
 	}
-	err := launchctl(ctx, "bootout", target)
+	err := run(ctx, "bootout", target)
 	for deadline := time.Now().Add(time.Minute); loaded(); time.Sleep(200 * time.Millisecond) {
 		if time.Now().After(deadline) || ctx.Err() != nil {
 			return errors.Join(fmt.Errorf("%s does not stop", r.name()), err)
@@ -190,13 +206,26 @@ func bootout(ctx context.Context, p location, r Role) error {
 	return nil
 }
 
-// Remove stops the service and forgets it. Data stays.
+// Remove stops the service and forgets it only after stop succeeds. Data stays.
 func Remove(ctx context.Context, r Role) error {
-	p, err := installed(r)
+	return removeWith(ctx, r, installed, bootout, os.Remove)
+}
+
+func removeWith(
+	ctx context.Context,
+	r Role,
+	find func(Role) (location, error),
+	stop func(context.Context, location, Role) error,
+	rm func(string) error,
+) error {
+	p, err := find(r)
 	if err != nil {
 		return err
 	}
-	return errors.Join(bootout(ctx, p, r), os.Remove(p.plist))
+	if err := stop(ctx, p, r); err != nil {
+		return err
+	}
+	return rm(p.plist)
 }
 
 func start(ctx context.Context, r Role) error {
@@ -228,7 +257,7 @@ func Status(ctx context.Context, r Role) (State, error) {
 	if err != nil {
 		return State{}, err
 	}
-	out, err := output(ctx, "launchctl", "print", p.domain+"/"+r.name())
+	out, err := output(ctx, launchctlBin, "print", p.domain+"/"+r.name())
 	switch {
 	case err == nil:
 		return parsePrint(out), nil
