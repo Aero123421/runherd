@@ -3,6 +3,7 @@ package disk
 import (
 	"bytes"
 	"compress/flate"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -33,17 +34,29 @@ type source struct {
 
 // open opens an image and all files it is based on.
 func open(path string) (*source, error) {
+	return openWithOptions(path, false)
+}
+
+// openWithOptions opens an image and, unless rejectBacking is true, all files
+// it is based on.
+func openWithOptions(path string, rejectBacking bool) (*source, error) {
 	s := &source{}
-	if err := s.open(path); err != nil {
+	if err := s.open(path, rejectBacking); err != nil {
 		s.close()
 		return nil, err
 	}
 	return s, nil
 }
 
-func (s *source) open(top string) (err error) {
+func (s *source) open(top string, rejectBacking bool) (err error) {
 	if s.image, err = s.add(top, ""); err != nil {
 		return err
+	}
+	if rejectBacking {
+		if m, _ := s.image.(*mapped); m != nil && m.Backing != "" {
+			return fmt.Errorf("%s is only the difference to another file (%s); an image has to be complete", top, m.Backing)
+		}
+		return nil
 	}
 	path := top
 	for m, _ := s.image.(*mapped); m != nil && m.Backing != ""; m, _ = m.backing.(*mapped) {
@@ -115,6 +128,9 @@ type mapped struct {
 	// find looks up how the disk is stored from off on. The answer covers at
 	// least one byte and at most n.
 	find func(off, n int64) (extent, error)
+	// validate checks table structure and referenced file ranges without
+	// materializing sparse contents.
+	validate func(context.Context) error
 	// backing has what is missing here, if there is such a file.
 	backing       image
 	backingFormat Format

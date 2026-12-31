@@ -800,3 +800,398 @@ func TestVHDXCopies(t *testing.T) {
 		}
 	}
 }
+
+func TestConvertWithOptions(t *testing.T) {
+	src, want := newDisk(t, 1<<20, 7)
+	dir := t.TempDir()
+
+	// MaxLogicalSize rejects oversized virtual disks before writing dst.
+	dst := filepath.Join(dir, "too-big.raw")
+	if err := ConvertWithOptions(t.Context(), dst, Raw, src, ConvertOptions{MaxLogicalSize: 512 << 10}); err == nil || !strings.Contains(err.Error(), "exceeds limit") {
+		t.Fatalf("MaxLogicalSize: got %v", err)
+	}
+	if _, err := os.Lstat(dst); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("MaxLogicalSize left dst behind: %v", err)
+	}
+
+	// MaxWritten stops conversion and removes dst.
+	dst = filepath.Join(dir, "limit.raw")
+	if err := ConvertWithOptions(t.Context(), dst, Raw, src, ConvertOptions{MaxWritten: 64 << 10}); !errors.Is(err, ErrWriteLimit) {
+		t.Fatalf("MaxWritten: want ErrWriteLimit, got %v", err)
+	}
+	if _, err := os.Lstat(dst); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("MaxWritten left dst behind: %v", err)
+	}
+
+	// CheckSpace callback can stop conversion cleanly.
+	dst = filepath.Join(dir, "space.raw")
+	sentinel := errors.New("disk full sentinel")
+	called := 0
+	if err := ConvertWithOptions(t.Context(), dst, Raw, src, ConvertOptions{
+		CheckSpace: func(written, needed int64) error {
+			called++
+			if needed <= 0 {
+				t.Errorf("CheckSpace called with needed=%d", needed)
+			}
+			return sentinel
+		},
+	}); !errors.Is(err, sentinel) {
+		t.Fatalf("CheckSpace: want sentinel, got %v", err)
+	}
+	if called != 1 {
+		t.Fatalf("CheckSpace called %d times, want 1", called)
+	}
+	if _, err := os.Lstat(dst); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("CheckSpace left dst behind: %v", err)
+	}
+
+	// RejectBacking refuses an overlay without opening its missing backing file.
+	base := convert(t, QCOW2, src)
+	overlay := filepath.Join(dir, "overlay.qcow2")
+	if err := CreateOverlay(overlay, base, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(base); err != nil {
+		t.Fatal(err)
+	}
+	dst = filepath.Join(dir, "flat.raw")
+	if err := ConvertWithOptions(t.Context(), dst, Raw, overlay, ConvertOptions{RejectBacking: true}); err == nil || !strings.Contains(err.Error(), "complete") {
+		t.Fatalf("RejectBacking: got %v", err)
+	}
+	if _, err := os.Lstat(dst); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("RejectBacking left dst behind: %v", err)
+	}
+
+	// VHDX conversion pre-checks BAT size against MaxWritten.
+	dst = filepath.Join(dir, "small-limit.vhdx")
+	if err := ConvertWithOptions(t.Context(), dst, VHDX, src, ConvertOptions{MaxWritten: 512 << 10}); !errors.Is(err, ErrWriteLimit) {
+		t.Fatalf("VHDX BAT MaxWritten: want ErrWriteLimit, got %v", err)
+	}
+	if _, err := os.Lstat(dst); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("VHDX BAT MaxWritten left dst behind: %v", err)
+	}
+
+	// Cancelled context returns context.Canceled without creating dst.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	dst = filepath.Join(dir, "canceled.raw")
+	if err := ConvertWithOptions(ctx, dst, Raw, src, ConvertOptions{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled ctx: got %v", err)
+	}
+
+	// Valid bounded conversion succeeds and preserves content.
+	dst = filepath.Join(dir, "ok.qcow2")
+	if err := ConvertWithOptions(t.Context(), dst, QCOW2, src, ConvertOptions{
+		MaxLogicalSize: 2 << 20,
+		MaxWritten:     2 << 20,
+		RejectBacking:  true,
+		CheckSpace:     func(written, needed int64) error { return nil },
+	}); err != nil {
+		t.Fatalf("bounded conversion failed: %v", err)
+	}
+	if !bytes.Equal(content(t, dst), want) {
+		t.Fatal("bounded conversion changed content")
+	}
+}
+
+func TestVHDXStreamingBAT(t *testing.T) {
+	// Virtual size slightly over 128 GiB forces a 2 MiB BAT (two 1 MiB chunks)
+	// while keeping the writer buffer capped at vhdxBATChunk (1 MiB).
+	const (
+		diskBytes = (128 << 30) + (2 << 20)
+		off1      = int64(512 << 10)
+		off2      = int64(128<<30) + vhdxBlock
+	)
+	path := filepath.Join(t.TempDir(), "multi-chunk.vhdx")
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	v := newVHDX(f, diskBytes)
+	if v.batLen != 2*mib {
+		t.Fatalf("batLen = %d, want %d", v.batLen, 2*mib)
+	}
+	if len(v.chunk) != vhdxBATChunk {
+		t.Fatalf("chunk buffer = %d, want %d", len(v.chunk), vhdxBATChunk)
+	}
+	pos1, err := v.place(off1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pos2, err := v.place(off2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte("first"), pos1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte("second"), pos2); err != nil {
+		t.Fatal(err)
+	}
+	head, err := v.finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(head, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := Validate(t.Context(), path); err != nil {
+		t.Fatalf("Validate multi-chunk VHDX: %v", err)
+	}
+	img, err := open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer img.close()
+	got1, got2 := make([]byte, 5), make([]byte, 6)
+	if err := img.read(got1, off1); err != nil || string(got1) != "first" {
+		t.Fatalf("off1: got %q, err=%v", got1, err)
+	}
+	if err := img.read(got2, off2); err != nil || string(got2) != "second" {
+		t.Fatalf("off2: got %q, err=%v", got2, err)
+	}
+	// Verify a bitmap entry slot remained zero rather than vhdxZero.
+	ratio := vhdxRatio(vhdxBlock)
+	var bm [8]byte
+	if err := readFull(f, bm[:], vhdxBATAt+ratio*8); err != nil {
+		t.Fatal(err)
+	}
+	if binary.LittleEndian.Uint64(bm[:]) != 0 {
+		t.Fatalf("bitmap entry = %#x, want 0", binary.LittleEndian.Uint64(bm[:]))
+	}
+}
+
+func TestValidate(t *testing.T) {
+	dir := t.TempDir()
+	raw, _ := newDisk(t, 1<<20, 3)
+	qcow := convert(t, QCOW2, raw)
+	vhdxPath := convert(t, VHDX, raw)
+
+	for _, p := range []string{raw, qcow, vhdxPath} {
+		if err := Validate(t.Context(), p); err != nil {
+			t.Errorf("Validate(%s): %v", p, err)
+		}
+	}
+
+	// Sparse QCOW2 with a large virtual size validates quickly without
+	// materializing sparse contents.
+	sparseRaw := filepath.Join(dir, "sparse.raw")
+	if err := os.WriteFile(sparseRaw, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(sparseRaw, 1<<30); err != nil {
+		t.Fatal(err)
+	}
+	sparseQCOW := convert(t, QCOW2, sparseRaw)
+	if err := Validate(t.Context(), sparseQCOW); err != nil {
+		t.Fatalf("Validate sparse QCOW2: %v", err)
+	}
+
+	// Duplicate L1 entries pointing to the same valid L2 table validate cleanly.
+	dupQCOW := filepath.Join(dir, "dup.qcow2")
+	b := make([]byte, 4*pieceSize)
+	head, err := binary.Append(nil, binary.BigEndian, qcow2Header{
+		Magic: [4]byte{'Q', 'F', 'I', 0xfb}, Version: 3, Length: qcow2Length, ClusterBits: 16,
+		Size: 4 * l2Span, L1Size: 4, L1At: pieceSize,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(b, head)
+	for i := range 4 {
+		binary.BigEndian.PutUint64(b[pieceSize+i*8:], 2*pieceSize)
+	}
+	binary.BigEndian.PutUint64(b[2*pieceSize:], 3*pieceSize)
+	if err := os.WriteFile(dupQCOW, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Validate(t.Context(), dupQCOW); err != nil {
+		t.Fatalf("Validate dup L1 QCOW2: %v", err)
+	}
+
+	// Truncated QCOW2 data cluster reference fails Validate even though Stat succeeds.
+	cutQCOW := filepath.Join(dir, "cut.qcow2")
+	qb, err := os.ReadFile(qcow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l2At := int(binary.BigEndian.Uint64(qb[pieceSize:]) & entryAt)
+	if err := os.WriteFile(cutQCOW, qb[:l2At+pieceSize], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Point L2 entry 0 beyond the truncated EOF.
+	binary.BigEndian.PutUint64(qb[l2At:], uint64(len(qb)))
+	if err := os.WriteFile(cutQCOW, qb[:l2At+pieceSize], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Stat(cutQCOW); err != nil {
+		t.Fatalf("Stat unexpectedly failed: %v", err)
+	}
+	if err := Validate(t.Context(), cutQCOW); err == nil || !strings.Contains(err.Error(), "ends too early") {
+		t.Fatalf("Validate truncated QCOW2: got %v", err)
+	}
+
+	// Compressed QCOW2 cluster pointing at offset 0 fails Validate.
+	badComp := filepath.Join(dir, "badcomp.qcow2")
+	cb := bytes.Clone(qb)
+	binary.BigEndian.PutUint64(cb[l2At:], entryCompressed)
+	if err := os.WriteFile(badComp, cb, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Validate(t.Context(), badComp); err == nil || !strings.Contains(err.Error(), "ends too early") {
+		t.Fatalf("Validate bad compressed QCOW2: got %v", err)
+	}
+
+	// Truncated VHDX (present block extends past EOF) fails Validate even though Stat succeeds.
+	vb, err := os.ReadFile(vhdxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cutVHDX := filepath.Join(dir, "cut.vhdx")
+	if err := os.WriteFile(cutVHDX, vb[:len(vb)-1], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Stat(cutVHDX); err != nil {
+		t.Fatalf("Stat unexpectedly failed on cut VHDX: %v", err)
+	}
+	if err := Validate(t.Context(), cutVHDX); err == nil || !strings.Contains(err.Error(), "ends too early") {
+		t.Fatalf("Validate truncated VHDX: got %v", err)
+	}
+
+	// Cancelled context returns context.Canceled.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := Validate(ctx, qcow); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Validate canceled: got %v", err)
+	}
+}
+
+func TestVHDXMetadataAndHeaders(t *testing.T) {
+	// Equal sequence numbers with conflicting headers are rejected; identical
+	// headers with the same sequence number are accepted.
+	src, _ := newDisk(t, 1<<20, 1)
+	good, err := os.ReadFile(convert(t, VHDX, src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const next = 64 << 10
+	same := bytes.Clone(good)
+	copy(same[vhdxHeaderAt+next:vhdxHeaderAt+next+vhdxHeaderSize], same[vhdxHeaderAt:vhdxHeaderAt+vhdxHeaderSize])
+	if _, err := openVHDX(inMemory(same)); err != nil {
+		t.Fatalf("identical equal-sequence headers rejected: %v", err)
+	}
+	conflict := bytes.Clone(same)
+	conflict[vhdxHeaderAt+next+20] ^= 1
+	clear(conflict[vhdxHeaderAt+next+4 : vhdxHeaderAt+next+8])
+	binary.LittleEndian.PutUint32(conflict[vhdxHeaderAt+next+4:], crc32.Checksum(conflict[vhdxHeaderAt+next:vhdxHeaderAt+next+vhdxHeaderSize], castagnoli))
+	if _, err := openVHDX(inMemory(conflict)); err == nil || !strings.Contains(err.Error(), "same sequence number") {
+		t.Fatalf("conflicting equal-sequence headers: got %v", err)
+	}
+
+	for _, c := range []struct {
+		name   string
+		want   string
+		change func(*vhdxParts)
+	}{
+		{
+			name: "duplicate BAT region",
+			want: "more than one BAT",
+			change: func(v *vhdxParts) {
+				copy(v.regions[16+32:], v.regions[16:16+32])
+			},
+		},
+		{
+			name: "overlapping BAT and metadata",
+			want: "overlap",
+			change: func(v *vhdxParts) {
+				// Point metadata region to BAT offset.
+				copy(v.regions[16+32+16:], v.regions[16+16:16+24])
+			},
+		},
+		{
+			name: "missing virtual size metadata",
+			want: "required metadata",
+			change: func(v *vhdxParts) {
+				// Drop itemSize (index 1) from metadata table.
+				binary.LittleEndian.PutUint16(v.items[10:], 4)
+				copy(v.items[32+32:], v.items[32+2*32:])
+				v.items = v.items[:32+4*32]
+			},
+		},
+		{
+			name: "duplicate metadata item",
+			want: "appears more than once",
+			change: func(v *vhdxParts) {
+				copy(v.items[32+4*32:], v.items[32:32+32])
+			},
+		},
+		{
+			name: "wrong metadata length",
+			want: "has length 4 instead of 8",
+			change: func(v *vhdxParts) {
+				binary.LittleEndian.PutUint32(v.items[32+20:], 4)
+			},
+		},
+		{
+			name: "zero virtual size",
+			want: "virtual disk size of 0",
+			change: func(v *vhdxParts) {
+				clear(v.values[8:16])
+			},
+		},
+		{
+			name: "unaligned virtual size",
+			want: "virtual disk size of",
+			change: func(v *vhdxParts) {
+				v.values[8] = 1
+			},
+		},
+		{
+			name: "invalid physical sector size",
+			want: "physical sectors of 2048",
+			change: func(v *vhdxParts) {
+				binary.LittleEndian.PutUint32(v.values[20:], 2048)
+			},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			v := smallVHDX(t)
+			c.change(&v)
+			if _, err := openVHDX(v.file()); err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("want error with %q, got %v", c.want, err)
+			}
+		})
+	}
+}
+
+func TestGrowQCOW2DirtyAndRefTable(t *testing.T) {
+	raw, want := newDisk(t, 1<<20, 5)
+	qcow := convert(t, QCOW2, raw)
+	if err := Grow(qcow, 10<<20); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(qcow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if incompat := binary.BigEndian.Uint64(b[72:]); incompat != 0 {
+		t.Fatalf("incompatible flags = %#x after Grow, want 0", incompat)
+	}
+	if err := Validate(t.Context(), qcow); err != nil {
+		t.Fatalf("Validate after Grow: %v", err)
+	}
+	got := content(t, qcow)
+	if int64(len(got)) != 10<<20 || !bytes.Equal(got[:len(want)], want) || !isEmpty(got[len(want):]) {
+		t.Fatal("Grow changed content")
+	}
+
+	// RefTableAt == 0 is rejected.
+	clear(b[48:56])
+	if err := os.WriteFile(qcow, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Grow(qcow, 5<<40); err == nil || !strings.Contains(err.Error(), "the reference counts has no valid place") {
+		t.Fatalf("RefTableAt=0: got %v", err)
+	}
+}

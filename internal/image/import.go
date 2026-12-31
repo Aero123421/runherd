@@ -14,13 +14,16 @@ import (
 	"time"
 
 	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/blob"
+	"github.com/Aero123421/runherd/internal/config"
 	"github.com/Aero123421/runherd/internal/disk"
 	"github.com/Aero123421/runherd/internal/hostinfo"
 )
 
 const (
-	partial           = ".part"            // the ending of a file that is still being copied
-	importClaimPrefix = ".runherd-import-" // private staging prefix inside Dir/import
+	partial              = ".part"            // the ending of a file that is still being copied
+	importClaimPrefix    = ".runherd-import-" // private staging prefix inside Dir/import
+	importConvertTimeout = 30 * time.Minute
 )
 
 var diskSpace = hostinfo.Space // tests have their own
@@ -57,6 +60,13 @@ func Import(ctx context.Context, dir, name, file string) error {
 	}
 	if info.Format == disk.Raw && !bootable(file) {
 		return fmt.Errorf("%s is not a disk image; use a QCOW2, VHDX or raw file", file)
+	}
+	if info.Format != disk.Raw {
+		validateCtx, cancel := context.WithTimeout(ctx, importConvertTimeout)
+		defer cancel()
+		if err := disk.Validate(validateCtx, file); err != nil {
+			return err
+		}
 	}
 	in, err := os.Open(file)
 	if err != nil {
@@ -423,6 +433,8 @@ func (m *Manager) convert(ctx context.Context, spec api.ImageSpec, file string) 
 	if spec.Platform.OS == api.Windows {
 		format = disk.VHDX
 	}
+	convertCtx, cancel := context.WithTimeout(ctx, importConvertTimeout)
+	defer cancel()
 	if info.Format != format {
 		from, err := os.Stat(file)
 		if err == nil {
@@ -434,10 +446,18 @@ func (m *Manager) convert(ctx context.Context, spec api.ImageSpec, file string) 
 		}
 		to := filepath.Join(m.o.Dir, workDir, "imported")
 		defer os.Remove(to)
-		if err := disk.Convert(ctx, to, format, file); err != nil {
+		opts := disk.ConvertOptions{
+			RejectBacking: true,
+			CheckSpace: func(written, needed int64) error {
+				return m.fit(func() error { return enoughForWrite(m.o.Blobs.Space, m.o.Dir, written, needed) })
+			},
+		}
+		if err := disk.ConvertWithOptions(convertCtx, to, format, file, opts); err != nil {
 			return nil, nil, err
 		}
 		file = to
+	} else if err := disk.Validate(convertCtx, file); err != nil {
+		return nil, nil, err
 	}
 	b, release, err := m.store(ctx, file)
 	if err != nil {
@@ -447,4 +467,24 @@ func (m *Manager) convert(ctx context.Context, spec api.ImageSpec, file string) 
 		Name: spec.Name, Platform: spec.Platform, Digest: b.Digest, Size: b.Size, DiskGiB: (info.Size + 1<<30 - 1) >> 30,
 		Source: "imported", BuiltAt: time.Now().UTC(),
 	}, release, nil
+}
+
+// enoughForWrite checks both current free space and total usable filesystem
+// capacity against an in-progress conversion write.
+func enoughForWrite(space func(dir string) (hostinfo.Disk, error), dir string, written, needed int64) error {
+	d, err := space(dir)
+	if err != nil {
+		return err
+	}
+	reserve := hostinfo.DiskReserve(d.Total)
+	usable := max(d.Total-reserve, 0)
+	if needed > usable || written > usable-needed {
+		return fmt.Errorf("%w on the disk of %s: this would write %s, exceeding the usable capacity of %s besides a reserve of %s; delete something, or move data_dir to a larger disk",
+			blob.ErrFull, dir, config.Bytes(written+needed), config.Bytes(usable), config.Bytes(reserve))
+	}
+	if free := max(d.Free-reserve, 0); free < needed {
+		return fmt.Errorf("%w on the disk of %s: this takes %s, and %s are left besides a reserve of %s; delete something, or move data_dir to a larger disk",
+			blob.ErrFull, dir, config.Bytes(needed), config.Bytes(free), config.Bytes(reserve))
+	}
+	return nil
 }

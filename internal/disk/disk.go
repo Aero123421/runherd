@@ -6,9 +6,34 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 )
+
+// ErrWriteLimit is returned by ConvertWithOptions when converting an image
+// would exceed ConvertOptions.MaxWritten.
+var ErrWriteLimit = errors.New("conversion write limit exceeded")
+
+// ConvertOptions bounds the work and disk usage of ConvertWithOptions.
+// Zero fields disable the corresponding check.
+type ConvertOptions struct {
+	// MaxLogicalSize, if > 0, rejects source images whose virtual disk size
+	// exceeds this many bytes.
+	MaxLogicalSize int64
+	// MaxWritten, if > 0, stops conversion once more than this many bytes
+	// would be written to dst (including VHDX BAT metadata).
+	MaxWritten int64
+	// CheckSpace, if non-nil, is called before writing large regions (such as
+	// the VHDX BAT), before the first data write, and periodically during
+	// conversion. written is the total bytes accounted so far and needed is the
+	// size of the next write. Returning an error stops conversion and removes
+	// dst.
+	CheckSpace func(written, needed int64) error
+	// RejectBacking, if true, rejects images that reference a backing file
+	// without opening or stating that backing file.
+	RejectBacking bool
+}
 
 // Format is a disk image format.
 type Format string
@@ -43,12 +68,28 @@ func Stat(path string) (Info, error) {
 // Convert copies the disk in the file src to a new file dst. Areas of zeros take
 // up no space, nothing is compressed, and dst depends on no other file. On
 // failure dst is removed.
-func Convert(ctx context.Context, dst string, format Format, src string) (err error) {
-	from, err := open(src)
+func Convert(ctx context.Context, dst string, format Format, src string) error {
+	return ConvertWithOptions(ctx, dst, format, src, ConvertOptions{})
+}
+
+// ConvertWithOptions copies the disk in the file src to a new file dst while
+// enforcing opts. On failure dst is removed.
+func ConvertWithOptions(ctx context.Context, dst string, format Format, src string, opts ConvertOptions) (err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	from, err := openWithOptions(src, opts.RejectBacking)
 	if err != nil {
 		return err
 	}
 	defer from.close()
+	size := from.info().Size
+	if opts.MaxLogicalSize > 0 && size > opts.MaxLogicalSize {
+		return fmt.Errorf("cannot convert %s: virtual disk size %d bytes exceeds limit %d", src, size, opts.MaxLogicalSize)
+	}
 	f, err := os.OpenFile(dst, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if errors.Is(err, fs.ErrExist) {
 		return fmt.Errorf("%s exists already", dst)
@@ -65,22 +106,29 @@ func Convert(ctx context.Context, dst string, format Format, src string) (err er
 		}
 	}()
 	var to layout
-	switch size := from.info().Size; format {
+	switch format {
 	case Raw:
 		to = newRaw(f, size)
 	case QCOW2:
 		to = newQCOW2(f, size, "")
 	case VHDX:
-		to = newVHDX(f, size)
+		v := newVHDX(f, size)
+		if v.batLen > math.MaxUint32 {
+			return fmt.Errorf("cannot convert %s: VHDX BAT size %d exceeds format limit", src, v.batLen)
+		}
+		to = v
 	default:
 		return fmt.Errorf("there is no disk format %q", format)
 	}
-	if err := copyData(ctx, f, to, from); err != nil {
+	if err := copyData(ctx, f, to, from, opts); err != nil {
+		return fmt.Errorf("cannot convert %s: %w", src, err)
+	}
+	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("cannot convert %s: %w", src, err)
 	}
 	head, err := to.finish()
 	if err != nil {
-		return err
+		return fmt.Errorf("cannot convert %s: %w", src, err)
 	}
 	// What makes the file an image comes last, so that nobody takes it for one
 	// when the machine stops before the rest is on the disk.
@@ -91,6 +139,39 @@ func Convert(ctx context.Context, dst string, format Format, src string) (err er
 		return err
 	}
 	return f.Sync()
+}
+
+// Validate checks the structure and referenced table/data ranges of an image
+// file (and any backing files it depends on) without materializing sparse
+// contents.
+func Validate(ctx context.Context, path string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	from, err := open(path)
+	if err != nil {
+		return err
+	}
+	defer from.close()
+	for cur := from.image; cur != nil; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		m, ok := cur.(*mapped)
+		if !ok {
+			return nil
+		}
+		if m.validate != nil {
+			if err := m.validate(ctx); err != nil {
+				return fmt.Errorf("%s: %w", path, err)
+			}
+		}
+		cur = m.backing
+	}
+	return nil
 }
 
 // CreateOverlay makes a QCOW2 file at path that starts with the content of the
@@ -146,7 +227,7 @@ func Grow(path string, size int64) error {
 	case size == i.Size:
 		return nil
 	case i.Format == Raw:
-		return os.Truncate(path, size)
+		return growRaw(path, size)
 	case i.Format == QCOW2:
 		if err := growQCOW2(path, size); err != nil {
 			return fmt.Errorf("cannot make the disk in %s larger: %w", path, err)

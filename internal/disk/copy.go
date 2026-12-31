@@ -3,6 +3,8 @@ package disk
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"runtime"
 	"sync"
@@ -33,6 +35,8 @@ const (
 	// disk. Without that it would collect gigabytes, and the sync at the end
 	// would take long and could not be interrupted.
 	flushSize = 64 << 20
+	// checkSpaceSize is how much may be written between CheckSpace callbacks.
+	checkSpaceSize = 64 << 20
 )
 
 var (
@@ -40,12 +44,67 @@ var (
 	zeros  [pieceSize]byte
 )
 
+type writeBudget struct {
+	maxWritten int64
+	checkSpace func(written, needed int64) error
+	written    int64
+	sinceCheck int64
+	checked    bool
+}
+
+func (b *writeBudget) check(needed int64) error {
+	if needed < 0 {
+		return errors.New("negative write size")
+	}
+	if b.maxWritten > 0 && (needed > b.maxWritten || b.written > b.maxWritten-needed) {
+		return fmt.Errorf("%w: would write more than %d bytes", ErrWriteLimit, b.maxWritten)
+	}
+	if b.checkSpace != nil && (!b.checked || b.sinceCheck+needed >= checkSpaceSize) {
+		if err := b.checkSpace(b.written, needed); err != nil {
+			return err
+		}
+		b.checked = true
+		b.sinceCheck = 0
+	}
+	return nil
+}
+
+func (b *writeBudget) add(n int64) {
+	b.written += n
+	b.sinceCheck += n
+}
+
+func (b *writeBudget) reserve(needed int64) error {
+	if needed <= 0 {
+		return nil
+	}
+	if b.maxWritten > 0 && (needed > b.maxWritten || b.written > b.maxWritten-needed) {
+		return fmt.Errorf("%w: would write more than %d bytes", ErrWriteLimit, b.maxWritten)
+	}
+	if b.checkSpace != nil {
+		if err := b.checkSpace(b.written, needed); err != nil {
+			return err
+		}
+		b.checked = true
+		b.sinceCheck = 0
+	}
+	b.written += needed
+	return nil
+}
+
 // copyData writes everything in from that is not zero to f. Several goroutines
 // read and unpack it, but they write one after the other, so that the file grows
 // from its beginning to its end.
-func copyData(ctx context.Context, f *os.File, to layout, from image) error {
-	w := writer{f: f, to: to}
+func copyData(ctx context.Context, f *os.File, to layout, from image, opts ConvertOptions) error {
+	budget := writeBudget{maxWritten: opts.MaxWritten, checkSpace: opts.CheckSpace}
+	if v, ok := to.(*vhdxLayout); ok {
+		v.ctx = ctx
+		if err := budget.reserve(v.batLen); err != nil {
+			return err
+		}
+	}
 	g, ctx := errgroup.WithContext(ctx)
+	w := writer{ctx: ctx, f: f, to: to, budget: budget}
 	g.SetLimit(1 + min(2*runtime.GOMAXPROCS(0), 16)) // the first one looks for data
 	g.Go(func() error {
 		turn := make(chan struct{})
@@ -109,21 +168,41 @@ func copyData(ctx context.Context, f *os.File, to layout, from image) error {
 func isZero(p []byte) bool { return bytes.Equal(p, zeros[:len(p)]) }
 
 type writer struct {
-	f     *os.File
-	to    layout
-	dirty int64 // written since the last flush
-	flush sync.WaitGroup
-	err   error // of the flush
+	ctx    context.Context
+	f      *os.File
+	to     layout
+	budget writeBudget
+	dirty  int64 // written since the last flush
+	flush  sync.WaitGroup
+	err    error // of the flush
 }
 
 // write stores the used pieces of p, which is the content of the disk at off.
 func (w *writer) write(p []byte, off int64, used []bool) error {
+	if err := w.ctx.Err(); err != nil {
+		return err
+	}
+	var toWrite int64
+	for _, u := range used {
+		if u {
+			toWrite += pieceSize
+		}
+	}
+	if toWrite == 0 {
+		return nil
+	}
+	if err := w.budget.check(toWrite); err != nil {
+		return err
+	}
 	// p[start:end] goes to at, together with what follows it in both places.
 	var start, end int
 	var at int64
 	for i, u := range used {
 		if !u {
 			continue
+		}
+		if err := w.ctx.Err(); err != nil {
+			return err
 		}
 		next := i * pieceSize
 		pos, err := w.to.place(off + int64(next))
@@ -142,6 +221,7 @@ func (w *writer) write(p []byte, off int64, used []bool) error {
 	if _, err := w.f.WriteAt(p[start:end], at); err != nil {
 		return err
 	}
+	w.budget.add(toWrite)
 	if w.dirty < flushSize {
 		return nil
 	}
@@ -149,6 +229,9 @@ func (w *writer) write(p []byte, off int64, used []bool) error {
 	w.flush.Wait()
 	if w.err != nil {
 		return w.err
+	}
+	if err := w.ctx.Err(); err != nil {
+		return err
 	}
 	w.flush.Go(func() { w.err = w.f.Sync() })
 	return nil

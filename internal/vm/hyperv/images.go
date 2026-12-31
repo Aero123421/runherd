@@ -13,7 +13,30 @@ import (
 
 	"github.com/Aero123421/runherd/internal/api"
 	"github.com/Aero123421/runherd/internal/disk"
+	"github.com/Aero123421/runherd/internal/hostinfo"
 )
+
+const convertTimeout = 30 * time.Minute
+
+var diskSpace = hostinfo.Space // tests may replace this
+
+func checkImageSpace(dir string) func(written, needed int64) error {
+	return func(written, needed int64) error {
+		d, err := diskSpace(dir)
+		if err != nil {
+			return err
+		}
+		reserve := hostinfo.DiskReserve(d.Total)
+		usable := max(d.Total-reserve, 0)
+		if needed > usable || written > usable-needed {
+			return fmt.Errorf("not enough space on the disk of %s to convert the image", dir)
+		}
+		if free := max(d.Free-reserve, 0); free < needed {
+			return fmt.Errorf("not enough space on the disk of %s to convert the image", dir)
+		}
+		return nil
+	}
+}
 
 // images prepares the files of vm.ImageFiles as the parents of differencing disks:
 // VHDX files with that ending, which nobody changes. It implements vm.Images.
@@ -167,10 +190,15 @@ func (i *images) base(ctx context.Context, spec api.ImageSpec, failed failure) (
 	}
 	defer os.Remove(part)
 	start := time.Now()
+	convertCtx, cancel := context.WithTimeout(ctx, convertTimeout)
+	defer cancel()
 	if want == disk.QCOW2 {
-		err = disk.Convert(ctx, part, disk.VHDX, src)
-	} else if os.Link(src, part) != nil { // it is on another volume
-		err = copyFile(ctx, part, src)
+		err = disk.ConvertWithOptions(convertCtx, part, disk.VHDX, src, disk.ConvertOptions{
+			RejectBacking: true,
+			CheckSpace:    checkImageSpace(i.b.path("images")),
+		})
+	} else if err = disk.Validate(convertCtx, src); err == nil && os.Link(src, part) != nil { // it is on another volume
+		err = copyFile(convertCtx, part, src)
 	}
 	if err != nil {
 		return file, err

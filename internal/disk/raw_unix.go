@@ -37,3 +37,8 @@ func allocated(f *os.File, off, end int64) (from, to int64) {
 
 // makeSparse does nothing, because every file can have holes.
 func makeSparse(*os.File) {}
+
+// growRaw extends a raw image file sparsely.
+func growRaw(path string, size int64) error {
+	return os.Truncate(path, size)
+}

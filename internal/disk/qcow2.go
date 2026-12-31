@@ -1,6 +1,7 @@
 package disk
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -82,6 +83,7 @@ func openQCOW2(file *io.SectionReader) (image, error) {
 		Info:          Info{Format: QCOW2, Size: q.size, Backing: q.backing},
 		file:          file,
 		find:          q.find,
+		validate:      q.validate,
 		backingFormat: q.backingFormat,
 	}, nil
 }
@@ -277,4 +279,67 @@ func (q *qcow2) entry(v uint64) (extent, error) {
 		}
 	}
 	return e, nil
+}
+
+const maxValidateSeenL2 = 262144 // bounds memory used to deduplicate L2 table scans
+
+// validate verifies the L1 table and every referenced L2 table and cluster
+// range without materializing sparse contents.
+func (q *qcow2) validate(ctx context.Context) error {
+	l1Bytes := int64(q.L1Size) * 8
+	if l1Bytes == 0 {
+		return nil
+	}
+	l1Buf := make([]byte, min(l1Bytes, 64<<10))
+	l2Buf := make([]byte, q.cluster)
+	var seen map[int64]struct{}
+	if q.L1Size > 1 {
+		seen = make(map[int64]struct{})
+	}
+	for off := int64(0); off < l1Bytes; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n := min(int64(len(l1Buf)), l1Bytes-off)
+		if err := readFull(q.file, l1Buf[:n], int64(q.L1At)+off); err != nil {
+			return err
+		}
+		for i := int64(0); i < n; i += 8 {
+			table := int64(binary.BigEndian.Uint64(l1Buf[i:]) & entryAt)
+			if table == 0 {
+				continue
+			}
+			if table%q.cluster != 0 {
+				return damaged("the L2 table at byte %d is not at the beginning of a cluster", table)
+			}
+			if table >= q.file.Size() || q.cluster > q.file.Size()-table {
+				return errCut
+			}
+			if seen != nil {
+				if _, ok := seen[table]; ok {
+					continue
+				}
+				if len(seen) < maxValidateSeenL2 {
+					seen[table] = struct{}{}
+				}
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := readFull(q.file, l2Buf, table); err != nil {
+				return err
+			}
+			for j := int64(0); j < q.cluster; j += 8 {
+				e, err := q.entry(binary.BigEndian.Uint64(l2Buf[j:]))
+				if err != nil {
+					return err
+				}
+				if e.kind == packed && (e.at == 0 || e.at >= q.file.Size()) {
+					return errCut
+				}
+			}
+		}
+		off += n
+	}
+	return nil
 }

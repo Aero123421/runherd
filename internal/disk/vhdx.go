@@ -1,6 +1,7 @@
 package disk
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -109,6 +110,7 @@ var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 // vhdx is an open VHDX file.
 type vhdx struct {
 	file  *io.SectionReader
+	size  int64
 	bat   int64
 	block int64
 	ratio int64
@@ -127,8 +129,11 @@ func openVHDX(file *io.SectionReader) (image, error) {
 		}
 		var next vhdxHeader
 		binary.Decode(b, binary.LittleEndian, &next)
-		if !valid || next.Sequence > h.Sequence {
+		switch {
+		case !valid || next.Sequence > h.Sequence:
 			h, valid = next, true
+		case next.Sequence == h.Sequence && next != h:
+			return nil, damaged("both headers have the same sequence number")
 		}
 	}
 	switch {
@@ -151,14 +156,21 @@ func openVHDX(file *io.SectionReader) (image, error) {
 		return nil, damaged("both region tables are wrong")
 	}
 	var bat, meta vhdxRegion
+	var hasBAT, hasMeta bool
 	for i := range binary.LittleEndian.Uint32(regions[8:]) {
 		var r vhdxRegion
 		binary.Decode(regions[16+32*i:], binary.LittleEndian, &r)
 		switch {
 		case r.ID == regionBAT:
-			bat = r
+			if hasBAT {
+				return nil, damaged("the region table has more than one BAT")
+			}
+			bat, hasBAT = r, true
 		case r.ID == regionMetadata:
-			meta = r
+			if hasMeta {
+				return nil, damaged("the region table has more than one metadata region")
+			}
+			meta, hasMeta = r, true
 		case r.Required&1 != 0:
 			return nil, fmt.Errorf("the image needs the region %v, which is unknown; a newer version of Runherd may read it", r.ID)
 		}
@@ -171,15 +183,20 @@ func openVHDX(file *io.SectionReader) (image, error) {
 			return nil, errCut
 		}
 	}
+	if bat.At < meta.At+uint64(meta.Length) && meta.At < bat.At+uint64(bat.Length) {
+		return nil, damaged("the BAT and the metadata overlap")
+	}
 
 	var parameters struct{ Block, Flags uint32 }
 	var size uint64
-	var logical uint32
+	var logical, physical uint32
 	var parent guid // the kind of reference to it
 	items := map[guid]any{
 		itemParameters: &parameters, itemSize: &size, itemLogical: &logical, itemParent: &parent,
-		itemDiskID: new(guid), itemPhysical: new(uint32),
+		itemDiskID: new(guid), itemPhysical: &physical,
 	}
+	requiredItems := []guid{itemParameters, itemSize, itemDiskID, itemLogical, itemPhysical}
+	seen := map[guid]bool{}
 	table := make([]byte, vhdxTableSize)
 	if err := readFull(file, table, int64(meta.At)); err != nil {
 		return nil, err
@@ -198,20 +215,39 @@ func openVHDX(file *io.SectionReader) (image, error) {
 			}
 			continue
 		}
-		b := make([]byte, binary.Size(value))
-		if int64(item.At) < vhdxTableSize || int64(item.At)+int64(len(b)) > int64(meta.Length) {
+		if seen[item.ID] {
+			return nil, damaged("the metadata %v appears more than once", item.ID)
+		}
+		seen[item.ID] = true
+		if item.ID == itemParent {
+			return nil, errors.New("the image is a differencing disk; merge it into its parent with Merge-VHD, or make a full copy with Convert-VHD -VHDType Dynamic")
+		}
+		wantLen := uint32(binary.Size(value))
+		if item.Length != wantLen {
+			return nil, damaged("the metadata %v has length %d instead of %d", item.ID, item.Length, wantLen)
+		}
+		if uint64(item.At) < vhdxTableSize || uint64(item.At) > uint64(meta.Length) || uint64(wantLen) > uint64(meta.Length)-uint64(item.At) {
 			return nil, damaged("the metadata %v has no valid place", item.ID)
 		}
+		b := make([]byte, wantLen)
 		if err := readFull(file, b, int64(meta.At)+int64(item.At)); err != nil {
 			return nil, err
 		}
 		binary.Decode(b, binary.LittleEndian, value)
+	}
+	for _, id := range requiredItems {
+		if !seen[id] {
+			return nil, damaged("the required metadata %v is missing", id)
+		}
 	}
 	if parameters.Flags&vhdxHasParent != 0 || parent != (guid{}) {
 		return nil, errors.New("the image is a differencing disk; merge it into its parent with Merge-VHD, or make a full copy with Convert-VHD -VHDType Dynamic")
 	}
 	if logical != sector {
 		return nil, fmt.Errorf("the disk has logical sectors of %d bytes, and only 512 are supported; install the system on a disk made with New-VHD -LogicalSectorSizeBytes 512", logical)
+	}
+	if physical != sector && physical != vhdxPhysical {
+		return nil, damaged("physical sectors of %d bytes", physical)
 	}
 
 	v := &vhdx{file: file, bat: int64(bat.At), block: int64(parameters.Block)}
@@ -223,10 +259,14 @@ func openVHDX(file *io.SectionReader) (image, error) {
 	if err != nil {
 		return nil, err
 	}
+	if size == 0 || size%sector != 0 {
+		return nil, damaged("virtual disk size of %d bytes", size)
+	}
 	if vhdxEntries(disk, v.block)*8 > int64(bat.Length) {
 		return nil, damaged("the BAT is too short for a disk of %d bytes", disk)
 	}
-	return &mapped{Info: Info{Format: VHDX, Size: disk}, file: file, find: v.find}, nil
+	v.size = disk
+	return &mapped{Info: Info{Format: VHDX, Size: disk}, file: file, find: v.find, validate: v.validate}, nil
 }
 
 // vhdxPart reads a part that begins with a signature and a checksum. The result
@@ -279,50 +319,142 @@ func (v *vhdx) entry(e uint64) (extent, error) {
 	}
 }
 
+// validate checks every payload block entry in the BAT and verifies that
+// present blocks lie completely within the file.
+func (v *vhdx) validate(ctx context.Context) error {
+	entries := vhdxEntries(v.size, v.block)
+	buf := make([]byte, min(entries*8, 64<<10))
+	for i := int64(0); i < entries; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		count := min(int64(len(buf)/8), entries-i)
+		n := count * 8
+		if err := readFull(v.file, buf[:n], v.bat+i*8); err != nil {
+			return err
+		}
+		for j := range count {
+			if (i+j)%(v.ratio+1) == v.ratio {
+				continue // sector bitmap entry
+			}
+			e, err := v.entry(binary.LittleEndian.Uint64(buf[j*8:]))
+			if err != nil {
+				return err
+			}
+			if e.kind == stored && v.block > v.file.Size()-e.at {
+				return errCut
+			}
+		}
+		i += count
+	}
+	return nil
+}
+
 // vhdxLayout writes a dynamic VHDX file: headers, log, metadata, BAT, and the
-// blocks in the order in which they come.
+// blocks in the order in which they come. The BAT is streamed in fixed-size
+// chunks so writer memory stays bounded regardless of virtual disk size.
 type vhdxLayout struct {
-	f    *os.File
-	size int64
-	next int64  // position of the next block
-	bat  []byte // up to the end of its region
+	f          *os.File
+	ctx        context.Context
+	size       int64
+	entries    int64
+	batLen     int64
+	batEntries int64
+	ratio      int64
+	next       int64  // position of the next block
+	chunkStart int64  // first entry index currently buffered in chunk
+	chunk      []byte // fixed-size window into the BAT
+	lastEntry  int64  // entry index of the last placed block, or -1
+	lastAt     int64  // file offset of the last placed block
 }
 
 const (
 	vhdxLogAt      = 1 * mib
 	vhdxMetadataAt = 2 * mib
 	vhdxBATAt      = 3 * mib
+	vhdxBATChunk   = 1 * mib // 131072 entries per chunk
 )
 
 func newVHDX(f *os.File, size int64) *vhdxLayout {
 	entries := vhdxEntries(size, vhdxBlock)
-	v := &vhdxLayout{f: f, size: size, bat: make([]byte, roundUp(max(1, entries)*8, mib))}
-	v.next = vhdxBATAt + int64(len(v.bat))
-	ratio := vhdxRatio(vhdxBlock)
-	for i := range entries {
-		if i%(ratio+1) != ratio {
-			binary.LittleEndian.PutUint64(v.bat[i*8:], vhdxZero)
+	batLen := roundUp(max(1, entries)*8, mib)
+	v := &vhdxLayout{
+		f:          f,
+		ctx:        context.Background(),
+		size:       size,
+		entries:    entries,
+		batLen:     batLen,
+		batEntries: batLen / 8,
+		ratio:      vhdxRatio(vhdxBlock),
+		next:       vhdxBATAt + batLen,
+		chunk:      make([]byte, min(batLen, vhdxBATChunk)),
+		lastEntry:  -1,
+	}
+	v.fillChunk(0)
+	return v
+}
+
+func (v *vhdxLayout) fillChunk(start int64) {
+	v.chunkStart = start
+	clear(v.chunk)
+	n := min(int64(len(v.chunk)/8), max(0, v.entries-start))
+	for j := range n {
+		if (start+j)%(v.ratio+1) != v.ratio {
+			binary.LittleEndian.PutUint64(v.chunk[j*8:], vhdxZero)
 		}
 	}
-	return v
+}
+
+func (v *vhdxLayout) flushChunk() error {
+	if v.ctx != nil {
+		if err := v.ctx.Err(); err != nil {
+			return err
+		}
+	}
+	_, err := v.f.WriteAt(v.chunk, vhdxBATAt+v.chunkStart*8)
+	return err
 }
 
 func (v *vhdxLayout) place(off int64) (int64, error) {
 	index := off / vhdxBlock
-	entry := v.bat[(index+index/vhdxRatio(vhdxBlock))*8:]
-	if binary.LittleEndian.Uint64(entry) == vhdxZero {
-		binary.LittleEndian.PutUint64(entry, uint64(v.next)|vhdxPresent)
-		v.next += vhdxBlock
+	entryIdx := index + index/v.ratio
+	if entryIdx == v.lastEntry {
+		return v.lastAt + off%vhdxBlock, nil
 	}
-	return int64(binary.LittleEndian.Uint64(entry)&^(mib-1)) + off%vhdxBlock, nil
+	if entryIdx < v.chunkStart {
+		return 0, fmt.Errorf("VHDX blocks must be placed in ascending order (got %d before %d)", entryIdx, v.chunkStart)
+	}
+	perChunk := int64(len(v.chunk) / 8)
+	targetStart := (entryIdx / perChunk) * perChunk
+	for v.chunkStart < targetStart {
+		if err := v.flushChunk(); err != nil {
+			return 0, err
+		}
+		v.fillChunk(v.chunkStart + perChunk)
+	}
+	at := v.next
+	v.next += vhdxBlock
+	v.lastEntry = entryIdx
+	v.lastAt = at
+	binary.LittleEndian.PutUint64(v.chunk[(entryIdx-v.chunkStart)*8:], uint64(at)|vhdxPresent)
+	return at + off%vhdxBlock, nil
 }
 
 func (v *vhdxLayout) finish() ([]byte, error) {
 	if err := v.f.Truncate(v.next); err != nil {
 		return nil, err
 	}
-	if _, err := v.f.WriteAt(v.bat, vhdxBATAt); err != nil {
-		return nil, err
+	perChunk := int64(len(v.chunk) / 8)
+	for v.chunkStart < v.batEntries {
+		if err := v.flushChunk(); err != nil {
+			return nil, err
+		}
+		nextStart := v.chunkStart + perChunk
+		if nextStart < v.batEntries {
+			v.fillChunk(nextStart)
+		} else {
+			v.chunkStart = nextStart
+		}
 	}
 	const user, disk = 0, 2 // whom an item describes: the file or the disk
 	metadata, err := binary.Append(nil, binary.LittleEndian, struct {
@@ -370,7 +502,7 @@ func (v *vhdxLayout) finish() ([]byte, error) {
 		Signature: [4]byte([]byte("regi")),
 		Count:     2,
 		Regions: [2]vhdxRegion{
-			{regionBAT, vhdxBATAt, uint32(len(v.bat)), 1},
+			{regionBAT, vhdxBATAt, uint32(v.batLen), 1},
 			{regionMetadata, vhdxMetadataAt, mib, 1},
 		},
 	}

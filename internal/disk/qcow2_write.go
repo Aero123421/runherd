@@ -113,10 +113,11 @@ func (q *qcow2Layout) finish() ([]byte, error) {
 	return append(append(head, extensions...), q.backing...), err
 }
 
-// growQCOW2 can be interrupted at any time. One write of less than a sector
-// switches to the new size and the new tables; before that the file is what it
-// was, apart from clusters that nothing refers to.
-func growQCOW2(path string, size int64) error {
+// growQCOW2 updates the disk size and, when needed, relocates tables. For v3
+// images where multiple header fields change, the dirty bit guards the header
+// update against partial writes. Errors from freeing old tables, syncing, and
+// closing are all returned.
+func growQCOW2(path string, size int64) (err error) {
 	img, err := open(path)
 	if err != nil {
 		return err
@@ -129,7 +130,11 @@ func growQCOW2(path string, size int64) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() {
+		if e := f.Close(); err == nil {
+			err = e
+		}
+	}()
 	st, err := f.Stat()
 	if err != nil {
 		return err
@@ -144,7 +149,17 @@ func growQCOW2(path string, size int64) error {
 
 	old := q.qcow2Header
 	q.Size = uint64(size)
-	free := func() error { return nil }
+	var free func() error
+	// Write only the contiguous slice of header fields that actually changed:
+	// Size is [24:32], L1Size is [36:40], L1At..RefTableClusters is [40:60].
+	const (
+		offSize     = 24
+		endSize     = 32
+		endL1Size   = 40
+		endRefTable = 60
+		offIncompat = 72
+	)
+	headEnd := endSize
 	if entries := q.entriesFor(size); entries > int64(old.L1Size) {
 		if entries*8 > maxL1 {
 			return errors.New("its clusters are too small for a disk of that size; " + makeCopy)
@@ -152,8 +167,10 @@ func growQCOW2(path string, size int64) error {
 		q.L1Size = uint32(entries)
 		used, space := int64(old.L1Size)*8, roundUp(int64(old.L1Size)*8, q.cluster)
 		if entries*8 <= space {
+			headEnd = endL1Size
 			_, err = f.WriteAt(make([]byte, space-used), int64(old.L1At)+used)
 		} else {
+			headEnd = endRefTable
 			free, err = q.moveTables(f, old)
 		}
 		if err != nil {
@@ -167,13 +184,42 @@ func growQCOW2(path string, size int64) error {
 	if err != nil {
 		return err
 	}
-	if _, err := f.WriteAt(head[:qcow2V2Length], 0); err != nil {
+	guardDirty := q.Version == 3 && headEnd > endSize
+	if guardDirty {
+		var dirty [8]byte
+		binary.BigEndian.PutUint64(dirty[:], old.Incompatible|1)
+		if _, err := f.WriteAt(dirty[:], offIncompat); err != nil {
+			return err
+		}
+		if err := f.Sync(); err != nil {
+			return err
+		}
+	}
+	if _, err := f.WriteAt(head[offSize:headEnd], offSize); err != nil {
 		return err
 	}
 	if err := f.Sync(); err != nil {
 		return err
 	}
-	return free()
+	if guardDirty {
+		var clean [8]byte
+		binary.BigEndian.PutUint64(clean[:], old.Incompatible)
+		if _, err := f.WriteAt(clean[:], offIncompat); err != nil {
+			return err
+		}
+		if err := f.Sync(); err != nil {
+			return err
+		}
+	}
+	if free != nil {
+		if err := free(); err != nil {
+			return err
+		}
+		if err := f.Sync(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // checkZero makes sure that what comes to light when a disk grows is zero. That
@@ -205,7 +251,7 @@ func (q *qcow2) moveTables(f *os.File, old qcow2Header) (free func() error, err 
 		return nil, errors.New("its reference counts do not have 16 bits; " + makeCopy)
 	}
 	oldSize := int64(old.RefTableClusters) * q.cluster
-	if old.RefTableAt%uint64(q.cluster) != 0 || oldSize > maxRefTable {
+	if old.RefTableAt == 0 || old.RefTableAt%uint64(q.cluster) != 0 || oldSize == 0 || oldSize > maxRefTable {
 		return nil, damaged("the table of the reference counts has no valid place")
 	}
 	positions := make([]byte, oldSize)

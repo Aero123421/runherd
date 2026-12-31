@@ -32,3 +32,18 @@ func makeSparse(f *os.File) {
 	var n uint32
 	windows.DeviceIoControl(windows.Handle(f.Fd()), windows.FSCTL_SET_SPARSE, nil, 0, nil, 0, &n, nil)
 }
+
+// growRaw marks the file sparse before extending it so NTFS does not allocate
+// zero-filled blocks for the new space.
+func growRaw(path string, size int64) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	makeSparse(f)
+	if err := f.Truncate(size); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}

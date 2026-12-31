@@ -9,11 +9,37 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/Aero123421/runherd/internal/api"
 	"github.com/Aero123421/runherd/internal/disk"
+	"github.com/Aero123421/runherd/internal/hostinfo"
 	"github.com/Aero123421/runherd/internal/vm"
 )
+
+const convertTimeout = 30 * time.Minute
+
+func (b *Backend) checkConvertSpace(dir string) func(written, needed int64) error {
+	space := b.o.Space
+	if space == nil {
+		space = hostinfo.Space
+	}
+	return func(written, needed int64) error {
+		d, err := space(dir)
+		if err != nil {
+			return err
+		}
+		reserve := hostinfo.DiskReserve(d.Total)
+		usable := max(d.Total-reserve, 0)
+		if needed > usable || written > usable-needed {
+			return fmt.Errorf("not enough space on the disk of %s to convert the image", dir)
+		}
+		if free := max(d.Free-reserve, 0); free < needed {
+			return fmt.Errorf("not enough space on the disk of %s to convert the image", dir)
+		}
+		return nil
+	}
+}
 
 // linuxImage returns the VM to clone for a guest with a Linux image. Tart cannot
 // read QCOW2 files, so each one is converted once, before its first guest.
@@ -64,7 +90,12 @@ func (b *Backend) createLinux(ctx context.Context, name, file string) error {
 	if err := os.Remove(raw); err != nil {
 		return err
 	}
-	return disk.Convert(ctx, raw, disk.Raw, file)
+	convertCtx, cancel := context.WithTimeout(ctx, convertTimeout)
+	defer cancel()
+	return disk.ConvertWithOptions(convertCtx, raw, disk.Raw, file, disk.ConvertOptions{
+		RejectBacking: true,
+		CheckSpace:    b.checkConvertSpace(b.vmDir(name)),
+	})
 }
 
 // Build implements vm.Builder. The disk keeps its size, and the guest has the same
@@ -100,7 +131,12 @@ func (b *Backend) Build(ctx context.Context, job vm.Build) (err error) {
 	if info.Format != disk.Raw {
 		return fmt.Errorf("the VM made its disk look like a %s file; no system starts from that", info.Format)
 	}
-	if err := disk.Convert(ctx, result, disk.QCOW2, raw); err != nil {
+	convertCtx, cancel := context.WithTimeout(ctx, convertTimeout)
+	defer cancel()
+	if err := disk.ConvertWithOptions(convertCtx, result, disk.QCOW2, raw, disk.ConvertOptions{
+		RejectBacking: true,
+		CheckSpace:    b.checkConvertSpace(filepath.Dir(result)),
+	}); err != nil {
 		return err
 	}
 	return os.Rename(result, job.Disk)
