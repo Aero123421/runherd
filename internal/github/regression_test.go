@@ -25,6 +25,7 @@ import (
 	"github.com/Aero123421/runherd/internal/config"
 	"github.com/Aero123421/runherd/internal/fleet"
 	"github.com/Aero123421/runherd/internal/github/githubtest"
+	"github.com/Aero123421/runherd/internal/secrets"
 	"github.com/Aero123421/runherd/internal/store"
 	"github.com/Aero123421/runherd/internal/store/storetest"
 )
@@ -584,3 +585,357 @@ func TestControllerRunDBBackoff(t *testing.T) {
 type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// On the first ask after a server restart, transient per-repository workflow
+// listing failures (HTTP 502/500) must preserve existing active durable targets
+// and their exact remote scale set IDs without deleting or recreating them,
+// while newly unknown repositories must not spuriously get targets or workers.
+func TestRestartPartialWorkflowFailurePreservesDurableTargets(t *testing.T) {
+	inWorld(t, func(w *world) {
+		w.machine("two", windows)
+		w.github.Install("ann", "User", "ann/a", "ann/b")
+		w.within(time.Minute, "all four scale sets", w.sets("ann/a linux", "ann/a windows", "ann/b linux", "ann/b windows"))
+
+		tgtA := w.target("ann/a")
+		tgtB := w.target("ann/b")
+		if tgtA.ID == "" || tgtB.ID == "" {
+			w.Fatalf("missing targets: a=%+v b=%+v", tgtA, tgtB)
+		}
+		origSets := map[string]int{}
+		sets, err := w.db.ScaleSets(w.Context())
+		if err != nil {
+			w.Fatal(err)
+		}
+		if len(sets) != 4 {
+			w.Fatalf("initial scale sets = %d, want 4", len(sets))
+		}
+		for _, s := range sets {
+			if s.RemoteID == 0 {
+				w.Fatalf("scale set missing remote ID: %+v", s)
+			}
+			origSets[s.TargetID+"/"+s.Label] = s.RemoteID
+		}
+
+		// Simulate restart with a newly added unknown repo and workflow listing
+		// returning 502 for ann/a and ann/brand-new, and 500 for ann/b.
+		w.stop()
+		w.github.Repos("ann", "ann/a", "ann/b", "ann/brand-new")
+		var failWorkflows atomic.Bool
+		failWorkflows.Store(true)
+		var sawA, sawB, sawNew atomic.Bool
+		w.github.Intercept(func(rw http.ResponseWriter, r *http.Request) bool {
+			if !failWorkflows.Load() {
+				return false
+			}
+			switch r.URL.Path {
+			case "/api/v3/repos/ann/a/actions/workflows":
+				sawA.Store(true)
+				rw.Header().Set("Content-Type", "application/json")
+				rw.WriteHeader(http.StatusBadGateway)
+				_, _ = io.WriteString(rw, `{"message":"bad gateway"}`)
+				return true
+			case "/api/v3/repos/ann/b/actions/workflows":
+				sawB.Store(true)
+				rw.Header().Set("Content-Type", "application/json")
+				rw.WriteHeader(http.StatusInternalServerError)
+				_, _ = io.WriteString(rw, `{"message":"server error"}`)
+				return true
+			case "/api/v3/repos/ann/brand-new/actions/workflows":
+				sawNew.Store(true)
+				rw.Header().Set("Content-Type", "application/json")
+				rw.WriteHeader(http.StatusBadGateway)
+				_, _ = io.WriteString(rw, `{"message":"bad gateway"}`)
+				return true
+			}
+			return false
+		})
+		w.serve()
+		w.within(time.Minute, "post-restart workflow checks", func() bool {
+			return sawA.Load() && sawB.Load() && sawNew.Load()
+		})
+		// Stay in the failing state across multiple rounds and past failingFor.
+		time.Sleep(failingFor + 2*time.Minute)
+
+		if got := w.github.ScaleSets(); !slices.Equal(got, []string{"ann/a linux", "ann/a windows", "ann/b linux", "ann/b windows"}) {
+			w.Fatalf("scale sets after restart failure = %v, want original 4", got)
+		}
+		if gotA, gotB := w.target("ann/a"), w.target("ann/b"); gotA.ID != tgtA.ID || gotA.Gone || gotB.ID != tgtB.ID || gotB.Gone {
+			w.Fatalf("targets changed: a=%+v b=%+v", gotA, gotB)
+		}
+		if gotNew := w.target("ann/brand-new"); gotNew.ID != "" {
+			w.Fatalf("newly unknown repo spuriously created target: %+v", gotNew)
+		}
+		afterSets, err := w.db.ScaleSets(w.Context())
+		if err != nil {
+			w.Fatal(err)
+		}
+		if len(afterSets) != 4 {
+			w.Fatalf("scale sets in DB = %d, want 4", len(afterSets))
+		}
+		for _, s := range afterSets {
+			key := s.TargetID + "/" + s.Label
+			if s.RemoteID != origSets[key] {
+				w.Fatalf("scale set %s remote ID changed from %d to %d", key, origSets[key], s.RemoteID)
+			}
+		}
+		if !w.says("ann/a", "502")() || !w.says("ann/b", "500")() {
+			w.Fatalf("expected transient errors reported after grace period: a=%q b=%q", w.target("ann/a").Error, w.target("ann/b").Error)
+		}
+
+		// Jobs on preserved scale sets still succeed during the transient outage.
+		w.succeeds(3*time.Minute,
+			w.job("ann/a", "linux", time.Second),
+			w.job("ann/b", "windows", time.Second),
+		)
+
+		// Recovery clears errors and keeps the exact same remote IDs; now the
+		// previously unknown repo is discovered cleanly.
+		failWorkflows.Store(false)
+		w.within(3*time.Minute, "errors cleared and new repo added", func() bool {
+			return w.target("ann/a").Error == "" && w.target("ann/b").Error == "" && w.target("ann/brand-new").ID != ""
+		})
+		recoveredSets, err := w.db.ScaleSets(w.Context())
+		if err != nil {
+			w.Fatal(err)
+		}
+		gotByKey := map[string]int{}
+		for _, s := range recoveredSets {
+			gotByKey[s.TargetID+"/"+s.Label] = s.RemoteID
+		}
+		for key, wantID := range origSets {
+			if gotByKey[key] != wantID {
+				w.Fatalf("after recovery scale set %s remote ID changed from %d to %d", key, wantID, gotByKey[key])
+			}
+		}
+	})
+}
+
+// Mixed post-restart discovery: transient failure preserves the target and
+// remote ID, renamed target with transient failure keeps its identity and
+// remote ID, healthy sibling keeps serving, and definitive no-workflow,
+// disabled/archived, and policy-excluded targets are handled properly.
+func TestRestartPartialWorkflowFailureSiblingAndDefinitiveStates(t *testing.T) {
+	inWorld(t, func(w *world) {
+		w.github.Install("ann", "User",
+			"ann/a", "ann/b", "ann/empty", "ann/archived", "ann/disabled", "ann/excluded", "ann/renamed",
+		)
+		w.within(time.Minute, "initial scale sets", w.sets(
+			"ann/a linux", "ann/archived linux", "ann/b linux", "ann/disabled linux",
+			"ann/empty linux", "ann/excluded linux", "ann/renamed linux",
+		))
+		tgtA := w.target("ann/a")
+		tgtB := w.target("ann/b")
+		tgtRenamed := w.target("ann/renamed")
+		origRemote := map[string]int{}
+		sets, err := w.db.ScaleSets(w.Context())
+		if err != nil {
+			w.Fatal(err)
+		}
+		for _, s := range sets {
+			origRemote[s.TargetID] = s.RemoteID
+		}
+
+		// Archive ann/archived, rename ann/renamed, and patch disabled=true for
+		// ann/disabled in githubtest's real repositories response while keeping
+		// every authentic immutable repo ID untouched.
+		w.stop()
+		w.github.Archive("ann", "ann/archived")
+		w.github.Rename("ann/renamed", "ann/renamed-new")
+		w.github.Repos("ann",
+			"ann/a", "ann/b", "ann/empty", "ann/archived", "ann/disabled", "ann/excluded", "ann/renamed-new", "ann/new",
+		)
+		w.github.Intercept(func(rw http.ResponseWriter, r *http.Request) bool {
+			switch r.URL.Path {
+			case "/api/v3/repos/ann/a/actions/workflows",
+				"/api/v3/repos/ann/renamed-new/actions/workflows",
+				"/api/v3/repos/ann/new/actions/workflows":
+				rw.Header().Set("Content-Type", "application/json")
+				rw.WriteHeader(http.StatusBadGateway)
+				_, _ = io.WriteString(rw, `{"message":"bad gateway"}`)
+				return true
+			case "/api/v3/repos/ann/empty/actions/workflows":
+				rw.Header().Set("Content-Type", "application/json")
+				rw.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(rw, `{"total_count":0,"workflows":[]}`)
+				return true
+			}
+			return false
+		})
+		baseRT := w.http.Transport
+		w.http = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			resp, err := baseRT.RoundTrip(req)
+			if err != nil {
+				return nil, err
+			}
+			if req.URL.Path == "/api/v3/installation/repositories" && resp.StatusCode == http.StatusOK {
+				body, readErr := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if readErr == nil {
+					patched := strings.Replace(string(body), `"full_name":"ann/disabled"`, `"full_name":"ann/disabled","disabled":true`, 1)
+					resp.Body = io.NopCloser(strings.NewReader(patched))
+					resp.ContentLength = int64(len(patched))
+				}
+			}
+			return resp, nil
+		})}
+
+		w.config.Except = []string{"ann/excluded"}
+		w.serve()
+
+		// Definitive removals must still happen while transient failures keep
+		// their targets and healthy sibling ann/b serves normally.
+		w.within(2*time.Minute, "definitive removals", func() bool {
+			got := w.github.ScaleSets()
+			return slices.Equal(got, []string{"ann/a linux", "ann/archived linux", "ann/b linux", "ann/disabled linux", "ann/renamed-new linux"}) &&
+				w.target("ann/archived").Gone && w.target("ann/disabled").Gone
+		})
+		if got := w.target("ann/new"); got.ID != "" {
+			w.Fatalf("newly unknown repo got target: %+v", got)
+		}
+		if got := w.target("ann/b"); got.ID != tgtB.ID || got.Gone || got.Error != "" {
+			w.Fatalf("healthy sibling ann/b affected: %+v", got)
+		}
+		w.succeeds(3*time.Minute, w.job("ann/b", "linux", time.Second))
+
+		if got := w.target("ann/a"); got.ID != tgtA.ID || got.Gone {
+			w.Fatalf("ann/a target changed: %+v", got)
+		}
+		if got := w.target("ann/renamed-new"); got.ID != tgtRenamed.ID || got.Gone {
+			w.Fatalf("ann/renamed-new target changed: %+v", got)
+		}
+		afterSets, err := w.db.ScaleSets(w.Context())
+		if err != nil {
+			w.Fatal(err)
+		}
+		gotRemote := map[string]int{}
+		for _, s := range afterSets {
+			gotRemote[s.TargetID] = s.RemoteID
+		}
+		for _, id := range []string{tgtA.ID, tgtB.ID, tgtRenamed.ID} {
+			if gotRemote[id] != origRemote[id] {
+				w.Fatalf("target %s remote ID changed from %d to %d", id, origRemote[id], gotRemote[id])
+			}
+		}
+	})
+}
+
+// Per-repository errors in arrange() only preserve targets whose authoritative
+// targetID matches, and never trigger leave() against a recreated repository
+// sharing the same name. durableRepoTargets also rejects targets owned by
+// another App, another installation, or already marked Gone.
+func TestRepoErrIdentityAndDurableOwnershipChecks(t *testing.T) {
+	t.Parallel()
+	db := storetest.Open(t)
+	ctx := t.Context()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	const appURL = "https://github.example"
+	const instID = int64(10)
+
+	// Seed active targets with authoritative bindings: one owned by app/inst10,
+	// one by other-app/inst10, one by app/inst20, and one marked Gone.
+	targets := []*store.Target{
+		{ID: "tgt_mine", Kind: "github", App: "app", Name: "ann/mine", URL: appURL + "/ann/mine", InstallationID: instID},
+		{ID: "tgt_other_app", Kind: "github", App: "other", Name: "ann/other-app", URL: appURL + "/ann/other-app", InstallationID: instID},
+		{ID: "tgt_other_inst", Kind: "github", App: "app", Name: "ann/other-inst", URL: appURL + "/ann/other-inst", InstallationID: 20},
+		{ID: "tgt_gone", Kind: "github", App: "app", Name: "ann/gone", URL: appURL + "/ann/gone", InstallationID: instID, Gone: true},
+	}
+	active := map[string]*store.Target{}
+	for i, tgt := range targets {
+		if err := db.PutTarget(ctx, tgt); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Set(ctx, targetKey(appURL, true, int64(100+i)), []byte(tgt.ID)); err != nil {
+			t.Fatal(err)
+		}
+		if !tgt.Gone {
+			active[tgt.ID] = tgt
+		}
+	}
+	// Add scale sets for arrange() checks.
+	for _, tgt := range targets {
+		if err := db.PutScaleSet(ctx, &store.ScaleSet{ID: "set_" + tgt.ID, TargetID: tgt.ID, Label: "linux", RemoteID: 50}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	s := &source{
+		app:    App{Name: "app", URL: appURL, ClientID: "Iv1.test"},
+		known:  true,
+		db:     db,
+		active: active,
+	}
+	repos := []repository{
+		{ID: 100, FullName: "ann/mine"},
+		{ID: 101, FullName: "ann/other-app"},
+		{ID: 102, FullName: "ann/other-inst"},
+		{ID: 103, FullName: "ann/gone"},
+		{ID: 104, FullName: "ann/unknown"},
+	}
+	bound, err := s.durableRepoTargets(ctx, instID, repos)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bound) != 1 || bound[100] != "tgt_mine" {
+		t.Fatalf("durableRepoTargets = %v, want map[100:tgt_mine]", bound)
+	}
+
+	// Test arrange() directly:
+	// - tgt_old shares name "ann/recreated" with a repoErr for a DIFFERENT repo
+	//   (id=999, targetID="") -> must NOT preserve, must NOT leave, must NOT copy
+	//   the 502 error, must mark Gone.
+	// - tgt_match has a matching repoErr (id=200, targetID="tgt_match") -> must
+	//   preserve without leaving or marking Gone.
+	tgtOld := &store.Target{ID: "tgt_old", Kind: "github", App: "app", Name: "ann/recreated", URL: appURL + "/ann/recreated", InstallationID: instID}
+	tgtMatch := &store.Target{ID: "tgt_match", Kind: "github", App: "app", Name: "ann/match", URL: appURL + "/ann/match", InstallationID: instID}
+	for _, tgt := range []*store.Target{tgtOld, tgtMatch} {
+		if err := db.PutTarget(ctx, tgt); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.PutScaleSet(ctx, &store.ScaleSet{ID: "set_" + tgt.ID, TargetID: tgt.ID, Label: "linux", RemoteID: 77}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	box, err := secrets.Open(ctx, config.KeySource{File: filepath.Join(t.TempDir(), "master.key")}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := fleet.Open(ctx, db, box, fleet.Config{Sizes: sizes, Jobs: config.Jobs{MaxDuration: config.Duration(time.Hour), BootTimeout: config.Duration(5 * time.Minute)}}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-failingFor - time.Second)
+	s.places = map[int64]*place{
+		instID: {
+			targetType: "User",
+			known:      true,
+			usable:     map[string]bool{"ann/recreated": true, "ann/match": true},
+			repoErrs: map[string]repoErr{
+				"ann/recreated": {id: 999, targetID: "", err: &Error{Status: http.StatusBadGateway}, since: past},
+				"ann/match":     {id: 200, targetID: "tgt_match", err: &Error{Status: http.StatusBadGateway}, since: past},
+			},
+		},
+	}
+	c := &Controller{DB: db, Box: box, Fleet: f, Sizes: sizes, HTTP: http.DefaultClient, Log: log}
+	c.init()
+	c.sources = []*source{s}
+	if err := c.arrange(ctx, []*store.Target{tgtOld, tgtMatch}); err != nil {
+		t.Fatal(err)
+	}
+	gotOld, err := db.Target(ctx, "tgt_old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !gotOld.Gone || gotOld.Error != "" {
+		t.Fatalf("tgt_old = %+v, want Gone=true and Error=\"\"", gotOld)
+	}
+	gotMatch, err := db.Target(ctx, "tgt_match")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotMatch.Gone || !strings.Contains(gotMatch.Error, "502") {
+		t.Fatalf("tgt_match = %+v, want Gone=false and 502 error", gotMatch)
+	}
+	if len(c.running) != 0 {
+		t.Fatalf("expected no leave workers started, got %d", len(c.running))
+	}
+}

@@ -220,18 +220,26 @@ func (c *Controller) round(ctx context.Context, all bool) error {
 		return err
 	}
 	repos := map[int64]bool{} // installations of which we know single repositories
+	active := map[string]*store.Target{}
 	for _, t := range targets {
 		if !t.Gone && isRepo(t.Name) {
 			repos[t.InstallationID] = true
+			if t.Kind == "github" {
+				active[t.ID] = t
+			}
 		}
 	}
 	var wg sync.WaitGroup
 	for _, s := range c.sources {
 		if s.rest != nil && (all && patience(s.err) == 0 || !time.Now().Before(s.next)) {
+			s.db, s.active = c.DB, active
 			wg.Go(func() { s.ask(ctx, repos, c.Log) })
 		}
 	}
 	wg.Wait()
+	for _, s := range c.sources {
+		s.active = nil
+	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -414,7 +422,10 @@ func (c *Controller) arrange(ctx context.Context, targets []*store.Target) error
 			case isRepo(t.Name) && p.err != nil:
 				problems[t.ID] = s.problem(p, t)
 				continue
-			case len(sets[t.ID]) > 0 && (!isRepo(t.Name) || p.usable[t.Name]):
+			case isRepo(t.Name) && p.matchesRepoErr(t):
+				problems[t.ID] = s.problem(p, t)
+				continue
+			case len(sets[t.ID]) > 0 && (!isRepo(t.Name) || p.usable[t.Name] && !p.hasRepoErr(t.Name)):
 				problems[t.ID] = s.problem(p, t)
 				for _, set := range sets[t.ID] {
 					leave(duty{source: s, target: t.ID, name: t.Name, installation: t.InstallationID}, t, set)
@@ -506,9 +517,13 @@ func (c *Controller) disconnect(ctx context.Context, targets []*store.Target, un
 // target returns the record of a target, which may have got a new name since. It
 // returns nil when another App serves it already. Target creation/update and its
 // immutable GitHub ID mapping are persisted in one transaction.
+func targetKey(appURL string, repo bool, id int64) string {
+	return fmt.Sprintf("github.target/%s/%t/%d", appURL, repo, id)
+}
+
 func (c *Controller) target(ctx context.Context, s *source, installation int64, f found, served map[string]bool) (*store.Target, string, error) {
 	return c.DB.ResolveGitHubTarget(ctx, store.GitHubTargetInput{
-		Key:            fmt.Sprintf("github.target/%s/%t/%d", s.app.URL, isRepo(f.name), f.id),
+		Key:            targetKey(s.app.URL, isRepo(f.name), f.id),
 		App:            s.app.Name,
 		Name:           f.name,
 		URL:            s.app.URL + "/" + f.name,
@@ -633,6 +648,9 @@ type source struct {
 	retry  backoff
 	err    error
 
+	db     *store.Store
+	active map[string]*store.Target // snapshot of active GitHub repo targets for the current round
+
 	clients map[string]*scaleset.Client // by installation and name
 }
 
@@ -650,9 +668,20 @@ type place struct {
 }
 
 type repoErr struct {
-	id    int64
-	err   error
-	since time.Time
+	id       int64
+	targetID string // authoritative durable target bound to id, if any
+	err      error
+	since    time.Time
+}
+
+func (p *place) hasRepoErr(name string) bool {
+	_, ok := p.repoErrs[name]
+	return ok
+}
+
+func (p *place) matchesRepoErr(t *store.Target) bool {
+	re, ok := p.repoErrs[t.Name]
+	return ok && re.targetID != "" && re.targetID == t.ID
 }
 
 // found is a target as GitHub reports it: an organization, or a repository of a
@@ -698,7 +727,7 @@ func (s *source) problem(p *place, t *store.Target) string {
 		}
 		return explainFor(p.err, t, orgRepo)
 	}
-	if re, ok := p.repoErrs[t.Name]; ok {
+	if re, ok := p.repoErrs[t.Name]; ok && (re.targetID == "" || re.targetID == t.ID) {
 		if time.Since(re.since) < failingFor {
 			return ""
 		}
@@ -802,14 +831,27 @@ func (s *source) look(ctx context.Context, installation int64, p *place, single 
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	p.known = true
 	prevWanted := map[int64]bool{}
 	for _, f := range p.wanted {
 		prevWanted[f.id] = true
 	}
 	prevErrSince := map[int64]time.Time{}
+	prevTargetID := map[int64]string{}
 	for _, re := range p.repoErrs {
 		prevErrSince[re.id] = re.since
+		if re.targetID != "" {
+			prevTargetID[re.id] = re.targetID
+		}
+	}
+	if single && !p.known {
+		bound, err := s.durableRepoTargets(ctx, installation, repos)
+		if err != nil {
+			return err
+		}
+		for id, targetID := range bound {
+			prevWanted[id] = true
+			prevTargetID[id] = targetID
+		}
 	}
 	usable, wanted := map[string]bool{}, []found{}
 	repoErrs := map[string]repoErr{}
@@ -877,7 +919,7 @@ func (s *source) look(ctx context.Context, installation int64, p *place, single 
 					since = time.Now()
 				}
 				mu.Lock()
-				repoErrs[r.FullName] = repoErr{id: r.ID, err: err, since: since}
+				repoErrs[r.FullName] = repoErr{id: r.ID, targetID: prevTargetID[r.ID], err: err, since: since}
 				mu.Unlock()
 				return nil
 			}
@@ -894,6 +936,7 @@ func (s *source) look(ctx context.Context, installation int64, p *place, single 
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	p.known = true
 	p.usable = usable
 	p.repoErrs = repoErrs
 	if single {
@@ -903,6 +946,51 @@ func (s *source) look(ctx context.Context, installation int64, p *place, single 
 		limitErr = &Error{Status: http.StatusTooManyRequests, Message: "GitHub rate limit active", RetryAfter: max(p.limit.left(), time.Second)}
 	}
 	return limitErr
+}
+
+// durableRepoTargets returns the authoritative durable target IDs for active
+// repository targets already bound to this App and installation.
+func (s *source) durableRepoTargets(ctx context.Context, installation int64, repos []repository) (map[int64]string, error) {
+	if s.db == nil || len(s.active) == 0 || len(repos) == 0 {
+		return nil, nil
+	}
+	type candidate struct {
+		id  int64
+		key string
+	}
+	var cands []candidate
+	var keys []string
+	for _, r := range repos {
+		if r.Archived || r.Disabled || !selected(s.policy, r.FullName) {
+			continue
+		}
+		k := targetKey(s.app.URL, true, r.ID)
+		cands = append(cands, candidate{id: r.ID, key: k})
+		keys = append(keys, k)
+	}
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	bound := map[int64]string{}
+	const chunkSize = 500
+	for i := 0; i < len(keys); i += chunkSize {
+		end := min(i+chunkSize, len(keys))
+		vals, err := s.db.GetValues(ctx, keys[i:end]...)
+		if err != nil {
+			return nil, err
+		}
+		for _, cand := range cands[i:end] {
+			raw, ok := vals[cand.key]
+			if !ok {
+				continue
+			}
+			t := s.active[string(raw)]
+			if t != nil && t.Kind == "github" && !t.Gone && t.App == s.app.Name && t.InstallationID == installation {
+				bound[cand.id] = t.ID
+			}
+		}
+	}
+	return bound, nil
 }
 
 // hasWorkflows keeps repositories without any CI from costing a connection per
