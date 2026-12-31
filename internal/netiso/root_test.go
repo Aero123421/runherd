@@ -559,8 +559,11 @@ func TestNeighbours(t *testing.T) {
 		_, err := g.ask("tcp4", address)
 		return err == nil
 	}
-	if !reach("130.92.10.20:80") {
-		t.Error("a guest cannot reach an address on the internet")
+	// Linux may drop the first packets of a cable that was just plugged in.
+	for deadline := time.Now().Add(10 * time.Second); !reach("130.92.10.20:80"); {
+		if time.Now().After(deadline) {
+			t.Fatal("a guest cannot reach an address on the internet")
+		}
 	}
 	eth0, err := netlink.LinkByName("eth0")
 	must(t, err)
