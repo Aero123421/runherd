@@ -53,23 +53,28 @@ Runherd: restored "npm-3f9a1c" (512 MiB) from this machine's SSD in 0.4 s.
 
 ## はじめかた
 
-> [!IMPORTANT]
-> 最初のリリースはまだ出ていません。それまでは、下のインストールのコマンドを実行してもダウンロードするものがありません。試すには[自分でビルド](CONTRIBUTING.md)してください。
+> [!NOTE]
+> [Runherd v0.1.0](https://github.com/Aero123421/runherd/releases/tag/v0.1.0) は初めての公開版です。まずは評価環境でお試しください。
+> 配布ファイルの選び方、検証方法、動作確認の範囲は[リリースノート](docs/releases/v0.1.0.md)にまとめました。
 
-**1. 最初のマシンに必要なものを確かめます。** Linux では KVM、QEMU、nftables、Mac では Tart と Softnet です。入れ方は
-[インストール](docs/install.md#what-each-system-needs)にあります。
+**1. 最初のマシンに必要なものを確かめます。** ジョブを実行するには、Linux では KVM、QEMU、nftables、Mac では Tart と Softnet、
+Windows では Hyper-V が必要です。サーバー専用ならこれらは不要です。[OS ごとの準備](docs/install.md#what-each-system-needs)を確認してください。
 
-**2. インストールします。** Linux か Mac で:
+**2. インストールします。** Linux か Mac では次のコマンドを実行します。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Aero123421/runherd/main/install.sh | sh
 ```
 
-**3. 準備します。** サーバーが動き出し、このマシンでジョブを動かせるようになり、GitHub とつなぐためのアドレスが表示されます。
+Windows 版の実行ファイルは未署名です。[利用環境の制限](docs/install.md#windows-x64)を確認し、管理者として開いた 64 ビット版 PowerShell で実行します。
 
-```bash
-sudo runherd setup   # Mac では sudo なし
+```powershell
+irm https://raw.githubusercontent.com/Aero123421/runherd/main/install.ps1 | iex
 ```
+
+**3. 準備します。** Linux では `sudo runherd setup`、Mac または Windows の管理者ターミナルでは `runherd setup` を実行します。
+サーバーが起動し、仮想化の準備ができていればエージェントも起動します。表示された URL から GitHub に接続します。
+このマシンでジョブを動かさない場合は `--server-only` を付けます。
 
 **4. `runs-on` を書き換えます。** そのマシンで使える名前が、準備の最後に表示されます。メモリが 12 GB 以上なら `runherd-linux` や
 `runherd-macos`、8 GB なら `runherd-linux-small` や `runherd-macos-small` です。最初だけはイメージを作るので、ジョブが始まるまで数分かかります。
@@ -87,6 +92,8 @@ sudo runherd machine add
 ```bash
 sudo runherd join - --shared --cpu 4 --memory 8GiB
 ```
+
+Mac と Windows では `sudo` を外します。Windows では先に Hyper-V を有効にし、管理者ターミナルを使ってください。
 
 コマンドを実行してから、参加トークンを標準入力に貼り付けます。こうすると、プロセス一覧にトークンが表示されません。
 
@@ -117,12 +124,12 @@ VM の大きさは用意された[サイズ](docs/configuration.md#sizes-images-
 
 ## いまの状態
 
-できたばかりで、本番で使った例はまだありません。
+`v0.1.0` は最初の評価リリースで、本番で使った例はまだありません。
 
 | | |
 |---|---|
 | **Linux で試した** | 本物の VM でジョブを最初から最後まで(キャッシュ、ボリューム、Docker、途中での各部品の再起動)。インストール、更新、削除。`actions/cache`、BuildKit、gitlab-runner は本物、GitHub と GitLab は代役 |
-| **自動テストだけ** | macOS と Windows。VM の中でジョブを動かしたことはまだない |
+| **自動テストだけ** | macOS と Windows。実機の VM 上でのジョブ実行は未検証 |
 | **試していない** | 本物の GitHub と GitLab のジョブ、Kubernetes でのサーバー、実機での速さ |
 
 試した方は、うまくいったときも [Issue](https://github.com/Aero123421/runherd/issues) で教えてもらえると助かります。
@@ -133,6 +140,7 @@ VM の大きさは用意された[サイズ](docs/configuration.md#sizes-images-
 
 | | |
 |---|---|
+| [リリースノート (v0.1.0)](docs/releases/v0.1.0.md) | 配布物、検証方法、動作確認の範囲 |
 | [インストール](docs/install.md) | 各 OS、更新、バックアップ、削除 |
 | [GitHub](docs/github.md) | 個人、組織、フォーク、GitHub Enterprise Server |
 | [GitLab](docs/gitlab.md) | `gitlab-runner` の準備 |

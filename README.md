@@ -59,12 +59,13 @@ Runherd: restored "npm-3f9a1c" (512 MiB) from this machine's SSD in 0.4 s.
 
 ## Quick start
 
-> [!IMPORTANT]
-> The first release is not out yet. Until then, the installation command below finds nothing to download, and you can
-> [build Runherd yourself](CONTRIBUTING.md).
+> [!NOTE]
+> [Runherd v0.1.0](https://github.com/Aero123421/runherd/releases/tag/v0.1.0) is the first release for evaluation.
+> The [release notes](docs/releases/v0.1.0.md) cover downloads, verification and testing limits.
 
-**1. Check what the first machine needs.** On Linux that is KVM, QEMU and nftables, on a Mac Tart and Softnet.
-[Installation](docs/install.md#what-each-system-needs) has the commands.
+**1. Check what the first machine needs.** To run jobs, Linux needs KVM, QEMU and nftables, a Mac needs Tart and
+Softnet, and Windows needs Hyper-V. A server without an agent needs none of these.
+See the [requirements for your system](docs/install.md#what-each-system-needs).
 
 **2. Install.** On Linux or a Mac:
 
@@ -72,11 +73,15 @@ Runherd: restored "npm-3f9a1c" (512 MiB) from this machine's SSD in 0.4 s.
 curl -fsSL https://raw.githubusercontent.com/Aero123421/runherd/main/install.sh | sh
 ```
 
-**3. Set up.** This starts the server, lets this machine run jobs, and prints an address where you connect GitHub:
+On Windows, use 64-bit PowerShell as administrator. The executable is unsigned. Check your [application policy](docs/install.md#windows-x64) first.
 
-```bash
-sudo runherd setup   # on a Mac without sudo
+```powershell
+irm https://raw.githubusercontent.com/Aero123421/runherd/main/install.ps1 | iex
 ```
+
+**3. Set up.** Run `sudo runherd setup` on Linux or `runherd setup` on a Mac or in an elevated Windows terminal.
+This starts the server, prepares the local agent if virtualization is available, and prints the URL for connecting
+GitHub. Use `--server-only` to keep jobs off this machine.
 
 **4. Change `runs-on`.** The setup ends with the names that fit on your machine. With 12 GB of memory that can be
 `runherd-linux` or `runherd-macos`, with 8 GB `runherd-linux-small` or `runherd-macos-small`. The first job waits a few
@@ -96,7 +101,8 @@ On somebody's own computer, add how much it should give:
 sudo runherd join - --shared --cpu 4 --memory 8GiB
 ```
 
-Then paste the join token on standard input so it does not appear in process lists.
+On macOS and Windows, omit `sudo`. On Windows, enable Hyper-V before joining and use an elevated terminal.
+Paste the join token on standard input so it does not appear in process lists.
 
 ## What runs where
 
@@ -126,12 +132,12 @@ Every command prints JSON with `--json`, for scripts and AI agents.
 
 ## Status
 
-Runherd is new, and nobody has used it in production yet.
+Runherd is at `v0.1.0`, an initial evaluation release, and nobody has used it in production yet.
 
 | | |
 |---|---|
 | **Tried on Linux** | whole jobs in real VMs with cache, volumes and Docker; restarts of every part in between; installing, updating and removing. `actions/cache`, BuildKit and gitlab-runner were the real ones, GitHub and GitLab were stand-ins |
-| **Automatic tests only** | macOS and Windows. No job has run in a VM there yet |
+| **Automatic tests only** | macOS and Windows. End-to-end jobs in VMs on these hosts are still untested |
 | **Not tried** | jobs from the real GitHub and GitLab, the server in Kubernetes, speed on real hardware |
 
 If you try it, please [tell us how it went](https://github.com/Aero123421/runherd/issues), also when everything works.
@@ -140,6 +146,7 @@ If you try it, please [tell us how it went](https://github.com/Aero123421/runher
 
 | | |
 |---|---|
+| [Release notes (v0.1.0)](docs/releases/v0.1.0.md) | downloads, verification, Windows flow, known limitations |
 | [Installation](docs/install.md) | every system, updates, backups, removal |
 | [GitHub](docs/github.md) | accounts, organizations, forks, GitHub Enterprise Server |
 | [GitLab](docs/gitlab.md) | setting up `gitlab-runner` |

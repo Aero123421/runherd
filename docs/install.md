@@ -48,8 +48,7 @@ end with the sizes that fit on the machine, and say what is in the way of the ot
   sudo chmod u+s "$(brew --prefix)/bin/softnet"
   ```
 
-- Runherd runs as a program of the signed-in user, because macOS VMs need a user's session and an unlocked keychain. On
-  a Mac without a person in front of it, turn on automatic login in System Settings → Users & Groups.
+- Runherd runs as the signed-in user because macOS VMs need a user's session and an unlocked keychain.
 - macOS asks whether Runherd may find devices on the local network, and does so [again after every update](#update).
   Allow it, otherwise this Mac reaches no server on another machine, and jobs of GitLab do not start on it. If the
   firewall of macOS is on, let it accept connections for `runherd`.
@@ -57,8 +56,7 @@ end with the sizes that fit on the machine, and say what is in the way of the ot
 
 A Mac that works in a corner by itself needs this as well:
 
-- FileVault is off (System Settings → Privacy & Security), because otherwise there is no automatic login. Whoever
-  carries this Mac away gets at everything on it, so keep nothing else there.
+- With FileVault enabled, a user needs to unlock the Mac after a restart before the agent can run jobs.
 - `sudo pmset -a sleep 0 autorestart 1` keeps it from falling asleep and switches it on again after a power cut.
 - With Screen Sharing (System Settings → General → Sharing) you can log in and answer what macOS asks from another
   computer. SSH alone is not enough: `runherd setup` and `runherd join` need a user who is logged in at the screen.
@@ -86,16 +84,9 @@ unless power and a display are connected. Time Machine leaves out the agent's di
   ```
 
 - Linux jobs work right away. Windows jobs need an image that you make once, see [images.md](images.md#windows).
-- If Smart App Control of Windows 11 is on (Windows Security → App & browser control), turn it off. It blocks programs
-  that are not signed, such as Runherd's, and makes no exceptions.
-- A virus scanner can keep VMs from starting, so [Microsoft recommends](https://support.microsoft.com/help/3105657) to
-  exclude their files. Microsoft Defender does that by itself on Windows Server. On Windows 11, tell it to do so, and
-  exclude the same directory in any other scanner:
-
-  ```powershell
-  Add-MpPreference -ExclusionPath C:\ProgramData\Runherd\agent
-  ```
-
+- The Windows executable in this release is unsigned. [Smart App Control](https://learn.microsoft.com/en-us/windows/apps/develop/smart-app-control/overview)
+  or your organization's application policy may block it. Use an evaluation host where the executable is permitted.
+  Keep endpoint protection enabled.
 - If a policy of your domain lists who may *Log on as a service*, the list needs `NT SERVICE\ALL SERVICES` for Runherd's
   server and `NT VIRTUAL MACHINE\Virtual Machines` for the VMs.
 - For commands that these guides show with `sudo`, use a terminal with administrator rights and leave out `sudo`.
