@@ -119,7 +119,7 @@ func adminListenPlatform(ctx context.Context, dir, name string) (net.Listener, e
 		return nil, fmt.Errorf("staging socket %s failed permission or identity verification", filepath.Join(dir, tmpName))
 	}
 
-	if err := adminRenameNoReplace(dirfd, dir, tmpName, name); err != nil {
+	if err := adminRenameNoReplace(dirfd, tmpName, name); err != nil {
 		return nil, fmt.Errorf("publish admin socket %s: %w", path, err)
 	}
 	cleanupTmp = false

@@ -15,9 +15,9 @@ func adminPeerID(fd int) (uint32, error) {
 	return c.Uid, nil
 }
 
-func adminRenameNoReplace(dirfd int, _, oldName, newName string) error {
+func adminRenameNoReplace(dirfd int, oldName, newName string) error {
 	err := unix.Renameat2(dirfd, oldName, dirfd, newName, unix.RENAME_NOREPLACE)
-	if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOSYS) {
+	if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EOPNOTSUPP) {
 		// Older kernels/filesystems may not support RENAME_NOREPLACE.
 		var st unix.Stat_t
 		if statErr := unix.Fstatat(dirfd, newName, &st, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(statErr, unix.ENOENT) {

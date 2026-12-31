@@ -210,32 +210,44 @@ func TestAdminSocketPeerVerification(t *testing.T) {
 	})
 }
 
+func shortSocketDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if len(dir) <= 60 {
+		return dir
+	}
+	short, err := os.MkdirTemp("/tmp", "rh-")
+	adminCheck(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(short) })
+	return short
+}
+
 func TestAdminSocketCreationSafeguards(t *testing.T) {
 	t.Run("rejects symlink data directory", func(t *testing.T) {
-		realDir := t.TempDir()
-		linkDir := filepath.Join(t.TempDir(), "link")
+		realDir := shortSocketDir(t)
+		linkDir := filepath.Join(shortSocketDir(t), "link")
 		adminCheck(t, os.Symlink(realDir, linkDir))
-		if _, err := adminListen(t.Context(), linkDir); err == nil {
-			t.Fatal("expected symlink data_dir to be rejected")
+		if _, err := adminListen(t.Context(), linkDir); err == nil || !strings.Contains(err.Error(), "open admin socket directory") {
+			t.Fatalf("symlink data_dir err = %v; want open admin socket directory error", err)
 		}
 	})
 
 	t.Run("rejects group or world accessible data directory", func(t *testing.T) {
 		for _, mode := range []os.FileMode{0o755, 0o750, 0o705, 0o710, 0o701} {
-			dir := t.TempDir()
+			dir := shortSocketDir(t)
 			adminCheck(t, os.Chmod(dir, mode))
-			if _, err := adminListen(t.Context(), dir); err == nil {
-				t.Errorf("mode %04o: expected error, got nil", mode)
+			if _, err := adminListen(t.Context(), dir); err == nil || !strings.Contains(err.Error(), "permissions") {
+				t.Errorf("mode %04o: err = %v; want permissions error", mode, err)
 			}
 		}
 	})
 
 	t.Run("rejects regular file at admin.sock without deleting it", func(t *testing.T) {
-		dir := t.TempDir()
+		dir := shortSocketDir(t)
 		p := filepath.Join(dir, adminSocketName)
 		adminCheck(t, os.WriteFile(p, []byte("keep"), 0o600))
-		if _, err := adminListen(t.Context(), dir); err == nil {
-			t.Fatal("expected regular file to be rejected")
+		if _, err := adminListen(t.Context(), dir); err == nil || !strings.Contains(err.Error(), "not a socket") {
+			t.Fatalf("regular file err = %v; want not a socket error", err)
 		}
 		if b, err := os.ReadFile(p); err != nil || string(b) != "keep" {
 			t.Fatalf("regular file was modified or removed: %q, %v", b, err)
@@ -243,13 +255,13 @@ func TestAdminSocketCreationSafeguards(t *testing.T) {
 	})
 
 	t.Run("rejects symlink at admin.sock without deleting symlink or target", func(t *testing.T) {
-		dir := t.TempDir()
+		dir := shortSocketDir(t)
 		target := filepath.Join(t.TempDir(), "target")
 		adminCheck(t, os.WriteFile(target, []byte("keep"), 0o600))
 		p := filepath.Join(dir, adminSocketName)
 		adminCheck(t, os.Symlink(target, p))
-		if _, err := adminListen(t.Context(), dir); err == nil {
-			t.Fatal("expected symlink to be rejected")
+		if _, err := adminListen(t.Context(), dir); err == nil || !strings.Contains(err.Error(), "not a socket") {
+			t.Fatalf("symlink err = %v; want not a socket error", err)
 		}
 		if info, err := os.Lstat(p); err != nil || info.Mode()&os.ModeSymlink == 0 {
 			t.Fatalf("symlink was removed or replaced: %v, %v", info, err)
@@ -260,19 +272,19 @@ func TestAdminSocketCreationSafeguards(t *testing.T) {
 	})
 
 	t.Run("rejects directory and fifo at admin.sock without deleting them", func(t *testing.T) {
-		dir := t.TempDir()
+		dir := shortSocketDir(t)
 		p := filepath.Join(dir, adminSocketName)
 		adminCheck(t, os.Mkdir(p, 0o700))
-		if _, err := adminListen(t.Context(), dir); err == nil {
-			t.Fatal("expected directory to be rejected")
+		if _, err := adminListen(t.Context(), dir); err == nil || !strings.Contains(err.Error(), "not a socket") {
+			t.Fatalf("directory err = %v; want not a socket error", err)
 		}
 		if info, err := os.Lstat(p); err != nil || !info.IsDir() {
 			t.Fatalf("directory was removed or replaced: %v, %v", info, err)
 		}
 		adminCheck(t, os.Remove(p))
 		adminCheck(t, syscall.Mkfifo(p, 0o600))
-		if _, err := adminListen(t.Context(), dir); err == nil {
-			t.Fatal("expected fifo to be rejected")
+		if _, err := adminListen(t.Context(), dir); err == nil || !strings.Contains(err.Error(), "not a socket") {
+			t.Fatalf("fifo err = %v; want not a socket error", err)
 		}
 		if info, err := os.Lstat(p); err != nil || info.Mode()&os.ModeNamedPipe == 0 {
 			t.Fatalf("fifo was removed or replaced: %v, %v", info, err)
@@ -281,7 +293,7 @@ func TestAdminSocketCreationSafeguards(t *testing.T) {
 
 	t.Run("mode is 0600 even under permissive umask and close preserves replacement", func(t *testing.T) {
 		defer syscall.Umask(syscall.Umask(0o000))
-		dir := t.TempDir()
+		dir := shortSocketDir(t)
 		adminCheck(t, os.Chmod(dir, 0o700))
 		l, err := adminListen(t.Context(), dir)
 		adminCheck(t, err)
@@ -306,7 +318,7 @@ func TestAdminSocketCreationSafeguards(t *testing.T) {
 	})
 
 	t.Run("stale socket is replaced and cleaned up on close", func(t *testing.T) {
-		dir := t.TempDir()
+		dir := shortSocketDir(t)
 		adminCheck(t, os.Chmod(dir, 0o700))
 		p := filepath.Join(dir, adminSocketName)
 		old, err := net.ListenUnix("unix", &net.UnixAddr{Name: p})
@@ -329,22 +341,14 @@ func TestAdminSocketCreationSafeguards(t *testing.T) {
 }
 
 func TestAdminSocketMaxPathStaging(t *testing.T) {
-	base := t.TempDir()
+	base := shortSocketDir(t)
 	maxDir := adminSocketMaxPath - len(adminSocketName) - 1
-	if len(base) >= maxDir {
-		t.Skipf("temp dir %q already exceeds maxDir %d", base, maxDir)
+	if len(base) >= maxDir-1 {
+		t.Skipf("temp dir %q already exceeds maxDir-1 %d", base, maxDir-1)
 	}
-	dir := base
-	for len(dir) < maxDir {
-		rem := maxDir - len(dir) - 1
-		if rem <= 0 {
-			break
-		}
-		seg := strings.Repeat("a", min(rem, 16))
-		dir = filepath.Join(dir, seg)
-	}
+	dir := filepath.Join(base, strings.Repeat("a", maxDir-len(base)-1))
 	if len(dir) != maxDir {
-		t.Skipf("could not construct exact length %d path (got %d)", maxDir, len(dir))
+		t.Fatalf("could not construct exact length %d path (got %d)", maxDir, len(dir))
 	}
 	adminCheck(t, os.MkdirAll(dir, 0o700))
 	l, err := adminListen(t.Context(), dir)

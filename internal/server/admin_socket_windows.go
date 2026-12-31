@@ -2,14 +2,17 @@ package server
 
 import (
 	"context"
+	"crypto/sha1"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
-	"syscall"
+	"strings"
 	"time"
+	"unicode/utf16"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -22,6 +25,8 @@ const (
 	ioReparseTagAFUnix = 0x80000023
 	// adminSocketAdminsSDDL grants full access only to SYSTEM and Administrators.
 	adminSocketAdminsSDDL = "D:P(A;;FA;;;SY)(A;;FA;;;BA)"
+	// adminWindowsServiceName matches the Windows server service account name.
+	adminWindowsServiceName = "runherd-server"
 )
 
 type fileAttributeTagInfo struct {
@@ -33,6 +38,18 @@ type fileDispositionInfo struct {
 	DeleteFile uint8
 }
 
+type adminWindowsPeerOps struct {
+	getPeerPID      func(net.Conn) (uint32, error)
+	openProcess     func(pid uint32) (windows.Handle, error)
+	openToken       func(proc windows.Handle) (windows.Token, error)
+	closeHandle     func(windows.Handle) error
+	closeToken      func(windows.Token) error
+	getTokenUser    func(windows.Token) (*windows.SID, error)
+	hasEnabledAdmin func(windows.Token) (bool, error)
+	accountName     func(*windows.SID) string
+	verifyACL       func() error
+}
+
 func adminListenPlatform(ctx context.Context, dir, name string) (net.Listener, error) {
 	dir = filepath.Clean(dir)
 	path := filepath.Join(dir, name)
@@ -41,10 +58,16 @@ func adminListenPlatform(ctx context.Context, dir, name string) (net.Listener, e
 	if err != nil {
 		return nil, fmt.Errorf("inspect current token: %w", err)
 	}
-	if err := adminWindowsCheckDir(dir, me.User.Sid); err != nil {
+	serviceSIDs := adminWindowsServiceSIDs(adminWindowsServiceName)
+	if err := adminWindowsCheckDir(dir, me.User.Sid, serviceSIDs); err != nil {
 		return nil, err
 	}
-	if err := adminWindowsClearStaleSocket(ctx, path, me.User.Sid); err != nil {
+	if err := adminWindowsClearStaleSocket(ctx, path, me.User.Sid, serviceSIDs); err != nil {
+		return nil, err
+	}
+
+	ownOwners, err := adminWindowsAllowedSIDs(me.User.Sid, false, nil)
+	if err != nil {
 		return nil, err
 	}
 
@@ -54,17 +77,35 @@ func adminListenPlatform(ctx context.Context, dir, name string) (net.Listener, e
 	if err != nil {
 		return nil, err
 	}
-	if err := adminWindowsProtectSocket(path, me.User.Sid); err != nil {
+	ul, ok := l.(*net.UnixListener)
+	if !ok {
 		_ = l.Close()
+		return nil, fmt.Errorf("unexpected listener type %T for %s", l, path)
+	}
+	// Avoid net.UnixListener calling os.Remove unconditionally on Close(), which
+	// could remove a replacement socket after failover or a swap error.
+	ul.SetUnlinkOnClose(false)
+
+	sockInfo, err := adminWindowsProtectSocket(path, me.User.Sid, ownOwners)
+	if err != nil {
+		_ = l.Close()
+		if adminWindowsHasFileID(sockInfo) {
+			_ = adminWindowsDeleteIfSameSocket(path, sockInfo, ownOwners)
+		}
 		return nil, err
 	}
 	return &adminListener{
 		Listener: l,
-		verify:   adminVerifyPeer,
+		verify: func(c net.Conn) (string, error) {
+			return adminVerifyPeer(c, path, sockInfo, me.User.Sid)
+		},
+		closeExtra: func() {
+			_ = adminWindowsDeleteIfSameSocket(path, sockInfo, ownOwners)
+		},
 	}, nil
 }
 
-func adminWindowsCheckDir(dir string, me *windows.SID) error {
+func adminWindowsCheckDir(dir string, me *windows.SID, serviceSIDs []*windows.SID) error {
 	p, err := windows.UTF16PtrFromString(dir)
 	if err != nil {
 		return err
@@ -92,27 +133,38 @@ func adminWindowsCheckDir(dir string, me *windows.SID) error {
 	if err != nil {
 		return fmt.Errorf("inspect security descriptor of %s: %w", dir, err)
 	}
+	trustedOwners, err := adminWindowsAllowedSIDs(me, false, serviceSIDs)
+	if err != nil {
+		return err
+	}
+	allowed, err := adminWindowsAllowedSIDs(me, true, serviceSIDs)
+	if err != nil {
+		return err
+	}
+	return adminWindowsCheckProtectedDACL(sd, dir, allowed, trustedOwners)
+}
+
+func adminWindowsCheckProtectedDACL(sd *windows.SECURITY_DESCRIPTOR, path string, allowedSIDs, trustedOwners []*windows.SID) error {
 	owner, _, err := sd.Owner()
 	if err != nil {
-		return fmt.Errorf("inspect owner of %s: %w", dir, err)
+		return fmt.Errorf("inspect owner of %s: %w", path, err)
 	}
-	if !adminWindowsTrustedOwner(owner, me) {
-		return fmt.Errorf("%s belongs to untrusted account %s", dir, adminWindowsAccountName(owner))
+	if owner == nil || !owner.IsValid() {
+		return fmt.Errorf("%s has no valid owner", path)
+	}
+	if !adminWindowsHasSID(trustedOwners, owner) {
+		return fmt.Errorf("%s belongs to untrusted account %s", path, adminWindowsAccountName(owner))
 	}
 	control, _, err := sd.Control()
 	if err != nil {
 		return err
 	}
 	if control&windows.SE_DACL_PRESENT == 0 || control&windows.SE_DACL_PROTECTED == 0 {
-		return fmt.Errorf("%s does not have a protected access control list", dir)
+		return fmt.Errorf("%s does not have a protected access control list", path)
 	}
 	dacl, _, err := sd.DACL()
 	if err != nil || dacl == nil || dacl.AceCount == 0 {
-		return fmt.Errorf("%s has no valid access control list", dir)
-	}
-	allowed, err := adminWindowsAllowedSIDs(me, true)
-	if err != nil {
-		return err
+		return fmt.Errorf("%s has no valid access control list", path)
 	}
 	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
 		var ace *windows.ACCESS_ALLOWED_ACE
@@ -120,18 +172,22 @@ func adminWindowsCheckDir(dir string, me *windows.SID) error {
 			return err
 		}
 		if ace == nil || ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
-			return fmt.Errorf("%s contains an unsupported access control entry", dir)
+			return fmt.Errorf("%s contains an unsupported access control entry", path)
 		}
 		sid, ok := adminWindowsAceSID(ace)
-		if !ok || !adminWindowsHasSID(allowed, sid) {
-			return fmt.Errorf("%s grants access to an untrusted account", dir)
+		if !ok || !adminWindowsHasSID(allowedSIDs, sid) {
+			return fmt.Errorf("%s grants access to an untrusted account", path)
 		}
 	}
 	return nil
 }
 
-func adminWindowsClearStaleSocket(ctx context.Context, path string, me *windows.SID) error {
-	h, info, err := adminWindowsOpenSocket(path, windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL, me)
+func adminWindowsClearStaleSocket(ctx context.Context, path string, me *windows.SID, serviceSIDs []*windows.SID) error {
+	trustedOwners, err := adminWindowsAllowedSIDs(me, false, serviceSIDs)
+	if err != nil {
+		return err
+	}
+	h, info, err := adminWindowsOpenSocket(path, windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL, trustedOwners)
 	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
 		return nil
 	}
@@ -146,7 +202,7 @@ func adminWindowsClearStaleSocket(ctx context.Context, path string, me *windows.
 		_ = c.Close()
 		return fmt.Errorf("another server answers on %s", path)
 	}
-	if os.IsTimeout(err) || errors.Is(err, syscall.EAGAIN) {
+	if os.IsTimeout(err) || errors.Is(err, windows.WSAEWOULDBLOCK) {
 		return fmt.Errorf("another server answers on %s", path)
 	}
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
@@ -156,25 +212,33 @@ func adminWindowsClearStaleSocket(ctx context.Context, path string, me *windows.
 		return fmt.Errorf("cannot verify existing socket %s: %w", path, err)
 	}
 
-	h2, info2, err := adminWindowsOpenSocket(path, windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL|windows.DELETE, me)
+	return adminWindowsDeleteIfSameSocket(path, info, trustedOwners)
+}
+
+func adminWindowsDeleteIfSameSocket(path string, want windows.ByHandleFileInformation, trustedOwners []*windows.SID) error {
+	if !adminWindowsHasFileID(want) {
+		return fmt.Errorf("missing file identity for %s; refusing to remove it", path)
+	}
+	h, info, err := adminWindowsOpenSocket(path, windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL|windows.DELETE, trustedOwners)
 	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	defer windows.CloseHandle(h2)
-	if info2.VolumeSerialNumber != info.VolumeSerialNumber || info2.FileIndexHigh != info.FileIndexHigh || info2.FileIndexLow != info.FileIndexLow {
-		return fmt.Errorf("%s changed while checking stale socket; refusing to remove it", path)
+	defer windows.CloseHandle(h)
+	if !adminWindowsSameFileID(info, want) {
+		return fmt.Errorf("%s changed while checking socket identity; refusing to remove it", path)
 	}
 	disp := fileDispositionInfo{DeleteFile: 1}
-	return windows.SetFileInformationByHandle(h2, windows.FileDispositionInfo, (*byte)(unsafe.Pointer(&disp)), uint32(unsafe.Sizeof(disp)))
+	return windows.SetFileInformationByHandle(h, windows.FileDispositionInfo, (*byte)(unsafe.Pointer(&disp)), uint32(unsafe.Sizeof(disp)))
 }
 
-func adminWindowsProtectSocket(path string, me *windows.SID) error {
-	h, _, err := adminWindowsOpenSocket(path, windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL|windows.WRITE_DAC, me)
+func adminWindowsProtectSocket(path string, me *windows.SID, ownOwners []*windows.SID) (windows.ByHandleFileInformation, error) {
+	var zero windows.ByHandleFileInformation
+	h, info, err := adminWindowsOpenSocket(path, windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL|windows.WRITE_DAC, ownOwners)
 	if err != nil {
-		return err
+		return zero, err
 	}
 	defer windows.CloseHandle(h)
 
@@ -184,23 +248,57 @@ func adminWindowsProtectSocket(path string, me *windows.SID) error {
 	}
 	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
-		return err
+		return info, err
 	}
 	acl, _, err := sd.DACL()
 	if err != nil {
-		return err
+		return info, err
 	}
-	return windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil)
+	if err := windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil); err != nil {
+		return info, err
+	}
+	verifiedSD, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return info, fmt.Errorf("verify security descriptor of %s: %w", path, err)
+	}
+	if err := adminWindowsCheckProtectedDACL(verifiedSD, path, ownOwners, ownOwners); err != nil {
+		return info, err
+	}
+	return info, nil
 }
 
-func adminWindowsOpenSocket(path string, access uint32, me *windows.SID) (windows.Handle, windows.ByHandleFileInformation, error) {
+func adminWindowsVerifySocketACL(path string, want windows.ByHandleFileInformation, me *windows.SID) error {
+	if !adminWindowsHasFileID(want) {
+		return fmt.Errorf("missing pinned identity for %s", path)
+	}
+	ownOwners, err := adminWindowsAllowedSIDs(me, false, nil)
+	if err != nil {
+		return err
+	}
+	h, info, err := adminWindowsOpenSocket(path, windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL, ownOwners)
+	if err != nil {
+		return fmt.Errorf("re-open admin socket %s: %w", path, err)
+	}
+	defer windows.CloseHandle(h)
+	if !adminWindowsSameFileID(info, want) {
+		return fmt.Errorf("admin socket %s identity changed", path)
+	}
+	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return fmt.Errorf("inspect security descriptor of %s: %w", path, err)
+	}
+	return adminWindowsCheckProtectedDACL(sd, path, ownOwners, ownOwners)
+}
+
+func adminWindowsOpenSocket(path string, access uint32, trustedOwners []*windows.SID) (windows.Handle, windows.ByHandleFileInformation, error) {
 	var zero windows.ByHandleFileInformation
 	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return 0, zero, err
 	}
 	const share = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
-	h, err := windows.CreateFile(p, access, share, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	const flags = windows.FILE_FLAG_BACKUP_SEMANTICS | windows.FILE_FLAG_OPEN_REPARSE_POINT
+	h, err := windows.CreateFile(p, access, share, nil, windows.OPEN_EXISTING, flags, 0)
 	if err != nil {
 		return 0, zero, err
 	}
@@ -233,21 +331,124 @@ func adminWindowsOpenSocket(path string, access uint32, me *windows.SID) (window
 	if err != nil {
 		return 0, zero, err
 	}
-	if !adminWindowsTrustedOwner(owner, me) {
+	if owner == nil || !owner.IsValid() || !adminWindowsHasSID(trustedOwners, owner) {
 		return 0, zero, fmt.Errorf("%s belongs to untrusted account %s", path, adminWindowsAccountName(owner))
 	}
 	closeOnErr = false
 	return h, info, nil
 }
 
-func adminVerifyPeer(c net.Conn) (string, error) {
+func adminVerifyPeer(c net.Conn, path string, sockInfo windows.ByHandleFileInformation, me *windows.SID) (string, error) {
+	return adminVerifyPeerWindowsWith(c, me, adminWindowsPeerOps{
+		getPeerPID: adminWindowsPeerPID,
+		openProcess: func(pid uint32) (windows.Handle, error) {
+			return windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+		},
+		openToken: func(proc windows.Handle) (windows.Token, error) {
+			var tok windows.Token
+			err := windows.OpenProcessToken(proc, windows.TOKEN_QUERY, &tok)
+			return tok, err
+		},
+		closeHandle: windows.CloseHandle,
+		closeToken:  func(tok windows.Token) error { return tok.Close() },
+		getTokenUser: func(tok windows.Token) (*windows.SID, error) {
+			u, err := tok.GetTokenUser()
+			if err != nil {
+				return nil, err
+			}
+			return u.User.Sid, nil
+		},
+		hasEnabledAdmin: adminWindowsHasEnabledAdmin,
+		accountName:     adminWindowsAccountName,
+		verifyACL: func() error {
+			return adminWindowsVerifySocketACL(path, sockInfo, me)
+		},
+	})
+}
+
+func adminVerifyPeerWindowsWith(c net.Conn, me *windows.SID, ops adminWindowsPeerOps) (string, error) {
+	if ops.getPeerPID == nil || ops.openProcess == nil || ops.openToken == nil ||
+		ops.getTokenUser == nil || ops.hasEnabledAdmin == nil {
+		return "", errors.New("local peer verifier is incomplete")
+	}
+	pid, err := ops.getPeerPID(c)
+	if err != nil {
+		return "", err
+	}
+	if pid == 0 {
+		return "", errors.New("local peer pid was unavailable")
+	}
+
+	aclFallback := func(cause error) (string, error) {
+		// Only permitted when OpenProcess/OpenProcessToken specifically fails
+		// with ERROR_ACCESS_DENIED (for example NT SERVICE\runherd-server
+		// receiving an elevated Administrator or SYSTEM connection), and only
+		// after re-verifying the pinned admin.sock handle still has a
+		// protected DACL granting access strictly to [SY, BA, me].
+		if ops.verifyACL == nil {
+			return "", cause
+		}
+		if err := ops.verifyACL(); err != nil {
+			return "", fmt.Errorf("%w (socket ACL re-verification failed: %v)", cause, err)
+		}
+		return fmt.Sprintf("acl-verified:pid=%d", pid), nil
+	}
+
+	hProc, err := ops.openProcess(pid)
+	if err != nil {
+		wrapped := fmt.Errorf("open local peer process %d: %w", pid, err)
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			return aclFallback(wrapped)
+		}
+		return "", wrapped
+	}
+	if ops.closeHandle != nil {
+		defer ops.closeHandle(hProc)
+	}
+
+	tok, err := ops.openToken(hProc)
+	if err != nil {
+		wrapped := fmt.Errorf("open local peer token: %w", err)
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			return aclFallback(wrapped)
+		}
+		return "", wrapped
+	}
+	if ops.closeToken != nil {
+		defer ops.closeToken(tok)
+	}
+
+	peerSID, err := ops.getTokenUser(tok)
+	if err != nil {
+		return "", fmt.Errorf("inspect local peer user: %w", err)
+	}
+	if peerSID == nil || !peerSID.IsValid() {
+		return "", errors.New("local peer user sid was invalid")
+	}
+	nameFn := ops.accountName
+	if nameFn == nil {
+		nameFn = adminWindowsAccountName
+	}
+	if !adminWindowsTrustedOwner(peerSID, me) {
+		elevatedAdmin, err := ops.hasEnabledAdmin(tok)
+		if err != nil {
+			return "", fmt.Errorf("inspect local peer groups: %w", err)
+		}
+		if !elevatedAdmin {
+			return "", fmt.Errorf("reject local peer %s", nameFn(peerSID))
+		}
+	}
+	return nameFn(peerSID), nil
+}
+
+func adminWindowsPeerPID(c net.Conn) (uint32, error) {
 	u, ok := c.(*net.UnixConn)
 	if !ok {
-		return "", fmt.Errorf("unexpected connection type %T", c)
+		return 0, fmt.Errorf("unexpected connection type %T", c)
 	}
 	raw, err := u.SyscallConn()
 	if err != nil {
-		return "", fmt.Errorf("inspect local peer socket: %w", err)
+		return 0, fmt.Errorf("inspect local peer socket: %w", err)
 	}
 	var (
 		pid     uint32
@@ -263,45 +464,15 @@ func adminVerifyPeer(c net.Conn) (string, error) {
 			&ret, nil, 0,
 		)
 	}); err != nil {
-		return "", fmt.Errorf("query local peer pid: %w", err)
+		return 0, fmt.Errorf("query local peer pid: %w", err)
 	}
 	if ioctlEr != nil {
-		return "", fmt.Errorf("query local peer pid: %w", ioctlEr)
+		return 0, fmt.Errorf("query local peer pid: %w", ioctlEr)
 	}
 	if ret != uint32(unsafe.Sizeof(pid)) || pid == 0 {
-		return "", errors.New("local peer pid was unavailable")
+		return 0, errors.New("local peer pid was unavailable")
 	}
-
-	hProc, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-	if err != nil {
-		return "", fmt.Errorf("open local peer process %d: %w", pid, err)
-	}
-	defer windows.CloseHandle(hProc)
-
-	var tok windows.Token
-	if err := windows.OpenProcessToken(hProc, windows.TOKEN_QUERY, &tok); err != nil {
-		return "", fmt.Errorf("open local peer token: %w", err)
-	}
-	defer tok.Close()
-
-	peerUser, err := tok.GetTokenUser()
-	if err != nil {
-		return "", fmt.Errorf("inspect local peer user: %w", err)
-	}
-	me, err := windows.GetCurrentProcessToken().GetTokenUser()
-	if err != nil {
-		return "", fmt.Errorf("inspect current token: %w", err)
-	}
-	if !adminWindowsTrustedOwner(peerUser.User.Sid, me.User.Sid) {
-		elevatedAdmin, err := adminWindowsHasEnabledAdmin(tok)
-		if err != nil {
-			return "", fmt.Errorf("inspect local peer groups: %w", err)
-		}
-		if !elevatedAdmin {
-			return "", fmt.Errorf("reject local peer %s", adminWindowsAccountName(peerUser.User.Sid))
-		}
-	}
-	return adminWindowsAccountName(peerUser.User.Sid), nil
+	return pid, nil
 }
 
 func adminWindowsHasEnabledAdmin(tok windows.Token) (bool, error) {
@@ -317,6 +488,17 @@ func adminWindowsHasEnabledAdmin(tok windows.Token) (bool, error) {
 	return false, nil
 }
 
+func adminWindowsHasFileID(info windows.ByHandleFileInformation) bool {
+	return info.VolumeSerialNumber != 0 || info.FileIndexHigh != 0 || info.FileIndexLow != 0
+}
+
+func adminWindowsSameFileID(a, b windows.ByHandleFileInformation) bool {
+	return adminWindowsHasFileID(a) &&
+		a.VolumeSerialNumber == b.VolumeSerialNumber &&
+		a.FileIndexHigh == b.FileIndexHigh &&
+		a.FileIndexLow == b.FileIndexLow
+}
+
 func adminWindowsTrustedOwner(owner, me *windows.SID) bool {
 	if owner == nil || !owner.IsValid() {
 		return false
@@ -326,7 +508,7 @@ func adminWindowsTrustedOwner(owner, me *windows.SID) bool {
 		(me != nil && owner.Equals(me))
 }
 
-func adminWindowsAllowedSIDs(me *windows.SID, includeCreatorOwner bool) ([]*windows.SID, error) {
+func adminWindowsAllowedSIDs(me *windows.SID, includeCreatorOwner bool, extra []*windows.SID) ([]*windows.SID, error) {
 	sy, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
 	if err != nil {
 		return nil, err
@@ -343,10 +525,18 @@ func adminWindowsAllowedSIDs(me *windows.SID, includeCreatorOwner bool) ([]*wind
 		}
 		allowed = append(allowed, ow)
 	}
-	if me != nil && me.IsValid() && !adminWindowsHasSID(allowed, me) {
-		allowed = append(allowed, me)
+	allowed = adminWindowsAppendUniqueSID(allowed, me)
+	for _, s := range extra {
+		allowed = adminWindowsAppendUniqueSID(allowed, s)
 	}
 	return allowed, nil
+}
+
+func adminWindowsAppendUniqueSID(list []*windows.SID, sid *windows.SID) []*windows.SID {
+	if sid == nil || !sid.IsValid() || adminWindowsHasSID(list, sid) {
+		return list
+	}
+	return append(list, sid)
 }
 
 func adminWindowsHasSID(list []*windows.SID, target *windows.SID) bool {
@@ -356,6 +546,103 @@ func adminWindowsHasSID(list []*windows.SID, target *windows.SID) bool {
 		}
 	}
 	return false
+}
+
+func adminWindowsIsBroadSID(sid *windows.SID) bool {
+	return sid.IsWellKnown(windows.WinWorldSid) ||
+		sid.IsWellKnown(windows.WinAuthenticatedUserSid) ||
+		sid.IsWellKnown(windows.WinBuiltinUsersSid) ||
+		sid.IsWellKnown(windows.WinAnonymousSid)
+}
+
+func adminWindowsServiceSIDs(service string) []*windows.SID {
+	if service == "" {
+		return nil
+	}
+	var out []*windows.SID
+	if sid, _, _, err := windows.LookupSID("", `NT SERVICE\`+service); err == nil && sid != nil && sid.IsValid() && !adminWindowsIsBroadSID(sid) {
+		out = adminWindowsAppendUniqueSID(out, sid)
+	}
+	if sid := adminWindowsVirtualServiceSID(service); sid != nil && !adminWindowsIsBroadSID(sid) {
+		out = adminWindowsAppendUniqueSID(out, sid)
+	}
+	if sid := adminWindowsConfiguredServiceSID(service); sid != nil && !adminWindowsIsBroadSID(sid) {
+		out = adminWindowsAppendUniqueSID(out, sid)
+	}
+	return out
+}
+
+// adminWindowsVirtualServiceSID derives the deterministic Windows virtual
+// service account SID (S-1-5-80-<5 little-endian uint32s of SHA-1(UTF-16LE(UPPER(name)))>).
+func adminWindowsVirtualServiceSID(service string) *windows.SID {
+	units := utf16.Encode([]rune(strings.ToUpper(service)))
+	raw := make([]byte, len(units)*2)
+	for i, u := range units {
+		binary.LittleEndian.PutUint16(raw[i*2:], u)
+	}
+	sum := sha1.Sum(raw)
+	s := fmt.Sprintf("S-1-5-80-%d-%d-%d-%d-%d",
+		binary.LittleEndian.Uint32(sum[0:4]),
+		binary.LittleEndian.Uint32(sum[4:8]),
+		binary.LittleEndian.Uint32(sum[8:12]),
+		binary.LittleEndian.Uint32(sum[12:16]),
+		binary.LittleEndian.Uint32(sum[16:20]),
+	)
+	sid, err := windows.StringToSid(s)
+	if err != nil {
+		return nil
+	}
+	return sid
+}
+
+// adminWindowsConfiguredServiceSID returns the SID of the account configured to
+// run service in the local Service Control Manager, if the service exists and
+// resolves.
+func adminWindowsConfiguredServiceSID(service string) *windows.SID {
+	scm, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
+	if err != nil {
+		return nil
+	}
+	defer windows.CloseServiceHandle(scm)
+	namePtr, err := windows.UTF16PtrFromString(service)
+	if err != nil {
+		return nil
+	}
+	svc, err := windows.OpenService(scm, namePtr, windows.SERVICE_QUERY_CONFIG)
+	if err != nil {
+		return nil
+	}
+	defer windows.CloseServiceHandle(svc)
+	n := uint32(1024)
+	for {
+		buf := make([]byte, n)
+		cfg := (*windows.QUERY_SERVICE_CONFIG)(unsafe.Pointer(&buf[0]))
+		var needed uint32
+		err = windows.QueryServiceConfig(svc, cfg, n, &needed)
+		if err == nil {
+			start := strings.TrimSpace(windows.UTF16PtrToString(cfg.ServiceStartName))
+			switch {
+			case start == "", strings.EqualFold(start, "LocalSystem"), strings.EqualFold(start, `NT AUTHORITY\SYSTEM`):
+				return nil
+			case strings.EqualFold(start, "LocalService"):
+				start = `NT AUTHORITY\LocalService`
+			case strings.EqualFold(start, "NetworkService"):
+				start = `NT AUTHORITY\NetworkService`
+			}
+			sid, _, _, err := windows.LookupSID("", start)
+			if err != nil && strings.HasPrefix(start, `.\`) {
+				sid, _, _, err = windows.LookupSID("", strings.TrimPrefix(start, `.\`))
+			}
+			if err != nil || sid == nil || !sid.IsValid() {
+				return nil
+			}
+			return sid
+		}
+		if !errors.Is(err, windows.ERROR_INSUFFICIENT_BUFFER) || needed <= n || needed > 64<<10 {
+			return nil
+		}
+		n = needed
+	}
 }
 
 func adminWindowsAceSID(ace *windows.ACCESS_ALLOWED_ACE) (*windows.SID, bool) {
@@ -371,6 +658,9 @@ func adminWindowsAceSID(ace *windows.ACCESS_ALLOWED_ACE) (*windows.SID, bool) {
 }
 
 func adminWindowsAccountName(sid *windows.SID) string {
+	if sid == nil || !sid.IsValid() {
+		return "unknown"
+	}
 	if name, domain, _, err := sid.LookupAccount(""); err == nil {
 		if domain != "" {
 			return domain + `\` + name

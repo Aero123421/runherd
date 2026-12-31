@@ -2,7 +2,6 @@ package server
 
 import (
 	"errors"
-	"path/filepath"
 
 	"golang.org/x/sys/unix"
 )
@@ -19,6 +18,18 @@ func adminPeerID(fd int) (uint32, error) {
 	return c.Uid, nil
 }
 
-func adminRenameNoReplace(_ int, dir, oldName, newName string) error {
-	return unix.RenamexNp(filepath.Join(dir, oldName), filepath.Join(dir, newName), unix.RENAME_EXCL)
+func adminRenameNoReplace(dirfd int, oldName, newName string) error {
+	err := unix.RenameatxNp(dirfd, oldName, dirfd, newName, unix.RENAME_EXCL)
+	if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOSYS) {
+		// Older filesystems may not support RENAME_EXCL.
+		var st unix.Stat_t
+		if statErr := unix.Fstatat(dirfd, newName, &st, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(statErr, unix.ENOENT) {
+			if statErr != nil {
+				return statErr
+			}
+			return unix.EEXIST
+		}
+		return unix.Renameat(dirfd, oldName, dirfd, newName)
+	}
+	return err
 }
