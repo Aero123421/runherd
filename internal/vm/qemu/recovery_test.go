@@ -1,0 +1,647 @@
+//go:build linux
+
+package qemu
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Aero123421/runherd/internal/config"
+)
+
+func testLogger() (*slog.Logger, *strings.Builder) {
+	buf := &strings.Builder{}
+	return slog.New(slog.NewTextHandler(buf, nil)), buf
+}
+
+func testOptions(dir string, subnet string, log *slog.Logger) Options {
+	return Options{
+		Dir:     dir,
+		Images:  &images{},
+		Network: config.AgentNetwork{Subnet: subnet},
+		Log:     log,
+	}
+}
+
+func writeFakeProcEntry(t *testing.T, procDir string, pid, uid int, state byte, startTime uint64, fds map[string]string) string {
+	t.Helper()
+	dir := filepath.Join(procDir, strconv.Itoa(pid))
+	must(t, os.MkdirAll(filepath.Join(dir, "fd"), 0o700))
+	status := fmt.Sprintf("Name:\tqemu-system-x86\nState:\t%c (sleeping)\nPid:\t%d\nUid:\t%d\t%d\t%d\t%d\n", state, pid, uid, uid, uid, uid)
+	must(t, os.WriteFile(filepath.Join(dir, "status"), []byte(status), 0o600))
+	// Fields after ") ": field 0 is state, field 19 is starttime (22nd overall).
+	fields := make([]string, 25)
+	for i := range fields {
+		fields[i] = "0"
+	}
+	fields[0] = string(state)
+	fields[19] = strconv.FormatUint(startTime, 10)
+	stat := fmt.Sprintf("%d (qemu (v1)) %s\n", pid, strings.Join(fields, " "))
+	must(t, os.WriteFile(filepath.Join(dir, "stat"), []byte(stat), 0o600))
+	for fd, target := range fds {
+		must(t, os.Symlink(target, filepath.Join(dir, "fd", fd)))
+	}
+	return dir
+}
+
+func startSleep(t *testing.T) *os.Process {
+	t.Helper()
+	cmd := exec.Command("sleep", "60")
+	must(t, cmd.Start())
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+	})
+	return cmd.Process
+}
+
+func TestValidateSubnetAndOwnerRange(t *testing.T) {
+	for _, tc := range []struct {
+		subnet string
+		max    int
+		wantOK bool
+	}{
+		{"10.0.0.0/8", (1 << 24) - 3, true},
+		{"10.213.0.0/16", (1 << 16) - 3, true},
+		{"10.214.0.0/24", 253, true},
+		{"172.16.0.0/12", (1 << 20) - 3, true},
+		{"192.168.0.0/16", (1 << 16) - 3, true},
+		// Supernet overlapping public space (B-H23).
+		{"10.0.0.0/7", (1 << 25) - 3, false},
+		{"172.16.0.0/11", (1 << 21) - 3, false},
+		{"192.168.0.0/15", (1 << 17) - 3, false},
+		// Non-RFC1918, too small, unmasked, IPv6, empty.
+		{"100.64.0.0/10", (1 << 22) - 3, false},
+		{"8.8.8.0/24", 253, false},
+		{"10.213.0.0/25", 125, false},
+		{"10.213.0.1/24", 253, false},
+		{"fd00::/64", 10, false},
+		{"", 10, false},
+		// Exceeds recovery UID range.
+		{"10.0.0.0/8", maxVMNumber + 1, false},
+		{"10.214.0.0/24", 0, false},
+	} {
+		err := validateSubnet(tc.subnet, tc.max)
+		if (err == nil) != tc.wantOK {
+			t.Errorf("validateSubnet(%q, %d) = %v, wantOK=%t", tc.subnet, tc.max, err, tc.wantOK)
+		}
+	}
+
+	log, _ := testLogger()
+	if _, err := New(testOptions(t.TempDir(), "10.0.0.0/7", log)); err == nil {
+		t.Fatal("New accepted 10.0.0.0/7")
+	}
+
+	procDir := t.TempDir()
+	writeFakeProcEntry(t, procDir, 10, 0, 'S', 100, nil)
+	writeFakeProcEntry(t, procDir, 11, userBase-1, 'S', 100, nil)
+	writeFakeProcEntry(t, procDir, 12, userBase, 'S', 100, nil)
+	writeFakeProcEntry(t, procDir, 13, userBase+1, 'S', 100, nil)
+	writeFakeProcEntry(t, procDir, 14, userBase+maxVMNumber, 'S', 100, nil)
+	writeFakeProcEntry(t, procDir, 15, userBase+maxVMNumber+1, 'S', 100, nil)
+	for _, tc := range []struct {
+		pid  int
+		want int
+	}{
+		{10, 0},
+		{11, 0},
+		{12, 0},
+		{13, 1},
+		{14, maxVMNumber},
+		{15, 0},
+	} {
+		got, err := ownerFromProc(procDir, tc.pid)
+		if err != nil || got != tc.want {
+			t.Errorf("ownerFromProc(%d) = (%d, %v), want (%d, nil)", tc.pid, got, err, tc.want)
+		}
+	}
+}
+
+func TestConsoleValidation(t *testing.T) {
+	dir := t.TempDir()
+	secret := filepath.Join(filepath.Dir(dir), "secret.log")
+	must(t, os.WriteFile(secret, []byte("top-secret"), 0o600))
+	vmDir := filepath.Join(dir, "vm-1")
+	must(t, os.MkdirAll(vmDir, 0o700))
+	must(t, os.WriteFile(filepath.Join(vmDir, "console.log"), []byte("guest-line\n"), 0o600))
+	b := &Backend{dir: dir}
+	for _, bad := range []string{"", ".", "..", "../secret", "/etc/passwd", "a/b", ".hidden"} {
+		if got := b.Console(bad); got != "" {
+			t.Errorf("Console(%q) = %q, want empty", bad, got)
+		}
+	}
+	if got := b.Console("vm-1"); got != "guest-line" {
+		t.Errorf("Console(vm-1) = %q, want guest-line", got)
+	}
+}
+
+func TestFindFirmware(t *testing.T) {
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "missing.fd")
+	subdir := filepath.Join(dir, "subdir.fd")
+	must(t, os.Mkdir(subdir, 0o755))
+	empty := filepath.Join(dir, "empty.fd")
+	must(t, os.WriteFile(empty, nil, 0o644))
+	good := filepath.Join(dir, "good.fd")
+	must(t, os.WriteFile(good, []byte("UEFI"), 0o644))
+	link := filepath.Join(dir, "link.fd")
+	must(t, os.Symlink(good, link))
+
+	if _, err := findFirmware([]string{missing}); err == nil || !strings.Contains(err.Error(), "missing") {
+		t.Fatalf("missing firmware: %v", err)
+	}
+	if _, err := findFirmware([]string{subdir, empty}); err == nil || !strings.Contains(err.Error(), "not a regular file") || !strings.Contains(err.Error(), "empty") {
+		t.Fatalf("invalid firmware candidates: %v", err)
+	}
+	got, err := findFirmware([]string{missing, subdir, empty, link})
+	if err != nil || got != link {
+		t.Fatalf("findFirmware = (%q, %v), want (%q, nil)", got, err, link)
+	}
+}
+
+func TestCheckPidfd(t *testing.T) {
+	must(t, checkPidfd())
+}
+
+func TestObserveProcFSAndPollProcess(t *testing.T) {
+	// Real child with pidfd handle.
+	p := startSleep(t)
+	state, err := pollProcess(p)
+	if err != nil || state != processRunning {
+		t.Fatalf("running sleep: state=%v err=%v", state, err)
+	}
+
+	// Simulate os.ErrNoHandle fallback via /proc.
+	procDir := t.TempDir()
+	writeFakeProcEntry(t, procDir, 42, userBase+7, 'S', 12345, nil)
+	if s, err := observeProcFS(procDir, procIdent{pid: 42, number: 7, startTime: 12345}); err != nil || s != processRunning {
+		t.Fatalf("running fake proc: state=%v err=%v", s, err)
+	}
+	// PID reused with different starttime.
+	if s, err := observeProcFS(procDir, procIdent{pid: 42, number: 7, startTime: 99999}); err != nil || s != processGone {
+		t.Fatalf("reused starttime: state=%v err=%v", s, err)
+	}
+	// PID reused with different UID.
+	if s, err := observeProcFS(procDir, procIdent{pid: 42, number: 8, startTime: 12345}); err != nil || s != processGone {
+		t.Fatalf("reused uid: state=%v err=%v", s, err)
+	}
+	// Missing PID under existing procDir is gone.
+	if s, err := observeProcFS(procDir, procIdent{pid: 99, number: 7, startTime: 12345}); err != nil || s != processGone {
+		t.Fatalf("gone pid: state=%v err=%v", s, err)
+	}
+	// Missing procDir itself is unknown, NOT gone.
+	if s, err := observeProcFS(filepath.Join(procDir, "unmounted"), procIdent{pid: 99, number: 7, startTime: 12345}); err == nil || s != processUnknown {
+		t.Fatalf("unmounted procDir: state=%v err=%v", s, err)
+	}
+	// Unreadable status (directory placeholder works even as root) is unknown.
+	badDir := filepath.Join(procDir, "43")
+	must(t, os.MkdirAll(filepath.Join(badDir, "status"), 0o700))
+	must(t, os.WriteFile(filepath.Join(badDir, "stat"), []byte("43 (qemu) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 12345\n"), 0o600))
+	if s, err := observeProcFS(procDir, procIdent{pid: 43, number: 7, startTime: 12345}); err == nil || s != processUnknown {
+		t.Fatalf("unreadable status: state=%v err=%v", s, err)
+	}
+	// Zombie process is gone.
+	writeFakeProcEntry(t, procDir, 44, userBase+7, 'Z', 12345, nil)
+	if s, err := observeProcFS(procDir, procIdent{pid: 44, number: 7, startTime: 12345}); err != nil || s != processGone {
+		t.Fatalf("zombie pid: state=%v err=%v", s, err)
+	}
+
+	// Kill child and verify pollProcess detects exit after waitable state.
+	must(t, p.Kill())
+	waitFor(t, "child exit via pidfd", 5*time.Second, func() bool {
+		s, err := pollProcess(p)
+		return err == nil && s == processGone
+	})
+	_, err = p.Wait()
+	must(t, err)
+	if s, err := pollProcess(p); err != nil || s != processGone {
+		t.Fatalf("waited child: state=%v err=%v", s, err)
+	}
+}
+
+func TestReapRunsOutsideLockAndStopUnknownRefusesDeletion(t *testing.T) {
+	dir := t.TempDir()
+	log, _ := testLogger()
+	b, err := newBackend(testOptions(dir, "10.213.0.0/16", log), func() (map[int]*survivor, error) {
+		return map[int]*survivor{}, nil
+	}, nil)
+	must(t, err)
+
+	// Start a live child tracked by reap(). Concurrent List/find/Yield must never block.
+	cmd := exec.Command("sleep", "60")
+	must(t, cmd.Start())
+	g := b.guest("live")
+	must(t, os.MkdirAll(g.dir, 0o700))
+	must(t, os.WriteFile(g.file("disk.qcow2"), []byte("disk"), 0o600))
+	done := make(chan struct{})
+	b.mu.Lock()
+	g.qemu, g.owned, g.done = cmd.Process, true, done
+	b.guests[g.id] = g
+	b.mu.Unlock()
+	go b.reap(g, cmd.Process, done)
+
+	var wg sync.WaitGroup
+	finished := make(chan struct{})
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				_, _ = b.List(context.Background())
+				_, _ = b.find("live")
+			}
+		}()
+	}
+	go func() {
+		wg.Wait()
+		close(finished)
+	}()
+	select {
+	case <-finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("List/find deadlocked while owned child was running")
+	}
+	must(t, b.Destroy(context.Background(), "live"))
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reaper goroutine did not complete")
+	}
+
+	// Adopted process with unknown observation state must NOT be deleted or treated as gone.
+	var calls atomic.Int32
+	obsErr := errors.New("poll failed")
+	b2, err := newBackend(testOptions(dir, "10.213.0.0/16", log), func() (map[int]*survivor, error) {
+		return map[int]*survivor{}, nil
+	}, func(*os.Process, procIdent) (processState, error) {
+		calls.Add(1)
+		return processUnknown, obsErr
+	})
+	must(t, err)
+	ga := b2.guest("unknown-proc")
+	must(t, os.MkdirAll(ga.dir, 0o700))
+	must(t, os.WriteFile(ga.file("disk.qcow2"), []byte("keep"), 0o600))
+	must(t, os.WriteFile(ga.file("qmp.sock"), []byte("keep"), 0o600))
+	ga.number = 3
+	ga.qemu = &os.Process{Pid: 123456}
+	b2.guests[ga.id] = ga
+
+	list, err := b2.List(context.Background())
+	must(t, err)
+	if len(list) != 1 || !list[0].Running {
+		t.Fatalf("unknown state must conservatively report running, got %+v", list)
+	}
+	if _, err := b2.find("unknown-proc"); err == nil {
+		t.Fatal("find must fail when process state is unknown")
+	}
+	if err := b2.Destroy(context.Background(), "unknown-proc"); err == nil || !errors.Is(err, obsErr) {
+		t.Fatalf("Destroy should refuse when state is unknown, got %v", err)
+	}
+	if _, err := os.Stat(ga.file("disk.qcow2")); err != nil {
+		t.Fatalf("disk.qcow2 was deleted despite unknown state: %v", err)
+	}
+	if _, err := os.Stat(ga.file("qmp.sock")); err != nil {
+		t.Fatalf("qmp.sock was deleted despite unknown state: %v", err)
+	}
+	if calls.Load() == 0 {
+		t.Fatal("expected observe hook to be called")
+	}
+}
+
+func TestSurvivorsFromProc(t *testing.T) {
+	procDir := t.TempDir()
+	vmDir := t.TempDir()
+	fakeFind := func(pid int) (*os.Process, error) {
+		return &os.Process{Pid: pid}, nil
+	}
+	// Normal VM with deleted disk suffix.
+	writeFakeProcEntry(t, procDir, 100, userBase+5, 'S', 111, map[string]string{
+		"3": filepath.Join(vmDir, "vm-a", "disk.qcow2") + " (deleted)",
+	})
+	// Extra process unexpectedly sharing VM UID 5.
+	writeFakeProcEntry(t, procDir, 101, userBase+5, 'S', 222, map[string]string{
+		"3": filepath.Join(vmDir, "vm-a", "qemu.log"),
+	})
+	// Zombie should be ignored.
+	writeFakeProcEntry(t, procDir, 102, userBase+6, 'Z', 333, nil)
+	// Non-VM process ignored.
+	writeFakeProcEntry(t, procDir, 103, 1000, 'S', 444, nil)
+	// VM process whose fd directory is unreadable (replace fd dir with a file -> ENOTDIR even as root).
+	p104 := writeFakeProcEntry(t, procDir, 104, userBase+7, 'S', 555, nil)
+	must(t, os.RemoveAll(filepath.Join(p104, "fd")))
+	must(t, os.WriteFile(filepath.Join(p104, "fd"), nil, 0o600))
+
+	found, err := survivorsFrom(procDir, fakeFind)
+	must(t, err)
+	if len(found) != 2 {
+		t.Fatalf("got %d survivors, want 2: %+v", len(found), found)
+	}
+	s5 := found[5]
+	if s5 == nil || !s5.usesDir(filepath.Join(vmDir, "vm-a")) || len(s5.extras) != 1 {
+		t.Fatalf("unexpected survivor for VM 5: %+v", s5)
+	}
+	if got := s5.vmDirID(vmDir); got != "vm-a" {
+		t.Fatalf("vmDirID = %q, want vm-a", got)
+	}
+	s7 := found[7]
+	if s7 == nil || !s7.hasUnknownFiles() {
+		t.Fatalf("expected fdErr for VM 7: %+v", s7)
+	}
+
+	// Unreadable status file fails the entire scan so recovery is never blind.
+	bad := filepath.Join(procDir, "200")
+	must(t, os.MkdirAll(filepath.Join(bad, "status"), 0o700))
+	if _, err := survivorsFrom(procDir, fakeFind); err == nil {
+		t.Fatal("expected survivorsFrom to fail on unreadable status")
+	}
+}
+
+func TestRecoveryConservativeAndSafeOrphanCleanup(t *testing.T) {
+	t.Run("scan error aborts New", func(t *testing.T) {
+		log, _ := testLogger()
+		want := errors.New("proc unavailable")
+		_, err := newBackend(testOptions(t.TempDir(), "10.213.0.0/16", log), func() (map[int]*survivor, error) {
+			return nil, want
+		}, nil)
+		if !errors.Is(err, want) {
+			t.Fatalf("got %v, want %v", err, want)
+		}
+	})
+
+	t.Run("corrupt and missing vm.json matched by open disk are recovered and not auto-killed", func(t *testing.T) {
+		dir := t.TempDir()
+		corruptDir := filepath.Join(dir, "corrupt")
+		missingDir := filepath.Join(dir, "missing")
+		must(t, os.MkdirAll(corruptDir, 0o700))
+		must(t, os.MkdirAll(missingDir, 0o700))
+		must(t, os.WriteFile(filepath.Join(corruptDir, "vm.json"), []byte("{"), 0o600))
+		must(t, os.WriteFile(filepath.Join(corruptDir, "disk.qcow2"), []byte("c"), 0o600))
+		must(t, os.WriteFile(filepath.Join(missingDir, "disk.qcow2"), []byte("m"), 0o600))
+
+		cProc := startSleep(t)
+		mProc := startSleep(t)
+		log, _ := testLogger()
+		b, err := newBackend(testOptions(dir, "10.213.0.0/16", log), func() (map[int]*survivor, error) {
+			return map[int]*survivor{
+				2: {ident: procIdent{pid: cProc.Pid, number: 2}, proc: cProc, files: []string{filepath.Join(corruptDir, "disk.qcow2")}},
+				3: {ident: procIdent{pid: mProc.Pid, number: 3}, proc: mProc, files: []string{filepath.Join(missingDir, "disk.qcow2")}},
+			}, nil
+		}, nil)
+		must(t, err)
+		must(t, b.adopt(context.Background()))
+
+		list, err := b.List(context.Background())
+		must(t, err)
+		running := map[string]bool{}
+		for _, s := range list {
+			running[s.ID] = s.Running
+		}
+		if !running["corrupt"] || !running["missing"] {
+			t.Fatalf("expected both recovered VMs running after adopt, got %+v", running)
+		}
+		// Ensure neither was killed by adopt().
+		if s, err := pollProcess(cProc); err != nil || s != processRunning {
+			t.Fatalf("corrupt VM killed by adopt: state=%v err=%v", s, err)
+		}
+		if s, err := pollProcess(mProc); err != nil || s != processRunning {
+			t.Fatalf("missing VM killed by adopt: state=%v err=%v", s, err)
+		}
+	})
+
+	t.Run("unverified survivor holds deletion of corrupt and missing vm.json", func(t *testing.T) {
+		dir := t.TempDir()
+		corruptDir := filepath.Join(dir, "corrupt")
+		missingDir := filepath.Join(dir, "missing")
+		must(t, os.MkdirAll(corruptDir, 0o700))
+		must(t, os.MkdirAll(missingDir, 0o700))
+		must(t, os.WriteFile(filepath.Join(corruptDir, "vm.json"), []byte("{"), 0o600))
+		must(t, os.WriteFile(filepath.Join(corruptDir, "disk.qcow2"), []byte("keep"), 0o600))
+		must(t, os.WriteFile(filepath.Join(corruptDir, "qmp.sock"), []byte("keep"), 0o600))
+		must(t, os.WriteFile(filepath.Join(missingDir, "disk.qcow2"), []byte("keep"), 0o600))
+
+		fdErr := errors.New("permission denied")
+		scan := func() (map[int]*survivor, error) {
+			return map[int]*survivor{
+				9: {ident: procIdent{pid: 999999, number: 9}, proc: &os.Process{Pid: 999999}, fdErr: fdErr},
+			}, nil
+		}
+		log, _ := testLogger()
+		b, err := newBackend(testOptions(dir, "10.213.0.0/16", log), scan, nil)
+		must(t, err)
+		for _, id := range []string{"corrupt", "missing"} {
+			if err := b.Destroy(context.Background(), id); err == nil {
+				t.Errorf("Destroy(%q) succeeded despite unverified survivor", id)
+			}
+			if _, err := os.Stat(filepath.Join(dir, id, "disk.qcow2")); err != nil {
+				t.Errorf("disk.qcow2 removed for %q: %v", id, err)
+			}
+		}
+		// Once the unverified survivor is gone, genuine orphans clean up safely.
+		b.scan = func() (map[int]*survivor, error) { return map[int]*survivor{}, nil }
+		for _, id := range []string{"corrupt", "missing"} {
+			must(t, b.Destroy(context.Background(), id))
+			if _, err := os.Stat(filepath.Join(dir, id)); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("orphan %q not removed: %v", id, err)
+			}
+		}
+	})
+
+	t.Run("unreadable vm.json holds deletion even with no survivors", func(t *testing.T) {
+		dir := t.TempDir()
+		vmDir := filepath.Join(dir, "ioerr")
+		// Directory named vm.json causes ReadFile to fail with EISDIR even as root.
+		must(t, os.MkdirAll(filepath.Join(vmDir, "vm.json"), 0o700))
+		must(t, os.WriteFile(filepath.Join(vmDir, "disk.qcow2"), []byte("keep"), 0o600))
+		must(t, os.WriteFile(filepath.Join(vmDir, "qmp.sock"), []byte("keep"), 0o600))
+		log, _ := testLogger()
+		b, err := newBackend(testOptions(dir, "10.213.0.0/16", log), func() (map[int]*survivor, error) {
+			return map[int]*survivor{}, nil
+		}, nil)
+		must(t, err)
+		list, err := b.List(context.Background())
+		must(t, err)
+		if len(list) != 1 || !list[0].Running {
+			t.Fatalf("expected ioerr VM conservatively marked running, got %+v", list)
+		}
+		if err := b.Destroy(context.Background(), "ioerr"); err == nil {
+			t.Fatal("Destroy should fail when vm.json is unreadable")
+		}
+		if _, err := os.Stat(filepath.Join(vmDir, "disk.qcow2")); err != nil {
+			t.Fatalf("disk.qcow2 was removed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(vmDir, "qmp.sock")); err != nil {
+			t.Fatalf("qmp.sock was removed: %v", err)
+		}
+	})
+
+	t.Run("valid vm.json with conflicting survivor dir does not steal process", func(t *testing.T) {
+		dir := t.TempDir()
+		vmA := filepath.Join(dir, "vm-a")
+		vmB := filepath.Join(dir, "vm-b")
+		must(t, os.MkdirAll(vmA, 0o700))
+		must(t, os.MkdirAll(vmB, 0o700))
+		rec, err := json.Marshal(record{Number: 4, Address: "10.213.0.5/32"})
+		must(t, err)
+		must(t, os.WriteFile(filepath.Join(vmA, "vm.json"), rec, 0o600))
+		must(t, os.WriteFile(filepath.Join(vmB, "disk.qcow2"), []byte("b"), 0o600))
+
+		p := startSleep(t)
+		log, _ := testLogger()
+		b, err := newBackend(testOptions(dir, "10.213.0.0/16", log), func() (map[int]*survivor, error) {
+			return map[int]*survivor{
+				4: {ident: procIdent{pid: p.Pid, number: 4}, proc: p, files: []string{filepath.Join(vmB, "disk.qcow2")}},
+			}, nil
+		}, nil)
+		must(t, err)
+		if b.guests["vm-a"].qemu != nil || !b.guests["vm-a"].unverified {
+			t.Fatalf("vm-a should not steal vm-b process: %+v", b.guests["vm-a"])
+		}
+		if b.guests["vm-b"].qemu != p || !b.guests["vm-b"].unrecoverable {
+			t.Fatalf("vm-b should claim its own survivor: %+v", b.guests["vm-b"])
+		}
+	})
+
+	t.Run("genuine orphan corrupt and empty dirs clean up safely", func(t *testing.T) {
+		dir := t.TempDir()
+		must(t, os.MkdirAll(filepath.Join(dir, "damaged"), 0o700))
+		must(t, os.WriteFile(filepath.Join(dir, "damaged", "vm.json"), []byte("{"), 0o600))
+		must(t, os.MkdirAll(filepath.Join(dir, "empty"), 0o700))
+		log, buf := testLogger()
+		b, err := newBackend(testOptions(dir, "10.213.0.0/16", log), func() (map[int]*survivor, error) {
+			return map[int]*survivor{}, nil
+		}, nil)
+		must(t, err)
+		list, err := b.List(context.Background())
+		must(t, err)
+		if len(list) != 1 || list[0].ID != "damaged" || list[0].Running {
+			t.Fatalf("unexpected list: %+v", list)
+		}
+		if !strings.Contains(buf.String(), "cannot read what is known about a VM") {
+			t.Fatalf("expected warning log, got %s", buf.String())
+		}
+		must(t, b.Destroy(context.Background(), "damaged"))
+		must(t, b.Destroy(context.Background(), "empty"))
+		entries, err := os.ReadDir(dir)
+		must(t, err)
+		if len(entries) != 0 {
+			t.Fatalf("leftover entries: %v", entries)
+		}
+	})
+
+	t.Run("atomic vm.json write in add", func(t *testing.T) {
+		dir := t.TempDir()
+		log, _ := testLogger()
+		b, err := newBackend(testOptions(dir, "10.213.0.0/16", log), func() (map[int]*survivor, error) {
+			return map[int]*survivor{}, nil
+		}, nil)
+		must(t, err)
+		g, err := b.add("atomic-vm")
+		must(t, err)
+		data, err := os.ReadFile(g.file("vm.json"))
+		must(t, err)
+		var r record
+		must(t, json.Unmarshal(data, &r))
+		if r.Number != g.number || r.Address == "" {
+			t.Fatalf("unexpected vm.json record: %+v", r)
+		}
+		st, err := os.Stat(g.file("vm.json"))
+		must(t, err)
+		if st.Mode().Perm() != 0o600 {
+			t.Fatalf("vm.json mode = %o, want 0600", st.Mode().Perm())
+		}
+		entries, err := os.ReadDir(g.dir)
+		must(t, err)
+		if len(entries) != 1 || entries[0].Name() != "vm.json" {
+			t.Fatalf("unexpected files in vm dir: %v", entries)
+		}
+	})
+}
+
+func TestInvalidVMNumberTreatedAsCorrupt(t *testing.T) {
+	dir := t.TempDir()
+	must(t, os.MkdirAll(filepath.Join(dir, "neg"), 0o700))
+	must(t, os.WriteFile(filepath.Join(dir, "neg", "vm.json"), []byte(`{"number":-1}`), 0o600))
+	must(t, os.MkdirAll(filepath.Join(dir, "huge"), 0o700))
+	must(t, os.WriteFile(filepath.Join(dir, "huge", "vm.json"), []byte(fmt.Sprintf(`{"number":%d}`, maxVMNumber+1)), 0o600))
+	log, buf := testLogger()
+	b, err := newBackend(testOptions(dir, "10.213.0.0/16", log), func() (map[int]*survivor, error) {
+		return map[int]*survivor{}, nil
+	}, nil)
+	must(t, err)
+	for _, id := range []string{"neg", "huge"} {
+		if b.guests[id] == nil || b.guests[id].number != 0 {
+			t.Fatalf("expected invalid VM %q to have number 0, got %+v", id, b.guests[id])
+		}
+	}
+	if !strings.Contains(buf.String(), "invalid VM number") {
+		t.Fatalf("expected invalid VM number log, got %s", buf.String())
+	}
+}
+
+func TestDestroyStopsNewlyMatchedSurvivorAndExtras(t *testing.T) {
+	dir := t.TempDir()
+	vmDir := filepath.Join(dir, "orphan")
+	must(t, os.MkdirAll(vmDir, 0o700))
+	must(t, os.WriteFile(filepath.Join(vmDir, "disk.qcow2"), []byte("keep"), 0o600))
+	must(t, os.WriteFile(filepath.Join(vmDir, "qmp.sock"), []byte("keep"), 0o600))
+
+	p := startSleep(t)
+	extra := startSleep(t)
+	pAdopted, err := os.FindProcess(p.Pid)
+	must(t, err)
+	extraAdopted, err := os.FindProcess(extra.Pid)
+	must(t, err)
+	log, _ := testLogger()
+
+	// Start with no matched guest; Destroy's safety scan discovers p + extra using vmDir.
+	b, err := newBackend(testOptions(dir, "10.213.0.0/16", log), func() (map[int]*survivor, error) {
+		return map[int]*survivor{}, nil
+	}, nil)
+	must(t, err)
+
+	// Fail scan first -> files must stay intact.
+	b.scan = func() (map[int]*survivor, error) { return nil, errors.New("proc io error") }
+	if err := b.Destroy(context.Background(), "orphan"); err == nil {
+		t.Fatal("Destroy should fail when safety scan fails")
+	}
+	if _, err := os.Stat(filepath.Join(vmDir, "disk.qcow2")); err != nil {
+		t.Fatalf("disk.qcow2 deleted when scan failed: %v", err)
+	}
+
+	// Now scan finds pAdopted + extraAdopted holding vmDir/disk.qcow2 -> Destroy must stop both before deleting.
+	b.scan = func() (map[int]*survivor, error) {
+		return map[int]*survivor{
+			6: {
+				ident: procIdent{pid: pAdopted.Pid, number: 6},
+				proc:  pAdopted,
+				files: []string{filepath.Join(vmDir, "disk.qcow2")},
+				extras: []*survivor{
+					{ident: procIdent{pid: extraAdopted.Pid, number: 6}, proc: extraAdopted},
+				},
+			},
+		}, nil
+	}
+	// b.net.Close(6) may fail without netns privileges; verify both processes stopped and handles released.
+	_ = b.Destroy(context.Background(), "orphan")
+	if b.guests["orphan"] != nil && (b.guests["orphan"].qemu != nil || len(b.guests["orphan"].extras) != 0) {
+		t.Fatalf("orphan guest still holds live process references: %+v", b.guests["orphan"])
+	}
+	if s, err := pollProcess(p); err != nil || s != processGone {
+		t.Fatalf("primary process still alive after Destroy: state=%v err=%v", s, err)
+	}
+	if s, err := pollProcess(extra); err != nil || s != processGone {
+		t.Fatalf("extra process still alive after Destroy: state=%v err=%v", s, err)
+	}
+}

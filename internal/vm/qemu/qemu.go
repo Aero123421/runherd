@@ -24,9 +24,11 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -62,6 +64,8 @@ type Backend struct {
 	net              *netiso.Network
 	emulate          bool          // do without KVM, for tests
 	reconcileTimeout time.Duration // bounded QMP reconcile timeout; 0 uses defaultReconcileTimeout
+	scan             func() (map[int]*survivor, error)
+	observe          func(*os.Process, procIdent) (processState, error)
 
 	mu     sync.Mutex
 	guests map[string]*guest
@@ -75,6 +79,11 @@ var _ interface {
 	vm.Console
 } = (*Backend)(nil)
 
+type adoptedExtra struct {
+	proc  *os.Process
+	ident procIdent
+}
+
 type guest struct {
 	id, dir string
 	number  int // 0 when it is not known any more; then there is no QEMU either
@@ -82,12 +91,21 @@ type guest struct {
 	release func() // lets go of the image
 
 	// Backend.mu guards the rest.
-	starting  bool
-	lost      bool             // its address is not one of ours any more
-	unwanted  bool             // nobody has to be told when QEMU ends
-	qemu      *os.Process      // nil when there is none
-	result    *os.ProcessState // how QEMU has ended, if this process had started it
-	uncertain map[string]bool  // serials whose last attach or orphan cleanup was uncertain
+	starting      bool
+	lost          bool             // its address is not one of ours any more
+	unrecoverable bool             // vm.json is missing/corrupt while a matching QEMU process runs
+	unverified    bool             // cannot rule out a running QEMU process using dir
+	vmJSONReadErr bool             // vm.json failed with an I/O or permission error during recovery
+	recoverErr    error            // error encountered while reading vm.json during recovery
+	unwanted      bool             // nobody has to be told when QEMU ends
+	owned         bool             // started by this process and reaped by a dedicated goroutine
+	done          chan struct{}    // closed by the reaper goroutine after Wait() returns
+	ident         procIdent        // identity of an adopted process for non-pidfd fallback
+	qemu          *os.Process      // nil when there is none
+	extras        []adoptedExtra   // additional adopted processes sharing the same VM UID
+	result        *os.ProcessState // how QEMU has ended, if this process had started it
+	waitErr       error            // Wait() error for an owned child
+	uncertain     map[string]bool  // serials whose last attach or orphan cleanup was uncertain
 }
 
 func (g *guest) file(name string) string { return filepath.Join(g.dir, name) }
@@ -98,52 +116,191 @@ type record struct {
 	Address string `json:"address"`
 }
 
+var privateNetworks = []netip.Prefix{
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+}
+
+func validateSubnet(raw string, maxGuests int) error {
+	p, err := netip.ParsePrefix(raw)
+	if err != nil {
+		return fmt.Errorf("network.subnet: %w", err)
+	}
+	if !p.Addr().Is4() || p != p.Masked() || p.Bits() > 24 || !vm.Within(p, privateNetworks) {
+		return fmt.Errorf("network.subnet: %q must be a private IPv4 network within RFC 1918 space of at least /24, such as 10.213.0.0/16", raw)
+	}
+	if maxGuests < 1 || maxGuests > maxVMNumber {
+		return fmt.Errorf("network.subnet: %q allows %d guests, exceeding recovery limit %d", raw, maxGuests, maxVMNumber)
+	}
+	return nil
+}
+
+func (b *Backend) scanSurvivors() (map[int]*survivor, error) {
+	if b.scan != nil {
+		return b.scan()
+	}
+	return survivors()
+}
+
+func (b *Backend) observeProc(p *os.Process, ident procIdent) (processState, error) {
+	if b.observe != nil {
+		return b.observe(p, ident)
+	}
+	return observeProcess(p, ident, "/proc")
+}
+
 // New finds the VMs that an earlier process of the agent has started. It changes
 // nothing, because the agent may still be running, or somebody only wants to know
 // about this machine. The machine need not be ready for VMs, see Probe.
 func New(o Options) (*Backend, error) {
+	return newBackend(o, nil, nil)
+}
+
+func newBackend(o Options, scan func() (map[int]*survivor, error), observe func(*os.Process, procIdent) (processState, error)) (*Backend, error) {
 	network, err := netiso.New(o.Network, filepath.Join(o.Dir, "reach.json"), o.Log)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateSubnet(o.Network.Subnet, network.Max()); err != nil {
 		return nil, err
 	}
 	// Starting anywhere keeps numbers from being used again soon after a restart.
 	b := &Backend{
 		dir: o.Dir, images: o.Images, nested: o.Nested, log: o.Log, net: network,
 		guests: map[string]*guest{}, last: rand.IntN(network.Max()),
+		scan: scan, observe: observe,
 	}
 
 	entries, err := os.ReadDir(o.Dir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	running, err := survivors()
+	running, err := b.scanSurvivors()
 	if err != nil {
 		return nil, err
 	}
+	type badEntry struct {
+		g       *guest
+		err     error
+		readErr bool // true for I/O or permission errors reading vm.json
+	}
+	var bad []badEntry
+	var missing []*guest
 	for _, e := range entries {
 		g := b.guest(e.Name())
-		text, err := os.ReadFile(g.file("vm.json"))
-		if valid(g.id) != nil || errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
-			continue // not a VM
+		if valid(g.id) != nil {
+			continue
 		}
-		var r record
-		if err == nil {
-			err = json.Unmarshal(text, &r)
+		text, err := os.ReadFile(g.file("vm.json"))
+		if errors.Is(err, syscall.ENOTDIR) {
+			continue // regular file in vm_dir
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			if e.IsDir() {
+				missing = append(missing, g)
+			}
+			continue
 		}
 		if err != nil {
-			o.Log.Warn("cannot read what is known about a VM, so it counts as stopped", "vm", g.id, "error", err)
+			bad = append(bad, badEntry{g: g, err: err, readErr: true})
+			continue
 		}
-		g.number, g.qemu = r.Number, running[r.Number]
-		delete(running, r.Number)
-		if g.qemu != nil {
-			if g.lost = r.Number > network.Max() || r.Address != network.Guest(r.Number).Address; !g.lost {
-				network.Restore(g.number)
+		var r record
+		if err := json.Unmarshal(text, &r); err != nil {
+			bad = append(bad, badEntry{g: g, err: err})
+			continue
+		}
+		if r.Number < 0 || r.Number > maxVMNumber {
+			bad = append(bad, badEntry{g: g, err: fmt.Errorf("invalid VM number %d", r.Number)})
+			continue
+		}
+		g.number = r.Number
+		if s := running[r.Number]; r.Number > 0 && s != nil {
+			if dirID := s.vmDirID(o.Dir); dirID != "" && dirID != g.id {
+				// Another directory owns the open files of this survivor.
+				g.unverified = true
+				g.recoverErr = fmt.Errorf("process %d for VM number %d uses directory %s instead of %s", s.ident.pid, r.Number, dirID, g.id)
+				o.Log.Error("cannot match a running VM to its directory", "vm", g.id, "pid", s.ident.pid, "dir", dirID)
+			} else {
+				delete(running, r.Number)
+				g.qemu, g.ident, g.extras = s.proc, s.ident, s.extraProcs()
+				if s.fdErr != nil {
+					o.Log.Warn("could not inspect open files of a running VM", "vm", g.id, "pid", s.ident.pid, "error", s.fdErr)
+				}
+				if g.lost = r.Number > network.Max() || r.Address != network.Guest(r.Number).Address; !g.lost {
+					network.Restore(g.number)
+				}
 			}
 		}
 		b.guests[g.id] = g
 	}
-	for number, p := range running {
-		o.Log.Warn("there is a VM that does not belong to vm_dir; stop its process if vm_dir has changed", "pid", p.Pid, "interface", netiso.LinkName(number))
+
+	matchByDir := func(g *guest) bool {
+		for number, s := range running {
+			if !s.usesDir(g.dir) {
+				continue
+			}
+			delete(running, number)
+			g.number = number
+			g.qemu, g.ident, g.extras = s.proc, s.ident, s.extraProcs()
+			g.unrecoverable = true
+			return true
+		}
+		return false
+	}
+
+	var unmatchedBad []badEntry
+	for _, item := range bad {
+		if matchByDir(item.g) {
+			o.Log.Error("cannot read what is known about a VM, but a QEMU process still uses its directory", "vm", item.g.id, "pid", item.g.qemu.Pid, "error", item.err)
+			b.guests[item.g.id] = item.g
+			continue
+		}
+		unmatchedBad = append(unmatchedBad, item)
+	}
+
+	var unmatchedMissing []*guest
+	for _, g := range missing {
+		if matchByDir(g) {
+			o.Log.Error("a VM directory has no vm.json, but a QEMU process still uses it", "vm", g.id, "pid", g.qemu.Pid)
+			b.guests[g.id] = g
+			continue
+		}
+		unmatchedMissing = append(unmatchedMissing, g)
+	}
+
+	hasUnverifiedSurvivor := false
+	for number, s := range running {
+		if s.hasUnknownFiles() {
+			hasUnverifiedSurvivor = true
+		}
+		o.Log.Warn("there is a VM that does not belong to vm_dir; stop its process if vm_dir has changed", "pid", s.proc.Pid, "interface", netiso.LinkName(number))
+		s.release()
+	}
+
+	for _, item := range unmatchedBad {
+		if item.readErr {
+			item.g.unverified = true
+			item.g.vmJSONReadErr = true
+			item.g.recoverErr = item.err
+			o.Log.Warn("cannot read what is known about a VM, holding recovery and deletion until confirmed", "vm", item.g.id, "error", item.err)
+		} else if hasUnverifiedSurvivor {
+			item.g.unverified = true
+			item.g.recoverErr = item.err
+			o.Log.Warn("cannot read what is known about a VM, and cannot rule out a running QEMU process", "vm", item.g.id, "error", item.err)
+		} else {
+			o.Log.Warn("cannot read what is known about a VM, so it counts as stopped", "vm", item.g.id, "error", item.err)
+		}
+		b.guests[item.g.id] = item.g
+	}
+	for _, g := range unmatchedMissing {
+		if hasUnverifiedSurvivor {
+			g.unverified = true
+			g.recoverErr = errors.New("vm.json is missing while a QEMU process could not be verified")
+			o.Log.Warn("a VM directory has no vm.json, and cannot rule out a running QEMU process", "vm", g.id)
+			b.guests[g.id] = g
+		}
 	}
 	return b, nil
 }
@@ -155,10 +312,13 @@ func (b *Backend) adopt(ctx context.Context) error {
 	}
 	b.mu.Lock()
 	for _, g := range b.guests {
-		if g.lost && b.running(g) {
+		if g.lost && !g.unrecoverable && b.running(g) && g.qemu != nil {
 			b.log.Error("stopping a VM that has lost its network, because network.subnet has changed", "vm", g.id)
 			g.unwanted = true
 			_ = g.qemu.Kill()
+			for _, extra := range g.extras {
+				_ = extra.proc.Kill()
+			}
 		}
 	}
 	b.mu.Unlock()
@@ -240,44 +400,69 @@ func (b *Backend) List(context.Context) ([]vm.State, error) {
 	return out, nil
 }
 
-// running reports whether a VM is there. When its QEMU has ended, this takes note
-// of it. The caller holds the lock.
-func (b *Backend) running(g *guest) bool {
+// observeLocked checks the live state of g without calling Wait or blocking.
+// The caller holds b.mu.
+func (b *Backend) observeLocked(g *guest) processState {
 	if g.qemu == nil {
-		return g.starting
+		if g.unverified {
+			return processUnknown
+		}
+		if g.starting {
+			return processRunning
+		}
+		return processGone
 	}
-	if !ended(g.qemu) {
-		return true
+	if g.owned {
+		return processRunning
 	}
-	// This does not wait any more. It fails when an earlier process of the agent
-	// had started QEMU.
-	state, err := g.qemu.Wait()
-	if err != nil {
-		_ = g.qemu.Release()
-	}
-	g.qemu, g.result, g.starting = nil, state, false
-	if g.unwanted {
-		return false
-	}
-	level, status := slog.LevelInfo, "unknown"
-	if err == nil {
-		status = state.String()
-		if !state.Success() {
-			level = slog.LevelError
+	state, err := b.observeProc(g.qemu, g.ident)
+	for _, extra := range g.extras {
+		es, eerr := b.observeProc(extra.proc, extra.ident)
+		if es == processUnknown {
+			state, err = processUnknown, eerr
+		} else if es == processRunning && state == processGone {
+			state, err = processRunning, nil
 		}
 	}
-	b.log.Log(context.Background(), level, "a VM has ended by itself", "vm", g.id, "qemu", status, "log", tail(g.file("qemu.log")))
-	return false
+	if state == processUnknown {
+		b.log.Warn("cannot determine whether a VM process is still running", "vm", g.id, "pid", g.qemu.Pid, "error", err)
+		return processUnknown
+	}
+	if state == processRunning {
+		return processRunning
+	}
+	_ = g.qemu.Release()
+	for _, extra := range g.extras {
+		_ = extra.proc.Release()
+	}
+	g.qemu, g.extras, g.starting = nil, nil, false
+	if g.unwanted {
+		return processGone
+	}
+	b.log.Log(context.Background(), slog.LevelInfo, "a VM has ended by itself", "vm", g.id, "qemu", "unknown", "log", tail(g.file("qemu.log")))
+	return processGone
+}
+
+// running reports whether a VM is running or in an unknown state (conservatively
+// treated as running). It never calls Wait while holding b.mu.
+// The caller holds b.mu.
+func (b *Backend) running(g *guest) bool {
+	return b.observeLocked(g) != processGone
 }
 
 // Console implements vm.Console.
-func (b *Backend) Console(id string) string { return tail(b.guest(id).console) }
+func (b *Backend) Console(id string) string {
+	if err := valid(id); err != nil {
+		return ""
+	}
+	return tail(b.guest(id).console)
+}
 
 // find returns a VM that runs.
 func (b *Backend) find(id string) (*guest, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if g := b.guests[id]; g != nil && b.running(g) {
+	if g := b.guests[id]; g != nil && b.observeLocked(g) == processRunning {
 		return g, nil
 	}
 	return nil, fmt.Errorf("the VM %s does not run", id)
@@ -413,8 +598,11 @@ func (b *Backend) Yield(_ context.Context, yield bool) error {
 	b.yield = yield
 	var pids []int
 	for _, g := range b.guests {
-		if g.qemu != nil && b.running(g) {
+		if g.qemu != nil && b.observeLocked(g) == processRunning {
 			pids = append(pids, g.qemu.Pid)
+			for _, extra := range g.extras {
+				pids = append(pids, extra.proc.Pid)
+			}
 		}
 	}
 	return prioritize(pids, yield)
@@ -456,7 +644,7 @@ func (b *Backend) add(id string) (*guest, error) {
 	}
 	text, err := json.Marshal(record{Number: g.number, Address: b.net.Guest(g.number).Address})
 	if err == nil {
-		err = os.WriteFile(g.file("vm.json"), text, 0o600)
+		err = private.Write(g.file("vm.json"), text)
 	}
 	if err != nil {
 		return nil, errors.Join(err, os.RemoveAll(g.dir))
@@ -611,8 +799,10 @@ func (b *Backend) boot(g *guest, m *machine) error {
 		return fmt.Errorf("cannot start QEMU: %w", err)
 	}
 	b.mu.Lock()
-	g.qemu = cmd.Process
+	done := make(chan struct{})
+	g.qemu, g.owned, g.done = cmd.Process, true, done
 	b.mu.Unlock()
+	go b.reap(g, cmd.Process, done)
 	// The agent is protected from being ended when memory runs out, and QEMU has
 	// inherited that. A VM should go before anything else on this machine.
 	if err := os.WriteFile(fmt.Sprintf("/proc/%d/oom_score_adj", cmd.Process.Pid), []byte("500"), 0); err != nil {
@@ -679,24 +869,196 @@ func (b *Backend) Destroy(_ context.Context, id string) error {
 	return nil
 }
 
-// stop ends QEMU without asking the guest.
+func (b *Backend) reap(g *guest, p *os.Process, done chan struct{}) {
+	state, err := p.Wait()
+	b.mu.Lock()
+	if g.qemu == p {
+		g.qemu, g.result, g.waitErr, g.starting = nil, state, err, false
+	}
+	unwanted := g.unwanted
+	close(done)
+	b.mu.Unlock()
+	if unwanted {
+		return
+	}
+	level, status := slog.LevelInfo, "unknown"
+	if err == nil {
+		status = state.String()
+		if !state.Success() {
+			level = slog.LevelError
+		}
+	}
+	b.log.Log(context.Background(), level, "a VM has ended by itself", "vm", g.id, "qemu", status, "log", tail(g.file("qemu.log")))
+}
+
+// stop ends QEMU without asking the guest and confirms it is gone before
+// Destroy removes any files.
 func (b *Backend) stop(g *guest) error {
-	for start := time.Now(); ; time.Sleep(2 * time.Millisecond) {
-		b.mu.Lock()
-		g.unwanted, g.starting = true, false
-		if !b.running(g) {
-			b.mu.Unlock()
+	b.mu.Lock()
+	g.unwanted, g.starting = true, false
+	p, owned, done := g.qemu, g.owned, g.done
+	b.mu.Unlock()
+	if p == nil {
+		matched, err := b.confirmNoSurvivor(g)
+		if err != nil {
+			return err
+		}
+		if !matched {
 			return nil
 		}
-		pid, err := g.qemu.Pid, g.qemu.Kill()
-		b.mu.Unlock()
-		if err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return b.stopAdopted(g)
+	}
+	if owned && done != nil {
+		pid := p.Pid
+		if err := p.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
 			return fmt.Errorf("cannot end QEMU, process %d: %w", pid, err)
 		}
-		if time.Since(start) > 10*time.Second {
+		timer := time.NewTimer(10 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-done:
+			return nil
+		case <-timer.C:
 			return fmt.Errorf("QEMU does not end; process %d probably waits for a disk that does not answer", pid)
 		}
 	}
+	return b.stopAdopted(g)
+}
+
+func (b *Backend) stopAdopted(g *guest) error {
+	for start := time.Now(); ; time.Sleep(2 * time.Millisecond) {
+		b.mu.Lock()
+		p, ident, extras := g.qemu, g.ident, slices.Clone(g.extras)
+		b.mu.Unlock()
+		if p == nil {
+			return nil
+		}
+		state, obsErr := b.observeProc(p, ident)
+		var runningProcs []*os.Process
+		if state == processRunning {
+			runningProcs = append(runningProcs, p)
+		}
+		for _, extra := range extras {
+			es, eerr := b.observeProc(extra.proc, extra.ident)
+			if es == processUnknown {
+				state, obsErr = processUnknown, eerr
+			} else if es == processRunning {
+				runningProcs = append(runningProcs, extra.proc)
+				if state == processGone {
+					state, obsErr = processRunning, nil
+				}
+			}
+		}
+		if state == processUnknown {
+			return fmt.Errorf("cannot confirm QEMU process %d has ended: %w", p.Pid, obsErr)
+		}
+		if state == processGone {
+			b.mu.Lock()
+			if g.qemu == p {
+				_ = p.Release()
+				for _, extra := range extras {
+					_ = extra.proc.Release()
+				}
+				g.qemu, g.extras, g.starting = nil, nil, false
+			}
+			b.mu.Unlock()
+			return nil
+		}
+		for _, rp := range runningProcs {
+			if err := rp.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, unix.ESRCH) {
+				return fmt.Errorf("cannot end QEMU, process %d: %w", rp.Pid, err)
+			}
+		}
+		if time.Since(start) > 10*time.Second {
+			return fmt.Errorf("QEMU does not end; process %d probably waits for a disk that does not answer", p.Pid)
+		}
+	}
+}
+
+// confirmNoSurvivor re-scans running VM processes before deleting a directory
+// whose state is unverified or unknown to this Backend. It returns matched=true
+// if a live QEMU process was found using g.dir and attached to g for stopping.
+func (b *Backend) confirmNoSurvivor(g *guest) (matched bool, err error) {
+	b.mu.Lock()
+	unverified, vmJSONReadErr, recoverErr, number := g.unverified, g.vmJSONReadErr, g.recoverErr, g.number
+	b.mu.Unlock()
+	needScan := unverified || vmJSONReadErr || recoverErr != nil
+	if !needScan && number == 0 {
+		entries, err := os.ReadDir(g.dir)
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		needScan = len(entries) > 0
+	}
+	if !needScan {
+		return false, nil
+	}
+	found, err := b.scanSurvivors()
+	if err != nil {
+		return false, fmt.Errorf("cannot verify VM %s before deletion: %w", g.id, err)
+	}
+	defer releaseAll(found)
+	var unknownPID int
+	for num, s := range found {
+		if s.usesDir(g.dir) {
+			delete(found, num)
+			b.mu.Lock()
+			g.number = num
+			g.qemu, g.ident, g.extras = s.proc, s.ident, s.extraProcs()
+			g.unrecoverable = true
+			g.unverified = false
+			g.vmJSONReadErr = false
+			g.recoverErr = nil
+			b.guests[g.id] = g
+			b.mu.Unlock()
+			return true, nil
+		}
+		if s.hasUnknownFiles() && unknownPID == 0 {
+			unknownPID = s.ident.pid
+		}
+	}
+	if unknownPID != 0 {
+		return false, fmt.Errorf("cannot verify VM %s before deletion: open files of process %d could not be inspected", g.id, unknownPID)
+	}
+	if vmJSONReadErr {
+		text, err := os.ReadFile(g.file("vm.json"))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false, fmt.Errorf("cannot verify VM %s before deletion: %w", g.id, err)
+		}
+		if err == nil {
+			var r record
+			if err := json.Unmarshal(text, &r); err == nil && r.Number > 0 && r.Number <= maxVMNumber {
+				if s := found[r.Number]; s != nil {
+					if dirID := s.vmDirID(b.dir); dirID != "" && dirID != g.id {
+						return false, fmt.Errorf("cannot verify VM %s before deletion: process %d for VM number %d uses directory %s", g.id, s.ident.pid, r.Number, dirID)
+					}
+					delete(found, r.Number)
+					b.mu.Lock()
+					g.number = r.Number
+					g.qemu, g.ident, g.extras = s.proc, s.ident, s.extraProcs()
+					g.unrecoverable = true
+					g.unverified = false
+					g.vmJSONReadErr = false
+					g.recoverErr = nil
+					b.guests[g.id] = g
+					b.mu.Unlock()
+					return true, nil
+				}
+				b.mu.Lock()
+				g.number = r.Number
+				b.mu.Unlock()
+			}
+		}
+	}
+	b.mu.Lock()
+	g.unverified = false
+	g.vmJSONReadErr = false
+	g.recoverErr = nil
+	b.mu.Unlock()
+	return false, nil
 }
 
 // Build implements vm.Builder.
@@ -751,8 +1113,11 @@ func (b *Backend) Build(ctx context.Context, build vm.Build) (err error) {
 	// A signal ends QEMU as if the guest had wanted it. Only its log tells the
 	// difference to an image that is ready.
 	log := tail(g.file("qemu.log"))
-	if g.result == nil || !g.result.Success() || strings.Contains(log, "terminating on signal") {
-		return fmt.Errorf("QEMU has ended before its guest was done: %s: %s", g.result, log)
+	b.mu.Lock()
+	result := g.result
+	b.mu.Unlock()
+	if result == nil || !result.Success() || strings.Contains(log, "terminating on signal") {
+		return fmt.Errorf("QEMU has ended before its guest was done: %s: %s", result, log)
 	}
 	f, err := os.Open(build.Disk)
 	if err != nil {

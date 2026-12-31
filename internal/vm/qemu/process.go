@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -18,49 +19,376 @@ import (
 // Distributions, systemd and directory services stay far below.
 const userBase = 2_100_000_000
 
-// owner returns the number of the VM that a process belongs to, or 0. The largest
-// private network has room for 1<<24 guests.
-func owner(pid int) int {
-	text, _ := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
-	_, after, _ := strings.Cut(string(text), "\nUid:\t")
-	uid, _, _ := strings.Cut(after, "\t")
-	n, _ := strconv.Atoi(uid)
-	if n -= userBase; n < 0 || n >= 1<<24 {
-		return 0
-	}
-	return n
+// maxVMNumber is the highest VM number that recovery maps back to a VM UID.
+// Every RFC 1918 network fits below this limit (10.0.0.0/8 allows 1<<24 - 3 guests).
+const maxVMNumber = (1 << 24) - 1
+
+type processState int
+
+const (
+	processRunning processState = iota
+	processGone
+	processUnknown
+)
+
+type procIdent struct {
+	pid       int
+	number    int
+	startTime uint64
 }
 
-// survivors finds the QEMU processes on this machine by the numbers of their VMs.
-func survivors() (map[int]*os.Process, error) {
-	entries, err := os.ReadDir("/proc")
+type survivor struct {
+	ident  procIdent
+	proc   *os.Process
+	extras []*survivor
+	files  []string
+	fdErr  error
+}
+
+func (s *survivor) release() {
+	if s == nil {
+		return
+	}
+	if s.proc != nil {
+		_ = s.proc.Release()
+	}
+	for _, extra := range s.extras {
+		extra.release()
+	}
+}
+
+func (s *survivor) extraProcs() []adoptedExtra {
+	if len(s.extras) == 0 {
+		return nil
+	}
+	out := make([]adoptedExtra, 0, len(s.extras))
+	for _, extra := range s.extras {
+		out = append(out, adoptedExtra{proc: extra.proc, ident: extra.ident})
+	}
+	return out
+}
+
+func (s *survivor) usesDir(dir string) bool {
+	if s == nil || dir == "" {
+		return false
+	}
+	prefix := filepath.Clean(dir) + string(os.PathSeparator)
+	for _, f := range s.files {
+		if strings.HasPrefix(f, prefix) {
+			return true
+		}
+	}
+	for _, extra := range s.extras {
+		if extra.usesDir(dir) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *survivor) hasUnknownFiles() bool {
+	if s == nil {
+		return false
+	}
+	if s.fdErr != nil {
+		return true
+	}
+	for _, extra := range s.extras {
+		if extra.hasUnknownFiles() {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *survivor) vmDirID(vmDir string) string {
+	if s == nil || vmDir == "" {
+		return ""
+	}
+	prefix := filepath.Clean(vmDir) + string(os.PathSeparator)
+	found := ""
+	check := func(files []string) bool {
+		for _, f := range files {
+			if !strings.HasPrefix(f, prefix) {
+				continue
+			}
+			rel := strings.TrimPrefix(f, prefix)
+			id, _, ok := strings.Cut(rel, string(os.PathSeparator))
+			if !ok || valid(id) != nil {
+				continue
+			}
+			if found == "" {
+				found = id
+			} else if found != id {
+				found = ""
+				return false
+			}
+		}
+		return true
+	}
+	if !check(s.files) {
+		return ""
+	}
+	for _, extra := range s.extras {
+		if !check(extra.files) {
+			return ""
+		}
+	}
+	return found
+}
+
+func releaseAll(found map[int]*survivor) {
+	for _, s := range found {
+		s.release()
+	}
+}
+
+func isProcGoneErr(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
+}
+
+// ownerFromProc returns the VM number that a process belongs to, or 0 for non-VM
+// processes. I/O and parse errors are returned so recovery never skips a process
+// it could not inspect.
+func ownerFromProc(procDir string, pid int) (int, error) {
+	text, err := os.ReadFile(filepath.Join(procDir, strconv.Itoa(pid), "status"))
+	if err != nil {
+		return 0, err
+	}
+	_, after, ok := strings.Cut(string(text), "\nUid:\t")
+	if !ok {
+		return 0, fmt.Errorf("missing Uid field in status for process %d", pid)
+	}
+	uid, _, _ := strings.Cut(after, "\t")
+	uid, _, _ = strings.Cut(uid, "\n")
+	n, err := strconv.Atoi(uid)
+	if err != nil {
+		return 0, fmt.Errorf("invalid Uid %q for process %d: %w", uid, pid, err)
+	}
+	if n -= userBase; n <= 0 || n > maxVMNumber {
+		return 0, nil
+	}
+	return n, nil
+}
+
+// procStat returns the single-character state and starttime field from /proc/<pid>/stat.
+func procStat(procDir string, pid int) (byte, uint64, error) {
+	text, err := os.ReadFile(filepath.Join(procDir, strconv.Itoa(pid), "stat"))
+	if err != nil {
+		return 0, 0, err
+	}
+	s := string(text)
+	end := strings.LastIndexByte(s, ')')
+	if end < 0 || end+2 >= len(s) {
+		return 0, 0, fmt.Errorf("invalid stat format for process %d", pid)
+	}
+	fields := strings.Fields(s[end+2:])
+	if len(fields) <= 19 || len(fields[0]) == 0 {
+		return 0, 0, fmt.Errorf("incomplete stat fields for process %d", pid)
+	}
+	startTime, err := strconv.ParseUint(fields[19], 10, 64)
+	if err != nil {
+		return 0, 0, fmt.Errorf("invalid starttime %q for process %d: %w", fields[19], pid, err)
+	}
+	return fields[0][0], startTime, nil
+}
+
+// procOpenFiles returns cleaned absolute paths currently open by pid.
+func procOpenFiles(procDir string, pid int) ([]string, error) {
+	fdDir := filepath.Join(procDir, strconv.Itoa(pid), "fd")
+	entries, err := os.ReadDir(fdDir)
 	if err != nil {
 		return nil, err
 	}
-	found := map[int]*os.Process{}
+	var files []string
+	for _, e := range entries {
+		target, err := os.Readlink(filepath.Join(fdDir, e.Name()))
+		if errors.Is(err, os.ErrNotExist) {
+			continue // fd closed during scan
+		}
+		if err != nil {
+			return nil, err
+		}
+		target = strings.TrimSuffix(target, " (deleted)")
+		if strings.HasPrefix(target, "/") {
+			files = append(files, filepath.Clean(target))
+		}
+	}
+	return files, nil
+}
+
+// survivors finds the QEMU processes on this machine by the numbers of their VMs.
+func survivors() (map[int]*survivor, error) {
+	return survivorsFrom("/proc", os.FindProcess)
+}
+
+func survivorsFrom(procDir string, findProc func(int) (*os.Process, error)) (map[int]*survivor, error) {
+	entries, err := os.ReadDir(procDir)
+	if err != nil {
+		return nil, err
+	}
+	found := map[int]*survivor{}
 	for _, e := range entries {
 		pid, err := strconv.Atoi(e.Name())
 		if err != nil {
 			continue
 		}
-		if n := owner(pid); n > 0 {
-			// Whoever has the ID now is checked again. From then on, the handle in
-			// p stands for this process and no later one with the same ID.
-			if p, err := os.FindProcess(pid); err == nil && owner(pid) == n {
-				found[n] = p
-			}
+		n, err := ownerFromProc(procDir, pid)
+		if isProcGoneErr(err) {
+			continue
+		}
+		if err != nil {
+			releaseAll(found)
+			return nil, fmt.Errorf("cannot inspect process %d: %w", pid, err)
+		}
+		if n == 0 {
+			continue
+		}
+		state, startTime, err := procStat(procDir, pid)
+		if isProcGoneErr(err) {
+			continue
+		}
+		if err != nil {
+			releaseAll(found)
+			return nil, fmt.Errorf("cannot inspect process %d stat: %w", pid, err)
+		}
+		if state == 'Z' || state == 'X' {
+			continue
+		}
+		files, fdErr := procOpenFiles(procDir, pid)
+		if isProcGoneErr(fdErr) {
+			continue
+		}
+		p, err := findProc(pid)
+		if err != nil {
+			releaseAll(found)
+			return nil, err
+		}
+		// Whoever has the ID now is checked again. From then on, the handle in
+		// p (or ident fallback when pidfd is unavailable) stands for this process.
+		n2, err := ownerFromProc(procDir, pid)
+		if isProcGoneErr(err) {
+			_ = p.Release()
+			continue
+		}
+		if err != nil {
+			_ = p.Release()
+			releaseAll(found)
+			return nil, fmt.Errorf("cannot re-inspect process %d: %w", pid, err)
+		}
+		state2, startTime2, err := procStat(procDir, pid)
+		if isProcGoneErr(err) {
+			_ = p.Release()
+			continue
+		}
+		if err != nil {
+			_ = p.Release()
+			releaseAll(found)
+			return nil, fmt.Errorf("cannot re-inspect process %d stat: %w", pid, err)
+		}
+		if n2 != n || startTime2 != startTime || state2 == 'Z' || state2 == 'X' {
+			_ = p.Release()
+			continue
+		}
+		s := &survivor{
+			ident: procIdent{pid: pid, number: n, startTime: startTime},
+			proc:  p,
+			files: files,
+			fdErr: fdErr,
+		}
+		if existing := found[n]; existing != nil {
+			existing.extras = append(existing.extras, s)
+		} else {
+			found[n] = s
 		}
 	}
 	return found, nil
 }
 
-// ended reports whether a process has ended.
-func ended(p *os.Process) bool {
-	n := 0
+// pollProcess checks whether p has ended using its pidfd without blocking.
+// Observation errors are reported as processUnknown rather than processGone.
+func pollProcess(p *os.Process) (processState, error) {
+	var (
+		n       int
+		revents int16
+		pollErr error
+	)
 	err := p.WithHandle(func(pidfd uintptr) {
-		n, _ = unix.Poll([]unix.PollFd{{Fd: int32(pidfd), Events: unix.POLLIN}}, 0)
+		pfd := []unix.PollFd{{Fd: int32(pidfd), Events: unix.POLLIN}}
+		for {
+			n, pollErr = unix.Poll(pfd, 0)
+			if errors.Is(pollErr, unix.EINTR) {
+				continue
+			}
+			revents = pfd[0].Revents
+			return
+		}
 	})
-	return err != nil || n > 0
+	if errors.Is(err, os.ErrProcessDone) {
+		return processGone, nil
+	}
+	if err != nil {
+		return processUnknown, err
+	}
+	if pollErr != nil {
+		return processUnknown, pollErr
+	}
+	if n > 0 {
+		if revents&unix.POLLNVAL != 0 {
+			return processUnknown, unix.EBADF
+		}
+		if revents&(unix.POLLIN|unix.POLLHUP) != 0 {
+			return processGone, nil
+		}
+		if revents&unix.POLLERR != 0 {
+			return processUnknown, unix.EIO
+		}
+	}
+	return processRunning, nil
+}
+
+// observeProcess distinguishes running, gone, and unknown states for an adopted
+// process. When pidfd is unavailable (os.ErrNoHandle), it falls back to /proc
+// using the recorded VM UID and process starttime.
+func observeProcess(p *os.Process, ident procIdent, procDir string) (processState, error) {
+	state, err := pollProcess(p)
+	if state != processUnknown || !errors.Is(err, os.ErrNoHandle) {
+		return state, err
+	}
+	return observeProcFS(procDir, ident)
+}
+
+func observeProcFS(procDir string, ident procIdent) (processState, error) {
+	if ident.pid <= 0 || ident.number <= 0 {
+		return processUnknown, os.ErrNoHandle
+	}
+	confirmGone := func() (processState, error) {
+		if _, err := os.Stat(procDir); err != nil {
+			return processUnknown, err
+		}
+		return processGone, nil
+	}
+	state, startTime, err := procStat(procDir, ident.pid)
+	if isProcGoneErr(err) {
+		return confirmGone()
+	}
+	if err != nil {
+		return processUnknown, err
+	}
+	n, err := ownerFromProc(procDir, ident.pid)
+	if isProcGoneErr(err) {
+		return confirmGone()
+	}
+	if err != nil {
+		return processUnknown, err
+	}
+	if n != ident.number || (ident.startTime > 0 && startTime != ident.startTime) {
+		return processGone, nil
+	}
+	if state == 'Z' || state == 'X' {
+		return processGone, nil
+	}
+	return processRunning, nil
 }
 
 // prioritize gives all threads of the processes the lowest priority for CPU and

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -20,7 +21,7 @@ import (
 // Probe implements vm.Backend.
 func (b *Backend) Probe(ctx context.Context) (api.BackendFacts, error) {
 	arch := api.HostPlatform().Arch
-	problems := []error{checkProgram(ctx)}
+	problems := []error{checkProgram(ctx), checkPidfd()}
 	if !b.emulate {
 		_, err := kvm()
 		problems = append(problems, err, checkVhost())
@@ -129,16 +130,64 @@ func checkNested(arch api.Arch) error {
 	return nil
 }
 
+func checkPidfd() error {
+	fd, err := unix.PidfdOpen(os.Getpid(), 0)
+	if err != nil {
+		return fmt.Errorf("cannot track QEMU processes without pidfd (Linux 5.4 or later is needed): %w", err)
+	}
+	return unix.Close(fd)
+}
+
 // firmware finds UEFI for ARM64, which has no other way to boot. The file from Debian
 // and Ubuntu comes first, then those of Fedora, Red Hat and Arch.
-func firmware() (string, error) {
-	for _, path := range []string{
-		"/usr/share/qemu-efi-aarch64/QEMU_EFI.fd", "/usr/share/AAVMF/AAVMF_CODE.no-secboot.fd", "/usr/share/AAVMF/AAVMF_CODE.fd",
-		"/usr/share/edk2/aarch64/QEMU_EFI.fd", "/usr/share/edk2/aarch64/QEMU_EFI.silent.fd",
-	} {
-		if _, err := os.Stat(path); err == nil {
-			return path, nil
+var firmwarePaths = []string{
+	"/usr/share/qemu-efi-aarch64/QEMU_EFI.fd", "/usr/share/AAVMF/AAVMF_CODE.no-secboot.fd", "/usr/share/AAVMF/AAVMF_CODE.fd",
+	"/usr/share/edk2/aarch64/QEMU_EFI.fd", "/usr/share/edk2/aarch64/QEMU_EFI.silent.fd",
+}
+
+func firmware() (string, error) { return findFirmware(firmwarePaths) }
+
+func findFirmware(paths []string) (string, error) {
+	var problems []error
+	for _, path := range paths {
+		f, err := os.Open(path)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				problems = append(problems, fmt.Errorf("%s: %w", path, err))
+			}
+			continue
 		}
+		st, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			problems = append(problems, fmt.Errorf("%s: %w", path, err))
+			continue
+		}
+		if !st.Mode().IsRegular() {
+			_ = f.Close()
+			problems = append(problems, fmt.Errorf("%s is not a regular file", path))
+			continue
+		}
+		if st.Size() == 0 {
+			_ = f.Close()
+			problems = append(problems, fmt.Errorf("%s is empty", path))
+			continue
+		}
+		var buf [1]byte
+		if n, err := f.Read(buf[:]); err != nil || n == 0 {
+			_ = f.Close()
+			if err == nil {
+				err = io.EOF
+			}
+			problems = append(problems, fmt.Errorf("%s is not readable: %w", path, err))
+			continue
+		}
+		_ = f.Close()
+		return path, nil
 	}
-	return "", errors.New("the firmware for VMs is missing, install the package qemu-efi-aarch64 (Debian, Ubuntu) or edk2-aarch64 (Fedora, Red Hat, Arch)")
+	base := errors.New("the firmware for VMs is missing, install the package qemu-efi-aarch64 (Debian, Ubuntu) or edk2-aarch64 (Fedora, Red Hat, Arch)")
+	if len(problems) > 0 {
+		return "", errors.Join(base, errors.Join(problems...))
+	}
+	return "", base
 }
