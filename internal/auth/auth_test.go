@@ -292,10 +292,13 @@ func TestDiscover(t *testing.T) {
 		{"up", false, time.Minute, true, 2},
 		{"soon after", true, time.Minute, true, 2},
 		{"down, but known", true, providerFor, true, 3},
-		{"still down", true, time.Minute, true, 3},
+		{"still down, throttled", true, 0, true, 3},
+		{"still down, retried", true, time.Minute, true, 4},
+		{"recovered", false, time.Minute, true, 5},
 	} {
 		down = step.down
 		w.idp.at = w.idp.at.Add(-step.after)
+		w.idp.failedAt = w.idp.failedAt.Add(-step.after)
 		remote, err := w.discover(oidc.ClientContext(t.Context(), w.client()))
 		if (err == nil && remote != nil) != step.ok || asked != step.asked {
 			t.Errorf("%s: %v %v, asked %d times", step.name, remote, err, asked)

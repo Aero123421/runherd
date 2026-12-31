@@ -51,18 +51,19 @@ const (
 // provider is the company's sign-in service. It may be unreachable when the
 // server starts, so it is only asked when somebody signs in.
 type provider struct {
-	mu     sync.Mutex
-	at     time.Time // of the last attempt to ask it about itself
-	failed error     // what came of that
-	remote *oidc.Provider
-	flight singleflight.Group
+	mu       sync.Mutex
+	at       time.Time // of the last successful discovery
+	failedAt time.Time // of the last failed discovery
+	failed   error     // error from the last failed discovery
+	remote   *oidc.Provider
+	flight   singleflight.Group
 }
 
 // flowStore tracks outstanding OIDC flows server-side so each flow cookie can
 // only be consumed once.
 type flowStore struct {
 	mu    sync.Mutex
-	open  map[string]time.Time
+	open  map[string]*list.Element
 	order list.List
 }
 
@@ -77,11 +78,12 @@ func (fs *flowStore) add(state string, until time.Time) bool {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	if fs.open == nil {
-		fs.open = map[string]time.Time{}
+		fs.open = map[string]*list.Element{}
 		fs.order.Init()
 	}
-	// Sweep expired entries from the front (oldest-issued first).
-	for fs.order.Len() > 0 && len(fs.open) >= maxFlows {
+	// Always sweep expired entries from the front (oldest-issued first) so
+	// consumed or expired list elements never accumulate below maxFlows.
+	for fs.order.Len() > 0 {
 		front := fs.order.Front()
 		rec := front.Value.(flowRecord)
 		if now.Before(rec.until) {
@@ -91,13 +93,24 @@ func (fs *flowStore) add(state string, until time.Time) bool {
 		fs.order.Remove(front)
 	}
 	if len(fs.open) >= maxFlows {
-		maps.DeleteFunc(fs.open, func(_ string, u time.Time) bool { return !now.Before(u) })
+		// Handle any non-monotonic expiry timestamps while keeping open and order in sync.
+		for elem := fs.order.Front(); elem != nil; {
+			next := elem.Next()
+			rec := elem.Value.(flowRecord)
+			if !now.Before(rec.until) {
+				delete(fs.open, rec.hash)
+				fs.order.Remove(elem)
+			}
+			elem = next
+		}
 	}
 	if len(fs.open) >= maxFlows {
 		return false
 	}
-	fs.open[key] = until
-	fs.order.PushBack(flowRecord{hash: key, until: until})
+	if old, ok := fs.open[key]; ok {
+		fs.order.Remove(old)
+	}
+	fs.open[key] = fs.order.PushBack(flowRecord{hash: key, until: until})
 	return true
 }
 
@@ -108,11 +121,14 @@ func (fs *flowStore) consume(state string) bool {
 	key := secrets.Hash(state)
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	until, ok := fs.open[key]
-	if ok {
-		delete(fs.open, key)
+	elem, ok := fs.open[key]
+	if !ok {
+		return false
 	}
-	return ok && time.Now().Before(until)
+	rec := elem.Value.(flowRecord)
+	delete(fs.open, key)
+	fs.order.Remove(elem)
+	return time.Now().Before(rec.until)
 }
 
 // jtiStore tracks seen back-channel logout token IDs to reject replays.
@@ -232,6 +248,7 @@ type sessionBinding struct {
 	tokenExpiry  time.Time
 	nextCheck    time.Time
 	expiresAt    time.Time
+	revoked      bool
 	checkMu      sync.Mutex
 }
 
@@ -240,6 +257,22 @@ type sessionRegistry struct {
 	byID      map[string]*sessionBinding
 	bySubject map[string]map[string]struct{}
 	bySID     map[string]map[string]struct{}
+	lastSweep time.Time
+}
+
+func (sr *sessionRegistry) expire(now time.Time) {
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	sr.expireLocked(now)
+}
+
+func (sr *sessionRegistry) expireLocked(now time.Time) {
+	for id, cur := range sr.byID {
+		if !now.Before(cur.expiresAt) {
+			sr.removeLocked(id)
+		}
+	}
+	sr.lastSweep = now
 }
 
 func (sr *sessionRegistry) put(b *sessionBinding) {
@@ -254,12 +287,8 @@ func (sr *sessionRegistry) put(b *sessionBinding) {
 		sr.bySubject = map[string]map[string]struct{}{}
 		sr.bySID = map[string]map[string]struct{}{}
 	}
-	if len(sr.byID) >= maxBindings {
-		for id, cur := range sr.byID {
-			if !now.Before(cur.expiresAt) {
-				sr.removeLocked(id)
-			}
-		}
+	if len(sr.byID) >= maxBindings || now.Sub(sr.lastSweep) >= time.Minute {
+		sr.expireLocked(now)
 	}
 	if existing := sr.byID[b.sessionID]; existing != nil {
 		sr.removeLocked(b.sessionID)
@@ -293,9 +322,18 @@ func (sr *sessionRegistry) put(b *sessionBinding) {
 }
 
 func (sr *sessionRegistry) get(sessionID string) *sessionBinding {
+	now := time.Now()
 	sr.mu.Lock()
 	defer sr.mu.Unlock()
-	return sr.byID[sessionID]
+	b := sr.byID[sessionID]
+	if b == nil {
+		return nil
+	}
+	if !now.Before(b.expiresAt) {
+		sr.removeLocked(sessionID)
+		return nil
+	}
+	return b
 }
 
 func (sr *sessionRegistry) remove(sessionID string) {
@@ -330,13 +368,21 @@ func (sr *sessionRegistry) removeLocked(sessionID string) {
 
 // match returns session IDs matching a back-channel logout event (sub and/or sid).
 func (sr *sessionRegistry) match(subject, sid string) []string {
+	now := time.Now()
 	sr.mu.Lock()
 	defer sr.mu.Unlock()
 	var out []string
 	if sid != "" {
 		for id := range sr.bySID[sid] {
 			b := sr.byID[id]
-			if b != nil && (subject == "" || b.subject == subject) {
+			if b == nil {
+				continue
+			}
+			if !now.Before(b.expiresAt) {
+				sr.removeLocked(id)
+				continue
+			}
+			if subject == "" || b.subject == subject {
 				out = append(out, id)
 			}
 		}
@@ -344,6 +390,14 @@ func (sr *sessionRegistry) match(subject, sid string) []string {
 	}
 	if subject != "" {
 		for id := range sr.bySubject[subject] {
+			b := sr.byID[id]
+			if b == nil {
+				continue
+			}
+			if !now.Before(b.expiresAt) {
+				sr.removeLocked(id)
+				continue
+			}
 			out = append(out, id)
 		}
 	}
@@ -484,7 +538,12 @@ func (w *Web) discover(ctx context.Context) (*oidc.Provider, error) {
 		p.mu.Unlock()
 		return remote, nil
 	}
-	if p.failed != nil && time.Since(p.at) < time.Second {
+	if p.failed != nil && time.Since(p.failedAt) < time.Second {
+		if p.remote != nil {
+			remote := p.remote
+			p.mu.Unlock()
+			return remote, nil
+		}
 		err := p.failed
 		p.mu.Unlock()
 		return nil, err
@@ -498,7 +557,12 @@ func (w *Web) discover(ctx context.Context) (*oidc.Provider, error) {
 			p.mu.Unlock()
 			return remote, nil
 		}
-		if p.failed != nil && time.Since(p.at) < time.Second {
+		if p.failed != nil && time.Since(p.failedAt) < time.Second {
+			if p.remote != nil {
+				remote := p.remote
+				p.mu.Unlock()
+				return remote, nil
+			}
 			err := p.failed
 			p.mu.Unlock()
 			return nil, err
@@ -514,16 +578,20 @@ func (w *Web) discover(ctx context.Context) (*oidc.Provider, error) {
 			err = w.validateProvider(remote)
 		}
 
+		now := time.Now()
 		p.mu.Lock()
-		p.at, p.failed = time.Now(), err
+		p.failed = err
 		if err == nil {
-			p.remote = remote
-		} else if p.remote != nil {
-			errMsg := err.Error()
-			remote = p.remote
-			p.mu.Unlock()
-			w.warnThrottled("could not ask the identity provider about itself, going on with what it said before", "issuer", printable(w.Auth.OIDC.Issuer, 255), "error", printable(errMsg, 500))
-			return remote, nil
+			p.at, p.failedAt, p.remote = now, time.Time{}, remote
+		} else {
+			p.failedAt = now
+			if p.remote != nil {
+				errMsg := err.Error()
+				remote = p.remote
+				p.mu.Unlock()
+				w.warnThrottled("could not ask the identity provider about itself, going on with what it said before", "issuer", printable(w.Auth.OIDC.Issuer, 255), "error", printable(errMsg, 500))
+				return remote, nil
+			}
 		}
 		p.mu.Unlock()
 		if err != nil {
@@ -730,14 +798,15 @@ func (w *Web) callback(rw http.ResponseWriter, r *http.Request) {
 
 // person is what the identity provider says about somebody.
 type person struct {
-	subject    string // the only thing that never changes
-	sid        string // optional session ID from the provider
-	email      string // empty unless verified
-	unverified bool   // there is an address, but nobody vouches for it
-	nickname   string // chosen by the person
-	groups     []string
-	hasGroups  bool // whether the groups claim key was present
-	hasEmail   bool // whether the email claim key was present
+	subject         string // the only thing that never changes
+	sid             string // optional session ID from the provider
+	email           string // empty unless verified
+	unverified      bool   // there is an address, but nobody vouches for it
+	unverifiedEmail string // unverified address used only to confirm a matching UserInfo claim
+	nickname        string // chosen by the person
+	groups          []string
+	hasGroups       bool // whether the groups claim key was present
+	hasEmail        bool // whether the email claim key was present
 }
 
 // name is what the audit log calls a person. Something they chose themselves is
@@ -788,7 +857,7 @@ func (w *Web) exchange(ctx context.Context, f flow, code string) (p person, toke
 	if !ok {
 		return p, nil, errors.New("the answer has no id_token; does the client have the scope openid?")
 	}
-	t, err := remote.VerifierContext(ctx, &oidc.Config{ClientID: oauth.ClientID}).Verify(ctx, raw)
+	t, err := remote.Verifier(&oidc.Config{ClientID: oauth.ClientID}).Verify(ctx, raw)
 	if err != nil {
 		return p, nil, err
 	}
@@ -804,8 +873,8 @@ func (w *Web) exchange(ctx context.Context, f flow, code string) (p person, toke
 	if p, err = w.person(t.Subject, t.Claims); err != nil {
 		return p, nil, err
 	}
-	if p.groups == nil || p.email == "" && !p.unverified {
-		// Some providers only put the least into the token.
+	if (p.groups == nil || p.email == "") && remote.UserInfoEndpoint() != "" {
+		// Some providers only put the least into the token, or omit email_verified there.
 		info, err := remote.UserInfo(ctx, oauth2.StaticTokenSource(tokens))
 		if err != nil || info.Subject != t.Subject {
 			w.Log.Info("the identity provider says nothing more about a person", "subject", printable(t.Subject, 255), "error", err)
@@ -815,8 +884,12 @@ func (w *Web) exchange(ctx context.Context, f flow, code string) (p person, toke
 		if err != nil {
 			return p, nil, err
 		}
-		if p.email == "" && !p.unverified {
-			p.email, p.unverified, p.hasEmail = more.email, more.unverified, more.hasEmail
+		if p.email == "" {
+			if more.email != "" && (!p.unverified || sameEmail(p.unverifiedEmail, more.email)) {
+				p.email, p.unverified, p.unverifiedEmail, p.hasEmail = more.email, false, "", true
+			} else if !p.unverified {
+				p.unverified, p.unverifiedEmail, p.hasEmail = more.unverified, more.unverifiedEmail, more.hasEmail
+			}
 		}
 		if p.groups == nil && more.hasGroups {
 			p.groups, p.hasGroups = more.groups, true
@@ -837,6 +910,9 @@ func (w *Web) revalidateSession(ctx context.Context, s *store.Session, b *sessio
 	}
 	b.checkMu.Lock()
 	defer b.checkMu.Unlock()
+	if b.revoked {
+		return "", nil, false, nil
+	}
 	email, groups = b.email, b.groups
 	if every <= 0 || time.Now().Before(b.nextCheck) {
 		return email, groups, true, nil
@@ -844,7 +920,13 @@ func (w *Web) revalidateSession(ctx context.Context, s *store.Session, b *sessio
 	if b.accessToken == "" {
 		return "", nil, false, nil
 	}
-	reqCtx, cancel := context.WithTimeout(oidc.ClientContext(ctx, w.client()), callTimeout)
+	if err := ctx.Err(); err != nil {
+		return "", nil, false, err
+	}
+	// Detach from caller cancellation so a disconnecting client cannot abort
+	// revalidation or push nextCheck forward to evade revocation.
+	bgCtx := context.WithoutCancel(ctx)
+	reqCtx, cancel := context.WithTimeout(oidc.ClientContext(bgCtx, w.client()), callTimeout)
 	defer cancel()
 	remote, oauth, err := w.oauth(reqCtx)
 	if err != nil {
@@ -858,7 +940,9 @@ func (w *Web) revalidateSession(ctx context.Context, s *store.Session, b *sessio
 	save := func(email string, groups []string, hasGroups bool) (string, []string, bool, error) {
 		next := time.Now().UTC().Add(every)
 		if w.DB != nil {
-			err := w.DB.UpdateSession(ctx, s.ID, func(v *store.Session) error {
+			dbCtx, dbCancel := context.WithTimeout(bgCtx, callTimeout)
+			defer dbCancel()
+			err := w.DB.UpdateSession(dbCtx, s.ID, func(v *store.Session) error {
 				v.Email, v.Groups, v.RevalidateAt = email, slices.Clone(groups), next
 				return nil
 			})
@@ -901,7 +985,9 @@ func (w *Web) revalidateSession(ctx context.Context, s *store.Session, b *sessio
 	}
 	info, err := remote.UserInfo(reqCtx, oauth2.StaticTokenSource(tok))
 	if err != nil && tok.RefreshToken != "" && isAuthRejected(err) {
-		fresh, rerr := oauth.TokenSource(reqCtx, tok).Token()
+		// The provider has rejected the access token. TokenSource would
+		// otherwise reuse it until its locally recorded expiry.
+		fresh, rerr := oauth.TokenSource(reqCtx, &oauth2.Token{RefreshToken: tok.RefreshToken}).Token()
 		if rerr != nil {
 			if isAuthRejected(rerr) {
 				return "", nil, false, nil
@@ -954,7 +1040,14 @@ func isAuthRejected(err error) bool {
 		return false
 	}
 	msg := err.Error()
-	return strings.HasPrefix(msg, "401 ") || strings.HasPrefix(msg, "403 ")
+	// go-oidc formats non-200 UserInfo errors as "<resp.Status>: <body>"
+	// (e.g. "400 Bad Request: ...", or "400: ..." on HTTP/2 without reason phrase).
+	for _, prefix := range []string{"400 ", "400:", "401 ", "401:", "403 ", "403:"} {
+		if strings.HasPrefix(msg, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // backchannelLogout implements OpenID Connect Back-Channel Logout 1.0.
@@ -982,7 +1075,7 @@ func (w *Web) backchannelLogout(rw http.ResponseWriter, r *http.Request) {
 		httpjson.WriteError(w.Log, rw, r, httpjson.Errorf(api.CodeUnavailable, "identity provider metadata unavailable"))
 		return
 	}
-	t, err := remote.VerifierContext(ctx, &oidc.Config{ClientID: w.Auth.OIDC.ClientID}).Verify(ctx, rawToken)
+	t, err := remote.Verifier(&oidc.Config{ClientID: w.Auth.OIDC.ClientID}).Verify(ctx, rawToken)
 	if err != nil {
 		w.errorThrottled("rejected back-channel logout token", "error", printable(err.Error(), 300))
 		httpjson.WriteError(w.Log, rw, r, httpjson.Errorf(api.CodeBadRequest, "invalid logout_token"))
@@ -1034,18 +1127,18 @@ func (w *Web) backchannelLogout(rw http.ResponseWriter, r *http.Request) {
 		idSet[sessionID] = struct{}{}
 	}
 	if w.DB != nil {
-		persisted, err := w.DB.Sessions(r.Context())
-		if err != nil {
-			w.logoutJTIs.unmark(jti)
-			httpjson.WriteError(w.Log, rw, r, err)
-			return
-		}
 		var subKey, sidKey string
 		if t.Subject != "" {
 			subKey = oidcSubjectKey(providerKey, t.Subject)
 		}
 		if sid != "" {
 			sidKey = oidcSIDKey(providerKey, sid)
+		}
+		persisted, err := w.DB.SessionsByOIDC(r.Context(), providerKey, subKey, sidKey)
+		if err != nil {
+			w.logoutJTIs.unmark(jti)
+			httpjson.WriteError(w.Log, rw, r, err)
+			return
 		}
 		for _, s := range persisted {
 			if matchPersistedSession(s, providerKey, subKey, sidKey) {
@@ -1073,7 +1166,9 @@ func (w *Web) backchannelLogout(rw http.ResponseWriter, r *http.Request) {
 		detail["sid"] = printable(sid, 255)
 	}
 	if err := w.Audit(r.Context(), Identity{Name: "oidc:backchannel-logout"}, "signout.backchannel", "", detail); err != nil {
-		w.warnThrottled("could not audit back-channel logout", "error", printable(err.Error(), 300))
+		w.logoutJTIs.unmark(jti)
+		httpjson.WriteError(w.Log, rw, r, err)
+		return
 	}
 	rw.WriteHeader(http.StatusOK)
 }
@@ -1098,6 +1193,7 @@ func (w *Web) person(subject string, claims func(any) error) (p person, err erro
 				p.email = printable(email, 254)
 			} else {
 				p.unverified = true
+				p.unverifiedEmail = printable(email, 254)
 			}
 		}
 	}

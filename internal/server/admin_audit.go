@@ -2,7 +2,6 @@ package server
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,12 +9,12 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/Aero123421/runherd/internal/api"
 	"github.com/Aero123421/runherd/internal/auth"
-	"github.com/Aero123421/runherd/internal/pki"
 	"github.com/Aero123421/runherd/internal/store"
 )
 
@@ -50,14 +49,21 @@ type adminMark struct {
 
 const adminMarkKey = "audit.mark"
 
-// begin makes the first mark. A new installation gets it before its CA, so where
-// there is a CA and no mark, somebody has removed the mark.
-func (l *adminAudit) begin(ctx context.Context, s *Server) error {
+// prepare readies the audit log loop and returns the sealed initial audit mark
+// to write atomically alongside first-time PKI initialization. A new
+// installation gets its mark together with its CA, so where there is a CA and
+// no mark, somebody has removed the mark.
+func (l *adminAudit) prepare(s *Server) (map[string][]byte, error) {
 	l.wake = make(chan struct{}, 1)
-	if old, err := pki.Exists(ctx, s.db, s.box); err != nil || old {
-		return err
+	plain, err := json.Marshal(adminMark{})
+	if err != nil {
+		return nil, err
 	}
-	return l.set(ctx, s, adminMark{})
+	sealed, err := s.box.Seal(adminMarkKey, plain)
+	if err != nil {
+		return nil, err
+	}
+	return map[string][]byte{adminMarkKey: sealed}, nil
 }
 
 // poke says that there are new events.
@@ -309,11 +315,18 @@ func (a adminAPI) verifyAudit(r *http.Request, who auth.Identity) (any, error) {
 	if err != nil && !errors.Is(err, store.ErrTampered) {
 		return nil, err
 	}
-	if err != nil && damage == "" {
-		return api.AuditVerifyResponse{Checked: n, Problem: err.Error()}, nil
+	var problems []string
+	if damage != "" {
+		problems = append(problems, damage)
+	}
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+	if len(problems) > 0 {
+		return api.AuditVerifyResponse{Checked: n, Problem: strings.Join(problems, "; ")}, nil
 	}
 	if m.Damage != "" {
-		m.Damage += ", which was noticed on " + m.At.Format(time.DateOnly)
+		return api.AuditVerifyResponse{Checked: n, Problem: m.Damage + ", which was noticed on " + m.At.Format(time.DateOnly)}, nil
 	}
-	return api.AuditVerifyResponse{Checked: n, Problem: cmp.Or(damage, m.Damage)}, nil
+	return api.AuditVerifyResponse{Checked: n}, nil
 }

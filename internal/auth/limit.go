@@ -145,7 +145,7 @@ func address(r *http.Request, trusted ...netip.Prefix) netip.Addr {
 		if raw == "" {
 			continue
 		}
-		hop, err := netip.ParseAddr(raw)
+		hop, err := parseForwardedAddr(raw)
 		if err != nil {
 			return lastValid
 		}
@@ -157,3 +157,32 @@ func address(r *http.Request, trusted ...netip.Prefix) netip.Addr {
 	}
 	return lastValid
 }
+
+// parseForwardedAddr parses an X-Forwarded-For element accepting bare IPv4/IPv6,
+// IPv4:port, [IPv6]:port, and [IPv6], while rejecting zone IDs and bracketed IPv4.
+func parseForwardedAddr(raw string) (netip.Addr, error) {
+	if addr, err := netip.ParseAddr(raw); err == nil {
+		if addr.Zone() != "" {
+			return netip.Addr{}, errInvalidForwardedAddr
+		}
+		return addr, nil
+	}
+	if ap, err := netip.ParseAddrPort(raw); err == nil {
+		if ap.Addr().Zone() != "" {
+			return netip.Addr{}, errInvalidForwardedAddr
+		}
+		return ap.Addr(), nil
+	}
+	if strings.HasPrefix(raw, "[") && strings.HasSuffix(raw, "]") {
+		if addr, err := netip.ParseAddr(raw[1 : len(raw)-1]); err == nil && addr.Is6() && addr.Zone() == "" {
+			return addr, nil
+		}
+	}
+	return netip.Addr{}, errInvalidForwardedAddr
+}
+
+var errInvalidForwardedAddr = &forwardedAddrError{}
+
+type forwardedAddrError struct{}
+
+func (*forwardedAddrError) Error() string { return "invalid forwarded address" }

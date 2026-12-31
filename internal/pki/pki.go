@@ -19,9 +19,11 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -93,7 +95,7 @@ func checkPKIPresence(vals map[string][]byte) (caSealed, signingSealed []byte, h
 // if that one had another master key or if its PKI state is incomplete. It never
 // writes to the database, so standbys may call it before leading.
 func Exists(ctx context.Context, s *store.Store, box *secrets.Box) (bool, error) {
-	vals, err := s.GetValues(ctx, keyCA, keySigning, keyInitialized)
+	vals, traces, err := s.GetValuesOrStateTraces(ctx, keyCA, keySigning, keyInitialized)
 	if err != nil {
 		return false, err
 	}
@@ -102,6 +104,9 @@ func Exists(ctx context.Context, s *store.Store, box *secrets.Box) (bool, error)
 		return false, err
 	}
 	if !ready {
+		if len(traces) > 0 {
+			return false, preexistingStateError(traces)
+		}
 		return false, nil
 	}
 	if _, err := box.Open(keyCA, caSealed); err != nil {
@@ -118,7 +123,23 @@ func Exists(ctx context.Context, s *store.Store, box *secrets.Box) (bool, error)
 // state fails closed without regenerating keys. Pre-upgrade databases that have
 // both valid keys without the marker are preserved and backfilled with it.
 func Open(ctx context.Context, s *store.Store, box *secrets.Box) (*CA, error) {
-	vals, err := s.GetValues(ctx, keyCA, keySigning, keyInitialized)
+	return OpenWith(ctx, s, box, nil)
+}
+
+// OpenWith behaves like Open and also writes initial in the same atomic
+// PutValuesIfAbsent transaction when initializing a fresh database. Existing
+// databases (including pre-upgrade ones without pki.initialized) ignore initial
+// so missing or tampered state is never silently recreated.
+func OpenWith(ctx context.Context, s *store.Store, box *secrets.Box, initial map[string][]byte) (*CA, error) {
+	for k, v := range initial {
+		if k == "" || k == keyCA || k == keySigning || k == keyInitialized || k == "lead.token" {
+			return nil, fmt.Errorf("initial key %q is reserved", k)
+		}
+		if v == nil {
+			return nil, fmt.Errorf("initial key %q value must not be nil", k)
+		}
+	}
+	vals, traces, err := s.GetValuesOrStateTraces(ctx, keyCA, keySigning, keyInitialized)
 	if err != nil {
 		return nil, err
 	}
@@ -128,6 +149,9 @@ func Open(ctx context.Context, s *store.Store, box *secrets.Box) (*CA, error) {
 	}
 	if ready {
 		return loadAndBackfill(ctx, s, box, caSealed, signingSealed, hasMarker)
+	}
+	if len(traces) > 0 {
+		return nil, preexistingStateError(traces)
 	}
 
 	caPlain, err := generateCA()
@@ -154,11 +178,12 @@ func Open(ctx context.Context, s *store.Store, box *secrets.Box) (*CA, error) {
 	if err != nil {
 		return nil, err
 	}
-	err = s.PutValuesIfAbsent(ctx, map[string][]byte{
-		keyCA:          sealedCA,
-		keySigning:     sealedSigning,
-		keyInitialized: []byte(initializedMarker),
-	})
+	toWrite := make(map[string][]byte, len(initial)+3)
+	maps.Copy(toWrite, initial)
+	toWrite[keyCA] = sealedCA
+	toWrite[keySigning] = sealedSigning
+	toWrite[keyInitialized] = []byte(initializedMarker)
+	err = s.PutValuesIfAbsent(ctx, toWrite)
 	if err == nil {
 		return ca, nil
 	}
@@ -167,7 +192,7 @@ func Open(ctx context.Context, s *store.Store, box *secrets.Box) (*CA, error) {
 	}
 	// Another writer initialized or partially wrote PKI state concurrently;
 	// re-read once and either load the winner's keys or fail closed.
-	retryVals, retryErr := s.GetValues(ctx, keyCA, keySigning, keyInitialized)
+	retryVals, retryTraces, retryErr := s.GetValuesOrStateTraces(ctx, keyCA, keySigning, keyInitialized)
 	if retryErr != nil {
 		return nil, retryErr
 	}
@@ -176,9 +201,16 @@ func Open(ctx context.Context, s *store.Store, box *secrets.Box) (*CA, error) {
 		return nil, retryErr
 	}
 	if !ready {
+		if len(retryTraces) > 0 {
+			return nil, preexistingStateError(retryTraces)
+		}
 		return nil, err
 	}
 	return loadAndBackfill(ctx, s, box, caSealed, signingSealed, hasMarker)
+}
+
+func preexistingStateError(traces []string) error {
+	return fmt.Errorf("database already has state (%s) without PKI keys (refusing to regenerate)", strings.Join(traces, ", "))
 }
 
 func loadAndBackfill(ctx context.Context, s *store.Store, box *secrets.Box, caSealed, signingSealed []byte, hasMarker bool) (*CA, error) {
@@ -688,5 +720,39 @@ func ParseAccess(s string) (Access, error) {
 	if !ok || err != nil || json.Unmarshal(b, &a) != nil || len(a.Servers) == 0 || a.Fingerprint == "" || a.Token == "" {
 		return a, errors.New("this is not an access token, make one with `runherd token create` on the server")
 	}
+	for _, srv := range a.Servers {
+		if err := validateAccessServerURL(srv); err != nil {
+			return Access{}, fmt.Errorf("this access token has an invalid server URL: %w", err)
+		}
+	}
 	return a, nil
+}
+
+func validateAccessServerURL(raw string) error {
+	if raw == "" || raw != strings.TrimSpace(raw) {
+		return errors.New("must not be empty or have surrounding whitespace")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Opaque != "" || u.Host == "" || u.Hostname() == "" || u.User != nil {
+		return errors.New("is not a valid URL")
+	}
+	if strings.HasPrefix(u.Host, "[") && !strings.Contains(u.Hostname(), ":") {
+		return errors.New("is not a valid URL")
+	}
+	if u.Scheme != "https" {
+		return errors.New("must use https://")
+	}
+	if u.RawPath != "" || strings.TrimRight(u.Path, "/") != "" {
+		return errors.New("must not include a path")
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(raw, "#") {
+		return errors.New("must not include a query or fragment")
+	}
+	if u.Port() != "" || strings.HasSuffix(u.Host, ":") {
+		n, err := strconv.Atoi(u.Port())
+		if err != nil || n < 1 || n > 65535 {
+			return errors.New("port must be between 1 and 65535")
+		}
+	}
+	return nil
 }

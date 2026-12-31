@@ -85,7 +85,7 @@ func (a adminAPI) targetList(ctx context.Context, v *adminView) ([]api.Target, e
 	}
 	running := map[string]int{}
 	for _, i := range a.fleet.Instances(nil) {
-		if i.JobID != "" && i.State == api.InstanceRunning {
+		if i.JobID != "" && i.State == api.InstanceRunning && !i.RunnerDone {
 			running[i.TargetID]++
 		}
 	}

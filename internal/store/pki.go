@@ -11,6 +11,10 @@ import (
 // Missing keys are omitted from the returned map. It performs no writes and is
 // safe to call on standbys before taking leadership.
 func (s *Store) GetValues(ctx context.Context, keys ...string) (map[string][]byte, error) {
+	return s.getValues(ctx, s.db, keys...)
+}
+
+func (s *Store) getValues(ctx context.Context, q querier, keys ...string) (map[string][]byte, error) {
 	out := make(map[string][]byte, len(keys))
 	if len(keys) == 0 {
 		return out, nil
@@ -20,7 +24,7 @@ func (s *Store) GetValues(ctx context.Context, keys ...string) (map[string][]byt
 	for i, k := range keys {
 		args[i] = k
 	}
-	rows, err := s.db.QueryContext(ctx, s.sql("SELECT id, value FROM kv WHERE id IN ("+placeholders+")"), args...)
+	rows, err := q.QueryContext(ctx, s.sql("SELECT id, value FROM kv WHERE id IN ("+placeholders+")"), args...)
 	if err != nil {
 		return nil, err
 	}

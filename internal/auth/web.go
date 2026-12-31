@@ -124,12 +124,36 @@ func isSafeMethod(method string) bool {
 }
 
 // requireOriginMetadata closes CrossOriginProtection's fail-open behavior on
-// state-changing requests when both Sec-Fetch-Site and Origin are missing.
+// state-changing requests when both Sec-Fetch-Site and Origin are missing, and
+// enforces scheme matching on Origin headers (CrossOriginProtection compares
+// only host against Host when Sec-Fetch-Site is absent).
 func (w *Web) requireOriginMetadata(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		if !isSafeMethod(r.Method) && r.Header.Get("Sec-Fetch-Site") == "" && r.Header.Get("Origin") == "" {
-			httpjson.WriteError(w.Log, rw, r, httpjson.Errorf(api.CodeForbidden, "this request is missing origin information"))
-			return
+		if !isSafeMethod(r.Method) {
+			secFetch := r.Header.Get("Sec-Fetch-Site")
+			origins := r.Header.Values("Origin")
+			if secFetch == "" && len(origins) == 0 {
+				httpjson.WriteError(w.Log, rw, r, httpjson.Errorf(api.CodeForbidden, "this request is missing origin information"))
+				return
+			}
+			if len(origins) > 1 {
+				httpjson.WriteError(w.Log, rw, r, httpjson.Errorf(api.CodeForbidden, "this request comes from another web site"))
+				return
+			}
+			if len(origins) == 1 {
+				origin := origins[0]
+				ou, err := url.Parse(origin)
+				expectedScheme := w.url.Scheme
+				if r.TLS != nil {
+					expectedScheme = "https"
+				}
+				if err != nil || ou.Opaque != "" || ou.Hostname() == "" || ou.User != nil ||
+					ou.Path != "" || ou.ForceQuery || ou.RawQuery != "" || ou.Fragment != "" ||
+					strings.ContainsAny(origin, "?#") || !strings.EqualFold(ou.Scheme, expectedScheme) {
+					httpjson.WriteError(w.Log, rw, r, httpjson.Errorf(api.CodeForbidden, "this request comes from another web site"))
+					return
+				}
+			}
 		}
 		next.ServeHTTP(rw, r)
 	})
@@ -277,6 +301,7 @@ func (w *Web) signInWithBinding(rw http.ResponseWriter, r *http.Request, s store
 		}
 	}
 	// Every new session sweeps out the ones that have ended.
+	w.sessions.expire(now)
 	err := w.DB.ExpireSessions(r.Context())
 	if err == nil {
 		err = w.DB.PutSession(r.Context(), &s)
@@ -353,6 +378,26 @@ func (w *Web) session(r *http.Request) (*store.Session, error) {
 	return s, nil
 }
 
+// revokeSession removes a session from the database and in-memory registry.
+// If deletion fails, any in-memory binding is kept marked revoked so the
+// session stays denied even if roles are re-granted before deletion succeeds.
+func (w *Web) revokeSession(ctx context.Context, sessionID string) error {
+	if w.DB != nil {
+		delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), callTimeout)
+		defer cancel()
+		if err := w.DB.DeleteSession(delCtx, sessionID); err != nil {
+			if b := w.sessions.get(sessionID); b != nil {
+				b.checkMu.Lock()
+				b.revoked = true
+				b.checkMu.Unlock()
+			}
+			return err
+		}
+	}
+	w.sessions.remove(sessionID)
+	return nil
+}
+
 // signedIn passes requests on with the identity of the session. What somebody may
 // do is decided now, not when they signed in, so a change counts at once. API
 // tokens do not work here: they belong to programs, which have another address.
@@ -373,16 +418,20 @@ func (w *Web) signedIn(next http.Handler) http.Handler {
 			email, groups, valid, rerr := w.checkOIDCSession(r.Context(), s)
 			err = rerr
 			if err == nil && !valid {
-				_ = w.DB.DeleteSession(r.Context(), s.ID)
-				w.sessions.remove(s.ID)
+				if derr := w.revokeSession(r.Context(), s.ID); derr != nil {
+					httpjson.WriteError(w.Log, rw, r, derr)
+					return
+				}
 				httpjson.WriteError(w.Log, rw, r, httpjson.Errorf(api.CodeUnauthorized, "sign in first"))
 				return
 			}
 			if err == nil {
 				who.Role, who.Targets, ok = assign(w.Auth.Roles, email, groups)
 				if !ok {
-					_ = w.DB.DeleteSession(r.Context(), s.ID)
-					w.sessions.remove(s.ID)
+					if derr := w.revokeSession(r.Context(), s.ID); derr != nil {
+						httpjson.WriteError(w.Log, rw, r, derr)
+						return
+					}
 				}
 			}
 		}

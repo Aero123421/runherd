@@ -27,14 +27,7 @@ func (a adminAPI) overview(r *http.Request, who auth.Identity) (any, error) {
 	if out.Targets, err = a.targetList(ctx, v); err != nil {
 		return nil, err
 	}
-	running := map[string]int{}
-	for _, i := range a.fleet.Instances(nil) {
-		if i.JobID != "" && i.State == api.InstanceRunning && !i.RunnerDone {
-			running[i.TargetID]++
-		}
-	}
 	for k := range out.Targets {
-		out.Targets[k].Running = running[out.Targets[k].ID]
 		out.Queued += out.Targets[k].Queued
 		out.Running += out.Targets[k].Running
 	}

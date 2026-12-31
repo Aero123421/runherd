@@ -290,6 +290,41 @@ func TestAccess(t *testing.T) {
 	if _, err := ParseAccess(Join{Servers: a.Servers, Fingerprint: "f", Secret: "s"}.String()); err == nil {
 		t.Error("a join token passes for an access token")
 	}
+	for _, okURL := range []string{
+		"https://a:7443",
+		"https://a:7443/",
+		"https://a:7443///",
+		"https://runherd.example.com",
+		"https://[::1]:7443",
+	} {
+		tok := Access{Servers: []string{okURL}, Fingerprint: "f", Token: "t"}.String()
+		if _, err := ParseAccess(tok); err != nil {
+			t.Errorf("ParseAccess(%q) = %v, want nil", okURL, err)
+		}
+	}
+	for _, bad := range [][]string{
+		{"http://a:7443"},
+		{"ftp://a:7443"},
+		{"https://user:pass@a:7443"},
+		{"https://a:7443/api"},
+		{"https://a:7443///api"},
+		{"https://a:7443/%2f"},
+		{"https://a:7443?x=1"},
+		{"https://a:7443#frag"},
+		{"https://a:7443#"},
+		{"https://"},
+		{"https://a:"},
+		{"https://a:0"},
+		{"https://a:70000"},
+		{" https://a:7443"},
+		{""},
+		{"https://a:7443", "http://b:7443"},
+	} {
+		tok := Access{Servers: bad, Fingerprint: "f", Token: "t"}.String()
+		if _, err := ParseAccess(tok); err == nil {
+			t.Errorf("ParseAccess(%v) succeeded, want error", bad)
+		}
+	}
 }
 
 func TestSerials(t *testing.T) {

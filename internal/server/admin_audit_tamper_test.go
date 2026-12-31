@@ -2,6 +2,8 @@ package server
 
 import (
 	"database/sql"
+	"io"
+	"log/slog"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -10,6 +12,9 @@ import (
 
 	"github.com/Aero123421/runherd/internal/api"
 	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/pki"
+	"github.com/Aero123421/runherd/internal/secrets"
+	"github.com/Aero123421/runherd/internal/store"
 )
 
 // TestAdminAuditTidyStopsDroppingWhenTampered verifies that tidy preserves the
@@ -65,5 +70,266 @@ func TestAdminAuditTidyStopsDroppingWhenTampered(t *testing.T) {
 		return p.Subject == "audit log" && strings.Contains(p.Message, "the audit log was changed at or before event 2")
 	}) {
 		t.Fatalf("overview problems did not include tampering report")
+	}
+}
+
+// TestAdminAuditVerifyReportsMarkDamageAndChainTamper verifies that when both
+// the audit mark is damaged/removed and the chain is tampered, audit/verify
+// reports both details instead of hiding ErrTampered.
+func TestAdminAuditVerifyReportsMarkDamageAndChainTamper(t *testing.T) {
+	for name, markSQL := range map[string]struct {
+		stmt string
+		want string
+	}{
+		"removed_and_tampered":  {"DELETE FROM kv WHERE id = 'audit.mark'", "mark at the end of the audit log was removed"},
+		"replaced_and_tampered": {"UPDATE kv SET value = 'x' WHERE id = 'audit.mark'", "mark at the end of the audit log was replaced"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			data, file := t.TempDir(), filepath.Join(t.TempDir(), "audit.jsonl")
+			here := func(c *config.Server) { c.DataDir, c.Audit.File = data, file }
+			s := startServer(t, here)
+			c := s.person(api.RoleAdmin)
+			for range 4 {
+				adminCheck(t, adminDo(t, c, "POST", "resume", nil))
+			}
+			eventually(t, "the mark", func() bool {
+				m, _, err := s.admin.audit.mark(t.Context(), s.Server)
+				return err == nil && m.Seq == 4
+			})
+			db, err := sql.Open("sqlite", "file:"+filepath.Join(data, "runherd.db")+"?_pragma=busy_timeout(5000)")
+			adminCheck(t, err)
+			defer db.Close()
+			_, err = db.ExecContext(t.Context(), "UPDATE audit SET actor = 'nobody' WHERE seq = 2; "+markSQL.stmt)
+			adminCheck(t, err)
+
+			got := adminGet[api.AuditVerifyResponse](t, c, "audit/verify")
+			if !strings.Contains(got.Problem, markSQL.want) {
+				t.Fatalf("verify missing mark damage %q: %+v", markSQL.want, got)
+			}
+			if !strings.Contains(got.Problem, "the audit log was changed at or before event 2") {
+				t.Fatalf("verify hid chain tamper detail: %+v", got)
+			}
+		})
+	}
+}
+
+// TestAdminAuditAndPKIRefuseDeleteAllThreePKIKeys verifies that deleting
+// pki.ca, pki.signing, and pki.initialized on an existing database must not
+// reset audit.mark or regenerate a fresh CA.
+func TestAdminAuditAndPKIRefuseDeleteAllThreePKIKeys(t *testing.T) {
+	cases := []struct {
+		name      string
+		extraSQL  string
+		wantTrace string
+	}{
+		{name: "keep_audit_and_mark", extraSQL: "", wantTrace: "audit"},
+		{name: "delete_audit_keep_mark", extraSQL: "DELETE FROM audit", wantTrace: "kv:audit.mark"},
+		{name: "delete_mark_keep_audit", extraSQL: "DELETE FROM kv WHERE id = 'audit.mark'", wantTrace: "audit"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data, file := t.TempDir(), filepath.Join(t.TempDir(), "audit.jsonl")
+			var cfg config.Server
+			var origMark []byte
+			t.Run("setup", func(t *testing.T) {
+				s := startServer(t, func(c *config.Server) { c.DataDir, c.Audit.File = data, file })
+				cfg = s.cfg
+				c := s.person(api.RoleAdmin)
+				for range 3 {
+					adminCheck(t, adminDo(t, c, "POST", "resume", nil))
+				}
+				eventually(t, "the mark", func() bool {
+					m, _, err := s.admin.audit.mark(t.Context(), s.Server)
+					return err == nil && m.Seq == 3
+				})
+				var err error
+				origMark, err = s.db.Get(t.Context(), adminMarkKey)
+				adminCheck(t, err)
+			})
+
+			dbPath := filepath.Join(data, store.File)
+			db, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(5000)")
+			adminCheck(t, err)
+			_, err = db.ExecContext(t.Context(), "DELETE FROM kv WHERE id IN ('pki.ca', 'pki.signing', 'pki.initialized')")
+			adminCheck(t, err)
+			if tc.extraSQL != "" {
+				_, err = db.ExecContext(t.Context(), tc.extraSQL)
+				adminCheck(t, err)
+			}
+			adminCheck(t, db.Close())
+
+			log := slog.New(slog.NewTextHandler(io.Discard, nil))
+			if srv, err := New(t.Context(), cfg, log); err == nil {
+				srv.db.Close()
+				t.Fatalf("New succeeded after deleting all PKI keys (%s)", tc.name)
+			} else if !strings.Contains(err.Error(), tc.wantTrace) {
+				t.Fatalf("New error = %v, want mention of %q", err, tc.wantTrace)
+			}
+
+			// Directly verify prepare()+pki.OpenWith() and pki.Open() refuse without overwriting audit.mark.
+			st, err := store.Open(t.Context(), "", dbPath)
+			adminCheck(t, err)
+			defer st.Close()
+			box, err := secrets.Open(t.Context(), cfg.MasterKey, false)
+			adminCheck(t, err)
+			fake := &Server{cfg: cfg, log: log, db: st, box: box}
+			initial, err := fake.admin.audit.prepare(fake)
+			adminCheck(t, err)
+			if _, err := pki.OpenWith(t.Context(), st, box, initial); err == nil {
+				t.Fatalf("pki.OpenWith succeeded after deleting all PKI keys (%s)", tc.name)
+			}
+			if _, err := pki.Open(t.Context(), st, box); err == nil {
+				t.Fatalf("pki.Open succeeded after deleting all PKI keys (%s)", tc.name)
+			}
+			if tc.name != "delete_mark_keep_audit" {
+				afterMark, err := st.Get(t.Context(), adminMarkKey)
+				adminCheck(t, err)
+				if string(afterMark) != string(origMark) {
+					t.Fatalf("audit.mark was mutated after refused restart")
+				}
+			}
+		})
+	}
+}
+
+// TestServerBootAtomicallyWritesAuditMarkAndPKI verifies that fresh boot writes
+// audit.mark and all PKI keys together, refuses an orphan empty audit.mark, and
+// preserves missing-mark detection on older pre-marker databases.
+func TestServerBootAtomicallyWritesAuditMarkAndPKI(t *testing.T) {
+	t.Run("fresh_boot_commits_all_four_keys", func(t *testing.T) {
+		data := t.TempDir()
+		s := startServer(t, func(c *config.Server) { c.DataDir = data })
+		vals, err := s.db.GetValues(t.Context(), "pki.ca", "pki.signing", "pki.initialized", adminMarkKey)
+		adminCheck(t, err)
+		if len(vals) != 4 {
+			t.Fatalf("expected 4 bootstrap keys after fresh start, got %d (%v)", len(vals), vals)
+		}
+		m, damage, err := s.admin.audit.mark(t.Context(), s.Server)
+		adminCheck(t, err)
+		if damage != "" || m.Seq != 0 || m.Hash != "" || m.Damage != "" {
+			t.Fatalf("unexpected initial mark: (%+v, %q)", m, damage)
+		}
+	})
+
+	t.Run("orphan_empty_audit_mark_refused", func(t *testing.T) {
+		dir := t.TempDir()
+		keyPath := filepath.Join(dir, "key")
+		dbPath := filepath.Join(dir, store.File)
+		box, err := secrets.Open(t.Context(), config.KeySource{File: keyPath}, true)
+		adminCheck(t, err)
+		st, err := store.Open(t.Context(), "", dbPath)
+		adminCheck(t, err)
+		sealed, err := box.Seal(adminMarkKey, []byte(`{"seq":0,"hash":""}`))
+		adminCheck(t, err)
+		adminCheck(t, st.Set(t.Context(), adminMarkKey, sealed))
+		adminCheck(t, st.Close())
+
+		cfg := config.Server{DataDir: dir, MasterKey: config.KeySource{File: keyPath}}
+		log := slog.New(slog.NewTextHandler(io.Discard, nil))
+		if srv, err := New(t.Context(), cfg, log); err == nil {
+			srv.db.Close()
+			t.Fatal("New accepted orphan empty audit.mark without PKI keys")
+		} else if !strings.Contains(err.Error(), adminMarkKey) {
+			t.Fatalf("New error = %v, want mention of %q", err, adminMarkKey)
+		}
+
+		st, err = store.Open(t.Context(), "", dbPath)
+		adminCheck(t, err)
+		defer st.Close()
+		fake := &Server{cfg: cfg, log: log, db: st, box: box}
+		initial, err := fake.admin.audit.prepare(fake)
+		adminCheck(t, err)
+		if _, err := pki.OpenWith(t.Context(), st, box, initial); err == nil || !strings.Contains(err.Error(), adminMarkKey) {
+			t.Fatalf("OpenWith = %v, want error mentioning %q", err, adminMarkKey)
+		}
+		vals, err := st.GetValues(t.Context(), "pki.ca", "pki.signing", "pki.initialized", adminMarkKey)
+		adminCheck(t, err)
+		if len(vals) != 1 || string(vals[adminMarkKey]) != string(sealed) {
+			t.Fatalf("refused boot mutated DB keys: %v", vals)
+		}
+	})
+
+	t.Run("pre_upgrade_missing_mark_not_recreated", func(t *testing.T) {
+		data := t.TempDir()
+		var cfg config.Server
+		var origFP string
+		t.Run("setup", func(t *testing.T) {
+			s := startServer(t, func(c *config.Server) { c.DataDir = data })
+			cfg = s.cfg
+			origFP = s.ca.Fingerprint()
+		})
+		dbPath := filepath.Join(data, store.File)
+		raw, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(5000)")
+		adminCheck(t, err)
+		_, err = raw.ExecContext(t.Context(), "DELETE FROM kv WHERE id IN ('pki.initialized', 'audit.mark')")
+		adminCheck(t, err)
+		adminCheck(t, raw.Close())
+
+		s := startServer(t, func(c *config.Server) { *c = cfg })
+		if s.ca.Fingerprint() != origFP {
+			t.Fatalf("CA fingerprint changed on pre-upgrade restart")
+		}
+		vals, err := s.db.GetValues(t.Context(), "pki.initialized", adminMarkKey)
+		adminCheck(t, err)
+		if _, ok := vals["pki.initialized"]; !ok {
+			t.Fatal("pre-upgrade restart did not backfill pki.initialized")
+		}
+		if _, damage, err := s.admin.audit.mark(t.Context(), s.Server); err != nil {
+			t.Fatal(err)
+		} else if damage != "" {
+			// audit.run may already have recorded the missing-mark damage; either
+			// way verify the server reported it.
+			if !strings.Contains(damage, "removed") {
+				t.Fatalf("unexpected mark damage: %q", damage)
+			}
+		} else {
+			got := adminGet[api.AuditVerifyResponse](t, s.person(api.RoleAdmin), "audit/verify")
+			if !strings.Contains(got.Problem, "removed") {
+				t.Fatalf("expected missing-mark damage to be preserved after pre-upgrade restart, got %+v", got)
+			}
+		}
+	})
+}
+
+// TestAdminTargetsExcludesRunnerDone verifies that GET /api/v1/targets and
+// PATCH /api/v1/targets/... exclude RunnerDone VMs just like GET /overview.
+func TestAdminTargetsExcludesRunnerDone(t *testing.T) {
+	s := adminWorld(t)
+	ctx := t.Context()
+	var runVMID string
+	for _, i := range s.fleet.Instances(nil) {
+		if i.JobID == "job_run" {
+			runVMID = i.ID
+			break
+		}
+	}
+	if runVMID == "" {
+		t.Fatal("job_run VM not found")
+	}
+	adminCheck(t, s.fleet.Finished(ctx, runVMID))
+
+	op := s.person(api.RoleOperator)
+	targets := adminGet[[]api.Target](t, op, "targets")
+	overview := adminGet[api.Overview](t, op, "overview")
+	byName := map[string]int{}
+	for _, tgt := range overview.Targets {
+		byName[tgt.Name] = tgt.Running
+	}
+	for _, tgt := range targets {
+		if tgt.Running != byName[tgt.Name] {
+			t.Errorf("target %s: GET /targets running=%d, GET /overview running=%d", tgt.Name, tgt.Running, byName[tgt.Name])
+		}
+		if tgt.Name == "acme" && tgt.Running != 0 {
+			t.Errorf("acme target running = %d, want 0 after RunnerDone", tgt.Running)
+		}
+		if tgt.Name == "me/site" && tgt.Running != 1 {
+			t.Errorf("me/site target running = %d, want 1", tgt.Running)
+		}
+	}
+	var updated api.Target
+	_, err := op.Do(ctx, "PATCH", "/api/v1/targets/acme", api.UpdateTargetRequest{Paused: new(true)}, &updated)
+	adminCheck(t, err)
+	if updated.Running != 0 {
+		t.Errorf("PATCH targets/acme running = %d, want 0 after RunnerDone", updated.Running)
 	}
 }

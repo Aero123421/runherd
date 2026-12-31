@@ -137,13 +137,13 @@ func adminFind[T any](what, ref string, list []T, key func(T) (id, name string))
 // adminText checks something a person wrote. Control characters, and those that
 // turn text around, could play tricks on whoever reads it later.
 func adminText(field, value string, most int) (string, error) {
-	value = strings.TrimSpace(value)
-	if utf8.RuneCountInString(value) > most {
-		return "", httpjson.Errorf(api.CodeBadRequest, "%s: up to %d characters", field, most)
-	}
 	odd := func(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) }
 	if !utf8.ValidString(value) || strings.ContainsFunc(value, odd) {
 		return "", httpjson.Errorf(api.CodeBadRequest, "%s: one line of plain text, please", field)
+	}
+	value = strings.TrimSpace(value)
+	if utf8.RuneCountInString(value) > most {
+		return "", httpjson.Errorf(api.CodeBadRequest, "%s: up to %d characters", field, most)
 	}
 	return value, nil
 }
@@ -159,36 +159,50 @@ func adminReason(r *http.Request) (string, error) {
 	return adminText("reason", in.Reason, 500)
 }
 
-func adminLabels(labels map[string]string) error {
+func adminLabels(labels map[string]string) (map[string]string, error) {
 	if len(labels) > 50 {
-		return httpjson.Errorf(api.CodeBadRequest, "labels: up to 50, please")
+		return nil, httpjson.Errorf(api.CodeBadRequest, "labels: up to 50, please")
 	}
+	if labels == nil {
+		return nil, nil
+	}
+	out := make(map[string]string, len(labels))
 	for k, v := range labels {
 		if !adminName.MatchString(k) {
-			return httpjson.Errorf(api.CodeBadRequest, "labels: %q is not a good name; use letters, digits and . _ -", k)
+			return nil, httpjson.Errorf(api.CodeBadRequest, "labels: %q is not a good name; use letters, digits and . _ -", k)
 		}
-		if _, err := adminText("label "+k, v, 100); err != nil {
-			return err
+		clean, err := adminText("label "+k, v, 100)
+		if err != nil {
+			return nil, err
 		}
+		out[k] = clean
 	}
-	return nil
+	return out, nil
 }
 
-func adminLabelChanges(changes map[string]*string) error {
+func adminLabelChanges(changes map[string]*string) (map[string]*string, error) {
 	if len(changes) > 50 {
-		return httpjson.Errorf(api.CodeBadRequest, "labels: up to 50, please")
+		return nil, httpjson.Errorf(api.CodeBadRequest, "labels: up to 50, please")
 	}
+	if changes == nil {
+		return nil, nil
+	}
+	out := make(map[string]*string, len(changes))
 	for k, v := range changes {
 		if !adminName.MatchString(k) {
-			return httpjson.Errorf(api.CodeBadRequest, "labels: %q is not a good name; use letters, digits and . _ -", k)
+			return nil, httpjson.Errorf(api.CodeBadRequest, "labels: %q is not a good name; use letters, digits and . _ -", k)
 		}
-		if v != nil {
-			if _, err := adminText("label "+k, *v, 100); err != nil {
-				return err
-			}
+		if v == nil {
+			out[k] = nil
+			continue
 		}
+		clean, err := adminText("label "+k, *v, 100)
+		if err != nil {
+			return nil, err
+		}
+		out[k] = &clean
 	}
-	return nil
+	return out, nil
 }
 
 var adminName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
@@ -258,17 +272,21 @@ func (a adminAPI) updateMachine(r *http.Request, who auth.Identity) (any, error)
 			return nil, httpjson.Errorf(api.CodeBadRequest, "set either labels or label_changes, not both")
 		}
 	}
+	var labels map[string]string
+	var labelChanges map[string]*string
 	if in.Labels != nil {
-		if err := adminLabels(in.Labels); err != nil {
+		var err error
+		if labels, err = adminLabels(in.Labels); err != nil {
 			return nil, err
 		}
-		detail["labels"] = in.Labels
+		detail["labels"] = labels
 	}
 	if len(in.LabelChanges) > 0 {
-		if err := adminLabelChanges(in.LabelChanges); err != nil {
+		var err error
+		if labelChanges, err = adminLabelChanges(in.LabelChanges); err != nil {
 			return nil, err
 		}
-		detail["label_changes"] = in.LabelChanges
+		detail["label_changes"] = labelChanges
 	}
 	if in.Labels == nil && len(in.LabelChanges) == 0 && in.Drained == nil {
 		return nil, httpjson.Errorf(api.CodeBadRequest, "nothing to change; set drained, labels or label_changes")
@@ -277,13 +295,13 @@ func (a adminAPI) updateMachine(r *http.Request, who auth.Identity) (any, error)
 		return nil, err
 	}
 	_, err = a.fleet.UpdateAgent(ctx, m.ID, func(row *store.Agent) error {
-		if in.Labels != nil {
-			row.Labels = in.Labels
-		} else if len(in.LabelChanges) > 0 {
+		if labels != nil {
+			row.Labels = labels
+		} else if len(labelChanges) > 0 {
 			if row.Labels == nil {
 				row.Labels = map[string]string{}
 			}
-			for k, v := range in.LabelChanges {
+			for k, v := range labelChanges {
 				if v == nil {
 					delete(row.Labels, k)
 				} else {
@@ -340,9 +358,11 @@ func (a adminAPI) join(r *http.Request, who auth.Identity) (any, error) {
 	if err := httpjson.Read(r, &in); err != nil {
 		return nil, err
 	}
-	if err := adminLabels(in.Labels); err != nil {
+	labels, err := adminLabels(in.Labels)
+	if err != nil {
 		return nil, err
 	}
+	in.Labels = labels
 	return a.JoinToken(r.Context(), who.Name, in)
 }
 

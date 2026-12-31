@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Aero123421/runherd/internal/api"
 	"github.com/Aero123421/runherd/internal/config"
 	"github.com/Aero123421/runherd/internal/secrets"
 	"github.com/Aero123421/runherd/internal/store"
@@ -539,4 +540,302 @@ func TestPinPeerTLS(t *testing.T) {
 	if _, err1, err2 := handshake(srvTLS, cliBase); err1 != nil || err2 != nil {
 		t.Fatalf("unpinned base config broken after PinPeerTLS: %v %v", err1, err2)
 	}
+}
+
+func TestOpenAndExistsRefuseRegenerationOnPreexistingState(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, db *store.Store) {
+		ctx := t.Context()
+		box := openTestBox(t)
+
+		// Fresh DB succeeds.
+		if exists, err := Exists(ctx, db, box); err != nil || exists {
+			t.Fatalf("Exists(fresh) = (%v, %v), want (false, nil)", exists, err)
+		}
+		if _, err := Open(ctx, db, box); err != nil {
+			t.Fatalf("Open(fresh) = %v, want nil", err)
+		}
+		// Clean PKI keys back out for negative checks.
+		for _, k := range []string{keyCA, keySigning, keyInitialized} {
+			if err := db.Set(ctx, k, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Non-empty audit table without PKI keys refuses Exists and Open.
+		if err := db.AppendAudit(ctx, &api.AuditEvent{Actor: "token:admin", Action: "test"}); err != nil {
+			t.Fatal(err)
+		}
+		if exists, err := Exists(ctx, db, box); err == nil || exists || !strings.Contains(err.Error(), "audit") {
+			t.Fatalf("Exists(audit row without PKI) = (%v, %v), want error mentioning audit", exists, err)
+		}
+		if _, err := Open(ctx, db, box); err == nil || !strings.Contains(err.Error(), "audit") {
+			t.Fatalf("Open(audit row without PKI) = %v, want error mentioning audit", err)
+		}
+		if err := db.DropAudit(ctx, 1<<30); err != nil {
+			t.Fatal(err)
+		}
+
+		// Unrelated kv entry without PKI keys refuses Exists and Open.
+		if err := db.Set(ctx, "paused", []byte("{}")); err != nil {
+			t.Fatal(err)
+		}
+		if exists, err := Exists(ctx, db, box); err == nil || exists || !strings.Contains(err.Error(), "kv:paused") {
+			t.Fatalf("Exists(paused without PKI) = (%v, %v), want error mentioning kv:paused", exists, err)
+		}
+		if _, err := Open(ctx, db, box); err == nil || !strings.Contains(err.Error(), "kv:paused") {
+			t.Fatalf("Open(paused without PKI) = %v, want error mentioning kv:paused", err)
+		}
+		if err := db.Set(ctx, "paused", nil); err != nil {
+			t.Fatal(err)
+		}
+
+		// Non-pristine / malformed / wrong-key / pristine-orphan audit.mark without
+		// PKI keys all fail closed because audit.mark is now written atomically with
+		// the PKI keys on first initialization.
+		const auditMarkKey = "audit.mark"
+		otherBox := openTestBox(t)
+		badMarks := []struct {
+			name string
+			seal func() []byte
+		}{
+			{name: "pristine_empty", seal: func() []byte {
+				b, err := box.Seal(auditMarkKey, []byte(`{"seq":0,"hash":""}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return b
+			}},
+			{name: "nonzero_seq", seal: func() []byte {
+				b, err := box.Seal(auditMarkKey, []byte(`{"seq":4,"hash":"abc"}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return b
+			}},
+			{name: "damage_set", seal: func() []byte {
+				b, err := box.Seal(auditMarkKey, []byte(`{"seq":0,"hash":"","damage":"tampered"}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return b
+			}},
+			{name: "unknown_field", seal: func() []byte {
+				b, err := box.Seal(auditMarkKey, []byte(`{"seq":0,"hash":"","extra":1}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return b
+			}},
+			{name: "trailing_json", seal: func() []byte {
+				b, err := box.Seal(auditMarkKey, []byte(`{"seq":0,"hash":""}{}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return b
+			}},
+			{name: "corrupt_bytes", seal: func() []byte { return []byte("not-sealed") }},
+			{name: "wrong_key", seal: func() []byte {
+				b, err := otherBox.Seal(auditMarkKey, []byte(`{"seq":0,"hash":""}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return b
+			}},
+		}
+		for _, tc := range badMarks {
+			t.Run(tc.name, func(t *testing.T) {
+				sealed := tc.seal()
+				if err := db.Set(ctx, auditMarkKey, sealed); err != nil {
+					t.Fatal(err)
+				}
+				if exists, err := Exists(ctx, db, box); err == nil || exists || !strings.Contains(err.Error(), auditMarkKey) {
+					t.Fatalf("Exists(%s) = (%v, %v), want error mentioning %s", tc.name, exists, err, auditMarkKey)
+				}
+				if _, err := Open(ctx, db, box); err == nil || !strings.Contains(err.Error(), auditMarkKey) {
+					t.Fatalf("Open(%s) = %v, want error mentioning %s", tc.name, err, auditMarkKey)
+				}
+				if _, err := OpenWith(ctx, db, box, map[string][]byte{auditMarkKey: []byte("replacement")}); err == nil || !strings.Contains(err.Error(), auditMarkKey) {
+					t.Fatalf("OpenWith(%s) = %v, want error mentioning %s", tc.name, err, auditMarkKey)
+				}
+				vals, err := db.GetValues(ctx, keyCA, keySigning, keyInitialized, auditMarkKey)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(vals) != 1 || string(vals[auditMarkKey]) != string(sealed) {
+					t.Fatalf("Open(%s) mutated DB state: %v", tc.name, vals)
+				}
+			})
+		}
+	})
+}
+
+func TestOpenWithAtomicInitialKeysAndStandbyConcurrency(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, db *store.Store) {
+		ctx := t.Context()
+		box := openTestBox(t)
+
+		// Validation rejects reserved and nil initial entries before touching DB.
+		for _, bad := range []map[string][]byte{
+			{"": []byte("x")},
+			{keyCA: []byte("x")},
+			{keySigning: []byte("x")},
+			{keyInitialized: []byte("x")},
+			{"lead.token": []byte("x")},
+			{"audit.mark": nil},
+		} {
+			if _, err := OpenWith(ctx, db, box, bad); err == nil {
+				t.Fatalf("OpenWith(%v) succeeded, want error", bad)
+			}
+		}
+
+		sealedMark, err := box.Seal("audit.mark", []byte(`{"seq":0,"hash":""}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Concurrent standby Exists checks during atomic OpenWith must never see
+		// audit.mark without PKI keys or any transitional error.
+		var wg sync.WaitGroup
+		stop := make(chan struct{})
+		standbyErrs := make(chan error, 8)
+		for range 2 {
+			wg.Go(func() {
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+						if _, err := Exists(ctx, db, box); err != nil {
+							select {
+							case standbyErrs <- err:
+							default:
+							}
+							return
+						}
+					}
+				}
+			})
+		}
+
+		ca, err := OpenWith(ctx, db, box, map[string][]byte{"audit.mark": sealedMark})
+		close(stop)
+		wg.Wait()
+		if err != nil {
+			t.Fatalf("OpenWith(fresh) = %v", err)
+		}
+		select {
+		case err := <-standbyErrs:
+			t.Fatalf("concurrent standby Exists saw transitional error: %v", err)
+		default:
+		}
+
+		vals, err := db.GetValues(ctx, keyCA, keySigning, keyInitialized, "audit.mark")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(vals) != 4 || string(vals["audit.mark"]) != string(sealedMark) {
+			t.Fatalf("expected all 4 initial keys committed atomically, got keys=%d", len(vals))
+		}
+
+		// Existing initialized DB ignores initial (neither overwrites nor recreates).
+		otherMark, err := box.Seal("audit.mark", []byte(`{"seq":9,"hash":"new"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		again, err := OpenWith(ctx, db, box, map[string][]byte{"audit.mark": otherMark})
+		if err != nil {
+			t.Fatalf("OpenWith(existing) = %v", err)
+		}
+		if again.Fingerprint() != ca.Fingerprint() || again.SigningKey() != ca.SigningKey() {
+			t.Fatal("OpenWith(existing) changed CA identity")
+		}
+		vals, err = db.GetValues(ctx, "audit.mark")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(vals["audit.mark"]) != string(sealedMark) {
+			t.Fatal("OpenWith(existing) overwrote existing audit.mark")
+		}
+
+		// Pre-upgrade DB (missing pki.initialized and missing audit.mark) backfills
+		// only pki.initialized and does NOT recreate audit.mark.
+		if err := db.Set(ctx, keyInitialized, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Set(ctx, "audit.mark", nil); err != nil {
+			t.Fatal(err)
+		}
+		upgraded, err := OpenWith(ctx, db, box, map[string][]byte{"audit.mark": otherMark})
+		if err != nil {
+			t.Fatalf("OpenWith(pre-upgrade) = %v", err)
+		}
+		if upgraded.Fingerprint() != ca.Fingerprint() || upgraded.SigningKey() != ca.SigningKey() {
+			t.Fatal("OpenWith(pre-upgrade) changed CA identity")
+		}
+		vals, err = db.GetValues(ctx, keyInitialized, "audit.mark")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := vals[keyInitialized]; !ok {
+			t.Fatal("OpenWith(pre-upgrade) did not backfill pki.initialized")
+		}
+		if _, ok := vals["audit.mark"]; ok {
+			t.Fatal("OpenWith(pre-upgrade) recreated missing audit.mark")
+		}
+	})
+}
+
+func TestOpenWithConcurrentInitReturnsSameCAAndMark(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, db *store.Store) {
+		ctx := t.Context()
+		box := openTestBox(t)
+
+		const n = 4
+		results := make([]*CA, n)
+		errs := make([]error, n)
+		marks := make([][]byte, n)
+		for i := range n {
+			var err error
+			marks[i], err = box.Seal("audit.mark", []byte(`{"seq":0,"hash":""}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for i := range n {
+			wg.Go(func() {
+				<-start
+				results[i], errs[i] = OpenWith(ctx, db, box, map[string][]byte{"audit.mark": marks[i]})
+			})
+		}
+		close(start)
+		wg.Wait()
+
+		for i := range n {
+			if errs[i] != nil {
+				t.Fatalf("goroutine %d failed: %v", i, errs[i])
+			}
+			if results[i].Fingerprint() != results[0].Fingerprint() || results[i].SigningKey() != results[0].SigningKey() {
+				t.Fatalf("goroutine %d returned different CA identity", i)
+			}
+		}
+		vals, err := db.GetValues(ctx, keyCA, keySigning, keyInitialized, "audit.mark")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(vals) != 4 {
+			t.Fatalf("expected 4 keys after concurrent OpenWith, got %d", len(vals))
+		}
+		matched := false
+		for _, m := range marks {
+			if string(vals["audit.mark"]) == string(m) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			t.Fatal("stored audit.mark does not match any racer's sealed mark")
+		}
+	})
 }

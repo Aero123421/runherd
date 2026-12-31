@@ -223,10 +223,14 @@ func (s *Server) open(ctx context.Context) (err error) {
 	if err := s.db.EnsureCacheIndexes(ctx); err != nil {
 		return err
 	}
-	if err := s.admin.audit.begin(ctx, s); err != nil { // before the CA
+	if err := s.db.EnsureSessionIndexes(ctx); err != nil {
 		return err
 	}
-	if s.ca, err = pki.Open(ctx, s.db, s.box); err != nil {
+	initial, err := s.admin.audit.prepare(s)
+	if err != nil {
+		return err
+	}
+	if s.ca, err = pki.OpenWith(ctx, s.db, s.box, initial); err != nil {
 		return err
 	}
 	var minJobs map[string]int

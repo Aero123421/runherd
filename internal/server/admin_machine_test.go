@@ -149,3 +149,54 @@ func TestAdminMachineLabelChanges(t *testing.T) {
 		t.Fatalf("audit trail missing %q; got %q", wantAudit, trail)
 	}
 }
+
+func TestAdminLabelsNormalizeAndRejectControls(t *testing.T) {
+	s := startServer(t)
+	admin := s.person(api.RoleAdmin)
+	adminMachine(t, s, "norm")
+	id := adminGet[api.Machine](t, admin, "machines/norm").ID
+
+	// Surrounding spaces are trimmed in both stored labels and audit trail,
+	// including values padded past 100 chars with spaces.
+	padded := "  prod" + strings.Repeat(" ", 120)
+	var m api.Machine
+	_, err := admin.Do(t.Context(), "PATCH", "/api/v1/machines/"+id, api.UpdateMachineRequest{
+		Labels: map[string]string{"env": "  stage  ", "pad": padded},
+	}, &m)
+	adminCheck(t, err)
+	if m.Labels["env"] != "stage" || m.Labels["pad"] != "prod" {
+		t.Fatalf("normalized labels = %v, want env=stage pad=prod", m.Labels)
+	}
+	_, err = admin.Do(t.Context(), "PATCH", "/api/v1/machines/"+id, api.UpdateMachineRequest{
+		LabelChanges: map[string]*string{"env": strPtr("  prod  "), "pad": strPtr(padded)},
+	}, &m)
+	adminCheck(t, err)
+	if m.Labels["env"] != "prod" || m.Labels["pad"] != "prod" {
+		t.Fatalf("normalized label_changes = %v, want env=prod pad=prod", m.Labels)
+	}
+	trail := adminTrail(t, s)
+	wantReplace := `token:admin machine.update norm {"id":"` + id + `","labels":{"env":"stage","pad":"prod"}}`
+	wantChange := `token:admin machine.update norm {"id":"` + id + `","label_changes":{"env":"prod","pad":"prod"}}`
+	if !slices.Contains(trail, wantReplace) || !slices.Contains(trail, wantChange) {
+		t.Fatalf("audit trail missing normalized label entries; got %q", trail)
+	}
+
+	// Leading/trailing control characters and bidi controls are rejected before TrimSpace.
+	for _, bad := range []string{"\nprod", "prod\n", "\rprod", "\tprod", "\u202eprod", "prod\u202e"} {
+		if _, err := admin.Do(t.Context(), "PATCH", "/api/v1/machines/"+id, api.UpdateMachineRequest{Labels: map[string]string{"env": bad}}, &m); !httpjson.IsCode(err, api.CodeBadRequest) {
+			t.Errorf("labels %q = %v, want bad_request", bad, err)
+		}
+		if _, err := admin.Do(t.Context(), "PATCH", "/api/v1/machines/"+id, api.UpdateMachineRequest{LabelChanges: map[string]*string{"env": strPtr(bad)}}, &m); !httpjson.IsCode(err, api.CodeBadRequest) {
+			t.Errorf("label_changes %q = %v, want bad_request", bad, err)
+		}
+		var j api.CreateJoinResponse
+		if _, err := admin.Do(t.Context(), "POST", "/api/v1/join", api.CreateJoinRequest{Labels: map[string]string{"env": bad}}, &j); !httpjson.IsCode(err, api.CodeBadRequest) {
+			t.Errorf("join labels %q = %v, want bad_request", bad, err)
+		}
+	}
+
+	// Join token normalizes surrounding spaces in labels.
+	var j api.CreateJoinResponse
+	_, err = admin.Do(t.Context(), "POST", "/api/v1/join", api.CreateJoinRequest{Labels: map[string]string{"env": "  ci  "}}, &j)
+	adminCheck(t, err)
+}
