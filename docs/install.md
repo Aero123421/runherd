@@ -207,8 +207,9 @@ Whoever uses it can always send it to sleep, and then the job fails. To have the
 sudo runherd service stop agent     # ends its jobs; "start" or the next start of the computer brings it back
 ```
 
-`runherd service restart agent` and updates let jobs go on. To let a machine finish its jobs first, run
-`runherd machine drain NAME` on the server and `runherd machine resume NAME` afterwards.
+GitHub jobs continue through an agent restart or update. GitLab jobs depend on an SSH tunnel that closes when
+the agent or server restarts. To let a machine finish its jobs first, run `runherd machine drain NAME` on the server,
+wait for the jobs to finish, then restart or update the agent. Run `runherd machine resume NAME` afterwards.
 
 ### Ports
 

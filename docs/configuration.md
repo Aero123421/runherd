@@ -34,11 +34,11 @@ backup. Directories of yours that exist already stay as they are. So name ones t
 `/var/log/runherd`, and none in a home directory, which the service does not see. To move `data_dir`, stop the server,
 move the directory, change the setting and restart.
 
-With SQLite, the managed server service refuses to start if `runherd.db` or the master key is missing (for example,
-when `data_dir` is unmounted), rather than creating a fresh database and identity. For a new install, run
-`runherd setup` first: it prepares the SQLite database and default `master.key` atomically before installing the
-service, and refuses to overwrite or recreate state when a database file, SQLite sidecar (`-wal`, `-shm`, `-journal`),
-or default `master.key` exists alone.
+For a new SQLite server, run `runherd setup` before installing the service separately. Setup prepares the database
+and default `master.key` before installing the service. On Linux, let setup create a custom `data_dir` or make sure the
+`runherd` service account already owns it. If only a database file, SQLite sidecar (`-wal`, `-shm`, `-journal`) or
+default key remains, setup stops. The service also refuses to start if the database or key is missing. Check the
+mount and restore matching files from your backup.
 
 On Windows the server runs as `NT SERVICE\runherd-server`. The same two commands give this account all rights to these
 directories, also to ones that exist already, so name some that only the server uses, such as
@@ -97,6 +97,9 @@ default one:
 | `runherd-windows` | Windows x64 | 4 | 8 GiB | 100 GiB |
 
 [install.md](install.md#memory-and-disk) says which of them fit on a computer with how much memory.
+When the active image reports a virtual disk size, Runherd reserves at least that much space per VM, including warm
+VMs. For example, an image with a 64 GiB virtual disk needs a reservation of 64 GiB even if its file takes only 2 GiB
+and the size specifies `disk: 10GiB`.
 
 ```yaml server.yaml
 sizes:                              # example
@@ -277,6 +280,10 @@ The agent service requires absolute paths for `data_dir`, `vm_dir` and `log.file
 remain in the previous directory (or while inspecting it fails), the agent keeps using the previous directory until
 those VMs are gone. Stopping or removing the agent cleans both directories.
 
+On Linux, use dedicated directories for the agent's data, VMs, cache tiers and logs. The systemd unit grants the
+agent write access to those directories. For example, put the log in `/var/log/runherd-agent/` so the rest of
+`/var/log` stays read-only.
+
 On Windows, others who use the computer can often change what is in a new directory on another disk. Close one that you
 name here, for the cache or for VMs, before Runherd uses it:
 
@@ -332,7 +339,7 @@ proxy: http://proxy.example.com:3128                    # example. For downloads
 log:
   level: info
   format: text
-  file: /var/log/runherd-agent.log  # example. Keep it out of the server's directories: the agent has more rights.
+  file: /var/log/runherd-agent/agent.log  # example. Keep the agent's logs separate from the server's logs.
 ```
 
 Before changing `network.subnet`, drain the machine, wait for its jobs to finish and stop any remaining
