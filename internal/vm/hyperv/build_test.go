@@ -46,13 +46,15 @@ func TestBuild(t *testing.T) {
 	v := testBuild(t)
 	done := make(chan error, 1)
 	go func() { done <- b.Build(t.Context(), v) }()
-	select {
-	case err := <-done:
-		skipWithoutPort(t, err)
-		t.Fatal(err)
-	case <-time.After(100 * time.Millisecond):
-	}
-	waitFor(t, "the VM starts", func() bool { return len(m.requests(t, "start")) == 1 })
+	waitFor(t, "the VM starts", func() bool {
+		select {
+		case err := <-done:
+			skipWithoutPort(t, err)
+			t.Fatalf("build returned before the VM started: %v", err)
+		default:
+		}
+		return len(m.requests(t, "start")) == 1
+	})
 	var got machine
 	if err := json.Unmarshal(m.requests(t, "start")[0], &got); err != nil {
 		t.Fatal(err)

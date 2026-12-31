@@ -2428,6 +2428,9 @@ func TestPinLocalWaitsAndDoesNotPromote(t *testing.T) {
 		if _, err := s.PinLocal(t.Context(), dSynced); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("PinLocal(deleted) err = %v, want ErrNotFound", err)
 		}
+		// The upload of dBad settles asynchronously. Compare disk and index
+		// only after the .new file has been renamed and its entry updated.
+		synctest.Wait()
 		consistent(t, s)
 	})
 }
