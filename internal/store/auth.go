@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/Aero123421/runherd/internal/api"
@@ -21,14 +22,18 @@ type Token struct {
 // Session is a signed-in browser. It says who signed in; what they may do is
 // looked up on every request.
 type Session struct {
-	ID        string   // hash of the cookie
-	Name      string   // as in the audit log
-	Email     string   // empty unless the identity provider has verified it
-	Groups    []string // as the identity provider told
-	Link      bool     // signed in with a one-time link, which makes an administrator
-	CreatedAt time.Time
-	SeenAt    time.Time // last request, give or take a minute
-	ExpiresAt time.Time
+	ID           string    // hash of the cookie
+	Name         string    // as in the audit log
+	Email        string    // empty unless the identity provider has verified it
+	Groups       []string  // as the identity provider told
+	Link         bool      // signed in with a one-time link, which makes an administrator
+	OIDCProvider string    `json:",omitempty"` // opaque hash of issuer and client ID
+	OIDCSubject  string    `json:",omitempty"` // opaque hash of provider and subject
+	OIDCSID      string    `json:",omitempty"` // opaque hash of provider and session ID
+	RevalidateAt time.Time `json:",omitzero"`  // when IdP claims must next be rechecked
+	CreatedAt    time.Time
+	SeenAt       time.Time // last request, give or take a minute
+	ExpiresAt    time.Time
 }
 
 var tokens = table[Token]{"tokens", func(v *Token) string { return v.ID }, []string{"hash"}, func(v *Token) []any { return []any{v.Hash} }}
@@ -62,8 +67,31 @@ func (s *Store) Session(ctx context.Context, id string) (*Session, error) {
 	}
 	return v, err
 }
+
+// Sessions returns all sessions that have not yet expired.
+func (s *Store) Sessions(ctx context.Context) ([]*Session, error) {
+	now := s.now()
+	all, err := sessions.list(ctx, s, s.db, "WHERE expires_at >= ? ORDER BY id", ms(now))
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(all, func(v *Session) bool { return !now.Before(v.ExpiresAt) }), nil
+}
+
 func (s *Store) PutSession(ctx context.Context, v *Session) error {
 	return sessions.put(ctx, s, s.db, v)
+}
+
+// UpdateSession modifies an existing, unexpired session. It never brings back
+// one that was signed out or expired in the meantime.
+func (s *Store) UpdateSession(ctx context.Context, id string, fn func(*Session) error) error {
+	_, err := sessions.update(ctx, s, id, func(v *Session) error {
+		if !s.now().Before(v.ExpiresAt) {
+			return ErrNotFound
+		}
+		return fn(v)
+	})
+	return err
 }
 
 // TouchSession remembers that a session was used just now. It never brings back

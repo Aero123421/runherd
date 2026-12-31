@@ -66,5 +66,85 @@ func TestAuthSessions(t *testing.T) {
 		if err := s.TouchSession(ctx, "a"); !errors.Is(err, store.ErrNotFound) {
 			t.Errorf("using a session after signing out: %v", err)
 		}
+		if err := s.UpdateSession(ctx, "a", func(v *store.Session) error {
+			v.Groups = []string{"restored"}
+			return nil
+		}); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("updating a deleted session: %v", err)
+		}
+		if _, err := s.Session(ctx, "a"); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("update resurrected a deleted session: %v", err)
+		}
 	})
+}
+
+func TestAuthSessionsListAndUpdate(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, s *store.Store) {
+		ctx, now := t.Context(), time.Now().UTC().Truncate(time.Millisecond)
+		recheck := now.Add(15 * time.Minute)
+		live := &store.Session{
+			ID:           "live",
+			Name:         "jane@example.com",
+			Email:        "jane@example.com",
+			Groups:       []string{"ci", "admins"},
+			OIDCProvider: "prov-hash",
+			OIDCSubject:  "sub-hash",
+			OIDCSID:      "sid-hash",
+			RevalidateAt: recheck,
+			CreatedAt:    now,
+			SeenAt:       now,
+			ExpiresAt:    now.Add(time.Hour),
+		}
+		expired := &store.Session{
+			ID:        "expired",
+			Name:      "old@example.com",
+			CreatedAt: now.Add(-2 * time.Hour),
+			SeenAt:    now.Add(-2 * time.Hour),
+			ExpiresAt: now.Add(-time.Second),
+		}
+		check(t, s.PutSession(ctx, live))
+		check(t, s.PutSession(ctx, expired))
+
+		list, err := s.Sessions(ctx)
+		check(t, err)
+		if len(list) != 1 {
+			t.Fatalf("Sessions() returned %d rows, want 1", len(list))
+		}
+		if d := cmp.Diff(live, list[0]); d != "" {
+			t.Error(d)
+		}
+
+		// UpdateSession cannot modify an already-expired session.
+		if err := s.UpdateSession(ctx, "expired", func(v *store.Session) error {
+			v.Email = "new@example.com"
+			return nil
+		}); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("updating expired session: %v, want ErrNotFound", err)
+		}
+
+		// UpdateSession persists refreshed claims and deadline.
+		nextRecheck := now.Add(30 * time.Minute)
+		check(t, s.UpdateSession(ctx, "live", func(v *store.Session) error {
+			v.Groups = []string{"ci"}
+			v.RevalidateAt = nextRecheck
+			return nil
+		}))
+		got, err := s.Session(ctx, "live")
+		check(t, err)
+		if !slicesEqual(got.Groups, []string{"ci"}) || !got.RevalidateAt.Equal(nextRecheck) {
+			t.Errorf("updated session = groups %v revalidate %v, want [ci] %v", got.Groups, got.RevalidateAt, nextRecheck)
+		}
+	})
+}
+
+func slicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }

@@ -145,6 +145,78 @@ func (js *jtiStore) mark(jti string, until time.Time) bool {
 	return true
 }
 
+func (js *jtiStore) unmark(jti string) {
+	if jti == "" {
+		return
+	}
+	key := secrets.Hash(jti)
+	js.mu.Lock()
+	defer js.mu.Unlock()
+	delete(js.seen, key)
+}
+
+func hashOIDCParts(parts ...string) string {
+	b, _ := json.Marshal(parts)
+	return secrets.Hash(string(b))
+}
+
+func oidcProviderKey(issuer, clientID string) string {
+	return hashOIDCParts("provider", issuer, clientID)
+}
+
+func oidcSubjectKey(providerKey, subject string) string {
+	return hashOIDCParts("sub", providerKey, subject)
+}
+
+func oidcSIDKey(providerKey, sid string) string {
+	return hashOIDCParts("sid", providerKey, sid)
+}
+
+func (w *Web) oidcProviderKey() string {
+	if w.Auth.OIDC == nil {
+		return ""
+	}
+	return oidcProviderKey(w.Auth.OIDC.Issuer, w.Auth.OIDC.ClientID)
+}
+
+func matchPersistedSession(s *store.Session, providerKey, subKey, sidKey string) bool {
+	if s == nil || s.Link || providerKey == "" || s.OIDCProvider != providerKey {
+		return false
+	}
+	if sidKey != "" {
+		return s.OIDCSID == sidKey && (subKey == "" || s.OIDCSubject == subKey)
+	}
+	if subKey != "" {
+		return s.OIDCSubject == subKey
+	}
+	return false
+}
+
+func revalidationDue(s *store.Session, every time.Duration, now time.Time) bool {
+	if !s.RevalidateAt.IsZero() {
+		return !now.Before(s.RevalidateAt)
+	}
+	if !s.CreatedAt.IsZero() {
+		return !now.Before(s.CreatedAt.Add(every))
+	}
+	return true
+}
+
+func (w *Web) checkOIDCSession(ctx context.Context, s *store.Session) (email string, groups []string, valid bool, err error) {
+	if s.OIDCProvider != "" && (w.Auth.OIDC == nil || s.OIDCProvider != w.oidcProviderKey()) {
+		return "", nil, false, nil
+	}
+	if b := w.sessions.get(s.ID); b != nil {
+		return w.revalidateSession(ctx, s, b)
+	}
+	if w.Auth.OIDC != nil {
+		if every := w.Auth.OIDC.RevalidateEvery.D(); every > 0 && revalidationDue(s, every, time.Now().UTC()) {
+			return "", nil, false, nil
+		}
+	}
+	return s.Email, s.Groups, true, nil
+}
+
 // sessionBinding holds in-memory IdP metadata for an active OIDC session so
 // group revocations, disabled accounts, and back-channel logouts take effect
 // before session expiry.
@@ -616,7 +688,15 @@ func (w *Web) callback(rw http.ResponseWriter, r *http.Request) {
 			w.issuer() + " did not confirm who you are. The server's log says more.", w.issuer() + " で本人確認ができませんでした。詳細はサーバーのログにあります。"})
 		return
 	}
+	providerKey := w.oidcProviderKey()
 	s := store.Session{Name: who.name(), Email: who.email, Groups: who.groups}
+	if who.subject != "" && providerKey != "" {
+		s.OIDCProvider = providerKey
+		s.OIDCSubject = oidcSubjectKey(providerKey, who.subject)
+		if who.sid != "" {
+			s.OIDCSID = oidcSIDKey(providerKey, who.sid)
+		}
+	}
 	role, targets, ok := assign(w.Auth.Roles, s.Email, s.Groups)
 	if !ok {
 		say := text{"You are " + s.Name + " at " + w.issuer() + ", but nobody has given you a role here. Ask an administrator to add you to auth.roles.",
@@ -643,9 +723,6 @@ func (w *Web) callback(rw http.ResponseWriter, r *http.Request) {
 			accessToken:  tokens.AccessToken,
 			refreshToken: tokens.RefreshToken,
 			tokenExpiry:  tokens.Expiry,
-		}
-		if every := w.Auth.OIDC.RevalidateEvery.D(); every > 0 {
-			binding.nextCheck = time.Now().Add(every)
 		}
 	}
 	w.signInWithBinding(rw, r, s, detail, binding)
@@ -761,8 +838,11 @@ func (w *Web) revalidateSession(ctx context.Context, s *store.Session, b *sessio
 	b.checkMu.Lock()
 	defer b.checkMu.Unlock()
 	email, groups = b.email, b.groups
-	if every <= 0 || time.Now().Before(b.nextCheck) || b.accessToken == "" {
+	if every <= 0 || time.Now().Before(b.nextCheck) {
 		return email, groups, true, nil
+	}
+	if b.accessToken == "" {
+		return "", nil, false, nil
 	}
 	reqCtx, cancel := context.WithTimeout(oidc.ClientContext(ctx, w.client()), callTimeout)
 	defer cancel()
@@ -772,10 +852,29 @@ func (w *Web) revalidateSession(ctx context.Context, s *store.Session, b *sessio
 		w.warnThrottled("could not revalidate session with identity provider", "subject", printable(b.subject, 255), "error", printable(err.Error(), 300))
 		return email, groups, true, nil
 	}
-	if remote.UserInfoEndpoint() == "" {
-		// Provider does not advertise UserInfo; back-channel logout still applies.
-		b.nextCheck = time.Now().Add(every)
+	// The next leader can use these claims until the next check, even though
+	// only this process has the provider tokens. Never recreate a signed-out
+	// session or advance the in-memory deadline before the database update.
+	save := func(email string, groups []string, hasGroups bool) (string, []string, bool, error) {
+		next := time.Now().UTC().Add(every)
+		if w.DB != nil {
+			err := w.DB.UpdateSession(ctx, s.ID, func(v *store.Session) error {
+				v.Email, v.Groups, v.RevalidateAt = email, slices.Clone(groups), next
+				return nil
+			})
+			if errors.Is(err, store.ErrNotFound) {
+				return "", nil, false, nil
+			}
+			if err != nil {
+				return "", nil, false, err
+			}
+		}
+		b.email, b.groups, b.hasGroups, b.nextCheck = email, groups, hasGroups, next
 		return email, groups, true, nil
+	}
+	if remote.UserInfoEndpoint() == "" {
+		// Provider does not advertise UserInfo. Back-channel logout still applies.
+		return save(b.email, b.groups, b.hasGroups)
 	}
 	tok := &oauth2.Token{
 		AccessToken:  b.accessToken,
@@ -834,13 +933,12 @@ func (w *Web) revalidateSession(ctx context.Context, s *store.Session, b *sessio
 		return email, groups, true, nil
 	}
 	if more.hasGroups {
-		b.groups, b.hasGroups = slices.Clone(more.groups), true
+		groups = slices.Clone(more.groups)
 	}
 	if more.hasEmail {
-		b.email = more.email
+		email = more.email
 	}
-	b.nextCheck = time.Now().Add(every)
-	return b.email, b.groups, true, nil
+	return save(email, groups, b.hasGroups || more.hasGroups)
 }
 
 func isAuthRejected(err error) bool {
@@ -930,11 +1028,43 @@ func (w *Web) backchannelLogout(rw http.ResponseWriter, r *http.Request) {
 		httpjson.WriteError(w.Log, rw, r, httpjson.Errorf(api.CodeBadRequest, "logout_token has an invalid or replayed jti"))
 		return
 	}
-	ids := w.sessions.match(t.Subject, sid)
-	for _, sessionID := range ids {
-		if err := w.DB.DeleteSession(r.Context(), sessionID); err != nil {
+	providerKey := w.oidcProviderKey()
+	idSet := map[string]struct{}{}
+	for _, sessionID := range w.sessions.match(t.Subject, sid) {
+		idSet[sessionID] = struct{}{}
+	}
+	if w.DB != nil {
+		persisted, err := w.DB.Sessions(r.Context())
+		if err != nil {
+			w.logoutJTIs.unmark(jti)
 			httpjson.WriteError(w.Log, rw, r, err)
 			return
+		}
+		var subKey, sidKey string
+		if t.Subject != "" {
+			subKey = oidcSubjectKey(providerKey, t.Subject)
+		}
+		if sid != "" {
+			sidKey = oidcSIDKey(providerKey, sid)
+		}
+		for _, s := range persisted {
+			if matchPersistedSession(s, providerKey, subKey, sidKey) {
+				idSet[s.ID] = struct{}{}
+			}
+		}
+	}
+	ids := make([]string, 0, len(idSet))
+	for sessionID := range idSet {
+		ids = append(ids, sessionID)
+	}
+	slices.Sort(ids)
+	for _, sessionID := range ids {
+		if w.DB != nil {
+			if err := w.DB.DeleteSession(r.Context(), sessionID); err != nil {
+				w.logoutJTIs.unmark(jti)
+				httpjson.WriteError(w.Log, rw, r, err)
+				return
+			}
 		}
 		w.sessions.remove(sessionID)
 	}

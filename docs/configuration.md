@@ -274,6 +274,12 @@ origin, list that HTTPS origin in `trusted_jwks_origins`. Leave the list empty o
 against the provider's UserInfo endpoint every 15 minutes by default when the session supports it. A temporary
 provider outage delays that check. The session lifetime still applies.
 
+The server keeps the provider's access and refresh tokens in memory. After a restart or a change of leader,
+the next server uses the last verified claims until the next check is due. The browser must then sign in again.
+A change of issuer or client ID invalidates sessions bound to the previous provider. Back-channel logout also
+works across a change of leader for sessions created by this version. Older sessions without a provider binding
+require a fresh sign-in once the first check is due.
+
 ## Agent
 
 The agent service requires absolute paths for `data_dir`, `vm_dir` and `log.file`. If you change `vm_dir` while VMs

@@ -270,6 +270,12 @@ func (w *Web) signInWithBinding(rw http.ResponseWriter, r *http.Request, s store
 	}
 	secret, now := id.Secret(), time.Now().UTC()
 	s.ID, s.CreatedAt, s.SeenAt, s.ExpiresAt = secrets.Hash(secret), now, now, now.Add(w.Auth.Session.D())
+	if binding != nil && w.Auth.OIDC != nil {
+		if every := w.Auth.OIDC.RevalidateEvery.D(); every > 0 {
+			binding.nextCheck = now.Add(every)
+			s.RevalidateAt = binding.nextCheck
+		}
+	}
 	// Every new session sweeps out the ones that have ended.
 	err := w.DB.ExpireSessions(r.Context())
 	if err == nil {
@@ -323,8 +329,12 @@ func (w *Web) session(r *http.Request) (*store.Session, error) {
 	if err != nil {
 		return nil, store.ErrNotFound
 	}
-	s, err := w.DB.Session(r.Context(), secrets.Hash(c.Value))
+	sessionID := secrets.Hash(c.Value)
+	s, err := w.DB.Session(r.Context(), sessionID)
 	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			w.sessions.remove(sessionID)
+		}
 		return nil, err
 	}
 	idle := time.Since(s.SeenAt)
@@ -333,7 +343,12 @@ func (w *Web) session(r *http.Request) (*store.Session, error) {
 		return nil, errors.Join(store.ErrNotFound, w.DB.DeleteSession(r.Context(), s.ID))
 	}
 	if idle >= seenEvery && r.Header.Get(Background) == "" {
-		return s, w.DB.TouchSession(r.Context(), s.ID)
+		if err := w.DB.TouchSession(r.Context(), s.ID); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				w.sessions.remove(s.ID)
+			}
+			return s, err
+		}
 	}
 	return s, nil
 }
@@ -355,16 +370,13 @@ func (w *Web) signedIn(next http.Handler) http.Handler {
 		if s.Link {
 			ok, err = w.stands(r.Context(), s)
 		} else {
-			email, groups := s.Email, s.Groups
-			if b := w.sessions.get(s.ID); b != nil {
-				var valid bool
-				email, groups, valid, err = w.revalidateSession(r.Context(), s, b)
-				if err == nil && !valid {
-					_ = w.DB.DeleteSession(r.Context(), s.ID)
-					w.sessions.remove(s.ID)
-					httpjson.WriteError(w.Log, rw, r, httpjson.Errorf(api.CodeUnauthorized, "sign in first"))
-					return
-				}
+			email, groups, valid, rerr := w.checkOIDCSession(r.Context(), s)
+			err = rerr
+			if err == nil && !valid {
+				_ = w.DB.DeleteSession(r.Context(), s.ID)
+				w.sessions.remove(s.ID)
+				httpjson.WriteError(w.Log, rw, r, httpjson.Errorf(api.CodeUnauthorized, "sign in first"))
+				return
 			}
 			if err == nil {
 				who.Role, who.Targets, ok = assign(w.Auth.Roles, email, groups)
