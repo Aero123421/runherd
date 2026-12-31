@@ -1,0 +1,296 @@
+package gitlab
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/hashicorp/go-hclog"
+	"gitlab.com/gitlab-org/fleeting/fleeting"
+	"gitlab.com/gitlab-org/fleeting/fleeting/provider"
+
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/pki"
+)
+
+func TestServerInitiatedEndingFreesFleetingCapacity(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Update reports StateDeleting once and closes listener", func(t *testing.T) {
+		f := newFake(t, 1)
+		g := f.plugin(provider.Settings{})
+		f.increases(g, 1, 1)
+		info, err := g.ConnectInfo(t.Context(), "vm1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.change(func() {
+			f.vms["vm1"].State = api.InstanceEnding
+			f.vms["vm1"].Usable = false
+		})
+		f.sees(g, "vm1 deleting")
+		// Listener was closed when the VM moved to Ending.
+		if c, err := net.Dial("tcp", info.InternalAddr); err == nil {
+			c.Close()
+			t.Fatal("listener remained open after VM transitioned to Ending")
+		}
+		// Subsequent Updates omit the Ending VM even while the server keeps listing it.
+		f.sees(g)
+	})
+
+	t.Run("Fleeting replaces server-initiated Ending VM at max_instances=1", func(t *testing.T) {
+		f := newFake(t, 1)
+		const often = 10 * time.Millisecond
+		g := &InstanceGroup{Access: f.access.String(), Group: "group", Size: "size"}
+		p, err := fleeting.Init(t.Context(), hclog.NewNullLogger(), g,
+			fleeting.WithMaxSize(1),
+			fleeting.WithUpdateInterval(often),
+			fleeting.WithUpdateIntervalWhenExpecting(often))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Shutdown(context.Background())
+
+		p.Request(1)
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			insts := p.Instances()
+			if len(insts) == 1 && insts[0].ID() == "vm1" {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("vm1 did not appear in fleeting instances: %v", insts)
+			}
+			time.Sleep(often)
+		}
+
+		// Simulate server-initiated Ending (no Decrease call) where the VM stays
+		// listed as Ending because its host is offline or slow to destroy it.
+		f.change(func() {
+			f.vms["vm1"].State = api.InstanceEnding
+			f.vms["vm1"].Usable = false
+		})
+		p.Request(1)
+
+		deadline = time.Now().Add(5 * time.Second)
+		for {
+			f.mu.Lock()
+			made := f.made
+			f.mu.Unlock()
+			if made == 2 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("fleeting did not free capacity for server-initiated Ending VM; made=%d, instances=%v", made, p.Instances())
+			}
+			time.Sleep(often)
+		}
+	})
+}
+
+func TestTrailingSlashServerURL(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"https://runherd.example.com:7443", "https://runherd.example.com:7443"},
+		{"https://runherd.example.com:7443/", "https://runherd.example.com:7443"},
+		{"https://runherd.example.com:7443///", "https://runherd.example.com:7443"},
+	} {
+		if got := baseURL(tc.raw); got != tc.want {
+			t.Errorf("baseURL(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	for _, suffix := range []string{"/", "///"} {
+		t.Run("suffix_"+strings.ReplaceAll(suffix, "/", "slash"), func(t *testing.T) {
+			f := newFake(t, 1)
+			f.access.Servers[0] = strings.TrimRight(f.access.Servers[0], "/") + suffix
+			g := f.plugin(provider.Settings{})
+			f.increases(g, 1, 1)
+			info, err := g.ConnectInfo(t.Context(), "vm1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			c, err := net.Dial("tcp", info.InternalAddr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+			const payload = "hello-slash"
+			if _, err := io.WriteString(c, payload); err != nil {
+				t.Fatal(err)
+			}
+			got := make([]byte, len("vm1\n")+len(payload))
+			if _, err := io.ReadFull(c, got); err != nil {
+				t.Fatalf("SSH tunnel failed with trailing slash URL %q: %v", f.access.Servers[0], err)
+			}
+			if string(got) != "vm1\n"+payload {
+				t.Fatalf("got %q, want %q", got, "vm1\n"+payload)
+			}
+		})
+	}
+}
+
+func TestFailoverNoDuplicateUnderConcurrentBestChange(t *testing.T) {
+	t.Parallel()
+	s := newServer(pki.Access{Servers: []string{"https://s0", "https://s1", "https://s2"}})
+	var visited []string
+	var switched atomic.Bool
+	err := s.find(t.Context(), func(_ context.Context, base string) error {
+		visited = append(visited, base)
+		if base == "https://s0" && switched.CompareAndSwap(false, true) {
+			// Simulate another goroutine updating best while this attempt is in flight.
+			s.best.Store(2)
+		}
+		return httpjson.Errorf(api.CodeNotLeader, "not leader")
+	})
+	if err == nil {
+		t.Fatal("expected error when no server leads")
+	}
+	want := []string{"https://s0", "https://s1", "https://s2"}
+	if !slices.Equal(visited, want) {
+		t.Fatalf("visited %v, want %v (duplicate or skipped candidate)", visited, want)
+	}
+}
+
+func TestSSHDialFailoverFairDeadline(t *testing.T) {
+	t.Parallel()
+	// Reuse newFake's CA by spinning up one fake server to borrow its TLS config.
+	baseFake := newFake(t, 1)
+	baseTLS := baseFake.servers[0].TLS
+
+	hangDone := make(chan struct{})
+	defer close(hangDone)
+	var hangHits atomic.Int32
+	startHanging := func() *httptest.Server {
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hangHits.Add(1)
+			select {
+			case <-r.Context().Done():
+			case <-hangDone:
+			}
+		}))
+		srv.TLS = baseTLS.Clone()
+		srv.Config.ErrorLog = hclog.NewNullLogger().StandardLogger(nil)
+		srv.StartTLS()
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	hang0 := startHanging()
+	hang1 := startHanging()
+
+	access := pki.Access{
+		Servers:     []string{hang0.URL, hang1.URL, baseFake.servers[0].URL},
+		Fingerprint: baseFake.access.Fingerprint,
+		Token:       baseFake.access.Token,
+	}
+	baseFake.change(func() {
+		baseFake.vms["vm1"] = &api.GitLabInstance{ID: "vm1", State: api.InstanceRunning, Usable: true}
+	})
+	srv := newServer(access)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 900*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	c, err := srv.dial(ctx, "vm1")
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("dial failed to fail over past hanging servers within fair deadline (%v): %v", elapsed, err)
+	}
+	defer c.Close()
+	if hangHits.Load() < 2 {
+		t.Fatalf("expected both hanging servers to be attempted, got %d", hangHits.Load())
+	}
+
+	// Returned connection must not retain the short handshake deadline.
+	_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.WriteString(c, "ok"); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len("vm1\nok"))
+	if _, err := io.ReadFull(c, got); err != nil {
+		t.Fatalf("read from dialed conn failed: %v", err)
+	}
+	if string(got) != "vm1\nok" {
+		t.Fatalf("got %q, want %q", got, "vm1\nok")
+	}
+}
+
+func TestShutdownAttemptsAllVMsAfterDeleteFailure(t *testing.T) {
+	t.Parallel()
+	f := newFake(t, 1)
+
+	var mu sync.Mutex
+	var deletes []string
+	fail := map[string]bool{"vm1": true, "vm3": true}
+
+	// Wrap the fake handler to record DELETE calls and fail vm1 and vm3.
+	orig := f.handler(0)
+	mux := http.NewServeMux()
+	const path = "/api/v1/gitlab/instances"
+	mux.HandleFunc("GET "+path, orig.ServeHTTP)
+	mux.HandleFunc("POST "+path, orig.ServeHTTP)
+	mux.HandleFunc("DELETE "+path+"/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		mu.Lock()
+		deletes = append(deletes, id)
+		shouldFail := fail[id]
+		mu.Unlock()
+		if shouldFail {
+			httpjson.WriteError(nil, w, r, httpjson.Errorf(api.CodeInternal, "boom %s", id))
+			return
+		}
+		orig.ServeHTTP(w, r)
+	})
+	f.servers[0].Config.Handler = mux
+
+	g := f.plugin(provider.Settings{})
+	f.increases(g, 3, 3)
+
+	err := g.Shutdown(t.Context())
+	if err == nil {
+		t.Fatal("expected Shutdown error when DELETE fails for vm1 and vm3")
+	}
+	if !strings.Contains(err.Error(), "vm1") || !strings.Contains(err.Error(), "vm3") {
+		t.Fatalf("expected joined error mentioning vm1 and vm3, got: %v", err)
+	}
+	mu.Lock()
+	gotDeletes := slices.Clone(deletes)
+	mu.Unlock()
+	wantDeletes := []string{"vm1", "vm2", "vm3"}
+	if !slices.Equal(gotDeletes, wantDeletes) {
+		t.Fatalf("Shutdown attempted DELETE %v, want %v", gotDeletes, wantDeletes)
+	}
+	f.change(func() {
+		if f.vms["vm2"].State != api.InstanceEnding {
+			t.Fatalf("vm2 state = %s, want %s", f.vms["vm2"].State, api.InstanceEnding)
+		}
+	})
+}
+
+func TestShutdownStopsOnCanceledContext(t *testing.T) {
+	t.Parallel()
+	f := newFake(t, 1)
+	g := f.plugin(provider.Settings{})
+	f.increases(g, 3, 3)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err := g.Shutdown(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Shutdown(canceled) = %v, want context.Canceled", err)
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,12 +29,24 @@ type server struct {
 	best   atomic.Int32 // the one that answered last
 }
 
-const dialTimeout = 10 * time.Second
+const (
+	dialTimeout           = 10 * time.Second
+	defaultAttemptTimeout = 30 * time.Second
+	instancesPath         = "/api/v1/gitlab/instances"
+)
+
+func baseURL(base string) string {
+	return strings.TrimRight(base, "/")
+}
+
+func instancePath(suffix string) string {
+	return instancesPath + suffix
+}
 
 func newServer(a pki.Access) *server {
 	// Without a proxy, as VMs could not be reached through one.
 	return &server{access: a, http: &http.Client{
-		Timeout: 30 * time.Second,
+		Timeout: defaultAttemptTimeout,
 		Transport: &http.Transport{
 			TLSClientConfig: pki.PinnedTLS(a.Fingerprint), IdleConnTimeout: 90 * time.Second,
 			DialContext: (&net.Dialer{Timeout: dialTimeout}).DialContext, TLSHandshakeTimeout: dialTimeout,
@@ -41,14 +54,34 @@ func newServer(a pki.Access) *server {
 	}}
 }
 
+func (s *server) attemptTimeout() time.Duration {
+	if s.http != nil && s.http.Timeout > 0 {
+		return s.http.Timeout
+	}
+	return defaultAttemptTimeout
+}
+
+func (s *server) attemptContext(ctx context.Context, remaining int) (context.Context, context.CancelFunc) {
+	timeout := s.attemptTimeout()
+	if dl, ok := ctx.Deadline(); ok && remaining > 1 {
+		if rem := time.Until(dl); rem > 0 {
+			timeout = min(timeout, rem/time.Duration(remaining))
+		}
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
 // find calls fn with one server after the other until one does what it is asked or
 // refuses for good. It begins with the one that did so last.
-func (s *server) find(ctx context.Context, fn func(base string) error) error {
+func (s *server) find(ctx context.Context, fn func(ctx context.Context, base string) error) error {
 	var errs []error
+	start := int(s.best.Load())
 	for n := range s.access.Servers {
-		at := (int(s.best.Load()) + n) % len(s.access.Servers)
+		at := (start + n) % len(s.access.Servers)
 		base := s.access.Servers[at]
-		err := fn(base)
+		attemptCtx, cancel := s.attemptContext(ctx, len(s.access.Servers)-n)
+		err := fn(attemptCtx, base)
+		cancel()
 		if e, ok := errors.AsType[*api.Error](err); err == nil || ok && e.Code != api.CodeNotLeader && e.Code != api.CodeUnavailable {
 			s.best.Store(int32(at))
 			return err
@@ -62,13 +95,13 @@ func (s *server) find(ctx context.Context, fn func(base string) error) error {
 }
 
 func (s *server) call(ctx context.Context, base, method, path string, in, out any) error {
-	c := httpjson.Client{HTTP: s.http, Base: base, Token: api.Secret(s.access.Token)}
-	_, err := c.Do(ctx, method, "/api/v1/gitlab/instances"+path, in, out)
+	c := httpjson.Client{HTTP: s.http, Base: baseURL(base), Token: api.Secret(s.access.Token)}
+	_, err := c.Do(ctx, method, instancePath(path), in, out)
 	return err
 }
 
 func (s *server) list(ctx context.Context, group string) (out []api.GitLabInstance, err error) {
-	err = s.find(ctx, func(base string) error {
+	err = s.find(ctx, func(ctx context.Context, base string) error {
 		return s.call(ctx, base, http.MethodGet, "?group="+url.QueryEscape(group), nil, &out)
 	})
 	return out, err
@@ -76,7 +109,7 @@ func (s *server) list(ctx context.Context, group string) (out []api.GitLabInstan
 
 // takeOver ends the VMs in the group that were made with another key.
 func (s *server) takeOver(ctx context.Context, in api.GitLabInstancesRequest) error {
-	return s.find(ctx, func(base string) error { return s.call(ctx, base, http.MethodPost, "", in, nil) })
+	return s.find(ctx, func(ctx context.Context, base string) error { return s.call(ctx, base, http.MethodPost, "", in, nil) })
 }
 
 // launch asks one server only. When its answer gets lost there may be VMs all the
@@ -87,7 +120,7 @@ func (s *server) launch(ctx context.Context, in api.GitLabInstancesRequest) (out
 }
 
 func (s *server) end(ctx context.Context, id string) error {
-	err := s.find(ctx, func(base string) error {
+	err := s.find(ctx, func(ctx context.Context, base string) error {
 		return s.call(ctx, base, http.MethodDelete, "/"+url.PathEscape(id), nil, nil)
 	})
 	if httpjson.IsCode(err, api.CodeNotFound) {
@@ -98,7 +131,7 @@ func (s *server) end(ctx context.Context, id string) error {
 
 // dial connects to the SSH server of a VM.
 func (s *server) dial(ctx context.Context, id string) (c net.Conn, err error) {
-	err = s.find(ctx, func(base string) error {
+	err = s.find(ctx, func(ctx context.Context, base string) error {
 		c, err = s.dialAt(ctx, base, id)
 		return err
 	})
@@ -108,7 +141,7 @@ func (s *server) dial(ctx context.Context, id string) (c net.Conn, err error) {
 // dialAt has a connection of its own with HTTP/1.1, because HTTP/2 cannot hand one
 // over.
 func (s *server) dialAt(ctx context.Context, base, id string) (net.Conn, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/v1/gitlab/instances/"+url.PathEscape(id)+"/ssh", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL(base)+instancePath("/"+url.PathEscape(id)+"/ssh"), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -126,7 +159,10 @@ func (s *server) dialAt(ctx context.Context, base, id string) (net.Conn, error) 
 	if err != nil {
 		return nil, err
 	}
-	defer context.AfterFunc(ctx, func() { c.Close() })()
+	if dl, ok := ctx.Deadline(); ok {
+		_ = c.SetDeadline(dl)
+	}
+	stop := context.AfterFunc(ctx, func() { c.Close() })
 	r := bufio.NewReader(c)
 	resp, err := (*http.Response)(nil), req.Write(c)
 	if err == nil {
@@ -140,9 +176,15 @@ func (s *server) dialAt(ctx context.Context, base, id string) (net.Conn, error) 
 		err = e
 	}
 	if err != nil {
+		stop()
 		c.Close()
 		return nil, err
 	}
+	if !stop() {
+		c.Close()
+		return nil, ctx.Err()
+	}
+	_ = c.SetDeadline(time.Time{})
 	return &readAhead{Conn: c, r: r}, nil
 }
 

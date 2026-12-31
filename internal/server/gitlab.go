@@ -286,11 +286,18 @@ func (p *gitlabPart) list(r *http.Request, who auth.Identity) (any, error) {
 	return out, nil
 }
 
+// gitlabSees reports whether who may access the exact GitLab group name.
+// Unlike Identity.Sees (which uses GitHub account/repository and case-folding
+// semantics), non-empty Targets restrict GitLab tokens by exact group name.
+func gitlabSees(who auth.Identity, group string) bool {
+	return len(who.Targets) == 0 || slices.Contains(who.Targets, group)
+}
+
 func gitlabMay(who auth.Identity, group string) error {
 	if !gitlabGroup.MatchString(group) {
 		return httpjson.Errorf(api.CodeBadRequest, "a group needs a name of up to 100 letters, digits, dots, dashes, underscores and slashes")
 	}
-	if !who.Sees(group) {
+	if !gitlabSees(who, group) {
 		return httpjson.Errorf(api.CodeForbidden, "this token may not use the group %s", group)
 	}
 	return nil
@@ -397,7 +404,7 @@ func (p *gitlabPart) takeOver(ctx context.Context, who auth.Identity, group stri
 // vm returns the VM a request is about, if the caller may use it.
 func (p *gitlabPart) vm(r *http.Request, who auth.Identity) (store.Instance, error) {
 	i, ok := p.s.fleet.Instance(r.PathValue("id"))
-	if !ok || i.Purpose != api.PurposeGitLab || !who.Sees(i.Group) {
+	if !ok || i.Purpose != api.PurposeGitLab || !gitlabSees(who, i.Group) {
 		return store.Instance{}, httpjson.Errorf(api.CodeNotFound, "GitLab has no such VM")
 	}
 	return i, nil

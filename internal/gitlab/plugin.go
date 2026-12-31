@@ -134,6 +134,12 @@ func (g *InstanceGroup) Update(ctx context.Context, report func(id string, state
 		vm.found = false
 		switch {
 		case i.State == api.InstanceEnding:
+			// Report StateDeleting once, then drop the VM so the next Update
+			// omits it and fleeting prunes it even when no Decrease was sent.
+			if vm.listener != nil {
+				vm.listener.Close()
+			}
+			delete(g.vms, i.ID)
 			report(i.ID, provider.StateDeleting)
 		case i.Usable:
 			report(i.ID, provider.StateRunning)
@@ -251,7 +257,8 @@ func (g *InstanceGroup) carry(l net.Listener, id string) {
 		}
 		g.wg.Go(func() {
 			defer c.Close()
-			ctx, cancel := context.WithTimeout(g.ctx, time.Minute)
+			timeout := time.Duration(max(len(g.server.access.Servers), 1)) * g.server.attemptTimeout()
+			ctx, cancel := context.WithTimeout(g.ctx, max(time.Minute, timeout))
 			defer cancel()
 			vm, err := g.server.dial(ctx, id)
 			if err != nil {
@@ -289,7 +296,7 @@ func (g *InstanceGroup) Resume(context.Context, []string) ([]string, error) {
 func (g *InstanceGroup) Shutdown(ctx context.Context) error {
 	g.stop()
 	g.mu.Lock()
-	ids := slices.Collect(maps.Keys(g.vms))
+	ids := slices.Sorted(maps.Keys(g.vms))
 	for _, vm := range g.vms {
 		if vm.listener != nil {
 			vm.listener.Close()
@@ -298,10 +305,14 @@ func (g *InstanceGroup) Shutdown(ctx context.Context) error {
 	clear(g.vms)
 	g.mu.Unlock()
 	g.wg.Wait()
+	var errs []error
 	for _, id := range ids {
 		if err := g.server.end(ctx, id); err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("end VM %s: %w", id, err))
+			if ctx.Err() != nil {
+				break
+			}
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
