@@ -113,6 +113,9 @@ func TestFullDisk(t *testing.T) {
 		})
 	}
 	wg.Wait()
+	// An evicted file still occupies disk space while the background sync
+	// has it open. Measure the reserve after those handles have closed.
+	s.work.Wait()
 	d, err := hostinfo.Space(dir)
 	check(t, err)
 	if d.Free < spare(d.Total) {
@@ -124,7 +127,6 @@ func TestFullDisk(t *testing.T) {
 	}
 
 	// When something else takes the room, blobs have to go.
-	s.work.Wait() // until all are synced and their files closed
 	other, err := os.Create(filepath.Join(dir, "vm.img"))
 	check(t, err)
 	defer other.Close()
