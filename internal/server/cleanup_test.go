@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -36,15 +37,12 @@ func openCleanupTestServer(t *testing.T) (*Server, string) {
 	}, path
 }
 
-func waitFor(t *testing.T, what string, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %s", what)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+// Let each timer fire and the resulting database work finish before
+// checking state. Scheduler delays on a busy host must not skip a phase.
+func advanceCleanup(d time.Duration) {
+	synctest.Wait()
+	time.Sleep(d)
+	synctest.Wait()
 }
 
 func TestCleanupDelayRange(t *testing.T) {
@@ -62,6 +60,10 @@ func TestCleanupDelayRange(t *testing.T) {
 }
 
 func TestForgetEveryDelayRhythmAndShutdown(t *testing.T) {
+	synctest.Test(t, testForgetEveryDelayRhythmAndShutdown)
+}
+
+func testForgetEveryDelayRhythmAndShutdown(t *testing.T) {
 	s, _ := openCleanupTestServer(t)
 	old := time.Now().UTC().Add(-remembered - time.Hour)
 	jobExists := func(id string) bool {
@@ -83,12 +85,13 @@ func TestForgetEveryDelayRhythmAndShutdown(t *testing.T) {
 
 	// Cancel before initial delay: exits cleanly without pruning.
 	earlyCtx, earlyCancel := context.WithCancel(t.Context())
+	defer earlyCancel()
 	earlyDone := make(chan struct{})
 	go func() {
 		defer close(earlyDone)
 		s.forgetEvery(earlyCtx, 30*time.Millisecond, time.Hour)
 	}()
-	time.Sleep(30 * time.Millisecond)
+	advanceCleanup(30 * time.Millisecond)
 	if !jobExists("job-old-1") {
 		earlyCancel()
 		t.Fatal("forgetEvery pruned before firstDelay")
@@ -105,24 +108,31 @@ func TestForgetEveryDelayRhythmAndShutdown(t *testing.T) {
 
 	// Runs after firstDelay and repeats on every.
 	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		s.forgetEvery(ctx, 40*time.Millisecond, 100*time.Millisecond)
 	}()
-	time.Sleep(35 * time.Millisecond)
+	advanceCleanup(35 * time.Millisecond)
 	if !jobExists("job-old-1") {
 		cancel()
 		t.Fatal("forgetEvery pruned earlier than firstDelay")
 	}
-	waitFor(t, "first scheduled prune", func() bool { return !jobExists("job-old-1") })
+	advanceCleanup(65 * time.Millisecond)
+	if jobExists("job-old-1") {
+		t.Fatal("first scheduled prune left an old job")
+	}
 
 	if err := s.db.PutJob(t.Context(), &store.Job{
 		ID: "job-old-2", ScaleSetID: "s1", RequestID: 2, State: api.JobCompleted, QueuedAt: old, FinishedAt: old,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "repeating scheduled prune", func() bool { return !jobExists("job-old-2") })
+	advanceCleanup(40 * time.Millisecond)
+	if jobExists("job-old-2") {
+		t.Fatal("repeating prune left an old job")
+	}
 
 	cancel()
 	select {
@@ -133,6 +143,10 @@ func TestForgetEveryDelayRhythmAndShutdown(t *testing.T) {
 }
 
 func TestCacheRunDelayStatsAndShutdown(t *testing.T) {
+	synctest.Test(t, testCacheRunDelayStatsAndShutdown)
+}
+
+func testCacheRunDelayStatsAndShutdown(t *testing.T) {
 	s, dbPath := openCleanupTestServer(t)
 	s.cache.counts = map[string]store.CacheCount{}
 	digest := "sha256:0000000000000000000000000000000000000000000000000000000000000001"
@@ -178,12 +192,13 @@ func TestCacheRunDelayStatsAndShutdown(t *testing.T) {
 
 	// Cancel before firstClean: flushes stats and skips ExpireCache.
 	earlyCtx, earlyCancel := context.WithCancel(t.Context())
+	defer earlyCancel()
 	earlyDone := make(chan error, 1)
 	s.cache.count("org/repo", 1, 0)
 	go func() {
 		earlyDone <- s.cache.runWithSchedule(earlyCtx, s, time.Hour, time.Hour, time.Hour)
 	}()
-	time.Sleep(25 * time.Millisecond)
+	advanceCleanup(25 * time.Millisecond)
 	earlyCancel()
 	select {
 	case err := <-earlyDone:
@@ -204,15 +219,17 @@ func TestCacheRunDelayStatsAndShutdown(t *testing.T) {
 	s.cache.warned.Store([2]string{"ins-1", "warn"}, true)
 
 	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	done := make(chan error, 1)
 	go func() {
 		done <- s.cache.runWithSchedule(ctx, s, 25*time.Millisecond, 200*time.Millisecond, 150*time.Millisecond)
 	}()
 
 	// Minute stats flush runs during the initial cleanup delay, while ExpireCache waits.
-	waitFor(t, "periodic stats flush before first clean", func() bool {
-		return counted() == (store.CacheCount{Hits: 3, Misses: 1})
-	})
+	advanceCleanup(25 * time.Millisecond)
+	if got, want := counted(), (store.CacheCount{Hits: 3, Misses: 1}); got != want {
+		t.Fatalf("periodic count before first clean = %+v, want %+v", got, want)
+	}
 	if !entryExists() {
 		cancel()
 		t.Fatal("cache cleaned before firstClean delay")
@@ -223,16 +240,19 @@ func TestCacheRunDelayStatsAndShutdown(t *testing.T) {
 	}
 
 	// First clean removes stale entries without clearing warned yet.
-	waitFor(t, "first scheduled cache clean", func() bool { return !entryExists() })
+	advanceCleanup(125 * time.Millisecond)
+	if entryExists() {
+		t.Fatal("first scheduled cache clean left a stale entry")
+	}
 	if _, ok := s.cache.warned.Load([2]string{"ins-1", "warn"}); !ok {
 		cancel()
 		t.Fatal("warned map cleared on first clean instead of repeating clean")
 	}
 	// Subsequent clean tick clears warned.
-	waitFor(t, "repeating cache clean clearing warned", func() bool {
-		_, ok := s.cache.warned.Load([2]string{"ins-1", "warn"})
-		return !ok
-	})
+	advanceCleanup(200 * time.Millisecond)
+	if _, ok := s.cache.warned.Load([2]string{"ins-1", "warn"}); ok {
+		t.Fatal("repeating cache clean did not clear warnings")
+	}
 
 	// Shutdown flushes remaining stats cleanly.
 	s.cache.count("org/repo", 3, 4)
