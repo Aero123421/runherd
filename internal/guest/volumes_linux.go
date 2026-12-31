@@ -331,6 +331,9 @@ func (v *volumes) restore(ctx context.Context, token api.Secret, q VolumeRequest
 		a, err := v.callWithHeader(ctx, "GetCacheEntryDownloadURL", token, cacheCall{Key: q.Key, RestoreKeys: q.RestoreKeys, Version: q.Version}, lookupOnlyHeader, "1")
 		return RestoreResponse{Hit: a.OK, MatchedKey: cmp.Or(a.MatchedKey, a.MatchedKey2), Scope: a.Scope}, err
 	}
+	if err := v.checkVolumeAccess(ctx, token); err != nil {
+		return RestoreResponse{}, err
+	}
 	workFD, realWorkDir, err := v.verifyTarget(target, q.Path)
 	if err != nil {
 		return RestoreResponse{}, err
@@ -675,6 +678,9 @@ func (v *volumes) save(ctx context.Context, token api.Secret, q VolumeRequest) (
 	if err != nil {
 		return SaveResponse{}, err
 	}
+	if err := v.checkVolumeAccess(ctx, token); err != nil {
+		return SaveResponse{}, err
+	}
 	workFD, realWorkDir, err := v.verifyTarget(target, q.Path)
 	if err != nil {
 		return SaveResponse{}, err
@@ -809,6 +815,23 @@ type cacheAnswer struct {
 	Scope       *string `json:"scope,omitempty"`
 }
 
+// checkVolumeAccess asks the agent and server to validate the running job's
+// token and VM identity before touching the work directory or container
+// namespaces.
+func (v *volumes) checkVolumeAccess(ctx context.Context, token api.Secret) error {
+	a, err := v.call(ctx, "CheckVolumeAccess", token, cacheCall{})
+	if err != nil {
+		return err
+	}
+	if !a.OK {
+		if a.Message == "" {
+			return httpjson.Errorf(api.CodeUnsupported, "this machine has no cache for volumes")
+		}
+		return httpjson.Errorf(api.CodeUnavailable, "%s", a.Message)
+	}
+	return nil
+}
+
 // call makes a call to the cache service for volumes, which is GitHub's under
 // another address.
 func (v *volumes) call(ctx context.Context, method string, token api.Secret, in cacheCall) (cacheAnswer, error) {
@@ -841,6 +864,14 @@ func (v *volumes) callWithHeader(ctx context.Context, method string, token api.S
 	case http.StatusOK:
 		err = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&a)
 		return a, err
+	case http.StatusForbidden:
+		if method == "CheckVolumeAccess" {
+			var tw struct {
+				Msg string `json:"msg"`
+			}
+			_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&tw)
+			return a, httpjson.Errorf(api.CodeForbidden, "%s", cmp.Or(tw.Msg, "volume cache access was refused"))
+		}
 	case http.StatusNotFound:
 		return a, httpjson.Errorf(api.CodeUnsupported, "this machine has no cache for volumes")
 	case http.StatusConflict:

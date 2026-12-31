@@ -110,6 +110,9 @@ func (s *fakeServer) Do(ctx context.Context, method, path string, in, out any) (
 func (s *fakeServer) handle(call string, in any) (any, error) {
 	switch in := in.(type) {
 	case api.CacheLookupRequest:
+		if in.VerifyOnly {
+			return api.CacheLookupResponse{Verified: true}, nil
+		}
 		e := s.find(in.Kind, in.Version, in.Keys)
 		return api.CacheLookupResponse{Entry: e, Sources: s.where(e)}, nil
 	case api.CacheReserveRequest:

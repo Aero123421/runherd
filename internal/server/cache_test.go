@@ -56,7 +56,9 @@ func cacheTest(t *testing.T, fn func(t *testing.T, s *cacheServer), edit ...func
 			}
 			driver, dsn := "sqlite", ""
 			s := startServer(t, append(edit, func(c *config.Server) {
-				c.CAFile, dsn = ca, filepath.Join(c.DataDir, "runherd.db")
+				// The fixture backdates entries while the server's background
+				// writers are running. Wait for their transactions as the server does.
+				c.CAFile, dsn = ca, "file:"+filepath.Join(c.DataDir, "runherd.db")+"?_pragma=busy_timeout(10000)"
 				// An App that is still signing leaves its targets as they are.
 				c.GitHub = append(c.GitHub, config.GitHub{Name: "main", ClientID: "Iv1", SignCommand: []string{os.Args[0], "sleep"}})
 				if db == "postgres" {
@@ -1406,6 +1408,93 @@ func TestCacheLookupOnlyCounts(t *testing.T) {
 		s.cache.write(ctx, s.Server)
 		if n := s.counted(); n != (store.CacheCount{Hits: 2, Misses: 1}) {
 			t.Fatalf("after legacy lookup: counted %+v, want {Hits:2 Misses:1}", n)
+		}
+	})
+}
+
+func TestCacheVerifyOnly(t *testing.T) {
+	t.Parallel()
+	cacheTest(t, func(t *testing.T, s *cacheServer) {
+		ctx := t.Context()
+		one, other := s.cacheMachine("one", ""), s.cacheMachine("two", "")
+		token := s.github.Token(t, nil)
+		vm := one.confirmed(cachePush("my-org/site", "1001"))
+		otherToken := s.github.Token(t, map[string]any{"repository_id": "9999"})
+		unreported := one.vm(fleet.Launch{Purpose: api.PurposeGitHub, TargetID: "tgt", ScaleSetID: "set"})
+		one.save(vm, token, "deps-1", "payload")
+
+		verify := func(m *cacheMachine, req api.CacheLookupRequest) (api.CacheLookupResponse, error) {
+			var out api.CacheLookupResponse
+			_, err := m.Do(ctx, http.MethodPost, "/agent/v1/cache/lookup", req, &out)
+			return out, err
+		}
+
+		// Valid volume VerifyOnly succeeds with explicit Verified=true and no keys/version.
+		got, err := verify(one, api.CacheLookupRequest{
+			Instance: vm, Kind: api.CacheVolume, RuntimeToken: api.Secret(token), VerifyOnly: true,
+		})
+		if err != nil || !got.Verified || got.Entry != nil || len(got.Sources) != 0 {
+			t.Fatalf("valid verify-only = %+v, %v", got, err)
+		}
+
+		// VerifyOnly + LookupOnly still succeeds without returning entries or counting.
+		got, err = verify(one, api.CacheLookupRequest{
+			Instance: vm, Kind: api.CacheVolume, RuntimeToken: api.Secret(token), VerifyOnly: true, LookupOnly: true,
+		})
+		if err != nil || !got.Verified || got.Entry != nil {
+			t.Fatalf("verify+lookup-only = %+v, %v", got, err)
+		}
+
+		// Refusals: bad token, wrong repo token, unreported VM, wrong machine, unknown VM.
+		for name, fn := range map[string]func() (api.CacheLookupResponse, error){
+			"bad token": func() (api.CacheLookupResponse, error) {
+				return verify(one, api.CacheLookupRequest{Instance: vm, Kind: api.CacheVolume, RuntimeToken: "forged", VerifyOnly: true})
+			},
+			"wrong repo": func() (api.CacheLookupResponse, error) {
+				return verify(one, api.CacheLookupRequest{Instance: vm, Kind: api.CacheVolume, RuntimeToken: api.Secret(otherToken), VerifyOnly: true})
+			},
+			"unreported vm": func() (api.CacheLookupResponse, error) {
+				return verify(one, api.CacheLookupRequest{Instance: unreported, Kind: api.CacheVolume, RuntimeToken: api.Secret(token), VerifyOnly: true})
+			},
+			"wrong machine": func() (api.CacheLookupResponse, error) {
+				return verify(other, api.CacheLookupRequest{Instance: vm, Kind: api.CacheVolume, RuntimeToken: api.Secret(token), VerifyOnly: true})
+			},
+			"unknown vm": func() (api.CacheLookupResponse, error) {
+				return verify(one, api.CacheLookupRequest{Instance: "ins_missing", Kind: api.CacheVolume, RuntimeToken: api.Secret(token), VerifyOnly: true})
+			},
+		} {
+			if out, err := fn(); cacheCode(err) != api.CodeForbidden || out.Verified {
+				t.Errorf("%s: got out=%+v err=%v, want forbidden and Verified=false", name, out, err)
+			}
+		}
+
+		// VerifyOnly is restricted to volume cache.
+		if out, err := verify(one, api.CacheLookupRequest{
+			Instance: vm, Kind: api.CacheActions, RuntimeToken: api.Secret(token), VerifyOnly: true,
+		}); cacheCode(err) != api.CodeBadRequest || out.Verified {
+			t.Errorf("actions verify-only: got out=%+v err=%v, want bad_request", out, err)
+		}
+
+		// Disabled cache disallows VerifyOnly.
+		s.cfg.Cache.Disabled = true
+		if out, err := verify(one, api.CacheLookupRequest{
+			Instance: vm, Kind: api.CacheVolume, RuntimeToken: api.Secret(token), VerifyOnly: true,
+		}); cacheCode(err) != api.CodeForbidden || out.Verified {
+			t.Errorf("disabled cache verify-only: got out=%+v err=%v, want forbidden", out, err)
+		}
+		s.cfg.Cache.Disabled = false
+
+		// No hits or misses were counted during any VerifyOnly call.
+		s.cache.write(ctx, s.Server)
+		if n := s.counted(); n != (store.CacheCount{Hits: 0, Misses: 0}) {
+			t.Fatalf("after verify-only calls: counted %+v, want {Hits:0 Misses:0}", n)
+		}
+
+		// Normal lookup still authorizes and counts normally.
+		one.finds("normal lookup after verify-only", vm, token, "payload", "deps-1")
+		s.cache.write(ctx, s.Server)
+		if n := s.counted(); n != (store.CacheCount{Hits: 1, Misses: 0}) {
+			t.Fatalf("after normal lookup: counted %+v, want {Hits:1 Misses:0}", n)
 		}
 	})
 }

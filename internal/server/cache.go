@@ -202,6 +202,23 @@ func (s *Server) cacheLookup(r *http.Request, a *store.Agent) (any, error) {
 		return nil, err
 	}
 	var out api.CacheLookupResponse
+	if in.VerifyOnly {
+		if s.cfg.Cache.Disabled {
+			return nil, httpjson.Errorf(api.CodeForbidden, "the cache is turned off on this server")
+		}
+		if in.Kind != api.CacheVolume {
+			return nil, httpjson.Errorf(api.CodeBadRequest, "verify_only is only supported for the volume cache")
+		}
+		ctx := r.Context()
+		if _, err := s.cacheIdentify(ctx, a, in.Instance, in.RuntimeToken); err != nil {
+			return nil, err
+		}
+		if err := s.db.CheckLead(ctx); err != nil {
+			return nil, err
+		}
+		out.Verified = true
+		return out, nil
+	}
 	if s.cfg.Cache.Disabled {
 		return out, nil
 	}

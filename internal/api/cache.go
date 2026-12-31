@@ -61,12 +61,17 @@ type CacheLookupRequest struct {
 	// LookupOnly marks a metadata-only probe that will not transfer bytes and
 	// must not be counted in cache hit/miss statistics.
 	LookupOnly bool `json:"lookup_only,omitempty"`
+	// VerifyOnly asks the server to validate the running job's token and VM
+	// identity for the volume cache without looking up entries or counting
+	// hits/misses.
+	VerifyOnly bool `json:"verify_only,omitempty"`
 }
 
 // CacheLookupResponse has a nil Entry on a miss.
 type CacheLookupResponse struct {
-	Entry   *CacheEntry  `json:"entry,omitempty"`
-	Sources []BlobSource `json:"sources,omitempty"`
+	Entry    *CacheEntry  `json:"entry,omitempty"`
+	Sources  []BlobSource `json:"sources,omitempty"`
+	Verified bool         `json:"verified,omitempty"`
 }
 
 // CacheReserveRequest asks to save an entry. The server answers with a conflict

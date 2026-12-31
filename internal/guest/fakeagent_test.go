@@ -123,6 +123,12 @@ func (a *fakeAgent) v2(kind string, w http.ResponseWriter, r *http.Request) {
 	}
 	answer := map[string]any{"ok": false}
 	switch r.PathValue("method") {
+	case "CheckVolumeAccess":
+		if kind != "volume" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		answer = map[string]any{"ok": true}
 	case "GetCacheEntryDownloadURL":
 		if e := a.find(kind, q.Version, append([]string{q.Key}, q.RestoreKeys...)...); e != nil {
 			answer = map[string]any{"ok": true, "matched_key": e.key, "signed_download_url": a.address(r, e)}

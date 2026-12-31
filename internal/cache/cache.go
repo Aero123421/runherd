@@ -265,6 +265,39 @@ func (c *Cache) find(ctx context.Context, v *vm, in api.CacheLookupRequest) (*ap
 	return out.Entry, out.Sources
 }
 
+// verifyVolume asks the server to validate the running job's token and VM
+// identity for the volume cache without looking up entries, transferring bytes,
+// or holding blobs. It shares the per-VM lookup concurrency bound.
+func (c *Cache) verifyVolume(ctx context.Context, j client) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	select {
+	case j.vm.looks <- struct{}{}:
+		defer func() { <-j.vm.looks }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	in := api.CacheLookupRequest{
+		Instance:     j.vm.id,
+		Kind:         api.CacheVolume,
+		RuntimeToken: j.token,
+		VerifyOnly:   true,
+	}
+	var out api.CacheLookupResponse
+	if err := c.ask(ctx, "lookup", in, &out); err != nil {
+		c.trouble(j.vm, "could not verify volume cache access", err)
+		return err
+	}
+	if !out.Verified {
+		return httpjson.Errorf(api.CodeUnsupported, "the server does not support volume access verification")
+	}
+	return nil
+}
+
 // Volume brings a volume here completely, pins it until the VM is gone, and
 // logs the restore immediately. Callers that attach the disk should use
 // PrepareVolume instead.

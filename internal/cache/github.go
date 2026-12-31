@@ -84,6 +84,24 @@ func (c *Cache) version2(w http.ResponseWriter, r *http.Request, j client, metho
 	}
 	var a answer
 	switch method {
+	case "CheckVolumeAccess":
+		if j.kind != api.CacheVolume {
+			twirpError(w, http.StatusNotFound, "bad_route", "there is no method "+method)
+			return
+		}
+		err := c.verifyVolume(r.Context(), j)
+		switch {
+		case err == nil:
+			a = answer{OK: true}
+		case httpjson.IsCode(err, api.CodeForbidden):
+			twirpError(w, http.StatusForbidden, "permission_denied", reason(err))
+			return
+		case httpjson.IsCode(err, api.CodeBadRequest), httpjson.IsCode(err, api.CodeNotFound), httpjson.IsCode(err, api.CodeUnsupported):
+			twirpError(w, http.StatusNotFound, "unimplemented", reason(err))
+			return
+		default:
+			a.Message = reason(err)
+		}
 	case "GetCacheEntryDownloadURL":
 		if r.Header.Get(lookupOnlyHeader) == "1" {
 			if e := c.lookupOnly(r.Context(), j, q.keys(), q.version); e != nil {

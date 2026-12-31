@@ -437,9 +437,15 @@ func TestPropagateMountsPartialRollback(t *testing.T) {
 }
 
 func TestSaveRefusesSymlinkAndFileWithoutReserving(t *testing.T) {
-	var calls atomic.Int32
+	var verifyCalls, otherCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
+		if strings.HasSuffix(r.URL.Path, "CheckVolumeAccess") {
+			verifyCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"ok":true}`)
+			return
+		}
+		otherCalls.Add(1)
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer srv.Close()
@@ -470,8 +476,137 @@ func TestSaveRefusesSymlinkAndFileWithoutReserving(t *testing.T) {
 			t.Errorf("save(%q) err=%v, want %s", name, err, api.CodeUnsupported)
 		}
 	}
-	if got := calls.Load(); got != 0 {
-		t.Fatalf("agent received %d calls, want 0", got)
+	if got := otherCalls.Load(); got != 0 {
+		t.Fatalf("agent received %d non-preflight calls, want 0", got)
+	}
+	if got := verifyCalls.Load(); got != 2 {
+		t.Fatalf("agent received %d preflight calls, want 2", got)
+	}
+}
+
+func TestVolumePreflightRefusesBeforeWorkAndNamespaceAccess(t *testing.T) {
+	var mu sync.Mutex
+	var calls []string
+	var status int
+	var body string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls = append(calls, r.URL.Path)
+		st, b := status, body
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(st)
+		_, _ = io.WriteString(w, b)
+	}))
+	defer srv.Close()
+	reset := func(st int, b string) {
+		mu.Lock()
+		calls = nil
+		status, body = st, b
+		mu.Unlock()
+	}
+	gotCalls := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), calls...)
+	}
+
+	base := t.TempDir()
+	realWork := filepath.Join(base, "real-work")
+	if err := os.MkdirAll(realWork, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Symlink workDir would fail verifyTarget with CodeUnsupported ("contains a symlink")
+	// if verifyTarget ran before preflight.
+	linkWork := filepath.Join(base, "_work")
+	if err := os.Symlink(realWork, linkWork); err != nil {
+		t.Fatal(err)
+	}
+	missingWork := filepath.Join(base, "missing-work")
+
+	hostReq := VolumeRequest{Workspace: linkWork + "/repo/repo", Path: "node_modules", Key: "k", Version: "v"}
+	missingReq := VolumeRequest{Workspace: missingWork + "/repo/repo", Path: "node_modules", Key: "k", Version: "v"}
+	containerReq := VolumeRequest{Workspace: "/__w/repo/repo", Path: "node_modules", Key: "k", Version: "v"}
+
+	for _, tc := range []struct {
+		name     string
+		workDir  string
+		req      VolumeRequest
+		status   int
+		body     string
+		wantCode string
+	}{
+		{"host symlink workDir forbidden", linkWork, hostReq, http.StatusForbidden, `{"code":"permission_denied","msg":"refused"}`, api.CodeForbidden},
+		{"host missing workDir forbidden", missingWork, missingReq, http.StatusForbidden, `{"code":"permission_denied","msg":"refused"}`, api.CodeForbidden},
+		{"container workspace forbidden before ns scan", linkWork, containerReq, http.StatusForbidden, `{"code":"permission_denied","msg":"refused"}`, api.CodeForbidden},
+		{"older agent 404 falls back to normal cache", linkWork, containerReq, http.StatusNotFound, `{"code":"bad_route","msg":"no method"}`, api.CodeUnsupported},
+		{"legacy 200 without ok falls back to normal cache", linkWork, containerReq, http.StatusOK, `{}`, api.CodeUnsupported},
+		{"temporary server error refused before fs", linkWork, containerReq, http.StatusOK, `{"ok":false,"message":"keys unavailable"}`, api.CodeUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := newTestVolumes(t, tc.workDir, srv.URL)
+			for _, op := range []string{"save", "restore"} {
+				reset(tc.status, tc.body)
+				var err error
+				if op == "save" {
+					_, err = v.save(context.Background(), "forged-token", tc.req)
+				} else {
+					_, err = v.restore(context.Background(), "forged-token", tc.req)
+				}
+				if !httpjson.IsCode(err, tc.wantCode) {
+					t.Errorf("%s: got err=%v, want code %s", op, err, tc.wantCode)
+				}
+				got := gotCalls()
+				wantPath := "/guest/v1/cache/volume" + cacheV2 + "CheckVolumeAccess"
+				if len(got) != 1 || got[0] != wantPath {
+					t.Errorf("%s: calls=%v, want [%s]", op, got, wantPath)
+				}
+			}
+		})
+	}
+
+	// Absent/malformed token is rejected before any agent call.
+	v := newTestVolumes(t, linkWork, srv.URL)
+	reset(http.StatusOK, `{"ok":true}`)
+	for _, tok := range []api.Secret{"", "bad token", "bad\ntoken"} {
+		if _, err := v.save(context.Background(), tok, hostReq); !httpjson.IsCode(err, api.CodeUnauthorized) {
+			t.Errorf("save(%q) err=%v, want %s", tok, err, api.CodeUnauthorized)
+		}
+		if _, err := v.restore(context.Background(), tok, hostReq); !httpjson.IsCode(err, api.CodeUnauthorized) {
+			t.Errorf("restore(%q) err=%v, want %s", tok, err, api.CodeUnauthorized)
+		}
+	}
+	if got := gotCalls(); len(got) != 0 {
+		t.Fatalf("invalid tokens made agent calls: %v", got)
+	}
+
+	// Valid preflight allows non-lookup restore and save to proceed into verifyTarget.
+	reset(http.StatusOK, `{"ok":true}`)
+	if _, err := v.restore(context.Background(), "valid-token", hostReq); !httpjson.IsCode(err, api.CodeUnsupported) || (!strings.Contains(err.Error(), "contains a symlink") && !strings.Contains(err.Error(), "is not a directory")) {
+		t.Fatalf("valid preflight restore got err=%v, want symlink rejection from verifyTarget", err)
+	}
+	if got := gotCalls(); len(got) != 1 || !strings.HasSuffix(got[0], "CheckVolumeAccess") {
+		t.Fatalf("valid preflight restore calls=%v", got)
+	}
+	reset(http.StatusOK, `{"ok":true}`)
+	if _, err := v.save(context.Background(), "valid-token", hostReq); !httpjson.IsCode(err, api.CodeUnsupported) || (!strings.Contains(err.Error(), "contains a symlink") && !strings.Contains(err.Error(), "is not a directory")) {
+		t.Fatalf("valid preflight save got err=%v, want symlink rejection from verifyTarget", err)
+	}
+	if got := gotCalls(); len(got) != 1 || !strings.HasSuffix(got[0], "CheckVolumeAccess") {
+		t.Fatalf("valid preflight save calls=%v", got)
+	}
+
+	// LookupOnly skips CheckVolumeAccess and still performs no filesystem work.
+	vMissing := newTestVolumes(t, missingWork, srv.URL)
+	reset(http.StatusOK, `{"ok":true,"matched_key":"k-1","scope":"refs/heads/main"}`)
+	lookupReq := missingReq
+	lookupReq.LookupOnly = true
+	resp, err := vMissing.restore(context.Background(), "valid-token", lookupReq)
+	if err != nil || !resp.Hit || resp.MatchedKey != "k-1" {
+		t.Fatalf("lookup-only got resp=%+v err=%v", resp, err)
+	}
+	if got := gotCalls(); len(got) != 1 || !strings.HasSuffix(got[0], "GetCacheEntryDownloadURL") {
+		t.Fatalf("lookup-only calls=%v, want only GetCacheEntryDownloadURL", got)
 	}
 }
 

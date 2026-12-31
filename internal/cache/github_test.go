@@ -577,3 +577,169 @@ func TestHeld(t *testing.T) {
 		t.Errorf("a blob that is gone: %s", resp.Status)
 	}
 }
+
+type verifyStubServer struct {
+	mu       sync.Mutex
+	requests []api.CacheLookupRequest
+	fn       func(ctx context.Context, req api.CacheLookupRequest) (api.CacheLookupResponse, error)
+}
+
+func (s *verifyStubServer) Do(ctx context.Context, method, path string, in, out any) (bool, error) {
+	if path != "/agent/v1/cache/lookup" {
+		return false, fmt.Errorf("unexpected server call %s %s", method, path)
+	}
+	req, ok := in.(api.CacheLookupRequest)
+	if !ok {
+		return false, fmt.Errorf("unexpected request type %T", in)
+	}
+	s.mu.Lock()
+	s.requests = append(s.requests, req)
+	fn := s.fn
+	s.mu.Unlock()
+	resp, err := fn(ctx, req)
+	if err != nil {
+		return false, err
+	}
+	if out != nil {
+		b, err := json.Marshal(resp)
+		if err != nil {
+			return false, err
+		}
+		if err := json.Unmarshal(b, out); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+func TestCheckVolumeAccess(t *testing.T) {
+	t.Parallel()
+	const volPath = "/guest/v1/cache/volume/twirp/github.actions.results.api.v1.CacheService/CheckVolumeAccess"
+	const actPath = "/guest/v1/cache/actions/twirp/github.actions.results.api.v1.CacheService/CheckVolumeAccess"
+
+	stub := &verifyStubServer{fn: func(context.Context, api.CacheLookupRequest) (api.CacheLookupResponse, error) {
+		return api.CacheLookupResponse{Verified: true}, nil
+	}}
+	m := newMachine(t, newServer(), nil)
+	m.o.Server = stub
+
+	// Actions cache rejects CheckVolumeAccess without calling the server.
+	if resp, _ := m.do(http.MethodPost, m.url+actPath, strings.NewReader(`{}`), "Authorization", "Bearer tok"); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("actions CheckVolumeAccess: %s", resp.Status)
+	}
+	stub.mu.Lock()
+	n := len(stub.requests)
+	stub.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("actions CheckVolumeAccess made %d server calls, want 0", n)
+	}
+
+	// Valid volume CheckVolumeAccess sends VerifyOnly without keys/version and has no side effects.
+	resp, b := m.do(http.MethodPost, m.url+volPath, strings.NewReader(`{}`), "Authorization", "Bearer job-tok")
+	var a answer
+	if err := json.Unmarshal(b, &a); err != nil || resp.StatusCode != http.StatusOK || !a.OK {
+		t.Fatalf("valid CheckVolumeAccess: %s %s", resp.Status, b)
+	}
+	stub.mu.Lock()
+	if len(stub.requests) != 1 {
+		stub.mu.Unlock()
+		t.Fatalf("got %d server requests, want 1", len(stub.requests))
+	}
+	gotReq := stub.requests[0]
+	stub.mu.Unlock()
+	if !gotReq.VerifyOnly || gotReq.Kind != api.CacheVolume || gotReq.Instance != guestVM || gotReq.RuntimeToken != "job-tok" || len(gotReq.Keys) != 0 || gotReq.Version != "" {
+		t.Fatalf("unexpected VerifyOnly request: %+v", gotReq)
+	}
+	v := m.vm(guestVM)
+	v.mu.Lock()
+	if len(v.held) != 0 || len(v.uploads) != 0 || len(v.pins) != 0 || len(v.entries) != 0 {
+		v.mu.Unlock()
+		t.Fatalf("CheckVolumeAccess left side effects: held=%d uploads=%d pins=%d entries=%d", len(v.held), len(v.uploads), len(v.pins), len(v.entries))
+	}
+	v.mu.Unlock()
+
+	// Protobuf response encodes ok=true cleanly.
+	resp, b = m.do(http.MethodPost, m.url+volPath, nil, "Content-Type", protobuf, "Authorization", "Bearer job-tok")
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != protobuf {
+		t.Fatalf("protobuf CheckVolumeAccess: %s %s", resp.Status, resp.Header.Get("Content-Type"))
+	}
+	field, kind, size := protowire.ConsumeTag(b)
+	if field != 1 || kind != protowire.VarintType || size < 0 {
+		t.Fatalf("protobuf tag: field=%d kind=%d size=%d", field, kind, size)
+	}
+	val, _ := protowire.ConsumeVarint(b[size:])
+	if val != 1 {
+		t.Fatalf("protobuf ok=%d, want 1", val)
+	}
+
+	// Error mapping from server to Twirp response.
+	for _, tc := range []struct {
+		name       string
+		resp       api.CacheLookupResponse
+		err        error
+		wantStatus int
+		wantOK     bool
+		wantSub    string
+	}{
+		{"forbidden", api.CacheLookupResponse{}, httpjson.Errorf(api.CodeForbidden, "bad token"), http.StatusForbidden, false, "bad token"},
+		{"older server bad_request", api.CacheLookupResponse{}, httpjson.Errorf(api.CodeBadRequest, "a cache is looked up by 1 to 10 keys"), http.StatusNotFound, false, "unimplemented"},
+		{"older server missing verified", api.CacheLookupResponse{Verified: false}, nil, http.StatusNotFound, false, "unimplemented"},
+		{"unavailable stays below 500", api.CacheLookupResponse{}, httpjson.Errorf(api.CodeUnavailable, "jwks down"), http.StatusOK, false, "jwks down"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub.mu.Lock()
+			stub.fn = func(context.Context, api.CacheLookupRequest) (api.CacheLookupResponse, error) {
+				return tc.resp, tc.err
+			}
+			stub.mu.Unlock()
+			resp, b := m.do(http.MethodPost, m.url+volPath, strings.NewReader(`{}`), "Authorization", "Bearer job-tok")
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("status=%s body=%s, want %d", resp.Status, b, tc.wantStatus)
+			}
+			if !strings.Contains(string(b), tc.wantSub) {
+				t.Fatalf("body=%s, want substring %q", b, tc.wantSub)
+			}
+			if tc.wantStatus == http.StatusOK {
+				var out answer
+				if err := json.Unmarshal(b, &out); err != nil || out.OK != tc.wantOK {
+					t.Fatalf("answer=%+v err=%v", out, err)
+				}
+			}
+		})
+	}
+
+	// VerifyOnly shares the per-VM lookup concurrency bound (maxLookups).
+	entered := make(chan struct{}, maxLookups)
+	release := make(chan struct{})
+	stub.mu.Lock()
+	stub.fn = func(ctx context.Context, _ api.CacheLookupRequest) (api.CacheLookupResponse, error) {
+		entered <- struct{}{}
+		select {
+		case <-release:
+			return api.CacheLookupResponse{Verified: true}, nil
+		case <-ctx.Done():
+			return api.CacheLookupResponse{}, ctx.Err()
+		}
+	}
+	stub.mu.Unlock()
+
+	var wg sync.WaitGroup
+	for range maxLookups {
+		wg.Go(func() {
+			resp, _ := m.do(http.MethodPost, m.url+volPath, strings.NewReader(`{}`), "Authorization", "Bearer job-tok")
+			if resp.StatusCode != http.StatusOK {
+				t.Errorf("in-flight CheckVolumeAccess: %s", resp.Status)
+			}
+		})
+	}
+	for range maxLookups {
+		<-entered
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if err := m.verifyVolume(ctx, client{vm: v, kind: api.CacheVolume, token: "job-tok"}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("3rd concurrent verifyVolume got %v, want DeadlineExceeded", err)
+	}
+	close(release)
+	wg.Wait()
+}
