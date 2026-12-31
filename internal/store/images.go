@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/Aero123421/runherd/internal/api"
@@ -41,8 +42,7 @@ func (s *Store) DeleteImage(ctx context.Context, id string) error {
 	return err
 }
 
-// ActivateImage makes one build the one that new VMs of its name use.
-func (s *Store) ActivateImage(ctx context.Context, id string) (*Image, error) {
+func (s *Store) activateImage(ctx context.Context, id string, after func(querier) error) (*Image, error) {
 	var out *Image
 	err := s.tx(ctx, func(q querier) error {
 		chosen, err := images.get(ctx, s, q, "id = ?", id)
@@ -67,7 +67,32 @@ func (s *Store) ActivateImage(ctx context.Context, id string) (*Image, error) {
 				out = i
 			}
 		}
+		if after != nil {
+			return after(q)
+		}
 		return nil
 	})
 	return out, err
+}
+
+// ActivateImage makes one build the one that new VMs of its name use.
+func (s *Store) ActivateImage(ctx context.Context, id string) (*Image, error) {
+	return s.activateImage(ctx, id, nil)
+}
+
+// ActivateImageWithKV makes one build the one that new VMs of its name use and
+// updates the named key-value entry in the same transaction. A nil value deletes
+// the key.
+func (s *Store) ActivateImageWithKV(ctx context.Context, id, key string, value []byte) (*Image, error) {
+	if key == leadTokenKey {
+		return nil, fmt.Errorf("key %q is reserved", leadTokenKey)
+	}
+	return s.activateImage(ctx, id, func(q querier) error {
+		if value == nil {
+			_, err := s.execOn(ctx, q, s.sql("DELETE FROM kv WHERE id = ?"), key)
+			return err
+		}
+		_, err := s.execOn(ctx, q, s.sql("INSERT INTO kv (id, value) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET value = excluded.value"), key, value)
+		return err
+	})
 }

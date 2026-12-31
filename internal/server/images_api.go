@@ -185,10 +185,7 @@ func (p *imagesPart) activate(ctx context.Context, s *Server, who auth.Identity,
 	if err := s.audit(ctx, who, "image.activate", b.Name, map[string]any{"id": id, "digest": b.Digest}); err != nil {
 		return nil, err
 	}
-	if b.Recipe == "" {
-		*p.task(b.Name) = imagesWork{} // a build on its way would replace what the person has chosen
-	}
-	if err := p.use(ctx, s, b); err != nil {
+	if err := p.use(ctx, s, b, b.Recipe == ""); err != nil {
 		return nil, err
 	}
 	return imagesDescribe(p.build(id)), p.update(ctx, s)

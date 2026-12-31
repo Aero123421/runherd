@@ -145,7 +145,19 @@ func (p *imagesPart) open(ctx context.Context, s *Server) error {
 	if err != nil {
 		return err
 	}
-	maps.DeleteFunc(p.work, func(name string, _ *imagesWork) bool { _, ok := s.cfg.Images[name]; return !ok })
+	used := imagesUsed(s.cfg.Sizes)
+	maps.DeleteFunc(p.work, func(name string, w *imagesWork) bool {
+		if _, ok := s.cfg.Images[name]; !ok {
+			return true
+		}
+		if !slices.Contains(used, name) {
+			if w != nil && (w.ID != "" || w.Machine != "") {
+				s.log.Info("dropping in-progress image work that no size uses", "image", name, "id", w.ID)
+			}
+			return true
+		}
+		return w == nil
+	})
 	if err := p.load(ctx, s); err != nil {
 		return err
 	}
@@ -159,6 +171,15 @@ func (p *imagesPart) open(ctx context.Context, s *Server) error {
 	}
 	if err := p.load(ctx, s); err != nil {
 		return err
+	}
+	for name, w := range p.work {
+		if w.ID == "" || w.Asked {
+			continue
+		}
+		if active := p.active(name); active != nil && active.Recipe == "" {
+			s.log.Info("dropping stale image work for a manually activated image", "image", name, "id", w.ID)
+			delete(p.work, name)
+		}
 	}
 	return p.step(ctx, s)
 }
@@ -394,8 +415,7 @@ func (p *imagesPart) follow(ctx context.Context, s *Server, name string, able []
 		}
 		if len(holders) > 0 {
 			s.log.Info("an image has a new build", "image", name, "id", built.ID, "machine", m.Name)
-			*w = imagesWork{}
-			return p.use(ctx, s, built)
+			return p.use(ctx, s, built, true)
 		}
 	}
 	problem := ""
@@ -416,10 +436,36 @@ func (p *imagesPart) follow(ctx context.Context, s *Server, name string, able []
 	return p.prune(ctx, s, name)
 }
 
-// use makes a build the one that new VMs start from.
-func (p *imagesPart) use(ctx context.Context, s *Server, b *store.Image) error {
-	if _, err := s.db.ActivateImage(ctx, b.ID); err != nil {
-		return err
+// use makes a build the one that new VMs start from. When cancelWork is true,
+// the image's work entry is cleared in the same transaction so a crash cannot
+// leave an old build running against the newly activated image.
+func (p *imagesPart) use(ctx context.Context, s *Server, b *store.Image, cancelWork bool) error {
+	if cancelWork {
+		next := maps.Clone(p.work)
+		if next == nil {
+			next = map[string]*imagesWork{}
+		}
+		next[b.Name] = &imagesWork{}
+		doc, err := json.Marshal(next)
+		if err != nil {
+			return err
+		}
+		if _, err := s.db.ActivateImageWithKV(ctx, b.ID, imagesKey, doc); err != nil {
+			return err
+		}
+		if p.work == nil {
+			p.work = map[string]*imagesWork{}
+		}
+		if cur := p.work[b.Name]; cur != nil {
+			*cur = imagesWork{}
+		} else {
+			p.work[b.Name] = &imagesWork{}
+		}
+		p.saved = doc
+	} else {
+		if _, err := s.db.ActivateImage(ctx, b.ID); err != nil {
+			return err
+		}
 	}
 	if err := p.load(ctx, s); err != nil {
 		return err
@@ -614,7 +660,7 @@ func (p *imagesPart) chooseFor(able []api.Machine, img config.Image, failed stri
 
 func (p *imagesPart) busy(machineID string) bool {
 	for _, w := range p.work {
-		if w.ID != "" && w.Machine == machineID {
+		if w != nil && w.ID != "" && w.Machine == machineID {
 			return true
 		}
 	}
