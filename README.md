@@ -4,14 +4,55 @@
 
 # Runherd
 
-**Run GitHub Actions and GitLab CI on your own Mac, Windows and Linux machines.<br>A fresh VM for every job. The cache right next to it.**
+**Run GitHub Actions and GitLab CI on your own machines.**<br>Every job gets a fresh VM. The next job can reuse its cache, even on another machine.
 
+[![Latest release](https://img.shields.io/github/v/release/Aero123421/runherd?color=ffc60a)](https://github.com/Aero123421/runherd/releases/latest)
 [![CI](https://github.com/Aero123421/runherd/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Aero123421/runherd/actions/workflows/ci.yml)
-[![Licence: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-17171a)](LICENSE)
+[![Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-17171a)](LICENSE)
 
-[Quick start](#quick-start) · [Documentation](#documentation) · [Status](#status) · [日本語](README.ja.md)
+[Quick start](#quick-start) · [How it works](#how-it-works) · [Test coverage](#test-coverage) · [Documentation](#documentation) · <a href="README.ja.md" lang="ja">日本語</a>
 
 </div>
+
+![Runherd dashboard showing four running jobs, three machines and their CPU and memory usage](docs/images/overview.png)
+
+In this example, `rack-01` runs the build and two tests while `mac-mini` builds the iOS app.
+Runherd pauses new jobs on `office-pc` while someone is using it.
+
+## Quick start
+
+[Runherd v0.1.0](https://github.com/Aero123421/runherd/releases/tag/v0.1.0) is an evaluation release.
+Start with one Linux machine that runs both the server and the jobs. See [what we've tested](#test-coverage).
+
+### 1. Install Runherd
+
+For the `runherd-linux` example, use an x64 Linux host with at least 12 GB of RAM, systemd, KVM (`/dev/kvm`),
+QEMU 8.2 or later and nftables. Check the [disk and package requirements](docs/install.md#what-each-system-needs) first.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Aero123421/runherd/main/install.sh | sh
+```
+
+<details>
+<summary>Host requirements and guest operating systems</summary>
+
+| Host | Requirements | Guest OS |
+|---|---|---|
+| [Linux x64 or arm64](docs/install.md#linux-x64-arm64) | KVM, QEMU and nftables | Linux |
+| [Mac with Apple silicon](docs/install.md#macos-apple-silicon) | macOS 26 or later, Tart and Softnet | macOS and Linux |
+| [Windows x64](docs/install.md#windows-x64) | Hyper-V | Linux and [Windows (bring your own image)](docs/images.md#windows) |
+
+On a Mac, use the same installer as on Linux. On Windows, read the [known limitations](#test-coverage) before running the [installer](docs/install.md#install-the-program) in an elevated 64-bit PowerShell session.
+Omit `sudo` from Runherd commands on both platforms.
+
+A [server that only schedules jobs](docs/install.md#the-first-machine) needs no virtualization. Use `runherd setup --server-only` and [add another machine](#add-a-machine) to run jobs.
+
+</details>
+
+### 2. Connect GitHub or GitLab
+
+**GitHub Actions** · Run `sudo runherd setup` and open the URL it prints to create and install your [GitHub App](docs/github.md#connect).
+Choose a size listed by setup, then change `runs-on` in an existing workflow under `.github/workflows/`.
 
 ```diff
  jobs:
@@ -20,149 +61,82 @@
 +    runs-on: runherd-linux
 ```
 
-That is the whole change to a workflow. Results stay where they are, in the job's log at GitHub or GitLab.
+**GitLab CI** · If you only use GitLab, start with `sudo runherd setup --no-github`.
+[Configure GitLab Runner and the Runherd plugin](docs/gitlab.md#set-up). This `.gitlab-ci.yml` example assumes you registered the runner with the tag `runherd-linux`.
+
+```yaml
+test:
+  tags: [runherd-linux]
+  image: node:24
+  script: npm ci && npm test
+```
+
+### 3. Follow the first job
+
+Trigger the workflow or pipeline as usual. The first job may wait a few minutes while Runherd prepares the VM image.
+On the server, check the queue and get a one-time link to the dashboard.
+
+```bash
+sudo runherd status
+sudo runherd ui
+```
+
+The dashboard shows which machine picked up the job. Follow the logs in GitHub or GitLab.
+
+<details>
+<summary>Commands for troubleshooting and maintenance</summary>
+
+| Task | Command |
+|---|---|
+| See why a job is waiting | `sudo runherd job show ID` |
+| Check which VM sizes your machines can run | `sudo runherd size list` |
+| Diagnose the local machine | `sudo runherd doctor` |
+| Let a machine finish its jobs before maintenance | `sudo runherd machine drain NAME` |
+| Put it back into service | `sudo runherd machine resume NAME` |
+| Pause or resume new jobs across the pool | `sudo runherd pause` or `sudo runherd resume` |
+
+For scripts, request JSON with `sudo runherd status --json`.
+
+</details>
 
 ## How it works
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/how-en-dark.svg">
-  <img src="docs/images/how-en-light.svg" width="100%" alt="The Runherd server in your network asks GitHub and GitLab for jobs and hands them out to your machines. Each job runs in a VM of its own. Every machine keeps a cache, and machines copy from each other.">
+  <img src="docs/images/how-en-light.svg" width="100%" alt="The Runherd server assigns jobs to a Linux server, a Mac mini and an idle PC. Each job gets a separate VM. The machines share cached data.">
 </picture>
 
-1. The server gets a job from GitHub. For GitLab, `gitlab-runner` passes the jobs on to it.
-2. A machine with room starts a new VM, which runs this one job.
-3. The VM is thrown away. What the job cached stays on the machine's disks for the next one.
+- **Scheduling.** The server picks a machine that can run the requested [VM size](docs/configuration.md#sizes-images-and-warm-vms). Its agent starts a fresh VM and removes it when the job finishes.
+- **Caching.** Each machine stores [cache entries](docs/cache.md) on disk. By default, each repository has its own cache. A job can read an entry while another machine sends it. This works with `actions/cache`, `setup-node`, BuildKit's `type=gha` and GitLab's `cache:`.
+- **Networking.** You don't need to open a port to the internet. Machines connect to the server and to each other over your [private network](docs/install.md#ports).
 
-The server only makes outgoing connections to GitHub, and so do the machines to the server. Nothing in your network has to
-be opened to the internet.
+### Add a machine
 
-## Why Runherd
-
-- **All your machines are one pool.** Servers, Macs and the PC under your desk need one program each.
-- **Jobs cannot leave a mess.** Every job starts in a clean VM. It reaches the internet, but nothing in your network
-  unless you allow it.
-- **Caches do not cross the internet.** `actions/cache`, the caches of `setup-node` and others, and Docker layers with
-  `type=gha` work unchanged. SSDs hold what is in use, hard disks the rest. Each repository has a cache of its own.
-- **Your PC stays yours.** It can take jobs only while nobody uses it, or only at night, with as many CPUs and as much
-  memory as you want to give.
-- **It fits one person and a company.** Personal accounts, organizations, GitHub Enterprise Server and GitLab share the
-  pool. Single sign-on, roles, a tamper-evident audit log, keys in a KMS or HSM, standby servers and Prometheus metrics
-  are there [when you need them](docs/enterprise.md).
-
-The end of a job's log at GitHub says what happened. For example:
-
-```text
-Runherd: runherd-linux with 4 CPUs and 8 GiB of memory, started for this job only.
-Runherd: the job used up to 3.2 of 8 GiB of memory.
-Runherd: restored "npm-3f9a1c" (512 MiB) from this machine's SSD in 0.4 s.
-```
-
-## Quick start
-
-> [!NOTE]
-> [Runherd v0.1.0](https://github.com/Aero123421/runherd/releases/tag/v0.1.0) is the first release for evaluation.
-> The [release notes](docs/releases/v0.1.0.md) cover downloads, verification and testing limits.
-
-**1. Check what the first machine needs.** To run jobs, Linux needs KVM, QEMU and nftables, a Mac needs Tart and
-Softnet, and Windows needs Hyper-V. A server without an agent needs none of these.
-See the [requirements for your system](docs/install.md#what-each-system-needs).
-
-**2. Install.** On Linux or a Mac:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/Aero123421/runherd/main/install.sh | sh
-```
-
-On Windows, use 64-bit PowerShell as administrator. The executable is unsigned. Check your [application policy](docs/install.md#windows-x64) first.
-
-```powershell
-irm https://raw.githubusercontent.com/Aero123421/runherd/main/install.ps1 | iex
-```
-
-**3. Set up.** Run `sudo runherd setup` on Linux or `runherd setup` on a Mac or in an elevated Windows terminal.
-This starts the server, prepares the local agent if virtualization is available, and prints the URL for connecting
-GitHub. Use `--server-only` to keep jobs off this machine.
-
-**4. Change `runs-on`.** The setup ends with the names that fit on your machine. With 12 GB of memory that can be
-`runherd-linux` or `runherd-macos`, with 8 GB `runherd-linux-small` or `runherd-macos-small`. The first job waits a few
-minutes, because an image is being built.
-
-### Add more machines
-
-On the server, this prints a command to run on the new machine:
-
-```bash
-sudo runherd machine add
-```
-
-On somebody's own computer, add how much it should give:
+Run `sudo runherd machine add` on the server to get a single-use token. [Install Runherd](docs/install.md#install-the-program) on the new machine.
+For a Linux workstation, run the command below and paste the token into standard input.
 
 ```bash
 sudo runherd join - --shared --cpu 4 --memory 8GiB
 ```
 
-On macOS and Windows, omit `sudo`. On Windows, enable Hyper-V before joining and use an elevated terminal.
-Paste the join token on standard input so it does not appear in process lists.
+This caps all VMs together at four CPUs and 8 GiB of RAM. With [`--shared`](docs/install.md#a-computer-that-somebody-works-with), the machine takes jobs after five idle minutes.
+When you return, the workstation stops accepting new jobs. Running jobs continue at low priority.
 
-## What runs where
+## Test coverage
 
-| Machine | Needs | VMs |
-|---|---|---|
-| Linux, x64 or arm64 | KVM and QEMU | Linux |
-| Mac with Apple silicon | [Tart](https://tart.run) | macOS and Linux |
-| Windows 11 Pro or Server, x64 | Hyper-V | Windows and Linux |
-
-There are ready-made [sizes](docs/configuration.md#sizes-images-and-warm-vms), and you can define your own with the CPUs,
-memory and disk that you want.
-
-## Look inside
-
-![The web interface: running jobs, and three machines, one of which is in use by its owner](docs/images/overview.png)
-
-| | |
-|---|---|
-| `runherd status` | what runs, what waits, and how to fix what needs attention |
-| `runherd job show ID` | why a job waits |
-| `runherd machine drain NAME` | let a machine finish its jobs before you work on it |
-| `runherd pause` | start nothing new anywhere; running jobs go on |
-| `runherd doctor` | find out what is wrong with this machine |
-| `runherd ui` | the web interface |
-
-Every command prints JSON with `--json`, for scripts and AI agents.
-
-## Status
-
-Runherd is at `v0.1.0`, an initial evaluation release, and nobody has used it in production yet.
-
-| | |
-|---|---|
-| **Tried on Linux** | whole jobs in real VMs with cache, volumes and Docker; restarts of every part in between; installing, updating and removing. `actions/cache`, BuildKit and gitlab-runner were the real ones, GitHub and GitLab were stand-ins |
-| **Automatic tests only** | macOS and Windows. End-to-end jobs in VMs on these hosts are still untested |
-| **Not tried** | jobs from the real GitHub and GitLab, the server in Kubernetes, speed on real hardware |
-
-If you try it, please [tell us how it went](https://github.com/Aero123421/runherd/issues), also when everything works.
+- **Linux.** We ran jobs in real VMs against simulated GitHub and GitLab services. We also tested cache transfers and server failover across two Linux machines.
+- **Windows.** The executable is unsigned. The [Windows service test](https://github.com/Aero123421/runherd/actions/runs/53008916205/job/164133853431) timed out during the setup, restart and removal sequence.
+- **Still untested.** Jobs from live GitHub or GitLab, VM jobs on macOS and Windows hosts, and Kubernetes deployments.
 
 ## Documentation
 
-| | |
+| Task | Guides |
 |---|---|
-| [Release notes (v0.1.0)](docs/releases/v0.1.0.md) | downloads, verification, Windows flow, known limitations |
-| [Installation](docs/install.md) | every system, updates, backups, removal |
-| [GitHub](docs/github.md) | accounts, organizations, forks, GitHub Enterprise Server |
-| [GitLab](docs/gitlab.md) | setting up `gitlab-runner` |
-| [Cache](docs/cache.md) | what gets faster, faster `node_modules`, hard disks, sharing |
-| [Images](docs/images.md) | your own tools, macOS, Windows |
-| [Companies](docs/enterprise.md) | sign-in, roles, audit, keys, standby servers, networks |
-| [Configuration](docs/configuration.md) | every option |
-| [Architecture](docs/architecture.md) | how the parts work together |
-| [Threat model](docs/threat-model.md) | what is protected from whom, and what is not |
+| Install and maintain Runherd | [Downloads and verification](docs/releases/v0.1.0.md) · [Installation](docs/install.md) · [Upgrades](docs/install.md#update) · [Backups](docs/install.md#back-up-and-restore) |
+| Configure jobs | [GitHub Actions](docs/github.md) · [GitLab CI](docs/gitlab.md) · [VM images](docs/images.md) · [Cache volumes on Linux](actions/cache/README.md) |
+| Operate a pool | [Configuration](docs/configuration.md) · [Single sign-on and roles](docs/enterprise.md) · [High availability](docs/ha.md) |
+| Understand the design | [Architecture](docs/architecture.md) · [Threat model](docs/threat-model.md) |
 
-## Contributing
+[Build and test Runherd](CONTRIBUTING.md) · [Report an issue](https://github.com/Aero123421/runherd/issues) · [Report a security issue privately](SECURITY.md)
 
-[CONTRIBUTING.md](CONTRIBUTING.md) says how to build and test. Please report security problems
-[in private](SECURITY.md).
-
-## Licence
-
-[Apache 2.0](LICENSE). On Macs, Runherd starts Tart, a separate program with its own
-[licence](https://github.com/openai/tart/blob/main/LICENSE) that you install yourself.
+Runherd uses the [Apache 2.0 license](LICENSE). On macOS, you install Tart separately under [its own license](https://github.com/openai/tart/blob/main/LICENSE).
