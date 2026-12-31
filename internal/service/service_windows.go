@@ -349,7 +349,9 @@ func virtualServiceSID(service string) *windows.SID {
 }
 
 // letUse makes the server's directories and lets its account use them and read the
-// files in the directory for settings. Files elsewhere stay as they are.
+// files in the directory for settings as well as a default master.key in the
+// server's data directory when it cannot inherit the directory grant. Files
+// elsewhere stay as they are.
 // All permission changes are performed via validated open handles to avoid
 // symlink/reparse redirection and TOCTOU races.
 func letUse(_ context.Context, account string, d Definition) error {
@@ -388,18 +390,24 @@ func letUse(_ context.Context, account string, d Definition) error {
 			return err
 		}
 	}
-	if len(d.Files) > 0 {
-		realSettings, err := resolveDirNoReparse(settings)
+	var dataDir string
+	if len(d.Writable) > 0 {
+		dataDir = d.Writable[0]
+	}
+	for _, file := range d.Files {
+		dir := settings
+		key := isDefaultMasterKeyFile(file, dataDir)
+		if key {
+			dir = dataDir
+		} else if !isFileInDir(file, settings) {
+			continue
+		}
+		realDir, err := resolveDirNoReparse(dir)
 		if err != nil {
 			return err
 		}
-		for _, file := range d.Files {
-			if !strings.EqualFold(filepath.Dir(file), settings) || private.CheckDir(file) != nil {
-				continue
-			}
-			if err := validateAndGrantFile(file, accountSID, me.User.Sid, serviceSID, realSettings, elevated); err != nil {
-				return err
-			}
+		if err := validateAndGrantFile(file, accountSID, me.User.Sid, serviceSID, realDir, key, elevated); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -447,7 +455,57 @@ func validateAndGrantDir(dir string, accountSID, me, serviceSID *windows.SID, pr
 	return grantHandle(h, dir, accountSID, me, serviceSID, fileAllAccess, windows.OBJECT_INHERIT_ACE|windows.CONTAINER_INHERIT_ACE, protect, true, elevated)
 }
 
-func validateAndGrantFile(file string, accountSID, me, serviceSID *windows.SID, realSettings string, elevated bool) error {
+func isFileInDir(file, dir string) bool {
+	if file == "" || dir == "" || private.CheckDir(file) != nil {
+		return false
+	}
+	return strings.EqualFold(normalizeDOSPath(filepath.Dir(file)), normalizeDOSPath(filepath.Clean(dir)))
+}
+
+func isDefaultMasterKeyFile(file, dataDir string) bool {
+	return isFileInDir(file, dataDir) &&
+		strings.EqualFold(filepath.Base(file), "master.key")
+}
+
+func checkMasterKeyFinalPath(realFile, realDataDir string) error {
+	if !strings.EqualFold(filepath.Dir(realFile), realDataDir) ||
+		!strings.EqualFold(filepath.Base(realFile), "master.key") {
+		return fmt.Errorf("master key resolves to %s, outside %s", realFile, filepath.Join(realDataDir, "master.key"))
+	}
+	return nil
+}
+
+func needsMasterKeyGrant(control windows.SECURITY_DESCRIPTOR_CONTROL, acl *windows.ACL, accountSID *windows.SID) bool {
+	if control&windows.SE_DACL_PROTECTED != 0 || acl == nil || accountSID == nil {
+		return true
+	}
+	for i := uint32(0); i < uint32(acl.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(acl, i, &ace); err != nil || ace == nil {
+			return true
+		}
+		if sid, ok := aceSID(ace); ok && sid.Equals(accountSID) &&
+			ace.Header.AceType == windows.ACCESS_ALLOWED_ACE_TYPE &&
+			ace.Header.AceFlags&windows.INHERIT_ONLY_ACE == 0 &&
+			ace.Mask&windows.FILE_GENERIC_READ == windows.FILE_GENERIC_READ {
+			return false
+		}
+	}
+	return true
+}
+
+func checkHandleNotHardLink(h windows.Handle, path string) error {
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		return &os.PathError{Op: "stat", Path: path, Err: err}
+	}
+	if info.NumberOfLinks > 1 {
+		return &os.PathError{Op: "open", Path: path, Err: errors.New("hard link is not allowed")}
+	}
+	return nil
+}
+
+func validateAndGrantFile(file string, accountSID, me, serviceSID *windows.SID, realDir string, key, elevated bool) error {
 	h, err := openForSecurityFor(file, false, windows.READ_CONTROL|windows.WRITE_DAC, elevated)
 	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
 		return nil
@@ -463,11 +521,30 @@ func validateAndGrantFile(file string, accountSID, me, serviceSID *windows.SID, 
 	if err != nil {
 		return &os.PathError{Op: "resolve", Path: file, Err: err}
 	}
-	if !strings.EqualFold(filepath.Dir(realFile), realSettings) {
-		return fmt.Errorf("%s resolves to %s, outside settings directory %s", file, realFile, realSettings)
+	if key || strings.EqualFold(filepath.Base(realFile), "master.key") {
+		if err := checkHandleNotHardLink(h, file); err != nil {
+			return err
+		}
 	}
-	if err := checkHandleOwner(h, file, me, accountSID, serviceSID); err != nil {
-		return err
+	if key {
+		// A protected key created before the service was installed cannot
+		// inherit the grant on the data directory. Leave inherited keys alone.
+		if err := checkMasterKeyFinalPath(realFile, realDir); err != nil {
+			return err
+		}
+		sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+		if err != nil {
+			return &os.PathError{Op: "inspect", Path: file, Err: err}
+		}
+		_, oldACL, control, err := checkServiceSD(sd, file, me, accountSID, serviceSID)
+		if err != nil {
+			return err
+		}
+		if !needsMasterKeyGrant(control, oldACL, accountSID) {
+			return nil
+		}
+	} else if !strings.EqualFold(filepath.Dir(realFile), realDir) {
+		return fmt.Errorf("%s resolves to %s, outside settings directory %s", file, realFile, realDir)
 	}
 	return grantHandle(h, file, accountSID, me, serviceSID, windows.FILE_GENERIC_READ, 0, false, false, elevated)
 }

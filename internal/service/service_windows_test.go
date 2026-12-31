@@ -15,6 +15,8 @@ import (
 	"golang.org/x/sys/windows/svc/mgr"
 
 	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/private"
+	"github.com/Aero123421/runherd/internal/secrets"
 )
 
 func withFakeProtectedDirs(t *testing.T, set protectedDirSet) {
@@ -22,6 +24,403 @@ func withFakeProtectedDirs(t *testing.T, set protectedDirSet) {
 	prev := systemProtectedDirs
 	systemProtectedDirs = func() (protectedDirSet, error) { return set, nil }
 	t.Cleanup(func() { systemProtectedDirs = prev })
+}
+
+func setProtectedSDDL(t *testing.T, path, sddl string) {
+	t.Helper()
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		t.Fatalf("SecurityDescriptorFromString(%q): %v", sddl, err)
+	}
+	acl, _, err := sd.DACL()
+	if err != nil {
+		t.Fatalf("DACL(%q): %v", sddl, err)
+	}
+	if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil); err != nil {
+		t.Fatalf("SetNamedSecurityInfo(%s): %v", path, err)
+	}
+}
+
+func aclMaskForSID(t *testing.T, acl *windows.ACL, target *windows.SID) (windows.ACCESS_MASK, bool) {
+	t.Helper()
+	if acl == nil || target == nil {
+		return 0, false
+	}
+	for i := uint32(0); i < uint32(acl.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(acl, i, &ace); err != nil {
+			t.Fatal(err)
+		}
+		if ace == nil || ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+			continue
+		}
+		sid, ok := aceSID(ace)
+		if ok && sid.Equals(target) {
+			return ace.Mask, true
+		}
+	}
+	return 0, false
+}
+
+func TestDefaultMasterKeyMatchingAndGrantLogic(t *testing.T) {
+	const dataDir = `C:\Runherd\data`
+	for _, tc := range []struct {
+		name string
+		file string
+		want bool
+	}{
+		{"exact", `C:\Runherd\data\master.key`, true},
+		{"case_insensitive", `c:\runherd\data\MASTER.KEY`, true},
+		{"forward_slashes", `C:/Runherd/data/master.key`, true},
+		{"extended_prefix", `\\?\C:\Runherd\data\master.key`, true},
+		{"trailing_slash_dir", `C:\Runherd\data\master.key`, true},
+		{"other_file_in_data", `C:\Runherd\data\other.key`, false},
+		{"nested_master_key", `C:\Runherd\data\sub\master.key`, false},
+		{"other_dir", `C:\Runherd\data2\master.key`, false},
+		{"traversal", `C:\Runherd\data\sub\..\master.key`, false},
+		{"relative", `master.key`, false},
+		{"ads", `C:\Runherd\data\master.key:$DATA`, false},
+		{"trailing_dot", `C:\Runherd\data\master.key.`, false},
+		{"empty", ``, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := dataDir
+			if tc.name == "trailing_slash_dir" {
+				dir = dataDir + `\`
+			}
+			if got := isDefaultMasterKeyFile(tc.file, dir); got != tc.want {
+				t.Errorf("isDefaultMasterKeyFile(%q, %q) = %v, want %v", tc.file, dir, got, tc.want)
+			}
+		})
+	}
+	if !isFileInDir(`\\?\C:\ProgramData\Runherd\ui.key`, `C:\ProgramData\Runherd`) {
+		t.Error("isFileInDir rejected extended prefix file in settings dir")
+	}
+	if isFileInDir(`C:\ProgramData\Runherd\sub\..\ui.key`, `C:\ProgramData\Runherd`) {
+		t.Error("isFileInDir accepted traversal path")
+	}
+	if err := checkMasterKeyFinalPath(`C:\Runherd\data\master.key`, `c:\runherd\data`); err != nil {
+		t.Errorf("checkMasterKeyFinalPath rejected valid key: %v", err)
+	}
+	for _, bad := range []string{
+		`C:\Runherd\other\master.key`,
+		`C:\Runherd\data\sub\master.key`,
+		`C:\Runherd\data\other.key`,
+		`C:\Runherd\data\master.key:$DATA`,
+	} {
+		if err := checkMasterKeyFinalPath(bad, `C:\Runherd\data`); err == nil {
+			t.Errorf("checkMasterKeyFinalPath(%q) succeeded, want error", bad)
+		}
+	}
+
+	adminSID, err := windows.StringToSid("S-1-5-21-1000-2000-3000-1001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svcSID := virtualServiceSID("runherd-server")
+	if svcSID == nil {
+		t.Fatal("virtualServiceSID returned nil")
+	}
+	mustSD := func(sddl string) *windows.SECURITY_DESCRIPTOR {
+		t.Helper()
+		sd, err := windows.SecurityDescriptorFromString(sddl)
+		if err != nil {
+			t.Fatalf("SecurityDescriptorFromString(%q): %v", sddl, err)
+		}
+		return sd
+	}
+
+	// Protected BA+SY setup key always needs explicit grant.
+	protSD := mustSD("O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)")
+	_, protACL, protCtl, err := checkServiceSD(protSD, `C:\Runherd\data\master.key`, adminSID, svcSID, svcSID)
+	if err != nil {
+		t.Fatalf("checkServiceSD(protected key): %v", err)
+	}
+	if !needsMasterKeyGrant(protCtl, protACL, svcSID) {
+		t.Error("expected needsMasterKeyGrant=true for protected BA+SY key")
+	}
+	// Granting svcSID preserves SY/BA and gives FILE_GENERIC_READ to svcSID.
+	granted, err := buildServiceACL(protACL, svcSID, windows.FILE_GENERIC_READ, 0, nil, true)
+	if err != nil {
+		t.Fatalf("buildServiceACL(protected key): %v", err)
+	}
+	if mask, ok := aclMaskForSID(t, granted, svcSID); !ok || mask != windows.FILE_GENERIC_READ {
+		t.Errorf("granted svcSID mask = 0x%x (ok=%v), want 0x%x", mask, ok, windows.FILE_GENERIC_READ)
+	}
+	if !aclHasFullAdmin(granted, false) {
+		t.Error("granted key dropped BA full access")
+	}
+
+	// Protected key containing elevated admin personal SID revokes personal SID on grant.
+	personalSD := mustSD("O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + adminSID.String() + ")")
+	_, personalACL, personalCtl, err := checkServiceSD(personalSD, `C:\Runherd\data\master.key`, adminSID, svcSID, svcSID)
+	if err != nil {
+		t.Fatalf("checkServiceSD(personal key): %v", err)
+	}
+	if !needsMasterKeyGrant(personalCtl, personalACL, svcSID) {
+		t.Error("expected needsMasterKeyGrant=true for protected key with personal SID")
+	}
+	upgraded, err := buildServiceACL(personalACL, svcSID, windows.FILE_GENERIC_READ, 0, adminSID, true)
+	if err != nil {
+		t.Fatalf("buildServiceACL(personal key): %v", err)
+	}
+	if aclHasSID(upgraded, adminSID) {
+		t.Error("upgraded key kept elevated admin personal SID")
+	}
+	if mask, ok := aclMaskForSID(t, upgraded, svcSID); !ok || mask != windows.FILE_GENERIC_READ {
+		t.Errorf("upgraded svcSID mask = 0x%x (ok=%v), want 0x%x", mask, ok, windows.FILE_GENERIC_READ)
+	}
+
+	// Unprotected key that already inherited svcSID does not need modification.
+	inhSD := mustSD("O:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;" + svcSID.String() + ")")
+	_, inhACL, inhCtl, err := checkServiceSD(inhSD, `C:\Runherd\data\master.key`, adminSID, svcSID, svcSID)
+	if err != nil {
+		t.Fatalf("checkServiceSD(inherited key): %v", err)
+	}
+	if needsMasterKeyGrant(inhCtl, inhACL, svcSID) {
+		t.Error("expected needsMasterKeyGrant=false for unprotected key with inherited svcSID")
+	}
+
+	partial := mustSD("O:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;0x80;;;" + svcSID.String() + ")")
+	_, partialACL, partialCtl, err := checkServiceSD(partial, `C:\Runherd\data\master.key`, adminSID, svcSID, svcSID)
+	if err != nil || !needsMasterKeyGrant(partialCtl, partialACL, svcSID) {
+		t.Fatalf("reading attributes alone must not count as file read access: %v", err)
+	}
+
+	// Unprotected key missing svcSID still needs a grant.
+	inhMissingSD := mustSD("O:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)")
+	_, inhMissingACL, inhMissingCtl, err := checkServiceSD(inhMissingSD, `C:\Runherd\data\master.key`, adminSID, svcSID, svcSID)
+	if err != nil {
+		t.Fatalf("checkServiceSD(inherited key missing svc): %v", err)
+	}
+	if !needsMasterKeyGrant(inhMissingCtl, inhMissingACL, svcSID) {
+		t.Error("expected needsMasterKeyGrant=true for unprotected key missing svcSID")
+	}
+}
+
+func TestLetUseProtectedMasterKeyInElevatedPersonalDir(t *testing.T) {
+	t.Setenv("ProgramData", t.TempDir())
+	fakeRoot := t.TempDir()
+	withFakeProtectedDirs(t, protectedDirSet{
+		subtrees: []string{
+			filepath.Join(fakeRoot, "Windows"),
+			filepath.Join(fakeRoot, "Program Files"),
+			filepath.Join(fakeRoot, "Users"),
+		},
+		exactOrAncestors: []string{filepath.Join(fakeRoot, "ProgramData")},
+	})
+	if err := Allowed(); errors.Is(err, errElevate) {
+		t.Skip(err)
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	me, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if me.User.Sid.IsWellKnown(windows.WinLocalSystemSid) || me.User.Sid.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
+		t.Skip("needs personal elevated administrator SID")
+	}
+
+	elsewhere := t.TempDir()
+	data := filepath.Join(elsewhere, "data")
+	if err := os.Mkdir(data, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Existing empty data_dir with SY/BA plus caller's elevated admin personal SID.
+	setProtectedSDDL(t, data, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;"+me.User.Sid.String()+")")
+	dataSD, err := windows.GetNamedSecurityInfo(data, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil || !strings.Contains(dataSD.String(), ";;;"+me.User.Sid.String()+")") {
+		t.Skip("this file system does not keep rights")
+	}
+	if err := private.Ensure(data, "runherd-server"); err != nil {
+		t.Fatalf("private.Ensure rejected existing SY+BA+personal data_dir: %v", err)
+	}
+
+	masterKey := filepath.Join(data, "master.key")
+	if _, err := secrets.Open(t.Context(), config.KeySource{File: masterKey}, true); err != nil {
+		t.Fatalf("secrets.Open(create): %v", err)
+	}
+	keyBefore, err := windows.GetNamedSecurityInfo(masterKey, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := keyBefore.String(); !strings.Contains(got, "D:P(") || strings.Contains(got, ";;;"+me.User.Sid.String()+")") {
+		t.Fatalf("setup master.key unexpected SDDL before letUse: %s", got)
+	}
+
+	// Non-default keys must remain untouched.
+	otherKey := filepath.Join(data, "other.key")
+	foreignKey := filepath.Join(elsewhere, "master.key")
+	subDir := filepath.Join(data, "sub")
+	if err := os.Mkdir(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nestedKey := filepath.Join(subDir, "master.key")
+	for _, f := range []string{otherKey, foreignKey, nestedKey} {
+		if err := os.WriteFile(f, []byte("test\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		setProtectedSDDL(t, f, "D:P(A;;FA;;;SY)(A;;FA;;;BA)")
+	}
+
+	lsSID, _, _, err := windows.LookupSID("", `NT AUTHORITY\LOCAL SERVICE`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := Definition{
+		Role:     Server,
+		Writable: []string{data},
+		Files:    []string{masterKey, otherKey, foreignKey, nestedKey, subDir + `\..\master.key`},
+	}
+	for range 2 {
+		if err := letUse(t.Context(), `NT AUTHORITY\LOCAL SERVICE`, d); err != nil {
+			t.Fatalf("letUse: %v", err)
+		}
+	}
+
+	afterData, err := windows.GetNamedSecurityInfo(data, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := afterData.String(); !strings.HasPrefix(got, "O:BA") || !strings.Contains(got, "D:P(") || !strings.Contains(got, ";;;LS)") || strings.Contains(got, ";;;"+me.User.Sid.String()+")") {
+		t.Errorf("data_dir unexpected SDDL after letUse: %s", got)
+	}
+
+	afterKey, err := windows.GetNamedSecurityInfo(masterKey, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := afterKey.String(); !strings.HasPrefix(got, "O:BA") || !strings.Contains(got, "D:P(") || strings.Contains(got, ";;;"+me.User.Sid.String()+")") {
+		t.Errorf("master.key unexpected SDDL after letUse: %s", got)
+	}
+	keyACL, _, err := afterKey.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mask, ok := aclMaskForSID(t, keyACL, lsSID); !ok || mask != windows.FILE_GENERIC_READ {
+		t.Errorf("master.key LS mask = 0x%x (ok=%v), want 0x%x", mask, ok, windows.FILE_GENERIC_READ)
+	}
+
+	for _, f := range []string{otherKey, foreignKey, nestedKey} {
+		sd, err := windows.GetNamedSecurityInfo(f, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(sd.String(), ";;;LS)") {
+			t.Errorf("non-default key %s unexpectedly granted LS: %s", f, sd.String())
+		}
+	}
+
+	// Traversal path referencing a protected master.key must be skipped without granting access.
+	travDir := filepath.Join(elsewhere, "travdata")
+	travSub := filepath.Join(travDir, "sub")
+	if err := os.MkdirAll(travSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	setProtectedSDDL(t, travDir, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+	travKey := filepath.Join(travDir, "master.key")
+	if err := os.WriteFile(travKey, []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setProtectedSDDL(t, travKey, "D:P(A;;FA;;;SY)(A;;FA;;;BA)")
+	if err := letUse(t.Context(), `NT AUTHORITY\LOCAL SERVICE`, Definition{Role: Server, Writable: []string{travDir}, Files: []string{travSub + `\..\master.key`}}); err != nil {
+		t.Fatalf("letUse traversal skip: %v", err)
+	}
+	if sd, err := windows.GetNamedSecurityInfo(travKey, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION); err != nil {
+		t.Fatal(err)
+	} else if strings.Contains(sd.String(), ";;;LS)") {
+		t.Errorf("traversal master.key unexpectedly granted LS: %s", sd.String())
+	}
+
+	// Inherited (unprotected) master.key keeps inheriting from clean data_dir.
+	inhDir := filepath.Join(elsewhere, "inhdata")
+	if err := os.Mkdir(inhDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	setProtectedSDDL(t, inhDir, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+	inhKey := filepath.Join(inhDir, "master.key")
+	if _, err := secrets.Open(t.Context(), config.KeySource{File: inhKey}, true); err != nil {
+		t.Fatalf("secrets.Open(create inherited): %v", err)
+	}
+	if err := letUse(t.Context(), `NT AUTHORITY\LOCAL SERVICE`, Definition{Role: Server, Writable: []string{inhDir}, Files: []string{inhKey}}); err != nil {
+		t.Fatalf("letUse inherited: %v", err)
+	}
+	if sd, err := windows.GetNamedSecurityInfo(inhKey, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION); err != nil {
+		t.Fatal(err)
+	} else if got := sd.String(); strings.Contains(got, "D:P(") || !strings.Contains(got, ";;;LS)") {
+		t.Errorf("inherited master.key unexpected SDDL after letUse: %s", got)
+	}
+
+	// Reject hard-linked master.key without mutating either link's ACL.
+	linkDir := filepath.Join(elsewhere, "linkdata")
+	if err := os.Mkdir(linkDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	setProtectedSDDL(t, linkDir, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+	targetFile := filepath.Join(elsewhere, "link-target.key")
+	if err := os.WriteFile(targetFile, []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setProtectedSDDL(t, targetFile, "D:P(A;;FA;;;SY)(A;;FA;;;BA)")
+	linkedKey := filepath.Join(linkDir, "master.key")
+	if err := os.Link(targetFile, linkedKey); err == nil {
+		dLink := Definition{Role: Server, Writable: []string{linkDir}, Files: []string{linkedKey}}
+		if err := letUse(t.Context(), `NT AUTHORITY\LOCAL SERVICE`, dLink); err == nil {
+			t.Error("letUse accepted hard-linked master.key")
+		}
+		if sd, serr := windows.GetNamedSecurityInfo(targetFile, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION); serr == nil && strings.Contains(sd.String(), ";;;LS)") {
+			t.Errorf("hard-link target mutated: %s", sd.String())
+		}
+	}
+
+	// Reject protected master.key with an unexpected SID without mutating it.
+	badDir := filepath.Join(elsewhere, "baddata")
+	if err := os.Mkdir(badDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	setProtectedSDDL(t, badDir, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+	badKey := filepath.Join(badDir, "master.key")
+	if err := os.WriteFile(badKey, []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setProtectedSDDL(t, badKey, "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)")
+	beforeBad, err := windows.GetNamedSecurityInfo(badKey, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := letUse(t.Context(), `NT AUTHORITY\LOCAL SERVICE`, Definition{Role: Server, Writable: []string{badDir}, Files: []string{badKey}}); err == nil {
+		t.Error("letUse accepted master.key granting BUILTIN\\Users")
+	}
+	afterBad, err := windows.GetNamedSecurityInfo(badKey, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterBad.String() != beforeBad.String() {
+		t.Errorf("rejected master.key mutated:\n before: %s\n after:  %s", beforeBad.String(), afterBad.String())
+	}
+
+	// Reject symlink master.key when the environment permits creating symlinks.
+	symDir := filepath.Join(elsewhere, "symdata")
+	if err := os.Mkdir(symDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	setProtectedSDDL(t, symDir, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+	symTarget := filepath.Join(elsewhere, "sym-target.key")
+	if err := os.WriteFile(symTarget, []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setProtectedSDDL(t, symTarget, "D:P(A;;FA;;;SY)(A;;FA;;;BA)")
+	symKey := filepath.Join(symDir, "master.key")
+	if err := os.Symlink(symTarget, symKey); err == nil {
+		if err := letUse(t.Context(), `NT AUTHORITY\LOCAL SERVICE`, Definition{Role: Server, Writable: []string{symDir}, Files: []string{symKey}}); err == nil {
+			t.Error("letUse accepted symlink master.key")
+		}
+		if sd, serr := windows.GetNamedSecurityInfo(symTarget, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION); serr == nil && strings.Contains(sd.String(), ";;;LS)") {
+			t.Errorf("symlink target mutated: %s", sd.String())
+		}
+	}
 }
 
 func TestLetUse(t *testing.T) {
