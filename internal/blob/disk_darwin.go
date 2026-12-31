@@ -41,6 +41,20 @@ func preallocate(f *os.File, from, to int64) (done bool, err error) {
 	return false, &os.PathError{Op: "preallocate", Path: f.Name(), Err: failed}
 }
 
+// syncDir flushes directory metadata updates for root to disk.
+func syncDir(root *os.Root) error {
+	f, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if syncErr != nil && (errors.Is(syncErr, unix.EINVAL) || errors.Is(syncErr, unix.ENOTSUP) || errors.Is(syncErr, unix.EOPNOTSUPP)) {
+		syncErr = nil
+	}
+	return errors.Join(syncErr, closeErr)
+}
+
 // writeOut would write a part of a file after the other, but a sync of the whole file
 // is all that there is here.
 func writeOut(*os.File, int64) error { return nil }

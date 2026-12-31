@@ -33,6 +33,7 @@ func (c *Cache) Run(ctx context.Context) error {
 	for {
 		if now := time.Now(); reaped.IsZero() || now.Sub(reaped) >= reapEvery {
 			c.reapStaleUploads(ctx, now)
+			c.prunePeerTransports(now)
 			reaped = now
 		}
 		since := known

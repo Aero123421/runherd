@@ -27,7 +27,8 @@ func TestPrepareVolumeCapBeforeDownload(t *testing.T) {
 	extra := randomBytes(16 << 10)
 	extraDigest := digestOf(extra)
 	var peerHits atomic.Int32
-	peerURL := badPeer(t, conf(), func(w http.ResponseWriter, r *http.Request) {
+	peerConf := conf()
+	peerURL := badPeer(t, peerConf, func(w http.ResponseWriter, r *http.Request) {
 		peerHits.Add(1)
 		w.Header().Set("Content-Length", fmt.Sprint(len(extra)))
 		_, _ = w.Write(extra)
@@ -39,7 +40,7 @@ func TestPrepareVolumeCapBeforeDownload(t *testing.T) {
 		s.entries = append(s.entries, &api.CacheEntry{
 			ID: 999, Kind: api.CacheVolume, Key: "v-13", Version: "v", Digest: extraDigest, Size: int64(len(extra)),
 		})
-		s.sources = []api.BlobSource{{Agent: "peer", Tier: "ssd", URL: peerURL}}
+		s.sources = []api.BlobSource{{Agent: peerAgentID(t, peerConf), Tier: "ssd", URL: peerURL}}
 	})
 
 	for i := range maxVolumes {
@@ -118,7 +119,8 @@ func TestPrepareVolumeConcurrentCap(t *testing.T) {
 	byDigest := map[string][]byte{}
 	var mu sync.Mutex
 
-	peerURL := badPeer(t, conf(), func(w http.ResponseWriter, r *http.Request) {
+	peerConf := conf()
+	peerURL := badPeer(t, peerConf, func(w http.ResponseWriter, r *http.Request) {
 		peerHits.Add(1)
 		started <- struct{}{}
 		<-release
@@ -145,7 +147,7 @@ func TestPrepareVolumeConcurrentCap(t *testing.T) {
 				ID: int64(1000 + i), Kind: api.CacheVolume, Key: fmt.Sprintf("race-%d", i), Version: "v", Digest: d, Size: int64(len(b)),
 			})
 		}
-		s.sources = []api.BlobSource{{Agent: "peer", Tier: "ssd", URL: peerURL}}
+		s.sources = []api.BlobSource{{Agent: peerAgentID(t, peerConf), Tier: "ssd", URL: peerURL}}
 	})
 
 	for i := range maxVolumes - 1 {
@@ -203,7 +205,8 @@ func TestPrepareVolumeCtxCancelled(t *testing.T) {
 	// 1. Pre-cancelled context must not download or pin.
 	var hits atomic.Int32
 	started := make(chan struct{})
-	peerURL := badPeer(t, conf(), func(w http.ResponseWriter, r *http.Request) {
+	peerConf := conf()
+	peerURL := badPeer(t, peerConf, func(w http.ResponseWriter, r *http.Request) {
 		if hits.Add(1) == 1 {
 			close(started)
 		}
@@ -213,7 +216,7 @@ func TestPrepareVolumeCtxCancelled(t *testing.T) {
 		s.entries = append(s.entries, &api.CacheEntry{
 			ID: 1, Kind: api.CacheVolume, Key: "vol", Version: "v", Digest: digest, Size: int64(len(content)),
 		})
-		s.sources = []api.BlobSource{{Agent: "peer", Tier: "ssd", URL: peerURL}}
+		s.sources = []api.BlobSource{{Agent: peerAgentID(t, peerConf), Tier: "ssd", URL: peerURL}}
 	})
 	pre, cancelPre := context.WithCancel(t.Context())
 	cancelPre()

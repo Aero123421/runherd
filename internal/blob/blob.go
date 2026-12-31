@@ -219,6 +219,9 @@ func (s *Store) start(ctx context.Context) error {
 		s.stopped = true
 		s.mu.Unlock()
 		s.work.Wait()
+		for _, t := range s.tiers {
+			s.flushQuarantine(t)
+		}
 		s.letGo()
 		close(s.closed)
 	}()
@@ -395,6 +398,7 @@ func (s *Store) Open(digest string) (*File, error) {
 // OpenContext is like Open but lets a caller stop waiting for a transfer.
 // A local promotion may continue for other readers.
 func (s *Store) OpenContext(ctx context.Context, digest string) (*File, error) {
+	var firstErr error
 	for stay := false; ; {
 		if err := context.Cause(ctx); err != nil {
 			return nil, err
@@ -414,11 +418,20 @@ func (s *Store) OpenContext(ctx context.Context, digest string) (*File, error) {
 			continue
 		}
 		if p == nil {
+			if firstErr != nil {
+				return nil, firstErr
+			}
 			return nil, ErrNotFound
 		}
 		f, err := s.openPlace(p)
 		if err == nil {
 			return f, nil
+		}
+		if errors.Is(err, errNotRegular) {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
 		if !errors.Is(err, fs.ErrNotExist) && !isOneOf(err, diskBroken) {
 			return nil, err
@@ -430,16 +443,26 @@ func (s *Store) OpenContext(ctx context.Context, digest string) (*File, error) {
 // OpenDirect returns a blob from its current local disk without promoting it to
 // an SSD or following a transfer, or ErrNotFound. It counts as a use.
 func (s *Store) OpenDirect(digest string) (*File, error) {
+	var firstErr error
 	for {
 		s.mu.Lock()
 		_, p, _ := s.find(digest, true)
 		s.mu.Unlock()
 		if p == nil {
+			if firstErr != nil {
+				return nil, firstErr
+			}
 			return nil, ErrNotFound
 		}
 		f, err := s.openPlace(p)
 		if err == nil {
 			return f, nil
+		}
+		if errors.Is(err, errNotRegular) {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
 		if !errors.Is(err, fs.ErrNotExist) && !isOneOf(err, diskBroken) {
 			return nil, err
@@ -548,11 +571,60 @@ func (s *Store) missing(p *place) bool {
 	return true
 }
 
+// checkPinPlace checks that p still belongs to s.blobs and refers to a regular
+// file on disk, returning its absolute path. Missing files are dropped and
+// return fs.ErrNotExist; non-regular files are quarantined and return an error
+// wrapping errNotRegular.
+func (s *Store) checkPinPlace(p *place) (string, error) {
+	t := p.t
+	t.mu.Lock()
+	s.mu.Lock()
+	if p.b.on(t) != p || t.failed.Load() {
+		s.mu.Unlock()
+		t.mu.Unlock()
+		return "", fs.ErrNotExist
+	}
+	file := p.name()
+	s.mu.Unlock()
+	info, err := t.root.Lstat(file)
+	if errors.Is(err, fs.ErrNotExist) {
+		s.mu.Lock()
+		if p.b.on(t) == p {
+			s.take(p)
+		}
+		s.mu.Unlock()
+		t.mu.Unlock()
+		return "", fs.ErrNotExist
+	}
+	if err != nil {
+		t.mu.Unlock()
+		return "", s.check(t, err)
+	}
+	if !info.Mode().IsRegular() {
+		s.mu.Lock()
+		quarantined := p.b.on(t) == p && !t.failed.Load()
+		if quarantined {
+			s.quarantineKeyLocked(t, p.b.digest, p.synced, p.size)
+			s.take(p)
+		}
+		s.mu.Unlock()
+		if quarantined {
+			s.saveQuarantine(t)
+		}
+		t.mu.Unlock()
+		return "", fmt.Errorf("blob %s is %w", file, errNotRegular)
+	}
+	full := filepath.Join(t.path, filepath.FromSlash(file))
+	t.mu.Unlock()
+	return full, nil
+}
+
 // Pin returns the path of a blob, on an SSD if this machine has one, and keeps
 // the blob there until release is called. It is how VMs get files. The name of the
 // file does not say what is in it. After a crash Pin waits until the content of a
 // blob is checked.
 func (s *Store) Pin(ctx context.Context, digest string) (path string, release func(), err error) {
+	var firstErr error
 	for {
 		s.mu.Lock()
 		b, p, t := s.find(digest, false)
@@ -568,6 +640,9 @@ func (s *Store) Pin(ctx context.Context, digest string) (path string, release fu
 		}
 		s.mu.Unlock()
 		if b == nil && t == nil {
+			if firstErr != nil && checked == nil {
+				return "", nil, firstErr
+			}
 			if checked != nil {
 				select {
 				case <-checked:
@@ -599,14 +674,25 @@ func (s *Store) Pin(ctx context.Context, digest string) (path string, release fu
 				return "", nil, err
 			}
 		}
-		if p == nil || s.missing(p) {
+		if p == nil {
 			s.unpin(b)
 			continue
 		}
 		// The file keeps this name from now on, because the blob is pinned.
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		path := filepath.Join(p.t.path, filepath.FromSlash(p.name()))
+		path, err := s.checkPinPlace(p)
+		if err != nil {
+			s.unpin(b)
+			if errors.Is(err, fs.ErrNotExist) || isOneOf(err, diskBroken) {
+				continue
+			}
+			if errors.Is(err, errNotRegular) {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			return "", nil, err
+		}
 		return path, sync.OnceFunc(func() { s.unpin(b) }), nil
 	}
 }
@@ -615,6 +701,7 @@ func (s *Store) Pin(ctx context.Context, digest string) (path string, release fu
 // promoting it to an SSD or following a transfer. Like Pin, it waits for any
 // pending verification of the digest to finish.
 func (s *Store) PinLocal(ctx context.Context, digest string) (release func(), err error) {
+	var firstErr error
 	for {
 		s.mu.Lock()
 		b, p, _ := s.find(digest, true)
@@ -627,6 +714,9 @@ func (s *Store) PinLocal(ctx context.Context, digest string) (release func(), er
 		}
 		s.mu.Unlock()
 		if b == nil {
+			if firstErr != nil && checked == nil {
+				return nil, firstErr
+			}
 			if checked != nil {
 				select {
 				case <-checked:
@@ -637,9 +727,22 @@ func (s *Store) PinLocal(ctx context.Context, digest string) (release func(), er
 			}
 			return nil, ErrNotFound
 		}
-		if p == nil || s.missing(p) {
+		if p == nil {
 			s.unpin(b)
 			continue
+		}
+		if _, err := s.checkPinPlace(p); err != nil {
+			s.unpin(b)
+			if errors.Is(err, fs.ErrNotExist) || isOneOf(err, diskBroken) {
+				continue
+			}
+			if errors.Is(err, errNotRegular) {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			return nil, err
 		}
 		return sync.OnceFunc(func() { s.unpin(b) }), nil
 	}

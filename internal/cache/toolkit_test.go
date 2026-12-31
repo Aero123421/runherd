@@ -163,7 +163,8 @@ func TestToolkit(t *testing.T) {
 func TestToolkitPeers(t *testing.T) {
 	conf := newAgents(t)
 	s := newServer()
-	first := newMachine(t, s, conf())
+	firstConf := conf()
+	first := newMachine(t, s, firstConf)
 	j := newJob(t, first, "v2")
 	j.grow(t, 300)
 	want := j.hashes(t)
@@ -180,14 +181,15 @@ func TestToolkitPeers(t *testing.T) {
 		t.Fatal(err)
 	}
 	var asked atomic.Int32
-	broken := api.BlobSource{Agent: "broken", Tier: "ssd", URL: brokenPeer(t, conf(), content, &asked, hangUp)}
+	brokenConf := conf()
+	broken := api.BlobSource{Agent: peerAgentID(t, brokenConf), Tier: "ssd", URL: brokenPeer(t, brokenConf, content, &asked, hangUp)}
 
 	s.sources = []api.BlobSource{broken}
 	j.remove(t)
 	if result, _ := newJobIn(t, j, newMachine(t, s, conf())).run(t, "restore", "tree", "k"); result != "null" || asked.Load() < 2 {
 		t.Errorf("restored %s from a machine that broke down %d times", result, asked.Load())
 	}
-	s.sources = append(s.sources, api.BlobSource{Agent: "good", Tier: "hdd", URL: first.servePeers()})
+	s.sources = append(s.sources, api.BlobSource{Agent: peerAgentID(t, firstConf), Tier: "hdd", URL: first.servePeers()})
 	second := newMachine(t, s, conf())
 	if result, log := newJobIn(t, j, second).run(t, "restore", "tree", "k"); result != `"k"` {
 		t.Errorf("%s\n%s", result, log)

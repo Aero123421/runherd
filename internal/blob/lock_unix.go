@@ -22,6 +22,13 @@ func lockFile(ctx context.Context, path string) (unlock func(), err error) {
 		if err == nil {
 			return func() { f.Close() }, nil
 		}
+		if errors.Is(err, unix.EINTR) && !time.Now().After(deadline) {
+			if ctx.Err() != nil {
+				f.Close()
+				return nil, ctx.Err()
+			}
+			continue
+		}
 		if !errors.Is(err, unix.EWOULDBLOCK) || time.Now().After(deadline) {
 			f.Close()
 			return nil, err

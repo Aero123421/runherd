@@ -46,6 +46,9 @@ func preallocate(f *os.File, _, to int64) (done bool, err error) {
 	return false, &os.PathError{Op: "SetFileInformationByHandle", Path: f.Name(), Err: failed}
 }
 
+// syncDir is a no-op on Windows, where directory handles cannot be flushed with FlushFileBuffers.
+func syncDir(*os.Root) error { return nil }
+
 // writeOut would write a part of a file after the other, but a sync of the whole file
 // is all that there is here.
 func writeOut(*os.File, int64) error { return nil }

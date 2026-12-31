@@ -43,6 +43,7 @@ type upload struct {
 	strict       bool
 	max          int64                     // 0 means no limit
 	over         atomic.Bool               // the client will not come back
+	disposable   atomic.Bool               // lost, closed, and idle; safe to evict if maxUploads is reached
 	heard        atomic.Pointer[time.Time] // when it last sent something
 
 	mu          sync.Mutex
@@ -134,7 +135,7 @@ func (v *vm) add(u *upload) error {
 	}
 	now := time.Now()
 	last := v.latest(u)
-	if last != nil && !last.over.Load() && now.Sub(*last.heard.Load()) < silence {
+	if last != nil && !last.over.Load() && !last.disposable.Load() && now.Sub(*last.heard.Load()) < silence {
 		return httpjson.Errorf(api.CodeConflict, "another step of this job is saving this key")
 	}
 	u.replaced = last != nil && last.digest == ""
@@ -143,6 +144,25 @@ func (v *vm) add(u *upload) error {
 	u.heard.Store(&now)
 	if len(v.uploads) >= maxUploads {
 		maps.DeleteFunc(v.uploads, func(_ string, u *upload) bool { return u.over.Load() })
+	}
+	if len(v.uploads) >= maxUploads {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, existing := range v.uploads {
+			if !existing.disposable.Load() {
+				continue
+			}
+			var h time.Time
+			if hp := existing.heard.Load(); hp != nil {
+				h = *hp
+			}
+			if oldestKey == "" || h.Before(oldestTime) {
+				oldestKey, oldestTime = k, h
+			}
+		}
+		if oldestKey != "" {
+			delete(v.uploads, oldestKey)
+		}
 	}
 	if len(v.uploads) >= maxUploads {
 		return httpjson.Errorf(api.CodeForbidden, "this job has %d unfinished cache uploads", maxUploads)
@@ -265,6 +285,9 @@ func (u *upload) close() {
 		u.w.Abort() // which does nothing to a finished blob
 		u.w = nil
 	}
+	if u.lost {
+		u.disposable.Store(true)
+	}
 	u.vm.mu.Lock()
 	defer u.vm.mu.Unlock()
 	if u.vm.room[u.from] -= u.room; u.vm.room[u.from] == 0 {
@@ -274,22 +297,30 @@ func (u *upload) close() {
 }
 
 // expire marks an idle, unfinished upload closed so no concurrent request can
-// start writing to it.
-func (u *upload) expire(now time.Time, idle time.Duration) bool {
+// start writing to it. Before the first block begins, startIdle applies so slow
+// preparation (such as mkfs.erofs or BuildKit layer packing) is not interrupted
+// by the shorter mid-upload silence timeout.
+func (u *upload) expire(now time.Time, startIdle, idle time.Duration) bool {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if u.closed || u.busy > 0 || u.digest != "" || u.over.Load() {
 		return false
 	}
 	h := u.heard.Load()
-	if h == nil || now.Sub(*h) < idle {
+	limit := idle
+	if u.begun.IsZero() {
+		limit = startIdle
+	}
+	if h == nil || now.Sub(*h) < limit {
 		return false
 	}
 	u.closed = true
 	return true
 }
 
-// reapStaleUploads closes and aborts uploads that have been idle for uploadIdle.
+// reapStaleUploads closes and aborts uploads that have been idle past their
+// applicable threshold, and marks idle lost/closed strict uploads over so they
+// do not consume maxUploads slots indefinitely.
 func (c *Cache) reapStaleUploads(ctx context.Context, now time.Time) {
 	c.mu.Lock()
 	if len(c.vms) == 0 {
@@ -317,7 +348,13 @@ func (c *Cache) reapStaleUploads(ctx context.Context, now time.Time) {
 	}
 	idleErr := httpjson.Errorf(api.CodeBadRequest, "the upload was idle for too long")
 	for _, u := range stale {
-		if !u.expire(now, c.uploadIdle) {
+		if u.disposable.Load() {
+			if h := u.heard.Load(); h != nil && now.Sub(*h) >= c.uploadIdle {
+				u.over.Store(true)
+			}
+			continue
+		}
+		if !u.expire(now, c.uploadStartIdle, c.uploadIdle) {
 			continue
 		}
 		rctx, cancel := context.WithTimeout(ctx, serverTimeout)

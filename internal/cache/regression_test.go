@@ -500,6 +500,7 @@ func TestReapStaleUploads(t *testing.T) {
 	t.Parallel()
 	s := newServer()
 	m := newMachine(t, s, nil)
+	m.uploadStartIdle = 100 * time.Millisecond
 	m.uploadIdle = 100 * time.Millisecond
 
 	// 1. Reservation with no blocks written.
@@ -659,7 +660,8 @@ func TestLookupOnlySkipsTransferAndHold(t *testing.T) {
 	digest := digestOf(payload)
 
 	var peerHits atomic.Int32
-	peerURL := badPeer(t, conf(), func(w http.ResponseWriter, r *http.Request) {
+	peerConf := conf()
+	peerURL := badPeer(t, peerConf, func(w http.ResponseWriter, r *http.Request) {
 		peerHits.Add(1)
 		w.Header().Set("Content-Length", fmt.Sprint(len(payload)))
 		_, _ = w.Write(payload)
@@ -671,7 +673,7 @@ func TestLookupOnlySkipsTransferAndHold(t *testing.T) {
 		s.entries = append(s.entries, &api.CacheEntry{
 			ID: 2, Kind: api.CacheVolume, Scope: "", Key: "vol-shared", Version: "v", Digest: digest, Size: int64(len(payload)), CreatedAt: time.Now(),
 		})
-		s.sources = []api.BlobSource{{Agent: "peer", Tier: "ssd", URL: peerURL}}
+		s.sources = []api.BlobSource{{Agent: peerAgentID(t, peerConf), Tier: "ssd", URL: peerURL}}
 	})
 
 	// v2 lookup-only (actions cache, own-repo scope).
@@ -809,5 +811,158 @@ func TestByteSpanMerge(t *testing.T) {
 	}
 	if len(capped.ranges) != maxRanges {
 		t.Fatalf("ranges len = %d, want capped at %d", len(capped.ranges), maxRanges)
+	}
+}
+
+// TestUploadStartIdleSeparatedFromMidUploadIdle verifies that an upload that
+// has not begun receiving its first block (e.g. while mkfs.erofs prepares a
+// large volume) is not reaped by the shorter mid-upload silence timeout, while
+// an already-started upload is reaped after uploadIdle and an unstarted upload
+// is still reaped after uploadStartIdle.
+func TestUploadStartIdleSeparatedFromMidUploadIdle(t *testing.T) {
+	t.Parallel()
+	s := newServer()
+	m := newMachine(t, s, nil)
+	if m.uploadStartIdle <= m.uploadIdle {
+		t.Fatalf("uploadStartIdle (%v) must exceed uploadIdle (%v)", m.uploadStartIdle, m.uploadIdle)
+	}
+
+	// 1. Reservation idle past uploadIdle (e.g. 5 min) but below uploadStartIdle survives.
+	prepAddr := m.create("vol-prep")
+	prep := client{vm: m.vm(guestVM), kind: api.CacheActions}.find("vol-prep", "v")
+	fiveMinAgo := time.Now().Add(-5 * time.Minute)
+	prep.heard.Store(&fiveMinAgo)
+	m.reapStaleUploads(t.Context(), time.Now())
+	if len(s.uploads) != 1 {
+		t.Fatalf("unstarted upload was reaped prematurely: uploads=%v", s.uploads)
+	}
+
+	// Once preparation completes, the first block and finalize succeed normally.
+	payload := randomBytes(8192)
+	if st := m.putBlock(prepAddr, jsBlockID(0), payload); st != http.StatusCreated {
+		t.Fatalf("first block after slow prep: status %d, want 201", st)
+	}
+	if st, body := m.putList(prepAddr, jsBlockID(0)); st != http.StatusCreated {
+		t.Fatalf("blocklist after slow prep: %d %s", st, body)
+	}
+	if a := m.finalize("vol-prep", len(payload)); !a.OK {
+		t.Fatalf("finalize after slow prep failed: %+v", a)
+	}
+	if got := m.restore("vol-prep"); !bytes.Equal(got, payload) {
+		t.Fatalf("restored bytes mismatch after slow prep")
+	}
+
+	// 2. An upload that has started receiving a block is reaped after uploadIdle.
+	_ = m.create("started-idle")
+	startedAddr := m.create("started-only")
+	m.putPart(startedAddr, jsBlockID(0), randomBytes(1024), 4096)
+	eventually(t, "started block exited", func() bool {
+		u := client{vm: m.vm(guestVM), kind: api.CacheActions}.find("started-only", "v")
+		u.mu.Lock()
+		defer u.mu.Unlock()
+		return len(u.blocks) == 1 && u.busy == 0 && !u.begun.IsZero()
+	})
+	pastSilence := time.Now().Add(-silence - time.Second)
+	client{vm: m.vm(guestVM), kind: api.CacheActions}.find("started-only", "v").heard.Store(&pastSilence)
+	client{vm: m.vm(guestVM), kind: api.CacheActions}.find("started-idle", "v").heard.Store(&pastSilence)
+	m.reapStaleUploads(t.Context(), time.Now())
+	if len(s.uploads) != 1 {
+		t.Fatalf("expected only unstarted upload to remain, got %d reservations", len(s.uploads))
+	}
+
+	// 3. The unstarted upload IS reaped once idle past uploadStartIdle.
+	pastStart := time.Now().Add(-m.uploadStartIdle - time.Second)
+	client{vm: m.vm(guestVM), kind: api.CacheActions}.find("started-idle", "v").heard.Store(&pastStart)
+	m.reapStaleUploads(t.Context(), time.Now())
+	if len(s.uploads) != 0 {
+		t.Fatalf("unstarted upload leaked past uploadStartIdle: %v", s.uploads)
+	}
+	m.nothingLeft()
+}
+
+// TestStrictRefusedReservationsDoNotExhaustMaxUploads verifies that refused
+// strict reservations where the client never sends Finalize are evictable when
+// maxUploads is reached, are marked over by reapStaleUploads after uploadIdle,
+// and still avoid duplicate log lines on an immediate follow-up PUT.
+func TestStrictRefusedReservationsDoNotExhaustMaxUploads(t *testing.T) {
+	t.Parallel()
+	const buildkit = "buildkit/v0.26"
+	s := newServer()
+	m := newMachine(t, s, nil)
+	s.set(func() { s.err = fmt.Errorf("temporary server outage") })
+
+	// Immediate follow-up PUT on a refused strict upload still emits only one lost line.
+	refusedAddr := m.create("single-refused", "User-Agent", buildkit)
+	if st := m.putBlock(refusedAddr, goBlockID(0), []byte("x")); st != http.StatusCreated {
+		t.Fatalf("PUT on refused strict upload: got %d, want 201", st)
+	}
+	if lines := m.Lines(guestVM); len(lines) != 1 || !strings.Contains(lines[0], `"single-refused" was not saved`) {
+		t.Fatalf("unexpected log lines after single refused strict upload: %q", lines)
+	}
+
+	// Refusing more than maxUploads reservations without Finalize must not wedge the VM.
+	for i := range maxUploads + 10 {
+		key := fmt.Sprintf("refused-%d", i)
+		st, a, raw := m.call("CreateCacheEntry", fmt.Sprintf(`{"key":%q,"version":"v"}`, key), "User-Agent", buildkit)
+		if st != http.StatusOK || !a.OK || a.UploadURL == "" {
+			t.Fatalf("refused strict create %d: status=%d raw=%s", i, st, raw)
+		}
+	}
+	v := m.vm(guestVM)
+	v.mu.Lock()
+	uploadCount := len(v.uploads)
+	roomLen := len(v.room)
+	blocks := v.blocks
+	v.mu.Unlock()
+	if uploadCount > maxUploads {
+		t.Fatalf("uploads len = %d, want <= %d", uploadCount, maxUploads)
+	}
+	if roomLen != 0 || blocks != 0 {
+		t.Fatalf("leaked resources after refused strict creates: room=%d blocks=%d", roomLen, blocks)
+	}
+
+	// A legitimate upload succeeds immediately after the refusal burst.
+	s.set(func() { s.err = nil })
+	payload := randomBytes(4096)
+	okAddr := m.create("after-burst", "User-Agent", buildkit)
+	if st := m.putBlock(okAddr, goBlockID(0), payload); st != http.StatusCreated {
+		t.Fatalf("putBlock after refusal burst: %d", st)
+	}
+	if st, body := m.putList(okAddr, goBlockID(0)); st != http.StatusCreated {
+		t.Fatalf("putList after refusal burst: %d %s", st, body)
+	}
+	if a := m.finalize("after-burst", len(payload), "User-Agent", buildkit); !a.OK {
+		t.Fatalf("finalize after refusal burst failed: %+v", a)
+	}
+	if got := m.restore("after-burst"); !bytes.Equal(got, payload) {
+		t.Fatalf("restore after refusal burst mismatch")
+	}
+
+	// Re-creating a previously refused strict key does not return Conflict.
+	s.set(func() { s.err = fmt.Errorf("refuse again") })
+	retryAddr := m.create("retry-key", "User-Agent", buildkit)
+	_ = retryAddr
+	s.set(func() { s.err = nil })
+	st, a, raw := m.call("CreateCacheEntry", `{"key":"retry-key","version":"v"}`, "User-Agent", buildkit)
+	if st != http.StatusOK || !a.OK {
+		t.Fatalf("retry of refused strict key failed: %d %s", st, raw)
+	}
+
+	// Reaper marks idle disposable strict uploads over so v.add clears them.
+	s.set(func() { s.err = fmt.Errorf("refuse for reap") })
+	_ = m.create("reap-strict", "User-Agent", buildkit)
+	s.set(func() { s.err = nil })
+	reapU := client{vm: v, kind: api.CacheActions}.find("reap-strict", "v")
+	if !reapU.disposable.Load() {
+		t.Fatal("expected refused strict upload to be marked disposable")
+	}
+	if reapU.over.Load() {
+		t.Fatal("expected refused strict upload not to be over before idle timeout")
+	}
+	old := time.Now().Add(-silence - time.Second)
+	reapU.heard.Store(&old)
+	m.reapStaleUploads(t.Context(), time.Now())
+	if !reapU.over.Load() {
+		t.Fatal("expected reaper to mark idle disposable strict upload over")
 	}
 }

@@ -22,7 +22,9 @@ func TestTransferReadCloseRaceAndResume(t *testing.T) {
 	digest := digestOf(content)
 
 	var served atomic.Int32
-	peerURL := badPeer(t, conf(), func(w http.ResponseWriter, r *http.Request) {
+	peerConf := conf()
+	peerID := peerAgentID(t, peerConf)
+	peerURL := badPeer(t, peerConf, func(w http.ResponseWriter, r *http.Request) {
 		served.Add(1)
 		var from int
 		if n, _ := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-", &from); n == 1 && from >= len(content) {
@@ -48,7 +50,7 @@ func TestTransferReadCloseRaceAndResume(t *testing.T) {
 
 	cli := newMachine(t, newServer(), conf())
 	for range 25 {
-		rc, err := cli.fetch(t.Context(), int64(len(content)), []api.BlobSource{{Agent: "flaky", URL: peerURL + digest}})
+		rc, err := cli.fetch(t.Context(), int64(len(content)), []api.BlobSource{{Agent: peerID, URL: peerURL + digest}})
 		if err != nil {
 			t.Fatalf("fetch: %v", err)
 		}
@@ -89,7 +91,9 @@ func TestTransferStopsOnCloseDuringOpen(t *testing.T) {
 	release := make(chan struct{})
 	defer close(release)
 
-	peerURL := badPeer(t, conf(), func(w http.ResponseWriter, r *http.Request) {
+	peerConf := conf()
+	peerID := peerAgentID(t, peerConf)
+	peerURL := badPeer(t, peerConf, func(w http.ResponseWriter, r *http.Request) {
 		n := reqs.Add(1)
 		if n == 1 {
 			// First request sends partial data then aborts so Read calls open().
@@ -113,7 +117,7 @@ func TestTransferStopsOnCloseDuringOpen(t *testing.T) {
 	})
 
 	cli := newMachine(t, newServer(), conf())
-	rc, err := cli.fetch(t.Context(), int64(len(content)), []api.BlobSource{{Agent: "p", URL: peerURL + digest}})
+	rc, err := cli.fetch(t.Context(), int64(len(content)), []api.BlobSource{{Agent: peerID, URL: peerURL + digest}})
 	if err != nil {
 		t.Fatalf("fetch: %v", err)
 	}
@@ -157,15 +161,16 @@ func TestTransferDropsPermanentPeerErrors(t *testing.T) {
 
 	t.Run("retries only busy peer", func(t *testing.T) {
 		var asked404, asked403, askedBusy atomic.Int32
-		url404 := badPeer(t, conf(), func(w http.ResponseWriter, r *http.Request) {
+		conf404, conf403, confBusy := conf(), conf(), conf()
+		url404 := badPeer(t, conf404, func(w http.ResponseWriter, r *http.Request) {
 			asked404.Add(1)
 			http.Error(w, "missing", http.StatusNotFound)
 		})
-		url403 := badPeer(t, conf(), func(w http.ResponseWriter, r *http.Request) {
+		url403 := badPeer(t, conf403, func(w http.ResponseWriter, r *http.Request) {
 			asked403.Add(1)
 			http.Error(w, "denied", http.StatusForbidden)
 		})
-		urlBusy := badPeer(t, conf(), func(w http.ResponseWriter, r *http.Request) {
+		urlBusy := badPeer(t, confBusy, func(w http.ResponseWriter, r *http.Request) {
 			if askedBusy.Add(1) == 1 {
 				http.Error(w, "busy", http.StatusServiceUnavailable)
 				return
@@ -174,9 +179,9 @@ func TestTransferDropsPermanentPeerErrors(t *testing.T) {
 			_, _ = w.Write(content)
 		})
 		sources := []api.BlobSource{
-			{Agent: "missing", Tier: "ssd", URL: url404 + digest},
-			{Agent: "denied", Tier: "ssd", URL: url403 + digest},
-			{Agent: "busy", Tier: "hdd", URL: urlBusy + digest},
+			{Agent: peerAgentID(t, conf404), Tier: "ssd", URL: url404 + digest},
+			{Agent: peerAgentID(t, conf403), Tier: "ssd", URL: url403 + digest},
+			{Agent: peerAgentID(t, confBusy), Tier: "hdd", URL: urlBusy + digest},
 		}
 		cli := newMachine(t, newServer(), conf())
 		rc, err := cli.fetch(t.Context(), int64(len(content)), sources)
@@ -202,11 +207,13 @@ func TestTransferDropsPermanentPeerErrors(t *testing.T) {
 
 	t.Run("stops when busy peer turns permanent and reports all errors", func(t *testing.T) {
 		var asked404, askedBusy atomic.Int32
-		url404 := badPeer(t, conf(), func(w http.ResponseWriter, r *http.Request) {
+		conf404, confBusy := conf(), conf()
+		id404, idBusy := peerAgentID(t, conf404), peerAgentID(t, confBusy)
+		url404 := badPeer(t, conf404, func(w http.ResponseWriter, r *http.Request) {
 			asked404.Add(1)
 			http.Error(w, "missing", http.StatusNotFound)
 		})
-		urlBusy := badPeer(t, conf(), func(w http.ResponseWriter, r *http.Request) {
+		urlBusy := badPeer(t, confBusy, func(w http.ResponseWriter, r *http.Request) {
 			if askedBusy.Add(1) == 1 {
 				http.Error(w, "busy", http.StatusServiceUnavailable)
 				return
@@ -214,15 +221,15 @@ func TestTransferDropsPermanentPeerErrors(t *testing.T) {
 			http.Error(w, "gone", http.StatusNotFound)
 		})
 		sources := []api.BlobSource{
-			{Agent: "missing", Tier: "ssd", URL: url404 + digest},
-			{Agent: "flaky-busy", Tier: "hdd", URL: urlBusy + digest},
+			{Agent: id404, Tier: "ssd", URL: url404 + digest},
+			{Agent: idBusy, Tier: "hdd", URL: urlBusy + digest},
 		}
 		cli := newMachine(t, newServer(), conf())
 		_, err := cli.fetch(t.Context(), int64(len(content)), sources)
 		if err == nil {
 			t.Fatal("expected error")
 		}
-		if !strings.Contains(err.Error(), "missing: answered 404") || !strings.Contains(err.Error(), "flaky-busy: answered 404") {
+		if !strings.Contains(err.Error(), id404+": answered 404") || !strings.Contains(err.Error(), idBusy+": answered 404") {
 			t.Errorf("error = %v, want both peer errors", err)
 		}
 		if asked404.Load() != 1 {

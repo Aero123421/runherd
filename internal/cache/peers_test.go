@@ -125,6 +125,12 @@ func brokenPeer(t *testing.T, conf *tls.Config, content []byte, asked *atomic.In
 func hangUp(*http.Request)       { panic(http.ErrAbortHandler) }
 func fallSilent(r *http.Request) { <-r.Context().Done() }
 
+func peerAgentID(t *testing.T, conf *tls.Config) string {
+	t.Helper()
+	id, _ := peerCertInfo(t, conf)
+	return id
+}
+
 func TestPeers(t *testing.T) {
 	t.Parallel()
 	const size = 5 << 20
@@ -132,49 +138,56 @@ func TestPeers(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		// before are the machines that are asked first.
-		before func(t *testing.T, conf func() *tls.Config) []string
+		before func(t *testing.T, conf func() *tls.Config) []api.BlobSource
 	}{
 		{name: "all is well"},
-		{name: "dead", before: func(t *testing.T, conf func() *tls.Config) []string {
+		{name: "dead", before: func(t *testing.T, conf func() *tls.Config) []api.BlobSource {
 			l, url := listen(t)
 			l.Close()
-			return []string{url}
+			return []api.BlobSource{{Agent: "dead", URL: url, Tier: "ssd"}}
 		}},
-		{name: "has it not", before: func(t *testing.T, conf func() *tls.Config) []string {
-			return []string{newMachine(t, newServer(), conf()).servePeers()}
+		{name: "has it not", before: func(t *testing.T, conf func() *tls.Config) []api.BlobSource {
+			p := conf()
+			return []api.BlobSource{{Agent: peerAgentID(t, p), URL: newMachine(t, newServer(), p).servePeers(), Tier: "ssd"}}
 		}},
-		{name: "not one of us", before: func(t *testing.T, conf func() *tls.Config) []string {
-			return []string{badPeer(t, newAgents(t)(), func(w http.ResponseWriter, r *http.Request) { t.Error("a stranger was asked") })}
+		{name: "not one of us", before: func(t *testing.T, conf func() *tls.Config) []api.BlobSource {
+			stranger := newAgents(t)()
+			return []api.BlobSource{{Agent: peerAgentID(t, stranger), URL: badPeer(t, stranger, func(w http.ResponseWriter, r *http.Request) { t.Error("a stranger was asked") }), Tier: "ssd"}}
 		}},
-		{name: "another size", before: func(t *testing.T, conf func() *tls.Config) []string {
-			return []string{badPeer(t, conf(), func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(content[1:]) })}
+		{name: "another size", before: func(t *testing.T, conf func() *tls.Config) []api.BlobSource {
+			p := conf()
+			return []api.BlobSource{{Agent: peerAgentID(t, p), URL: badPeer(t, p, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(content[1:]) }), Tier: "ssd"}}
 		}},
-		{name: "dies in the middle", before: func(t *testing.T, conf func() *tls.Config) []string {
+		{name: "dies in the middle", before: func(t *testing.T, conf func() *tls.Config) []api.BlobSource {
 			var asked atomic.Int32
 			t.Cleanup(func() {
 				if asked.Load() != 2 {
 					t.Errorf("broken machines were asked %d times", asked.Load())
 				}
 			})
-			return []string{brokenPeer(t, conf(), content, &asked, hangUp), brokenPeer(t, conf(), content, &asked, hangUp)}
+			p1, p2 := conf(), conf()
+			return []api.BlobSource{
+				{Agent: peerAgentID(t, p1), URL: brokenPeer(t, p1, content, &asked, hangUp), Tier: "ssd"},
+				{Agent: peerAgentID(t, p2), URL: brokenPeer(t, p2, content, &asked, hangUp), Tier: "ssd"},
+			}
 		}},
-		{name: "falls silent in the middle", before: func(t *testing.T, conf func() *tls.Config) []string {
-			return []string{brokenPeer(t, conf(), content, new(atomic.Int32), fallSilent)}
+		{name: "falls silent in the middle", before: func(t *testing.T, conf func() *tls.Config) []api.BlobSource {
+			p := conf()
+			return []api.BlobSource{{Agent: peerAgentID(t, p), URL: brokenPeer(t, p, content, new(atomic.Int32), fallSilent), Tier: "ssd"}}
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			conf := newAgents(t)
 			s := newServer()
-			first := newMachine(t, s, conf())
+			firstConf := conf()
+			first := newMachine(t, s, firstConf)
 			first.save("k", content)
 			good := first.servePeers()
 			if test.before != nil {
-				for i, url := range test.before(t, conf) {
-					s.sources = append(s.sources, api.BlobSource{Agent: fmt.Sprint("bad-", i), URL: url, Tier: "ssd"})
-				}
+				s.sources = append(s.sources, test.before(t, conf)...)
 			}
-			s.sources = append([]api.BlobSource{{Agent: "good", URL: good, Tier: "hdd"}}, s.sources...)
+			s.sources = append([]api.BlobSource{{Agent: peerAgentID(t, firstConf), URL: good, Tier: "hdd"}}, s.sources...)
 
 			second := newMachine(t, s, conf())
 			equal(t, "restored", second.restore("k"), content)
@@ -198,7 +211,8 @@ func TestReadWhileArriving(t *testing.T) {
 	half := len(content) / 2
 	newMachine(t, s, conf()).save("k", content)
 	more, gone := make(chan struct{}, 1), make(chan struct{}, 1)
-	s.sources = []api.BlobSource{{Tier: "ssd", URL: badPeer(t, conf(), func(w http.ResponseWriter, r *http.Request) {
+	peerConf := conf()
+	s.sources = []api.BlobSource{{Agent: peerAgentID(t, peerConf), Tier: "ssd", URL: badPeer(t, peerConf, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", fmt.Sprint(len(content)))
 		_, _ = w.Write(content[:half])
 		_ = http.NewResponseController(w).Flush()
@@ -248,7 +262,9 @@ func TestReadWhileArriving(t *testing.T) {
 	}
 
 	// Nobody can send the second half.
-	s.sources = []api.BlobSource{{Agent: "mini-3", URL: brokenPeer(t, conf(), content, new(atomic.Int32), hangUp)}}
+	brokenConf := conf()
+	brokenID := peerAgentID(t, brokenConf)
+	s.sources = []api.BlobSource{{Agent: brokenID, URL: brokenPeer(t, brokenConf, content, new(atomic.Int32), hangUp)}}
 	m = newMachine(t, s, conf())
 	logged := make(chan string, 1)
 	m.o.Log = slog.New(slog.NewTextHandler(writer(func(line []byte) { logged <- string(line) }), nil))
@@ -262,7 +278,7 @@ func TestReadWhileArriving(t *testing.T) {
 	}
 	select {
 	case line := <-logged:
-		if !strings.Contains(line, "could only send a part of a cache entry") || !strings.Contains(line, "mini-3 stopped after") {
+		if !strings.Contains(line, "could only send a part of a cache entry") || !strings.Contains(line, brokenID+" stopped after") {
 			t.Errorf("the log says %s", line)
 		}
 	case <-time.After(10 * time.Second):
@@ -287,17 +303,20 @@ func TestNoPeerHasIt(t *testing.T) {
 	}
 	l, dead := listen(t)
 	l.Close()
+	emptyConf := conf()
+	emptyID := peerAgentID(t, emptyConf)
 	sources := []api.BlobSource{
 		{Agent: "dead", URL: dead, Tier: "ssd"},
-		{Agent: "empty", URL: newMachine(t, newServer(), conf()).servePeers() + digestOf(content), Tier: "hdd"},
+		{Agent: emptyID, URL: newMachine(t, newServer(), emptyConf).servePeers() + digestOf(content), Tier: "hdd"},
 	}
 	begun := time.Now()
 	err := m.Bring(t.Context(), digestOf(content), int64(len(content)), sources)
-	if err == nil || !strings.Contains(err.Error(), "dead: ") || !strings.Contains(err.Error(), "empty: answered 404") || time.Since(begun) > startTimeout {
+	if err == nil || !strings.Contains(err.Error(), "dead: ") || !strings.Contains(err.Error(), emptyID+": answered 404") || time.Since(begun) > startTimeout {
 		t.Errorf("after %v: %v", time.Since(begun), err)
 	}
 	var asked atomic.Int32
-	sources = append(sources, api.BlobSource{Agent: "busy", Tier: "hdd", URL: badPeer(t, conf(), func(w http.ResponseWriter, r *http.Request) {
+	busyConf := conf()
+	sources = append(sources, api.BlobSource{Agent: peerAgentID(t, busyConf), Tier: "hdd", URL: badPeer(t, busyConf, func(w http.ResponseWriter, r *http.Request) {
 		if asked.Add(1) == 1 {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
@@ -313,8 +332,9 @@ func TestNoPeerHasIt(t *testing.T) {
 	// A lie must neither reach a job nor stay here.
 	wrong := slices.Clone(content)
 	wrong[1000] ^= 1
+	liarConf := conf()
 	s.set(func() {
-		s.sources = []api.BlobSource{{Agent: "liar", Tier: "ssd", URL: badPeer(t, conf(), func(w http.ResponseWriter, r *http.Request) {
+		s.sources = []api.BlobSource{{Agent: peerAgentID(t, liarConf), Tier: "ssd", URL: badPeer(t, liarConf, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Length", fmt.Sprint(len(wrong)))
 			_, _ = w.Write(wrong)
 		})}}
@@ -339,7 +359,9 @@ func TestNoPeerHasIt(t *testing.T) {
 
 func TestBring(t *testing.T) {
 	conf := newAgents(t)
-	first := newMachine(t, newServer(), conf())
+	firstConf := conf()
+	firstID := peerAgentID(t, firstConf)
+	first := newMachine(t, newServer(), firstConf)
 	content := randomBytes(3 << 20)
 	first.save("k", content)
 	first.save("empty", nil)
@@ -348,7 +370,7 @@ func TestBring(t *testing.T) {
 	for _, content := range [][]byte{content, nil} {
 		digest := digestOf(content)
 		for range 2 {
-			if err := m.Bring(t.Context(), digest, int64(len(content)), []api.BlobSource{{URL: url + digest}}); err != nil {
+			if err := m.Bring(t.Context(), digest, int64(len(content)), []api.BlobSource{{Agent: firstID, URL: url + digest}}); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -365,9 +387,11 @@ func TestBring(t *testing.T) {
 	}
 
 	content = content[1:]
-	broken := brokenPeer(t, conf(), content, new(atomic.Int32), hangUp)
-	err := m.Bring(t.Context(), digestOf(content), int64(len(content)), []api.BlobSource{{Agent: "mini-3", URL: broken}})
-	if err == nil || !strings.Contains(err.Error(), "mini-3 stopped after ") || !strings.Contains(err.Error(), "gave up after 30 attempts") {
+	brokenConf := conf()
+	brokenID := peerAgentID(t, brokenConf)
+	broken := brokenPeer(t, brokenConf, content, new(atomic.Int32), hangUp)
+	err := m.Bring(t.Context(), digestOf(content), int64(len(content)), []api.BlobSource{{Agent: brokenID, URL: broken}})
+	if err == nil || !strings.Contains(err.Error(), brokenID+" stopped after ") || !strings.Contains(err.Error(), "gave up after 30 attempts") {
 		t.Errorf("a broken transfer ended with %v", err)
 	}
 }
@@ -466,7 +490,9 @@ func TestServePeersMembership(t *testing.T) {
 	t.Parallel()
 	conf := newAgents(t)
 	s := newServer()
-	m := newMachine(t, s, conf())
+	mConf := conf()
+	mID := peerAgentID(t, mConf)
+	m := newMachine(t, s, mConf)
 	content := randomBytes(64 << 10)
 	m.save("k", content)
 	peerURL := m.servePeers()
@@ -597,7 +623,7 @@ func TestServePeersMembership(t *testing.T) {
 		}
 		if tc.want == http.StatusNotImplemented {
 			begun := time.Now()
-			if err := newMachine(t, newServer(), peerB).Bring(t.Context(), digest, int64(len(content)), []api.BlobSource{{Agent: "old", URL: peerURL + digest}}); err == nil || time.Since(begun) > 2*time.Second {
+			if err := newMachine(t, newServer(), peerB).Bring(t.Context(), digest, int64(len(content)), []api.BlobSource{{Agent: mID, URL: peerURL + digest}}); err == nil || time.Since(begun) > 2*time.Second {
 				t.Errorf("%s: Bring returned %v after %v", tc.name, err, time.Since(begun))
 			}
 		}
@@ -819,7 +845,7 @@ func TestPeerCertRotationRecovery(t *testing.T) {
 			GotConn: func(info httptrace.GotConnInfo) { reused = append(reused, info.Reused) },
 		})
 		digest := digestOf(data)
-		rc, err := cli.fetch(ctx, int64(len(data)), []api.BlobSource{{Agent: "host", URL: peerURL + digest}})
+		rc, err := cli.fetch(ctx, int64(len(data)), []api.BlobSource{{Agent: "srv-agent", URL: peerURL + digest}})
 		if err != nil {
 			return reused, err
 		}
@@ -937,7 +963,12 @@ func TestPeerCertRotationRecovery(t *testing.T) {
 			slowDone <- err
 			return
 		}
-		resp, err := raceCli.peers.Do(req)
+		racePeer, err := raceCli.peerFor("srv-agent")
+		if err != nil {
+			slowDone <- err
+			return
+		}
+		resp, err := racePeer.Do(req)
 		if err != nil {
 			slowDone <- err
 			return
@@ -959,7 +990,13 @@ func TestPeerCertRotationRecovery(t *testing.T) {
 		<-slowDone
 		t.Fatal(err)
 	}
-	warmResp, err := raceCli.peers.Do(warmReq)
+	racePeer, err := raceCli.peerFor("srv-agent")
+	if err != nil {
+		close(releaseSlow)
+		<-slowDone
+		t.Fatal(err)
+	}
+	warmResp, err := racePeer.Do(warmReq)
 	if err != nil {
 		close(releaseSlow)
 		<-slowDone
@@ -976,7 +1013,7 @@ func TestPeerCertRotationRecovery(t *testing.T) {
 	raceCtx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) { raceReused = append(raceReused, info.Reused) },
 	})
-	rc, err := raceCli.fetch(raceCtx, int64(len(slowPayload)), []api.BlobSource{{Agent: "slow", URL: slowURL + digestSlow}})
+	rc, err := raceCli.fetch(raceCtx, int64(len(slowPayload)), []api.BlobSource{{Agent: "srv-agent", URL: slowURL + digestSlow}})
 	if err != nil {
 		close(releaseSlow)
 		<-slowDone
@@ -1003,7 +1040,7 @@ func TestPeerCertRotationRecovery(t *testing.T) {
 	afterCtx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) { afterReused = append(afterReused, info.Reused) },
 	})
-	rc, err = raceCli.fetch(afterCtx, int64(len(slowPayload)), []api.BlobSource{{Agent: "slow", URL: slowURL + digestSlow}})
+	rc, err = raceCli.fetch(afterCtx, int64(len(slowPayload)), []api.BlobSource{{Agent: "srv-agent", URL: slowURL + digestSlow}})
 	if err != nil {
 		t.Fatalf("after-race fetch: %v", err)
 	}
@@ -1102,7 +1139,8 @@ func TestTransferStops(t *testing.T) {
 	first := newMachine(t, s, conf())
 	first.save("k", content)
 	gone := make(chan struct{})
-	s.sources = []api.BlobSource{{Tier: "ssd", URL: badPeer(t, conf(), func(w http.ResponseWriter, r *http.Request) {
+	peerConf := conf()
+	s.sources = []api.BlobSource{{Agent: peerAgentID(t, peerConf), Tier: "ssd", URL: badPeer(t, peerConf, func(w http.ResponseWriter, r *http.Request) {
 		<-r.Context().Done()
 		close(gone)
 	})}}

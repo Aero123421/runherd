@@ -82,12 +82,14 @@ func (s *Store) tidy(ctx context.Context) {
 	hdds := s.disks(true)
 	for _, t := range hdds {
 		s.trim(ctx, t)
+		s.flushQuarantine(t)
 	}
 	for _, t := range s.disks(false) {
 		if len(hdds) > 0 {
 			s.demoteOld(ctx, t)
 		}
 		s.trim(ctx, t)
+		s.flushQuarantine(t)
 	}
 }
 
@@ -105,7 +107,15 @@ func (s *Store) saveUses() {
 	s.mu.Unlock()
 	for p, used := range uses {
 		p.t.mu.Lock()
-		err := p.t.root.Chtimes(p.name(), used, used)
+		s.mu.Lock()
+		if p.b.on(p.t) != p || p.t.failed.Load() {
+			s.mu.Unlock()
+			p.t.mu.Unlock()
+			continue
+		}
+		file := p.name()
+		s.mu.Unlock()
+		err := p.t.root.Chtimes(file, used, used)
 		p.t.mu.Unlock()
 		_ = s.check(p.t, err)
 	}

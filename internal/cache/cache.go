@@ -65,32 +65,46 @@ type Options struct {
 
 // Cache implements agent.Cache. It is safe for concurrent use.
 type Cache struct {
-	o     Options
-	key   []byte       // signs addresses
-	start time.Time    // what the expiry of addresses counts from
-	peers *http.Client // nil without other agents
+	o       Options
+	key     []byte      // signs addresses
+	start   time.Time   // what the expiry of addresses counts from
+	peerTLS *tls.Config // cloned base config for PinPeerTLS; nil without other agents
 
 	// How long an upload that is complete waits for the server. A restart is over by
 	// then.
 	commitFor time.Duration
 	// How long an idle unfinished upload is kept before being reclaimed.
-	uploadIdle time.Duration
+	// uploadStartIdle applies before the first block begins; uploadIdle applies
+	// once a block has started arriving.
+	uploadStartIdle time.Duration
+	uploadIdle      time.Duration
 
-	mu   sync.Mutex
-	vms  map[string]*vm
-	busy map[string]int // GitLab's requests in progress, by the VM's address
+	mu       sync.Mutex
+	vms      map[string]*vm
+	busy     map[string]int        // GitLab's requests in progress, by the VM's address
+	peerPool map[string]*peerEntry // pinned per-agent transports
 }
 
 // New returns a cache without any VMs.
 func New(o Options) *Cache {
-	c := &Cache{o: o, key: make([]byte, 32), start: time.Now(), commitFor: 15 * time.Second, uploadIdle: silence, vms: map[string]*vm{}, busy: map[string]int{}}
+	c := &Cache{
+		o:               o,
+		key:             make([]byte, 32),
+		start:           time.Now(),
+		commitFor:       15 * time.Second,
+		uploadStartIdle: time.Hour,
+		uploadIdle:      silence,
+		vms:             map[string]*vm{},
+		busy:            map[string]int{},
+		peerPool:        map[string]*peerEntry{},
+	}
 	if len(o.Key) >= 32 {
 		copy(c.key, o.Key[:32])
 	} else {
 		_, _ = rand.Read(c.key) // never fails since Go 1.24
 	}
 	if o.Peer != nil {
-		c.peers = peerClient(o.Peer)
+		c.peerTLS = o.Peer.Clone()
 	}
 	return c
 }

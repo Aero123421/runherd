@@ -40,6 +40,20 @@ func preallocate(f *os.File, from, to int64) (done bool, err error) {
 	return false, &os.PathError{Op: "fallocate", Path: f.Name(), Err: failed}
 }
 
+// syncDir flushes directory metadata updates for root to disk.
+func syncDir(root *os.Root) error {
+	f, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if syncErr != nil && (errors.Is(syncErr, unix.EINVAL) || errors.Is(syncErr, unix.ENOTSUP) || errors.Is(syncErr, unix.EOPNOTSUPP)) {
+		syncErr = nil
+	}
+	return errors.Join(syncErr, closeErr)
+}
+
 // writeOut brings the content of a file to the disk in small steps. A sync does that
 // all at once, and whoever else needs the disk waits until it is over, which for a
 // large blob is a good part of a second. A server on the same machine is one of them:

@@ -40,7 +40,18 @@ const (
 	peerCheckTimeout = 3 * time.Second
 	// patience is how long another agent may take to accept some more bytes.
 	patience = 30 * time.Second
+	// maxPeerTransports bounds cached per-agent HTTP transports so churned or
+	// unexpected agent IDs cannot grow memory and idle sockets without bound.
+	maxPeerTransports = 64
+	// peerTransportTTL bounds how long an unused per-agent transport stays cached
+	// before being pruned and having its idle connections closed.
+	peerTransportTTL = 2 * time.Minute
 )
+
+type peerEntry struct {
+	tr       *peerTransport
+	lastUsed time.Time
+}
 
 type peerTransport struct {
 	mu sync.Mutex
@@ -51,10 +62,11 @@ func newPeerTransport(t *tls.Config) *peerTransport {
 	return &peerTransport{
 		tr: &http.Transport{
 			TLSClientConfig:       t.Clone(),
-			DialContext:           (&net.Dialer{Timeout: 2 * time.Second}).DialContext,
+			DialContext:           (&net.Dialer{Timeout: 2 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 			TLSHandshakeTimeout:   2 * time.Second,
 			ResponseHeaderTimeout: 5 * time.Second,
 			IdleConnTimeout:       time.Minute,
+			MaxIdleConns:          4,
 			MaxIdleConnsPerHost:   4,
 			DisableCompression:    true,
 		},
@@ -95,8 +107,69 @@ func (p *peerTransport) reset(old *http.Transport) *http.Transport {
 
 func peerClient(t *tls.Config) *http.Client {
 	return &http.Client{
-		Transport:     newPeerTransport(t),
+		Transport:     newPeerTransport(pki.PinPeerTLS(t, "", "")),
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
+func (c *Cache) peerFor(agentID string) (*http.Client, error) {
+	if c.peerTLS == nil {
+		return nil, errors.New("no other machine has it")
+	}
+	if agentID == "" || strings.TrimSpace(agentID) != agentID {
+		return nil, errors.New("peer agent ID is missing")
+	}
+	now := time.Now()
+	c.mu.Lock()
+	var evicted []*peerTransport
+	for id, e := range c.peerPool {
+		if id != agentID && now.Sub(e.lastUsed) >= peerTransportTTL {
+			evicted = append(evicted, e.tr)
+			delete(c.peerPool, id)
+		}
+	}
+	e := c.peerPool[agentID]
+	if e == nil {
+		if len(c.peerPool) >= maxPeerTransports {
+			var oldestID string
+			var oldest time.Time
+			for id, cand := range c.peerPool {
+				if oldestID == "" || cand.lastUsed.Before(oldest) {
+					oldestID, oldest = id, cand.lastUsed
+				}
+			}
+			if oldestID != "" {
+				evicted = append(evicted, c.peerPool[oldestID].tr)
+				delete(c.peerPool, oldestID)
+			}
+		}
+		e = &peerEntry{tr: newPeerTransport(pki.PinPeerTLS(c.peerTLS, agentID, ""))}
+		c.peerPool[agentID] = e
+	}
+	e.lastUsed = now
+	tr := e.tr
+	c.mu.Unlock()
+	for _, old := range evicted {
+		old.CloseIdleConnections()
+	}
+	return &http.Client{
+		Transport:     tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}, nil
+}
+
+func (c *Cache) prunePeerTransports(now time.Time) {
+	c.mu.Lock()
+	var evicted []*peerTransport
+	for id, e := range c.peerPool {
+		if now.Sub(e.lastUsed) >= peerTransportTTL {
+			evicted = append(evicted, e.tr)
+			delete(c.peerPool, id)
+		}
+	}
+	c.mu.Unlock()
+	for _, old := range evicted {
+		old.CloseIdleConnections()
 	}
 }
 
@@ -105,7 +178,7 @@ func peerClient(t *tls.Config) *http.Client {
 type transfer struct {
 	ctx     context.Context
 	stop    context.CancelFunc // cancels ctx on Close so in-flight open/askOnce abort
-	http    *http.Client
+	peerFor func(agentID string) (*http.Client, error)
 	sources []api.BlobSource // whose turn it is comes first
 	size    int64
 	off     int64 // read so far
@@ -122,11 +195,11 @@ type transfer struct {
 // fetch opens a blob on another machine, on an SSD if possible. It returns once a
 // machine has agreed to send it.
 func (c *Cache) fetch(ctx context.Context, size int64, sources []api.BlobSource) (io.ReadCloser, error) {
-	if c.peers == nil || len(sources) == 0 {
+	if c.peerTLS == nil || len(sources) == 0 {
 		return nil, errors.New("no other machine has it")
 	}
 	tctx, stop := context.WithCancel(ctx)
-	t := &transfer{ctx: tctx, stop: stop, http: c.peers, sources: slices.Clone(sources), size: size}
+	t := &transfer{ctx: tctx, stop: stop, peerFor: c.peerFor, sources: slices.Clone(sources), size: size}
 	rand.Shuffle(len(t.sources), func(i, j int) { t.sources[i], t.sources[j] = t.sources[j], t.sources[i] })
 	slices.SortStableFunc(t.sources, func(a, b api.BlobSource) int {
 		return -cmp.Compare(a.Tier, b.Tier) // ssd before hdd
@@ -166,7 +239,7 @@ func (t *transfer) open() error {
 			}
 			source := t.sources[0]
 			t.sources = t.sources[1:]
-			err := t.ask(source.URL)
+			err := t.ask(source)
 			if err == nil {
 				t.agent = source.Agent
 				t.sources = append(append(next, t.sources...), source)
@@ -196,8 +269,12 @@ func (t *transfer) open() error {
 	}
 }
 
-func (t *transfer) ask(url string) error {
-	client := t.http
+func (t *transfer) ask(source api.BlobSource) error {
+	base, err := t.peerFor(source.Agent)
+	if err != nil {
+		return err
+	}
+	client := base
 	var pt *peerTransport
 	var used *http.Transport
 	if p, ok := client.Transport.(*peerTransport); ok {
@@ -205,11 +282,11 @@ func (t *transfer) ask(url string) error {
 		used = p.current()
 		client = &http.Client{
 			Transport:     used,
-			CheckRedirect: t.http.CheckRedirect,
-			Timeout:       t.http.Timeout,
+			CheckRedirect: base.CheckRedirect,
+			Timeout:       base.Timeout,
 		}
 	}
-	reused, status, err := t.askOnce(client, url)
+	reused, status, err := t.askOnce(client, source.URL)
 	// After a control certificate rotates, a pooled keep-alive connection may
 	// still present the retired certificate and be refused with 403. Reset the
 	// idle pool and retry at most once with a fresh handshake.
@@ -218,13 +295,13 @@ func (t *transfer) ask(url string) error {
 			next := pt.reset(used)
 			client = &http.Client{
 				Transport:     next,
-				CheckRedirect: t.http.CheckRedirect,
-				Timeout:       t.http.Timeout,
+				CheckRedirect: base.CheckRedirect,
+				Timeout:       base.Timeout,
 			}
 		} else {
 			client.CloseIdleConnections()
 		}
-		_, _, err = t.askOnce(client, url)
+		_, _, err = t.askOnce(client, source.URL)
 	}
 	return err
 }
@@ -238,6 +315,10 @@ func (t *transfer) askOnce(client *http.Client, url string) (reused bool, status
 	if err != nil {
 		cancel()
 		return false, 0, err
+	}
+	if req.URL.Scheme != "https" {
+		cancel()
+		return false, 0, errors.New("peer URL must use https")
 	}
 	want := http.StatusOK
 	if t.off > 0 {

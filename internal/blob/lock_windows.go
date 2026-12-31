@@ -2,6 +2,7 @@ package blob
 
 import (
 	"context"
+	"errors"
 	"os"
 	"time"
 
@@ -19,7 +20,7 @@ func lockFile(ctx context.Context, path string) (unlock func(), err error) {
 		if err == nil {
 			return func() { f.Close() }, nil
 		}
-		if time.Now().After(deadline) {
+		if (!errors.Is(err, windows.ERROR_LOCK_VIOLATION) && !errors.Is(err, windows.ERROR_SHARING_VIOLATION)) || time.Now().After(deadline) {
 			f.Close()
 			return nil, err
 		}

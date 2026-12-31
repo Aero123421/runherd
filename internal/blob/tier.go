@@ -39,10 +39,11 @@ type tier struct {
 	failed atomic.Bool // set under Store.mu, when all blobs leave the tier
 
 	// Guarded by Store.mu.
-	unsynced        []*place // for settle
-	settling        bool
-	quarantined     map[quarantineKey]int64 // unreadable copies left on disk until replaced or verified
-	quarantineDirty bool                    // quarantined changed since quarantine.json was written
+	unsynced              []*place // for settle
+	settling              bool
+	quarantined           map[quarantineKey]int64 // unreadable copies left on disk until replaced or verified
+	quarantineDirty       bool                    // quarantined changed since quarantine.json was written
+	quarantineNeedDirSync bool                    // tier directory must be synced for quarantine.json
 
 	// Guarded by Store.mu, and changed only while mu is held as well.
 	max    int64 // what the configuration allows
@@ -199,11 +200,32 @@ func (s *Store) loadQuarantine(t *tier) error {
 	return nil
 }
 
+var (
+	preallocateFn = preallocate
+	syncDirFn     = syncDir
+)
+
+// flushQuarantine retries persisting quarantine.json if a previous save or
+// directory sync failed. Neither t.mu nor s.mu may be held.
+func (s *Store) flushQuarantine(t *tier) {
+	s.mu.Lock()
+	need := (t.quarantineDirty || t.quarantineNeedDirSync) && !t.failed.Load()
+	s.mu.Unlock()
+	if !need {
+		return
+	}
+	t.mu.Lock()
+	s.saveQuarantine(t)
+	t.mu.Unlock()
+}
+
 // saveQuarantine atomically writes t.quarantined to quarantine.json if it has
 // changed (or removes the file when empty). t.mu must be held and s.mu must not.
 func (s *Store) saveQuarantine(t *tier) {
 	s.mu.Lock()
-	if !t.quarantineDirty {
+	dirty := t.quarantineDirty
+	needDirSync := t.quarantineNeedDirSync
+	if !dirty && !needDirSync {
 		s.mu.Unlock()
 		return
 	}
@@ -212,41 +234,62 @@ func (s *Store) saveQuarantine(t *tier) {
 		entries = append(entries, quarantineEntry{Digest: k.digest, Size: size, Synced: k.synced})
 	}
 	t.quarantineDirty = false
+	t.quarantineNeedDirSync = false
 	s.mu.Unlock()
 
 	var err error
-	if len(entries) == 0 {
-		err = t.root.Remove(quarantineFile)
-		if errors.Is(err, fs.ErrNotExist) {
-			err = nil
-		}
-	} else {
-		slices.SortFunc(entries, func(a, b quarantineEntry) int {
-			return cmp.Or(cmp.Compare(a.Digest, b.Digest), cmp.Compare(boolInt(a.Synced), boolInt(b.Synced)))
-		})
-		var data []byte
-		if data, err = json.Marshal(entries); err == nil {
-			const tmp = "tmp/quarantine.tmp"
-			var f *os.File
-			if f, err = t.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600); err == nil {
-				if _, err = f.Write(data); err == nil {
-					err = f.Sync()
-				}
-				if cerr := f.Close(); err == nil {
-					err = cerr
-				}
-				if err == nil {
-					err = t.root.Rename(tmp, quarantineFile)
-				}
-				if err != nil {
-					_ = t.root.Remove(tmp)
+	var dirChanged bool
+	if dirty {
+		if len(entries) == 0 {
+			err = t.root.Remove(quarantineFile)
+			if errors.Is(err, fs.ErrNotExist) {
+				err = nil
+			} else if err == nil {
+				dirChanged = true
+			}
+		} else {
+			slices.SortFunc(entries, func(a, b quarantineEntry) int {
+				return cmp.Or(cmp.Compare(a.Digest, b.Digest), cmp.Compare(boolInt(a.Synced), boolInt(b.Synced)))
+			})
+			var data []byte
+			if data, err = json.Marshal(entries); err == nil {
+				const tmp = "tmp/quarantine.tmp"
+				var f *os.File
+				if f, err = t.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600); err == nil {
+					if _, err = f.Write(data); err == nil {
+						err = f.Sync()
+					}
+					if cerr := f.Close(); err == nil {
+						err = cerr
+					}
+					if err == nil {
+						if err = t.root.Rename(tmp, quarantineFile); err == nil {
+							dirChanged = true
+						}
+					}
+					if err != nil {
+						_ = t.root.Remove(tmp)
+					}
 				}
 			}
 		}
 	}
+	var dirSyncFailed bool
+	if err == nil && (dirChanged || needDirSync) {
+		if err = syncDirFn(t.root); err != nil {
+			dirSyncFailed = true
+		}
+	}
 	if err != nil {
 		s.mu.Lock()
-		t.quarantineDirty = true
+		if dirSyncFailed {
+			t.quarantineNeedDirSync = true
+		} else {
+			t.quarantineDirty = true
+			if needDirSync {
+				t.quarantineNeedDirSync = true
+			}
+		}
 		s.mu.Unlock()
 		if err = s.check(t, err); !t.failed.Load() {
 			s.log.Warn("could not persist quarantine state", "path", t.path, "error", err)
@@ -523,7 +566,10 @@ func (s *Store) verify(t *tier) {
 		case corrupt:
 			dropFile = file
 		case p != nil && l.synced && !p.synced:
-			// Keep the verified synced copy untouched while the newer unsynced copy settles.
+			// Keep the verified synced copy untouched and reserved while the newer unsynced copy settles.
+			if !l.quarantined {
+				s.quarantineKeyLocked(t, l.digest, true, actualSize)
+			}
 		case p == nil:
 			if b != nil && b.size != actualSize {
 				// Another tier holds an unverified copy with a different size; keep
@@ -574,8 +620,8 @@ func (s *Store) verify(t *tier) {
 			}
 		}
 		s.mu.Unlock()
-		if dropSameTier {
-			if pInfo, pErr := t.root.Lstat(finalName); pErr == nil && pInfo.Mode().IsRegular() && !os.SameFile(openedInfo, pInfo) {
+		if dropSameTier && file != finalName {
+			if pInfo, pErr := t.root.Lstat(finalName); pErr == nil && pInfo.Mode().IsRegular() {
 				dropFile = file
 			}
 		}
@@ -664,7 +710,10 @@ func (s *Store) resolveVerified(t *tier, l leftover, file string, actualSize int
 		case p != nil && (p.synced == l.synced || (!l.synced && p.twice)):
 			// The same blob has come again, and this is its file now.
 		case p != nil && l.synced && !p.synced:
-			// Keep the verified synced copy untouched while the newer unsynced copy settles.
+			// Keep the verified synced copy untouched and reserved while the newer unsynced copy settles.
+			if !l.quarantined {
+				s.quarantineKeyLocked(t, l.digest, true, actualSize)
+			}
 		case p != nil:
 			// p.synced && !l.synced && !p.twice: the final name is already in place.
 			if p.verified && p.synced && p.size == actualSize && !p.t.failed.Load() {
@@ -711,8 +760,8 @@ func (s *Store) resolveVerified(t *tier, l leftover, file string, actualSize int
 			held = 0
 		}
 		s.mu.Unlock()
-		if dropSameTier {
-			if pInfo, pErr := t.root.Lstat(finalName); pErr == nil && pInfo.Mode().IsRegular() && !os.SameFile(openedInfo, pInfo) {
+		if dropSameTier && file != finalName {
+			if pInfo, pErr := t.root.Lstat(finalName); pErr == nil && pInfo.Mode().IsRegular() {
 				dropFile = file
 			}
 		}
@@ -1034,14 +1083,23 @@ func (s *Store) hold(w *Writer, n int64, evict bool) error {
 	if n == 0 {
 		return nil
 	}
-	seen, err := preallocate(w.f, w.reserved-n, w.reserved)
+	seen, err := preallocateFn(w.f, w.reserved-n, w.reserved)
+	if err != nil {
+		s.mu.Lock()
+		w.reserved -= n
+		w.unseen -= n
+		t.held -= n
+		t.unseen -= n
+		s.mu.Unlock()
+		return s.check(t, err)
+	}
 	if seen {
 		s.mu.Lock()
 		w.unseen -= n
 		t.unseen -= n
 		s.mu.Unlock()
 	}
-	return s.check(t, err)
+	return nil
 }
 
 // yield drops blobs from a disk that something else has filled. Moving them to an
