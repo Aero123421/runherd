@@ -203,6 +203,30 @@ func (s *Store) Set(ctx context.Context, key string, value []byte) error {
 	return err
 }
 
+// CompareAndSet replaces a value only if the previous bytes still match.
+// A nil previous value requires the key to be absent.
+func (s *Store) CompareAndSet(ctx context.Context, key string, previous, value []byte) (bool, error) {
+	if key == leadTokenKey || value == nil {
+		return false, fmt.Errorf("cannot replace value for %q", key)
+	}
+	var res sql.Result
+	var err error
+	switch {
+	case previous == nil:
+		res, err = s.exec(ctx, s.sql("INSERT INTO kv (id, value) VALUES (?, ?) ON CONFLICT (id) DO NOTHING"), key, value)
+	case s.postgres:
+		res, err = s.exec(ctx, "UPDATE kv SET value = $1 WHERE id = $2 AND value = $3", value, key, previous)
+	default:
+		// SQLite also accepts text in BLOB columns. Compare the bytes read by Get.
+		res, err = s.exec(ctx, "UPDATE kv SET value = ? WHERE id = ? AND CAST(value AS BLOB) = ?", value, key, previous)
+	}
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
 // Agents.
 
 func (s *Store) Agents(ctx context.Context) ([]*Agent, error) {

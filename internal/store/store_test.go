@@ -115,6 +115,32 @@ func TestKeyValue(t *testing.T) {
 	})
 }
 
+func TestCompareAndSet(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, s *store.Store) {
+		ctx := t.Context()
+		a, b := []byte{0, 1, 255}, []byte{0, 2, 255}
+		swap := func(previous, next []byte, want bool) {
+			t.Helper()
+			ok, err := s.CompareAndSet(ctx, "marker", previous, next)
+			check(t, err)
+			if ok != want {
+				t.Fatalf("CompareAndSet(%v, %v) = %v, want %v", previous, next, ok, want)
+			}
+		}
+		swap(a, b, false)
+		swap(nil, a, true)
+		swap(nil, b, false)
+		swap(b, a, false)
+		swap(a, b, true)
+		swap(a, a, false)
+		got, err := s.Get(ctx, "marker")
+		check(t, err)
+		if !cmp.Equal(got, b) {
+			t.Fatalf("stale write changed marker to %v", got)
+		}
+	})
+}
+
 func TestJoinToken(t *testing.T) {
 	storetest.Each(t, func(t *testing.T, s *store.Store) {
 		ctx := t.Context()

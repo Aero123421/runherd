@@ -37,8 +37,9 @@ type adminAudit struct {
 // master key, so whoever can write to the database can still not cut events off, or
 // replace the whole chain by one of their own, without it showing.
 type adminMark struct {
-	Seq  int64  `json:"seq"`
-	Hash string `json:"hash"`
+	sealed []byte // bytes read from the database, for conditional updates
+	Seq    int64  `json:"seq"`
+	Hash   string `json:"hash"`
 	// Start is the newest event that was dropped because of its age.
 	Start     int64  `json:"start,omitempty"`
 	StartHash string `json:"start_hash,omitempty"`
@@ -122,8 +123,9 @@ func (l *adminAudit) mark(ctx context.Context, s *Server) (m adminMark, damage s
 		err = json.Unmarshal(plain, &m)
 	}
 	if err != nil {
-		return adminMark{}, "the server's mark at the end of the audit log was replaced", nil
+		return adminMark{sealed: sealed}, "the server's mark at the end of the audit log was replaced", nil
 	}
+	m.sealed = sealed
 	if m.Seq == 0 {
 		return m, "", nil
 	}
@@ -137,7 +139,7 @@ func (l *adminAudit) mark(ctx context.Context, s *Server) (m adminMark, damage s
 	return m, damage, nil
 }
 
-func (l *adminAudit) set(ctx context.Context, s *Server, m adminMark) error {
+func (l *adminAudit) set(ctx context.Context, s *Server, m *adminMark) error {
 	plain, err := json.Marshal(m)
 	if err != nil {
 		return err
@@ -146,12 +148,19 @@ func (l *adminAudit) set(ctx context.Context, s *Server, m adminMark) error {
 	if err != nil {
 		return err
 	}
-	if err := s.db.Set(ctx, adminMarkKey, sealed); err != nil {
+	ok, err := s.db.CompareAndSet(ctx, adminMarkKey, m.sealed, sealed)
+	if err != nil {
 		return err
 	}
+	if !ok {
+		// Re-read the mark before doing any more copying or pruning.
+		l.poke()
+		return errors.New("the audit mark changed while updating it")
+	}
+	m.sealed = sealed
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.last = m
+	l.last = *m
 	return nil
 }
 
@@ -165,7 +174,7 @@ func (l *adminAudit) pass(ctx context.Context, s *Server) error {
 		s.log.Error(damage)
 		// Nobody can tell which of the events that are there now are new, so all
 		// are copied again. Their numbers and hashes tell them apart.
-		m = adminMark{Damage: damage, At: time.Now().UTC(), Start: m.Start, StartHash: m.StartHash}
+		m = adminMark{sealed: m.sealed, Damage: damage, At: time.Now().UTC(), Start: m.Start, StartHash: m.StartHash}
 	}
 	for saved := damage == ""; ; saved = true {
 		events, err := s.db.Audit(ctx, m.Seq, 500)
@@ -174,7 +183,7 @@ func (l *adminAudit) pass(ctx context.Context, s *Server) error {
 		}
 		if len(events) == 0 {
 			if !saved {
-				return l.set(ctx, s, m)
+				return l.set(ctx, s, &m)
 			}
 			l.mu.Lock()
 			defer l.mu.Unlock()
@@ -188,7 +197,7 @@ func (l *adminAudit) pass(ctx context.Context, s *Server) error {
 		}
 		newest := events[len(events)-1]
 		m.Seq, m.Hash = newest.Seq, newest.Hash
-		if err := l.set(ctx, s, m); err != nil {
+		if err := l.set(ctx, s, &m); err != nil {
 			return err
 		}
 	}
@@ -250,7 +259,7 @@ func (l *adminAudit) tidy(ctx context.Context, s *Server) error {
 		s.log.Error(err.Error())
 		if m.Damage != err.Error() {
 			m.Damage, m.At = err.Error(), time.Now().UTC()
-			return l.set(ctx, s, m)
+			return l.set(ctx, s, &m)
 		}
 		return nil
 	} else if err != nil {
@@ -260,13 +269,12 @@ func (l *adminAudit) tidy(ctx context.Context, s *Server) error {
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
-	if err == nil && seq <= m.Seq { // later ones are not copied yet
+	if err == nil && seq > m.Start && seq <= m.Seq { // later ones are not copied yet
 		m.Start, m.StartHash = seq, hash
-	}
-	// The mark comes first. If the server ends here, events before the start do not
-	// count, and go the next time.
-	if err := l.set(ctx, s, m); err != nil {
-		return err
+		// The mark comes first. After a crash, the next pass retries the deletion.
+		if err := l.set(ctx, s, &m); err != nil {
+			return err
+		}
 	}
 	return s.db.DropAudit(ctx, m.Start)
 }

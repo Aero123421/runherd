@@ -333,3 +333,32 @@ func TestAdminTargetsExcludesRunnerDone(t *testing.T) {
 		t.Errorf("PATCH targets/acme running = %d, want 0 after RunnerDone", updated.Running)
 	}
 }
+
+func TestAuditMarkRejectsStaleWrite(t *testing.T) {
+	s, _ := openCleanupTestServer(t)
+	box, err := secrets.Open(t.Context(), config.KeySource{File: filepath.Join(t.TempDir(), "master.key")}, true)
+	adminCheck(t, err)
+	s.box = box
+	log := &s.admin.audit
+	initial, err := log.prepare(s)
+	adminCheck(t, err)
+	for _, replacement := range [][]byte{nil, {}, []byte("changed")} {
+		adminCheck(t, s.db.Set(t.Context(), adminMarkKey, initial[adminMarkKey]))
+		old, damage, err := log.mark(t.Context(), s)
+		adminCheck(t, err)
+		if damage != "" {
+			t.Fatal(damage)
+		}
+		// The stored mark changes between the retention check and saving it.
+		adminCheck(t, s.db.Set(t.Context(), adminMarkKey, replacement))
+		if err := log.set(t.Context(), s, &old); err == nil {
+			t.Error("an outdated writer replaced the current audit mark")
+		}
+		adminCheck(t, log.pass(t.Context(), s))
+		saved, _, err := log.mark(t.Context(), s)
+		adminCheck(t, err)
+		if saved.Damage == "" {
+			t.Error("the next audit pass lost the change")
+		}
+	}
+}
