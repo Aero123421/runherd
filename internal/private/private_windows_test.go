@@ -33,7 +33,9 @@ func currentUserSID(t *testing.T) *windows.SID {
 }
 
 func wantOwnACEs(me *windows.SID) int {
-	if me.IsWellKnown(windows.WinLocalSystemSid) || me.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
+	if windows.GetCurrentProcessToken().IsElevated() ||
+		me.IsWellKnown(windows.WinLocalSystemSid) ||
+		me.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
 		return 2
 	}
 	return 3
@@ -75,7 +77,15 @@ func assertOwnRights(t *testing.T, path string, me *windows.SID, wantProtected b
 	if !strings.Contains(got, ";;;SY)") || !strings.Contains(got, ";;;BA)") {
 		t.Errorf("%s missing SY or BA: %s", path, got)
 	}
-	if !me.IsWellKnown(windows.WinLocalSystemSid) && !me.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
+	elevated := windows.GetCurrentProcessToken().IsElevated()
+	if elevated && !me.IsWellKnown(windows.WinLocalSystemSid) && !me.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
+		if !strings.HasPrefix(got, "O:BA") {
+			t.Errorf("%s elevated dir not owned by BA: %s", path, got)
+		}
+		if strings.Contains(got, ";;;"+me.String()+")") {
+			t.Errorf("%s elevated dir unexpectedly grants personal SID %s: %s", path, me.String(), got)
+		}
+	} else if !me.IsWellKnown(windows.WinLocalSystemSid) && !me.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
 		if !strings.Contains(got, ";;;"+me.String()+")") {
 			t.Errorf("%s missing current user %s: %s", path, me.String(), got)
 		}
@@ -551,6 +561,81 @@ func TestVirtualServiceSID(t *testing.T) {
 	}
 	if want := "S-1-5-80-546252684-1286282659-3882792849-419902692-4169243491"; lower.String() != want {
 		t.Errorf("virtualServiceSID(runherd-server) = %s, want %s", lower.String(), want)
+	}
+}
+
+func TestOwnSDDLAndElevatedSetupToService(t *testing.T) {
+	adminSID, err := windows.StringToSid("S-1-5-21-1000-2000-3000-1001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svcSID := virtualServiceSID("runherd-server")
+	if svcSID == nil {
+		t.Fatal("virtualServiceSID returned nil")
+	}
+
+	// Elevated setup omits the admin's personal SID and assigns O:BA, matching place_windows.go.
+	elevSDDL := ownSDDLFor(adminSID, true)
+	if elevSDDL != "O:BA"+admins {
+		t.Fatalf("ownSDDLFor(admin, elevated) = %q, want %q", elevSDDL, "O:BA"+admins)
+	}
+	if strings.Contains(elevSDDL, adminSID.String()) {
+		t.Fatalf("elevated ownSDDL leaked personal SID: %s", elevSDDL)
+	}
+	elevDirSDDL := dirSDDLFor(adminSID, true)
+	if elevDirSDDL != "O:BA"+admins+also("OW") {
+		t.Fatalf("dirSDDLFor(admin, elevated) = %q, want %q", elevDirSDDL, "O:BA"+admins+also("OW"))
+	}
+
+	// Unprivileged per-user and service callers retain their own SID ACE.
+	unelevSDDL := ownSDDLFor(adminSID, false)
+	if unelevSDDL != admins+also(adminSID.String()) {
+		t.Fatalf("ownSDDLFor(admin, unprivileged) = %q, want %q", unelevSDDL, admins+also(adminSID.String()))
+	}
+	svcOwnSDDL := ownSDDLFor(svcSID, false)
+	if svcOwnSDDL != admins+also(svcSID.String()) {
+		t.Fatalf("ownSDDLFor(service, unprivileged) = %q, want %q", svcOwnSDDL, admins+also(svcSID.String()))
+	}
+
+	// ownAllowedSIDsFor excludes personal SID when elevated.
+	elevAllowed, err := ownAllowedSIDsFor(adminSID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(elevAllowed) != 2 || hasSID(elevAllowed, adminSID) {
+		t.Fatalf("ownAllowedSIDsFor(admin, elevated) unexpectedly included personal SID: %v", elevAllowed)
+	}
+	unelevAllowed, err := ownAllowedSIDsFor(adminSID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unelevAllowed) != 3 || !hasSID(unelevAllowed, adminSID) {
+		t.Fatalf("ownAllowedSIDsFor(admin, unprivileged) missing personal SID: %v", unelevAllowed)
+	}
+
+	// Fresh elevated setup dir + service grant is accepted by NT SERVICE\runherd-server.
+	freshSvcSD, err := windows.SecurityDescriptorFromString(elevSDDL + also(svcSID.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := inspectExistingSD(freshSvcSD, `C:\Runherd\server`, svcSID, []*windows.SID{svcSID}); err != nil {
+		t.Errorf("fresh elevated dir with service grant rejected by service identity: %v", err)
+	}
+
+	// Legacy dir with personal SID of elevated admin is rejected by service identity.
+	legacyPersonalSD, err := windows.SecurityDescriptorFromString("O:" + adminSID.String() + admins + also(adminSID.String()) + also(svcSID.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := inspectExistingSD(legacyPersonalSD, `C:\Runherd\server`, svcSID, []*windows.SID{svcSID}); err == nil {
+		t.Error("service identity accepted dir owned by/granting elevated admin personal SID")
+	}
+	legacyBAWithPersonalSD, err := windows.SecurityDescriptorFromString("O:BA" + admins + also(adminSID.String()) + also(svcSID.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := inspectExistingSD(legacyBAWithPersonalSD, `C:\Runherd\server`, svcSID, []*windows.SID{svcSID}); err == nil {
+		t.Error("service identity accepted dir granting elevated admin personal SID")
 	}
 }
 

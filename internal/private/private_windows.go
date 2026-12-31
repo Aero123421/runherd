@@ -27,6 +27,17 @@ const fileAllAccess = windows.STANDARD_RIGHTS_REQUIRED | windows.SYNCHRONIZE | 0
 // also gives somebody the same rights: a SID, or OW for whoever a file belongs to.
 func also(who string) string { return "(A;OICI;FA;;;" + who + ")" }
 
+func dirSDDL(me *windows.SID) string {
+	return dirSDDLFor(me, windows.GetCurrentProcessToken().IsElevated())
+}
+
+func dirSDDLFor(me *windows.SID, elevated bool) string {
+	if elevated && !me.IsWellKnown(windows.WinLocalSystemSid) && !me.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
+		return "O:BA" + admins + also("OW")
+	}
+	return admins + also("OW")
+}
+
 // Dir makes a directory for the current user, the system and administrators only,
 // unless it exists. Those above it that are missing as well become the same: whoever
 // may use a directory gets there without rights to the ones above. An existing
@@ -42,7 +53,7 @@ func Dir(path string) error {
 	}
 	h, err := openDirForInspect(target)
 	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
-		if err := mkdir(target, admins+also("OW")); err != nil && !errors.Is(err, fs.ErrExist) {
+		if err := mkdir(target, dirSDDL(me.User.Sid)); err != nil && !errors.Is(err, fs.ErrExist) {
 			return err
 		}
 		h, err = openDirForInspect(target)
@@ -149,23 +160,24 @@ func Own(path string) error {
 	if err != nil {
 		return err
 	}
-	allowed, err := ownAllowedSIDs(me.User.Sid)
+	elevated := windows.GetCurrentProcessToken().IsElevated()
+	allowed, err := ownAllowedSIDsFor(me.User.Sid, elevated)
 	if err != nil {
 		return err
 	}
-	rights := ownSDDL(me.User.Sid)
-	h, err := openDirForOwn(target)
+	rights := ownSDDLFor(me.User.Sid, elevated)
+	h, err := openDirForOwn(target, elevated)
 	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
 		if err := mkdir(target, rights); err != nil && !errors.Is(err, fs.ErrExist) {
 			return err
 		}
-		h, err = openDirForOwn(target)
+		h, err = openDirForOwn(target, elevated)
 	}
 	if err != nil {
 		return err
 	}
 	defer windows.CloseHandle(h)
-	return ownHandle(h, target, me.User.Sid, allowed, rights)
+	return ownHandleFor(h, target, me.User.Sid, allowed, rights, elevated)
 }
 
 // Ensure creates path like Own when it does not exist. When path already exists,
@@ -227,7 +239,11 @@ func walkParents(path string) (target string, err error) {
 				if !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) && !errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
 					return "", err
 				}
-				if err := mkdir(cur, admins+also("OW")); err != nil && !errors.Is(err, fs.ErrExist) {
+				parentSDDL := admins + also("OW")
+				if me, merr := windows.GetCurrentProcessToken().GetTokenUser(); merr == nil {
+					parentSDDL = dirSDDL(me.User.Sid)
+				}
+				if err := mkdir(cur, parentSDDL); err != nil && !errors.Is(err, fs.ErrExist) {
 					return "", err
 				}
 				if err := inspectDirNoReparse(cur); err != nil {
@@ -352,13 +368,24 @@ func splitPath(path string) (root string, parts []string, err error) {
 }
 
 func ownSDDL(me *windows.SID) string {
+	return ownSDDLFor(me, windows.GetCurrentProcessToken().IsElevated())
+}
+
+func ownSDDLFor(me *windows.SID, elevated bool) string {
 	if me.IsWellKnown(windows.WinLocalSystemSid) || me.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
 		return admins
+	}
+	if elevated {
+		return "O:BA" + admins
 	}
 	return admins + also(me.String())
 }
 
 func ownAllowedSIDs(me *windows.SID) ([]*windows.SID, error) {
+	return ownAllowedSIDsFor(me, windows.GetCurrentProcessToken().IsElevated())
+}
+
+func ownAllowedSIDsFor(me *windows.SID, elevated bool) ([]*windows.SID, error) {
 	sy, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
 	if err != nil {
 		return nil, err
@@ -368,7 +395,7 @@ func ownAllowedSIDs(me *windows.SID) ([]*windows.SID, error) {
 		return nil, err
 	}
 	allowed := []*windows.SID{sy, ba}
-	if !me.IsWellKnown(windows.WinLocalSystemSid) && !me.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
+	if !elevated && !me.IsWellKnown(windows.WinLocalSystemSid) && !me.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
 		allowed = append(allowed, me)
 	}
 	return allowed, nil
@@ -405,7 +432,13 @@ func inspectDirNoReparse(path string) error {
 	return checkDirHandle(h, path)
 }
 
-func openDirForOwn(path string) (windows.Handle, error) {
+func openDirForOwn(path string, elevated bool) (windows.Handle, error) {
+	if elevated {
+		h, err := openDirHandle(path, windows.READ_CONTROL|windows.WRITE_DAC|windows.WRITE_OWNER)
+		if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			return h, err
+		}
+	}
 	return openDirHandle(path, windows.READ_CONTROL|windows.WRITE_DAC)
 }
 
@@ -452,7 +485,7 @@ func checkDirHandle(h windows.Handle, path string) error {
 	return nil
 }
 
-func ownHandle(h windows.Handle, path string, me *windows.SID, allowed []*windows.SID, rights string) error {
+func ownHandleFor(h windows.Handle, path string, me *windows.SID, allowed []*windows.SID, rights string, elevated bool) error {
 	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return &os.PathError{Op: "inspect", Path: path, Err: err}
@@ -467,14 +500,15 @@ func ownHandle(h windows.Handle, path string, me *windows.SID, allowed []*window
 	if !trustedOwner(owner, me) {
 		return untrustedOwnerError(path, owner)
 	}
+	needOwner := elevated && !owner.IsWellKnown(windows.WinLocalSystemSid) && !owner.IsWellKnown(windows.WinBuiltinAdministratorsSid)
 	ok, err := daclMatches(sd, allowed)
 	if err != nil {
 		return &os.PathError{Op: "inspect", Path: path, Err: err}
 	}
-	if ok {
+	if ok && !needOwner {
 		return nil
 	}
-	return protectHandle(h, path, rights)
+	return protectHandle(h, path, rights, !ok, needOwner)
 }
 
 func untrustedOwnerError(path string, owner *windows.SID) error {
@@ -838,16 +872,35 @@ func protect(path, rights string) error {
 	return nil
 }
 
-func protectHandle(h windows.Handle, path, rights string) error {
-	sd, err := windows.SecurityDescriptorFromString(rights)
-	if err != nil {
-		return err
+func protectHandle(h windows.Handle, path, rights string, setDACL, setAdminOwner bool) error {
+	var (
+		secInfo windows.SECURITY_INFORMATION
+		owner   *windows.SID
+		acl     *windows.ACL
+	)
+	if setDACL {
+		sd, err := windows.SecurityDescriptorFromString(rights)
+		if err != nil {
+			return err
+		}
+		acl, _, err = sd.DACL()
+		if err != nil {
+			return err
+		}
+		secInfo |= windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION
 	}
-	acl, _, err := sd.DACL()
-	if err != nil {
-		return err
+	if setAdminOwner {
+		var err error
+		owner, err = windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+		if err != nil {
+			return err
+		}
+		secInfo |= windows.OWNER_SECURITY_INFORMATION
 	}
-	err = windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil)
+	if secInfo == 0 {
+		return nil
+	}
+	err := windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT, secInfo, owner, nil, acl, nil)
 	if err != nil {
 		return &os.PathError{Op: "close to others", Path: path, Err: err}
 	}

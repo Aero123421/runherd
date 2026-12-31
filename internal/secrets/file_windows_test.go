@@ -133,3 +133,107 @@ func TestOpenValidatesKeyDACLAndReparsePoints(t *testing.T) {
 		t.Error("Open created key through junction")
 	}
 }
+
+func TestKeySDDLAndServiceIdentityUpgrade(t *testing.T) {
+	adminSID, err := windows.StringToSid("S-1-5-21-1000-2000-3000-1001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherSID, err := windows.StringToSid("S-1-5-21-1000-2000-3000-1002")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svcSID := virtualServiceSID(serverService)
+	if svcSID == nil {
+		t.Fatal("virtualServiceSID returned nil")
+	}
+
+	// Elevated key creation sets O:BA and omits the elevated admin's personal SID.
+	elevKey := keySDDLFor(adminSID, true)
+	if elevKey != "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)" {
+		t.Fatalf("keySDDLFor(admin, elevated) = %q, want O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)", elevKey)
+	}
+	if strings.Contains(elevKey, adminSID.String()) {
+		t.Fatalf("elevated keySDDL leaked personal SID: %s", elevKey)
+	}
+
+	// Unprivileged per-user key creation preserves personal SID access.
+	unelevKey := keySDDLFor(adminSID, false)
+	if unelevKey != "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;"+adminSID.String()+")" {
+		t.Fatalf("keySDDLFor(admin, unprivileged) = %q", unelevKey)
+	}
+
+	svcOwners, err := allowedKeyOwners(svcSID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svcAllowed, err := allowedKeyACEs(svcOwners, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mustSD := func(sddl string) *windows.SECURITY_DESCRIPTOR {
+		t.Helper()
+		sd, err := windows.SecurityDescriptorFromString(sddl)
+		if err != nil {
+			t.Fatalf("SecurityDescriptorFromString(%q): %v", sddl, err)
+		}
+		return sd
+	}
+
+	// Fresh elevated setup key (inherited from data_dir after letUse grants svcSID).
+	for _, tc := range []struct {
+		name string
+		sddl string
+	}{
+		{"fresh_elevated_inherited_with_service", "O:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;" + svcSID.String() + ")"},
+		{"legacy_inherited_owner_rights_with_ba_owner", "O:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;OW)"},
+		{"legacy_inherited_owner_rights_with_service_owner", "O:" + svcSID.String() + "D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;OW)(A;ID;FA;;;" + svcSID.String() + ")"},
+		{"legacy_inherited_owner_rights_with_sy_owner", "O:SYD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;OW)(A;ID;FA;;;" + svcSID.String() + ")"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := inspectSD(mustSD(tc.sddl), `C:\Runherd\data\master.key`, svcOwners, svcAllowed, false); err != nil {
+				t.Errorf("service identity rejected %s (%s): %v", tc.name, tc.sddl, err)
+			}
+		})
+	}
+
+	// Fail closed on untrusted owners (including OW itself) and elevated personal SID.
+	for _, tc := range []struct {
+		name string
+		sddl string
+	}{
+		{"elevated_personal_sid_owner", "O:" + adminSID.String() + "D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;" + svcSID.String() + ")"},
+		{"elevated_personal_sid_ace", "O:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;" + adminSID.String() + ")(A;ID;FA;;;" + svcSID.String() + ")"},
+		{"untrusted_owner_with_ow", "O:" + otherSID.String() + "D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;OW)"},
+		{"ow_as_owner", "O:S-1-3-4D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)"},
+		{"users_ace_with_ow", "O:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;OW)(A;ID;FR;;;BU)"},
+		{"deny_ace", "O:BAD:P(D;;FW;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + svcSID.String() + ")"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := inspectSD(mustSD(tc.sddl), `C:\Runherd\data\master.key`, svcOwners, svcAllowed, false); err == nil {
+				t.Errorf("service identity accepted %s (%s)", tc.name, tc.sddl)
+			}
+		})
+	}
+
+	// When elevated, parentIsProtectedPrivate rejects a parent containing the admin's personal SID
+	// so writeKeyFile falls back to O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA).
+	adminOwners, err := allowedKeyOwners(adminSID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	elevParentACEs, err := allowedKeyACEs(adminOwners, adminSID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := inspectSD(mustSD("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;"+adminSID.String()+")"), `C:\Runherd\data`, adminOwners, elevParentACEs, true); err == nil {
+		t.Error("elevated parent check unexpectedly allowed personal SID inheritance")
+	}
+	if _, err := inspectSD(mustSD("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"), `C:\Runherd\data`, adminOwners, elevParentACEs, true); err != nil {
+		t.Errorf("elevated parent check rejected clean O:BA SY/BA parent: %v", err)
+	}
+	if _, err := inspectSD(mustSD("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)"), `C:\Runherd\data`, adminOwners, elevParentACEs, true); err != nil {
+		t.Errorf("elevated parent check rejected legacy OW parent with BA owner: %v", err)
+	}
+}

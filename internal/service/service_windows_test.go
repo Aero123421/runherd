@@ -82,6 +82,98 @@ func TestLetUse(t *testing.T) {
 			t.Errorf("%s: %s", path, got)
 		}
 	}
+	me, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !me.User.Sid.IsWellKnown(windows.WinLocalSystemSid) && !me.User.Sid.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
+		for _, path := range []string{config.DefaultDir("server"), data, logs} {
+			sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := sd.String()
+			if !strings.HasPrefix(got, "O:BA") {
+				t.Errorf("%s not owned by BA after elevated letUse: %s", path, got)
+			}
+			if strings.Contains(got, ";;;"+me.User.Sid.String()+")") {
+				t.Errorf("%s unexpectedly grants elevated user personal SID %s: %s", path, me.User.Sid, got)
+			}
+		}
+	}
+}
+
+func TestCheckServiceSDAndUpgradeACL(t *testing.T) {
+	adminSID, err := windows.StringToSid("S-1-5-21-1000-2000-3000-1001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherSID, err := windows.StringToSid("S-1-5-21-1000-2000-3000-1002")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svcSID := virtualServiceSID("runherd-server")
+	if svcSID == nil {
+		t.Fatal("virtualServiceSID returned nil")
+	}
+
+	mustSD := func(sddl string) *windows.SECURITY_DESCRIPTOR {
+		t.Helper()
+		sd, err := windows.SecurityDescriptorFromString(sddl)
+		if err != nil {
+			t.Fatalf("SecurityDescriptorFromString(%q): %v", sddl, err)
+		}
+		return sd
+	}
+
+	for _, tc := range []struct {
+		name    string
+		sddl    string
+		wantErr bool
+	}{
+		{"fresh_ba_sy", "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", false},
+		{"legacy_ow_ba_owner", "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)", false},
+		{"legacy_personal_sid_upgrade", "O:" + adminSID.String() + "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + adminSID.String() + ")", false},
+		{"existing_service_sid", "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + svcSID.String() + ")", false},
+		{"untrusted_users_ace", "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)", true},
+		{"untrusted_everyone_ace", "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;WD)", true},
+		{"unrelated_user_ace", "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + otherSID.String() + ")", true},
+		{"deny_ace", "O:BAD:P(D;;FW;;;WD)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", true},
+		{"untrusted_owner", "O:" + otherSID.String() + "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", true},
+		{"ow_owner", "O:S-1-3-4D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)", true},
+		{"empty_dacl", "O:BAD:P", true},
+		{"null_dacl", "O:BAD:", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, err := checkServiceSD(mustSD(tc.sddl), `C:\Runherd\data`, adminSID, svcSID, svcSID)
+			if (err != nil) != tc.wantErr {
+				t.Errorf("checkServiceSD(%s) err = %v, wantErr = %v", tc.sddl, err, tc.wantErr)
+			}
+		})
+	}
+
+	// Verify upgrade ACL revokes the elevated admin's personal SID while preserving SY, BA, OW and granting svcSID.
+	upgradeSD := mustSD("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)(A;OICI;FA;;;" + adminSID.String() + ")")
+	_, oldACL, _, err := checkServiceSD(upgradeSD, `C:\Runherd\data`, adminSID, svcSID, svcSID)
+	if err != nil {
+		t.Fatalf("checkServiceSD upgrade: %v", err)
+	}
+	if !aclHasFullAdmin(oldACL, true) {
+		t.Fatal("expected aclHasFullAdmin(true) on upgrade ACL")
+	}
+	newACL, err := buildServiceACL(oldACL, svcSID, fileAllAccess, windows.OBJECT_INHERIT_ACE|windows.CONTAINER_INHERIT_ACE, adminSID, true)
+	if err != nil {
+		t.Fatalf("buildServiceACL: %v", err)
+	}
+	if aclHasSID(newACL, adminSID) {
+		t.Error("buildServiceACL kept elevated admin personal SID")
+	}
+	if !aclHasSID(newACL, svcSID) {
+		t.Error("buildServiceACL missing service SID")
+	}
+	if !aclHasFullAdmin(newACL, true) {
+		t.Error("buildServiceACL dropped BA full inherited access")
+	}
 }
 
 func TestValidateInstallDirsAndLetUseRejectBadPaths(t *testing.T) {

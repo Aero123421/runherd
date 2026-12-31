@@ -54,10 +54,12 @@ func adminListenPlatform(ctx context.Context, dir, name string) (net.Listener, e
 	dir = filepath.Clean(dir)
 	path := filepath.Join(dir, name)
 
-	me, err := windows.GetCurrentProcessToken().GetTokenUser()
+	tok := windows.GetCurrentProcessToken()
+	me, err := tok.GetTokenUser()
 	if err != nil {
 		return nil, fmt.Errorf("inspect current token: %w", err)
 	}
+	elevated := tok.IsElevated()
 	serviceSIDs := adminWindowsServiceSIDs(adminWindowsServiceName)
 	if err := adminWindowsCheckDir(dir, me.User.Sid, serviceSIDs); err != nil {
 		return nil, err
@@ -66,7 +68,11 @@ func adminListenPlatform(ctx context.Context, dir, name string) (net.Listener, e
 		return nil, err
 	}
 
-	ownOwners, err := adminWindowsAllowedSIDs(me.User.Sid, false, nil)
+	openOwners, err := adminWindowsAllowedSIDs(me.User.Sid, false, nil)
+	if err != nil {
+		return nil, err
+	}
+	strictOwners, err := adminWindowsSocketAllowedSIDs(me.User.Sid, elevated)
 	if err != nil {
 		return nil, err
 	}
@@ -86,11 +92,11 @@ func adminListenPlatform(ctx context.Context, dir, name string) (net.Listener, e
 	// could remove a replacement socket after failover or a swap error.
 	ul.SetUnlinkOnClose(false)
 
-	sockInfo, err := adminWindowsProtectSocket(path, me.User.Sid, ownOwners)
+	sockInfo, err := adminWindowsProtectSocket(path, me.User.Sid, openOwners, strictOwners, elevated)
 	if err != nil {
 		_ = l.Close()
 		if adminWindowsHasFileID(sockInfo) {
-			_ = adminWindowsDeleteIfSameSocket(path, sockInfo, ownOwners)
+			_ = adminWindowsDeleteIfSameSocket(path, sockInfo, openOwners)
 		}
 		return nil, err
 	}
@@ -100,7 +106,7 @@ func adminListenPlatform(ctx context.Context, dir, name string) (net.Listener, e
 			return adminVerifyPeer(c, path, sockInfo, me.User.Sid)
 		},
 		closeExtra: func() {
-			_ = adminWindowsDeleteIfSameSocket(path, sockInfo, ownOwners)
+			_ = adminWindowsDeleteIfSameSocket(path, sockInfo, strictOwners)
 		},
 	}, nil
 }
@@ -234,19 +240,39 @@ func adminWindowsDeleteIfSameSocket(path string, want windows.ByHandleFileInform
 	return windows.SetFileInformationByHandle(h, windows.FileDispositionInfo, (*byte)(unsafe.Pointer(&disp)), uint32(unsafe.Sizeof(disp)))
 }
 
-func adminWindowsProtectSocket(path string, me *windows.SID, ownOwners []*windows.SID) (windows.ByHandleFileInformation, error) {
+func adminSocketSDDLFor(me *windows.SID, elevated bool) string {
+	if me.IsWellKnown(windows.WinLocalSystemSid) || me.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
+		return adminSocketAdminsSDDL
+	}
+	if elevated {
+		return "O:BA" + adminSocketAdminsSDDL
+	}
+	return adminSocketAdminsSDDL + "(A;;FA;;;" + me.String() + ")"
+}
+
+func adminWindowsSocketAllowedSIDs(me *windows.SID, elevated bool) ([]*windows.SID, error) {
+	if elevated {
+		return adminWindowsAllowedSIDs(nil, false, nil)
+	}
+	return adminWindowsAllowedSIDs(me, false, nil)
+}
+
+func adminWindowsProtectSocket(path string, me *windows.SID, openOwners, strictOwners []*windows.SID, elevated bool) (windows.ByHandleFileInformation, error) {
 	var zero windows.ByHandleFileInformation
-	h, info, err := adminWindowsOpenSocket(path, windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL|windows.WRITE_DAC, ownOwners)
+	setAdminOwner := elevated &&
+		!me.IsWellKnown(windows.WinLocalSystemSid) &&
+		!me.IsWellKnown(windows.WinBuiltinAdministratorsSid)
+	access := uint32(windows.FILE_READ_ATTRIBUTES | windows.READ_CONTROL | windows.WRITE_DAC)
+	if setAdminOwner {
+		access |= windows.WRITE_OWNER
+	}
+	h, info, err := adminWindowsOpenSocket(path, access, openOwners)
 	if err != nil {
 		return zero, err
 	}
 	defer windows.CloseHandle(h)
 
-	sddl := adminSocketAdminsSDDL
-	if !me.IsWellKnown(windows.WinLocalSystemSid) && !me.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
-		sddl += "(A;;FA;;;" + me.String() + ")"
-	}
-	sd, err := windows.SecurityDescriptorFromString(sddl)
+	sd, err := windows.SecurityDescriptorFromString(adminSocketSDDLFor(me, elevated))
 	if err != nil {
 		return info, err
 	}
@@ -254,14 +280,23 @@ func adminWindowsProtectSocket(path string, me *windows.SID, ownOwners []*window
 	if err != nil {
 		return info, err
 	}
-	if err := windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil); err != nil {
+	var owner *windows.SID
+	secInfo := windows.SECURITY_INFORMATION(windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION)
+	if setAdminOwner {
+		owner, err = windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+		if err != nil {
+			return info, err
+		}
+		secInfo |= windows.OWNER_SECURITY_INFORMATION
+	}
+	if err := windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT, secInfo, owner, nil, acl, nil); err != nil {
 		return info, err
 	}
 	verifiedSD, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return info, fmt.Errorf("verify security descriptor of %s: %w", path, err)
 	}
-	if err := adminWindowsCheckProtectedDACL(verifiedSD, path, ownOwners, ownOwners); err != nil {
+	if err := adminWindowsCheckProtectedDACL(verifiedSD, path, strictOwners, strictOwners); err != nil {
 		return info, err
 	}
 	return info, nil
@@ -271,7 +306,7 @@ func adminWindowsVerifySocketACL(path string, want windows.ByHandleFileInformati
 	if !adminWindowsHasFileID(want) {
 		return fmt.Errorf("missing pinned identity for %s", path)
 	}
-	ownOwners, err := adminWindowsAllowedSIDs(me, false, nil)
+	ownOwners, err := adminWindowsSocketAllowedSIDs(me, windows.GetCurrentProcessToken().IsElevated())
 	if err != nil {
 		return err
 	}

@@ -104,7 +104,7 @@ func isBroadSID(sid *windows.SID) bool {
 		sid.IsWellKnown(windows.WinAnonymousSid)
 }
 
-func allowedKeySIDs(me *windows.SID) ([]*windows.SID, error) {
+func allowedKeyOwners(me *windows.SID) ([]*windows.SID, error) {
 	sy, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
 	if err != nil {
 		return nil, err
@@ -113,16 +113,36 @@ func allowedKeySIDs(me *windows.SID) ([]*windows.SID, error) {
 	if err != nil {
 		return nil, err
 	}
-	allowed := appendUniqueSID(nil, sy)
-	allowed = appendUniqueSID(allowed, ba)
-	allowed = appendUniqueSID(allowed, me)
+	owners := appendUniqueSID(nil, sy)
+	owners = appendUniqueSID(owners, ba)
+	owners = appendUniqueSID(owners, me)
 	if sid := virtualServiceSID(serverService); sid != nil && !isBroadSID(sid) {
-		allowed = appendUniqueSID(allowed, sid)
+		owners = appendUniqueSID(owners, sid)
 	}
 	if sid := configuredServiceSID(serverService); sid != nil && !isBroadSID(sid) {
-		allowed = appendUniqueSID(allowed, sid)
+		owners = appendUniqueSID(owners, sid)
 	}
-	return allowed, nil
+	return owners, nil
+}
+
+// allowedKeyACEs returns the ACE SIDs permitted for an approved owner. Legacy
+// inherited OWNER RIGHTS (S-1-3-4) is permitted in the DACL (never as an owner)
+// so files created under older private directories remain readable, matching
+// private.Ensure and admin socket directory checks.
+func allowedKeyACEs(owners []*windows.SID, excludeMe *windows.SID) ([]*windows.SID, error) {
+	ow, err := windows.CreateWellKnownSid(windows.WinCreatorOwnerRightsSid)
+	if err != nil {
+		return nil, err
+	}
+	allowed := make([]*windows.SID, 0, len(owners)+1)
+	for _, s := range owners {
+		if excludeMe != nil && s.Equals(excludeMe) &&
+			!s.IsWellKnown(windows.WinLocalSystemSid) && !s.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
+			continue
+		}
+		allowed = appendUniqueSID(allowed, s)
+	}
+	return appendUniqueSID(allowed, ow), nil
 }
 
 func virtualServiceSID(service string) *windows.SID {
@@ -205,12 +225,12 @@ func aceSID(ace *windows.ACCESS_ALLOWED_ACE) (*windows.SID, bool) {
 	return sid, true
 }
 
-func inspectSD(sd *windows.SECURITY_DESCRIPTOR, path string, allowed []*windows.SID, requireProtected bool) (bool, error) {
+func inspectSD(sd *windows.SECURITY_DESCRIPTOR, path string, owners, allowedACEs []*windows.SID, requireProtected bool) (bool, error) {
 	owner, _, err := sd.Owner()
 	if err != nil {
 		return false, &os.PathError{Op: "inspect owner", Path: path, Err: err}
 	}
-	if owner == nil || !owner.IsValid() || !hasSID(allowed, owner) {
+	if owner == nil || !owner.IsValid() || !hasSID(owners, owner) {
 		return false, fmt.Errorf("%s has an untrusted owner", path)
 	}
 	control, _, err := sd.Control()
@@ -240,7 +260,7 @@ func inspectSD(sd *windows.SECURITY_DESCRIPTOR, path string, allowed []*windows.
 			return false, fmt.Errorf("%s has an unsupported access control entry", path)
 		}
 		sid, ok := aceSID(ace)
-		if !ok || !hasSID(allowed, sid) {
+		if !ok || !hasSID(allowedACEs, sid) {
 			return false, fmt.Errorf("%s grants access to an untrusted account", path)
 		}
 	}
@@ -322,9 +342,16 @@ func walkParentDir(path string) (target, parent string, parentHandle windows.Han
 }
 
 func keySDDL(me *windows.SID) string {
-	base := "D:P(A;;FA;;;SY)(A;;FA;;;BA)"
+	return keySDDLFor(me, windows.GetCurrentProcessToken().IsElevated())
+}
+
+func keySDDLFor(me *windows.SID, elevated bool) string {
+	const base = "D:P(A;;FA;;;SY)(A;;FA;;;BA)"
 	if me.IsWellKnown(windows.WinLocalSystemSid) || me.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
 		return base
+	}
+	if elevated {
+		return "O:BA" + base
 	}
 	return base + "(A;;FA;;;" + me.String() + ")"
 }
@@ -340,7 +367,11 @@ func readKeyFile(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	allowed, err := allowedKeySIDs(me.User.Sid)
+	owners, err := allowedKeyOwners(me.User.Sid)
+	if err != nil {
+		return nil, err
+	}
+	allowedACEs, err := allowedKeyACEs(owners, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -376,7 +407,7 @@ func readKeyFile(path string) ([]byte, error) {
 	if err != nil {
 		return nil, &os.PathError{Op: "inspect", Path: target, Err: err}
 	}
-	if _, err := inspectSD(sd, target, allowed, false); err != nil {
+	if _, err := inspectSD(sd, target, owners, allowedACEs, false); err != nil {
 		return nil, err
 	}
 
@@ -404,12 +435,12 @@ func readKeyFile(path string) ([]byte, error) {
 	return out, nil
 }
 
-func parentIsProtectedPrivate(parentH windows.Handle, parent string, allowed []*windows.SID) bool {
+func parentIsProtectedPrivate(parentH windows.Handle, parent string, owners, allowedACEs []*windows.SID) bool {
 	sd, err := windows.GetSecurityInfo(parentH, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return false
 	}
-	protected, err := inspectSD(sd, parent, allowed, true)
+	protected, err := inspectSD(sd, parent, owners, allowedACEs, true)
 	return err == nil && protected
 }
 
@@ -420,11 +451,23 @@ func writeKeyFile(path string, data []byte) error {
 	}
 	defer windows.CloseHandle(parentH)
 
-	me, err := windows.GetCurrentProcessToken().GetTokenUser()
+	tok := windows.GetCurrentProcessToken()
+	me, err := tok.GetTokenUser()
 	if err != nil {
 		return err
 	}
-	allowed, err := allowedKeySIDs(me.User.Sid)
+	elevated := tok.IsElevated()
+	owners, err := allowedKeyOwners(me.User.Sid)
+	if err != nil {
+		return err
+	}
+	// When elevated, do not inherit a personal SID from the parent directory;
+	// fall back to O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA) instead, matching place_windows.go.
+	var excludeMe *windows.SID
+	if elevated {
+		excludeMe = me.User.Sid
+	}
+	parentAllowedACEs, err := allowedKeyACEs(owners, excludeMe)
 	if err != nil {
 		return err
 	}
@@ -432,8 +475,9 @@ func writeKeyFile(path string, data []byte) error {
 	// Inherit directly when parent already has a protected private DACL so
 	// service installation can still propagate the server account ACE to
 	// data_dir\master.key created during setup; otherwise protect explicitly.
-	if !parentIsProtectedPrivate(parentH, parent, allowed) {
-		sd, err := windows.SecurityDescriptorFromString(keySDDL(me.User.Sid))
+	inherit := parentIsProtectedPrivate(parentH, parent, owners, parentAllowedACEs)
+	if !inherit {
+		sd, err := windows.SecurityDescriptorFromString(keySDDLFor(me.User.Sid, elevated))
 		if err != nil {
 			return err
 		}
@@ -445,7 +489,14 @@ func writeKeyFile(path string, data []byte) error {
 		return err
 	}
 	const flags = windows.FILE_FLAG_OPEN_REPARSE_POINT | windows.FILE_ATTRIBUTE_NORMAL
-	h, err := windows.CreateFile(p, windows.GENERIC_WRITE|windows.FILE_READ_ATTRIBUTES, 0, sa, windows.CREATE_NEW, flags, 0)
+	setAdminOwner := elevated && inherit &&
+		!me.User.Sid.IsWellKnown(windows.WinLocalSystemSid) &&
+		!me.User.Sid.IsWellKnown(windows.WinBuiltinAdministratorsSid)
+	access := uint32(windows.GENERIC_WRITE | windows.FILE_READ_ATTRIBUTES)
+	if setAdminOwner {
+		access |= windows.WRITE_OWNER
+	}
+	h, err := windows.CreateFile(p, access, 0, sa, windows.CREATE_NEW, flags, 0)
 	if err != nil {
 		return &os.PathError{Op: "open", Path: target, Err: err}
 	}
@@ -465,6 +516,17 @@ func writeKeyFile(path string, data []byte) error {
 	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
 		cleanup()
 		return fmt.Errorf("%s must be a regular file", target)
+	}
+	if setAdminOwner {
+		ba, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+		if err != nil {
+			cleanup()
+			return err
+		}
+		if err := windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION, ba, nil, nil, nil); err != nil {
+			cleanup()
+			return &os.PathError{Op: "set owner", Path: target, Err: err}
+		}
 	}
 	for len(data) > 0 {
 		var n uint32

@@ -266,6 +266,61 @@ func TestAdminSocketWindowsDACLAndIdentity(t *testing.T) {
 		}
 	})
 
+	t.Run("fresh elevated setup directory accepted by service identity, personal SID rejected", func(t *testing.T) {
+		svcDirOwners, err := adminWindowsAllowedSIDs(svcSID, false, []*windows.SID{svcSID})
+		if err != nil {
+			t.Fatalf("adminWindowsAllowedSIDs(svc dir owners): %v", err)
+		}
+		svcDirAllowed, err := adminWindowsAllowedSIDs(svcSID, true, []*windows.SID{svcSID})
+		if err != nil {
+			t.Fatalf("adminWindowsAllowedSIDs(svc dir allowed): %v", err)
+		}
+		fresh := mustSD(t, "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;"+svcSID.String()+")")
+		if err := adminWindowsCheckProtectedDACL(fresh, `C:\test`, svcDirAllowed, svcDirOwners); err != nil {
+			t.Fatalf("fresh elevated setup dir rejected by service identity: %v", err)
+		}
+		legacyOW := mustSD(t, "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)(A;OICI;FA;;;"+svcSID.String()+")")
+		if err := adminWindowsCheckProtectedDACL(legacyOW, `C:\test`, svcDirAllowed, svcDirOwners); err != nil {
+			t.Fatalf("legacy OW dir rejected by service identity: %v", err)
+		}
+		legacyPersonal := mustSD(t, "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;"+me.String()+")(A;OICI;FA;;;"+svcSID.String()+")")
+		if err := adminWindowsCheckProtectedDACL(legacyPersonal, `C:\test`, svcDirAllowed, svcDirOwners); err == nil {
+			t.Fatal("service identity accepted dir granting elevated admin personal SID")
+		}
+		owOwner := mustSD(t, "O:S-1-3-4D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)")
+		if err := adminWindowsCheckProtectedDACL(owOwner, `C:\test`, svcDirAllowed, svcDirOwners); err == nil {
+			t.Fatal("service identity accepted dir owned by OWNER RIGHTS")
+		}
+	})
+
+	t.Run("elevated socket SDDL omits personal SID while unprivileged preserves it", func(t *testing.T) {
+		elevSDDL := adminSocketSDDLFor(me, true)
+		if elevSDDL != "O:BA"+adminSocketAdminsSDDL {
+			t.Fatalf("adminSocketSDDLFor(admin, elevated) = %q, want %q", elevSDDL, "O:BA"+adminSocketAdminsSDDL)
+		}
+		if strings.Contains(elevSDDL, me.String()) {
+			t.Fatalf("elevated socket SDDL leaked personal SID: %s", elevSDDL)
+		}
+		elevOwners, err := adminWindowsSocketAllowedSIDs(me, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(elevOwners) != 2 || adminWindowsHasSID(elevOwners, me) {
+			t.Fatalf("elevated socket allowed SIDs leaked personal SID: %v", elevOwners)
+		}
+		unelevSDDL := adminSocketSDDLFor(me, false)
+		if unelevSDDL != adminSocketAdminsSDDL+"(A;;FA;;;"+me.String()+")" {
+			t.Fatalf("adminSocketSDDLFor(user, unprivileged) = %q", unelevSDDL)
+		}
+		unelevOwners, err := adminWindowsSocketAllowedSIDs(me, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(unelevOwners) != 3 || !adminWindowsHasSID(unelevOwners, me) {
+			t.Fatalf("unprivileged socket allowed SIDs missing user SID: %v", unelevOwners)
+		}
+	})
+
 	t.Run("file identity checks", func(t *testing.T) {
 		var zero windows.ByHandleFileInformation
 		if adminWindowsHasFileID(zero) {

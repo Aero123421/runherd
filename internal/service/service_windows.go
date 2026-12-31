@@ -367,21 +367,24 @@ func letUse(_ context.Context, account string, d Definition) error {
 	if err != nil {
 		return err
 	}
-	me, err := windows.GetCurrentProcessToken().GetTokenUser()
+	tok := windows.GetCurrentProcessToken()
+	me, err := tok.GetTokenUser()
 	if err != nil {
 		return err
 	}
+	elevated := tok.IsElevated()
+	serviceSID := serverServiceSID(d.Role)
 	settings := config.DefaultDir("")
 	logDir := filepath.Dir(LogFile(Server))
 	dirs := append([]string{logDir}, d.Writable...)
 	for i, dir := range dirs {
 		isWritable := i > 0
-		if err := private.Dir(dir); err != nil {
+		if err := ensureServiceDir(dir, d.Role.name()); err != nil {
 			return err
 		}
 		// private.Admins would take the server's files in settings\... for planted ones.
 		protect := within(settings, dir)
-		if err := validateAndGrantDir(dir, accountSID, me.User.Sid, protected, settings, isWritable, protect); err != nil {
+		if err := validateAndGrantDir(dir, accountSID, me.User.Sid, serviceSID, protected, settings, isWritable, protect, elevated); err != nil {
 			return err
 		}
 	}
@@ -394,7 +397,7 @@ func letUse(_ context.Context, account string, d Definition) error {
 			if !strings.EqualFold(filepath.Dir(file), settings) || private.CheckDir(file) != nil {
 				continue
 			}
-			if err := validateAndGrantFile(file, accountSID, me.User.Sid, realSettings); err != nil {
+			if err := validateAndGrantFile(file, accountSID, me.User.Sid, serviceSID, realSettings, elevated); err != nil {
 				return err
 			}
 		}
@@ -402,11 +405,19 @@ func letUse(_ context.Context, account string, d Definition) error {
 	return nil
 }
 
-func validateAndGrantDir(dir string, accountSID, me *windows.SID, protected protectedDirSet, settings string, forbidSettingsAncestor, protect bool) error {
+func ensureServiceDir(dir, serviceName string) error {
+	err := inspectOneDirNoReparse(dir)
+	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+		return private.Ensure(dir, serviceName)
+	}
+	return err
+}
+
+func validateAndGrantDir(dir string, accountSID, me, serviceSID *windows.SID, protected protectedDirSet, settings string, forbidSettingsAncestor, protect, elevated bool) error {
 	if err := inspectDirNoReparseChain(dir); err != nil {
 		return err
 	}
-	h, err := openForSecurity(dir, true, windows.READ_CONTROL|windows.WRITE_DAC)
+	h, err := openForSecurityFor(dir, true, windows.READ_CONTROL|windows.WRITE_DAC, elevated)
 	if err != nil {
 		return err
 	}
@@ -430,14 +441,14 @@ func validateAndGrantDir(dir string, accountSID, me *windows.SID, protected prot
 			return fmt.Errorf("%s resolves to %s, which contains the settings directory %s", dir, realPath, realSettings)
 		}
 	}
-	if err := checkHandleOwner(h, dir, me, accountSID); err != nil {
+	if err := checkHandleOwner(h, dir, me, accountSID, serviceSID); err != nil {
 		return err
 	}
-	return grantHandle(h, dir, accountSID, fileAllAccess, windows.OBJECT_INHERIT_ACE|windows.CONTAINER_INHERIT_ACE, protect)
+	return grantHandle(h, dir, accountSID, me, serviceSID, fileAllAccess, windows.OBJECT_INHERIT_ACE|windows.CONTAINER_INHERIT_ACE, protect, true, elevated)
 }
 
-func validateAndGrantFile(file string, accountSID, me *windows.SID, realSettings string) error {
-	h, err := openForSecurity(file, false, windows.READ_CONTROL|windows.WRITE_DAC)
+func validateAndGrantFile(file string, accountSID, me, serviceSID *windows.SID, realSettings string, elevated bool) error {
+	h, err := openForSecurityFor(file, false, windows.READ_CONTROL|windows.WRITE_DAC, elevated)
 	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
 		return nil
 	}
@@ -455,51 +466,189 @@ func validateAndGrantFile(file string, accountSID, me *windows.SID, realSettings
 	if !strings.EqualFold(filepath.Dir(realFile), realSettings) {
 		return fmt.Errorf("%s resolves to %s, outside settings directory %s", file, realFile, realSettings)
 	}
-	if err := checkHandleOwner(h, file, me, accountSID); err != nil {
+	if err := checkHandleOwner(h, file, me, accountSID, serviceSID); err != nil {
 		return err
 	}
-	return grantHandle(h, file, accountSID, windows.FILE_GENERIC_READ, 0, false)
+	return grantHandle(h, file, accountSID, me, serviceSID, windows.FILE_GENERIC_READ, 0, false, false, elevated)
 }
 
-func grantHandle(h windows.Handle, path string, sid *windows.SID, mask windows.ACCESS_MASK, inheritance uint32, protect bool) error {
-	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+func openForSecurityFor(path string, isDir bool, access uint32, elevated bool) (windows.Handle, error) {
+	if elevated {
+		h, err := openForSecurity(path, isDir, access|windows.WRITE_OWNER)
+		if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			return h, err
+		}
+	}
+	return openForSecurity(path, isDir, access)
+}
+
+func checkServiceSD(sd *windows.SECURITY_DESCRIPTOR, path string, me, accountSID, serviceSID *windows.SID) (*windows.SID, *windows.ACL, windows.SECURITY_DESCRIPTOR_CONTROL, error) {
+	owner, _, err := sd.Owner()
 	if err != nil {
-		return &os.PathError{Op: "inspect", Path: path, Err: err}
+		return nil, nil, 0, &os.PathError{Op: "inspect owner", Path: path, Err: err}
+	}
+	if err := checkOwnerSID(owner, path, me, accountSID, serviceSID); err != nil {
+		return nil, nil, 0, err
 	}
 	control, _, err := sd.Control()
 	if err != nil {
-		return &os.PathError{Op: "inspect", Path: path, Err: err}
+		return nil, nil, 0, &os.PathError{Op: "inspect", Path: path, Err: err}
 	}
 	if control&windows.SE_DACL_PRESENT == 0 {
-		return fmt.Errorf("%s has no access control list; restrict its permissions before granting service access", path)
+		return nil, nil, 0, fmt.Errorf("%s has no access control list; restrict its permissions before granting service access", path)
 	}
 	oldACL, _, err := sd.DACL()
-	if errors.Is(err, windows.ERROR_OBJECT_NOT_FOUND) || (err == nil && oldACL == nil) {
-		return fmt.Errorf("%s has a null access control list; restrict its permissions before granting service access", path)
+	if errors.Is(err, windows.ERROR_OBJECT_NOT_FOUND) || (err == nil && (oldACL == nil || oldACL.AceCount == 0)) {
+		return nil, nil, 0, fmt.Errorf("%s has a null or empty access control list; restrict its permissions before granting service access", path)
 	}
 	if err != nil {
-		return &os.PathError{Op: "inspect", Path: path, Err: err}
+		return nil, nil, 0, &os.PathError{Op: "inspect", Path: path, Err: err}
 	}
-	ea := windows.EXPLICIT_ACCESS{
+	for i := uint32(0); i < uint32(oldACL.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(oldACL, i, &ace); err != nil {
+			return nil, nil, 0, &os.PathError{Op: "inspect", Path: path, Err: err}
+		}
+		if ace == nil || ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+			return nil, nil, 0, fmt.Errorf("%s has an unsupported access control entry; restrict its permissions before granting service access", path)
+		}
+		sid, ok := aceSID(ace)
+		if !ok || !isTrustedServiceACESID(sid, me, accountSID, serviceSID) {
+			return nil, nil, 0, fmt.Errorf("%s grants access to %s, which is not trusted for a Runherd service path", path, sidName(sid))
+		}
+	}
+	return owner, oldACL, control, nil
+}
+
+func isTrustedServiceACESID(sid, me, accountSID, serviceSID *windows.SID) bool {
+	if sid == nil || !sid.IsValid() {
+		return false
+	}
+	return sid.IsWellKnown(windows.WinLocalSystemSid) ||
+		sid.IsWellKnown(windows.WinBuiltinAdministratorsSid) ||
+		sid.IsWellKnown(windows.WinCreatorOwnerRightsSid) ||
+		isTrustedInstallerSID(sid) ||
+		(me != nil && sid.Equals(me)) ||
+		(accountSID != nil && sid.Equals(accountSID)) ||
+		(serviceSID != nil && sid.Equals(serviceSID))
+}
+
+func aclHasSID(acl *windows.ACL, target *windows.SID) bool {
+	if acl == nil || target == nil {
+		return false
+	}
+	for i := uint32(0); i < uint32(acl.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(acl, i, &ace); err != nil || ace == nil {
+			continue
+		}
+		sid, ok := aceSID(ace)
+		if ok && sid.Equals(target) {
+			return true
+		}
+	}
+	return false
+}
+
+func aclHasFullAdmin(acl *windows.ACL, requireInherit bool) bool {
+	if acl == nil {
+		return false
+	}
+	const wantFlags = windows.OBJECT_INHERIT_ACE | windows.CONTAINER_INHERIT_ACE
+	for i := uint32(0); i < uint32(acl.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(acl, i, &ace); err != nil || ace == nil {
+			continue
+		}
+		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE || ace.Header.AceFlags&windows.INHERIT_ONLY_ACE != 0 {
+			continue
+		}
+		if requireInherit && ace.Header.AceFlags&wantFlags != wantFlags {
+			continue
+		}
+		if ace.Mask != fileAllAccess {
+			continue
+		}
+		sid, ok := aceSID(ace)
+		if ok && sid.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
+			return true
+		}
+	}
+	return false
+}
+
+func buildServiceACL(oldACL *windows.ACL, grantSID *windows.SID, mask windows.ACCESS_MASK, inheritance uint32, dropSID *windows.SID, clearInherited bool) (*windows.ACL, error) {
+	if clearInherited {
+		clearInheritedFlags(oldACL)
+	}
+	var entries []windows.EXPLICIT_ACCESS
+	if dropSID != nil && aclHasSID(oldACL, dropSID) {
+		entries = append(entries, windows.EXPLICIT_ACCESS{
+			AccessMode:  windows.REVOKE_ACCESS,
+			Inheritance: inheritance,
+			Trustee: windows.TRUSTEE{
+				TrusteeForm:  windows.TRUSTEE_IS_SID,
+				TrusteeType:  windows.TRUSTEE_IS_UNKNOWN,
+				TrusteeValue: windows.TrusteeValueFromSID(dropSID),
+			},
+		})
+	}
+	entries = append(entries, windows.EXPLICIT_ACCESS{
 		AccessPermissions: mask,
 		AccessMode:        windows.GRANT_ACCESS,
 		Inheritance:       inheritance,
 		Trustee: windows.TRUSTEE{
 			TrusteeForm:  windows.TRUSTEE_IS_SID,
 			TrusteeType:  windows.TRUSTEE_IS_UNKNOWN,
-			TrusteeValue: windows.TrusteeValueFromSID(sid),
+			TrusteeValue: windows.TrusteeValueFromSID(grantSID),
 		},
+	})
+	return windows.ACLFromEntries(entries, oldACL)
+}
+
+func grantHandle(h windows.Handle, path string, sid, me, serviceSID *windows.SID, mask windows.ACCESS_MASK, inheritance uint32, protect, isDir, elevated bool) error {
+	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return &os.PathError{Op: "inspect", Path: path, Err: err}
 	}
-	newACL, err := windows.ACLFromEntries([]windows.EXPLICIT_ACCESS{ea}, oldACL)
+	owner, oldACL, control, err := checkServiceSD(sd, path, me, sid, serviceSID)
+	if err != nil {
+		return err
+	}
+	makeProtected := protect || control&windows.SE_DACL_PROTECTED != 0
+	var dropSID *windows.SID
+	if elevated && me != nil &&
+		!me.IsWellKnown(windows.WinLocalSystemSid) &&
+		!me.IsWellKnown(windows.WinBuiltinAdministratorsSid) &&
+		!me.Equals(sid) &&
+		(serviceSID == nil || !me.Equals(serviceSID)) &&
+		(isDir || makeProtected) &&
+		aclHasFullAdmin(oldACL, isDir) {
+		dropSID = me
+	}
+	newACL, err := buildServiceACL(oldACL, sid, mask, inheritance, dropSID, makeProtected)
 	if err != nil {
 		return &os.PathError{Op: "build ACL", Path: path, Err: err}
 	}
 	secInfo := windows.SECURITY_INFORMATION(windows.DACL_SECURITY_INFORMATION)
-	if protect || control&windows.SE_DACL_PROTECTED != 0 {
+	if makeProtected {
 		clearInheritedFlags(newACL)
 		secInfo |= windows.PROTECTED_DACL_SECURITY_INFORMATION
 	}
-	if err := windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT, secInfo, nil, nil, newACL, nil); err != nil {
+	var newOwner *windows.SID
+	if elevated && me != nil &&
+		owner.Equals(me) &&
+		!me.IsWellKnown(windows.WinLocalSystemSid) &&
+		!me.IsWellKnown(windows.WinBuiltinAdministratorsSid) &&
+		!me.Equals(sid) &&
+		(serviceSID == nil || !me.Equals(serviceSID)) {
+		newOwner, err = windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+		if err != nil {
+			return err
+		}
+		secInfo |= windows.OWNER_SECURITY_INFORMATION
+	}
+	if err := windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT, secInfo, newOwner, nil, newACL, nil); err != nil {
 		return &os.PathError{Op: "grant service access", Path: path, Err: err}
 	}
 	return nil
@@ -696,10 +845,10 @@ func inspectInstallDirChain(dir string, protected protectedDirSet, settings stri
 	if err != nil {
 		return err
 	}
-	return checkHandleOwner(h, deepestPath, me.User.Sid, serviceSID)
+	return checkHandleOwner(h, deepestPath, me.User.Sid, serviceSID, serviceSID)
 }
 
-func checkHandleOwner(h windows.Handle, path string, me, serviceSID *windows.SID) error {
+func checkHandleOwner(h windows.Handle, path string, me, accountSID, serviceSID *windows.SID) error {
 	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
 	if err != nil {
 		return &os.PathError{Op: "inspect owner", Path: path, Err: err}
@@ -708,6 +857,10 @@ func checkHandleOwner(h windows.Handle, path string, me, serviceSID *windows.SID
 	if err != nil {
 		return &os.PathError{Op: "inspect owner", Path: path, Err: err}
 	}
+	return checkOwnerSID(owner, path, me, accountSID, serviceSID)
+}
+
+func checkOwnerSID(owner *windows.SID, path string, me, accountSID, serviceSID *windows.SID) error {
 	if owner == nil || !owner.IsValid() {
 		return fmt.Errorf("%s has no valid owner", path)
 	}
@@ -715,6 +868,7 @@ func checkHandleOwner(h windows.Handle, path string, me, serviceSID *windows.SID
 		owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) ||
 		isTrustedInstallerSID(owner) ||
 		(me != nil && owner.Equals(me)) ||
+		(accountSID != nil && owner.Equals(accountSID)) ||
 		(serviceSID != nil && owner.Equals(serviceSID)) {
 		return nil
 	}
