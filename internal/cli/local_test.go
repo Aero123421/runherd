@@ -30,6 +30,7 @@ import (
 	"github.com/Aero123421/runherd/internal/agent"
 	"github.com/Aero123421/runherd/internal/api"
 	"github.com/Aero123421/runherd/internal/client"
+	"github.com/Aero123421/runherd/internal/client/clienttest"
 	"github.com/Aero123421/runherd/internal/config"
 	"github.com/Aero123421/runherd/internal/hostinfo"
 	"github.com/Aero123421/runherd/internal/httpjson"
@@ -449,7 +450,7 @@ func TestEffectiveVMDirAndClean(t *testing.T) {
 
 func TestSetupAgentRetainsExistingEnrollment(t *testing.T) {
 	t.Run("other server or lookup failure keeps identity", func(t *testing.T) {
-		socket := filepath.Join(t.TempDir(), client.SocketName)
+		socket := filepath.Join(clienttest.SocketDir(t), client.SocketName)
 		l, err := net.Listen("unix", socket)
 		if err != nil {
 			t.Fatal(err)
@@ -747,7 +748,7 @@ func TestCheckTimeouts(t *testing.T) {
 
 	t.Run("setupAgent times out on hung local server and keeps identity", func(t *testing.T) {
 		release := make(chan struct{})
-		socket := filepath.Join(t.TempDir(), client.SocketName)
+		socket := filepath.Join(clienttest.SocketDir(t), client.SocketName)
 		l, err := net.Listen("unix", socket)
 		if err != nil {
 			t.Fatal(err)
@@ -777,7 +778,7 @@ func TestCheckTimeouts(t *testing.T) {
 
 	t.Run("next times out on hung local server", func(t *testing.T) {
 		release := make(chan struct{})
-		socket := filepath.Join(t.TempDir(), client.SocketName)
+		socket := filepath.Join(clienttest.SocketDir(t), client.SocketName)
 		l, err := net.Listen("unix", socket)
 		if err != nil {
 			t.Fatal(err)

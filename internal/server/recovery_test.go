@@ -33,6 +33,7 @@ import (
 	"github.com/Aero123421/runherd/internal/agent"
 	"github.com/Aero123421/runherd/internal/api"
 	"github.com/Aero123421/runherd/internal/client"
+	"github.com/Aero123421/runherd/internal/client/clienttest"
 	"github.com/Aero123421/runherd/internal/config"
 	"github.com/Aero123421/runherd/internal/fleet"
 	"github.com/Aero123421/runherd/internal/httpjson"
@@ -60,16 +61,6 @@ func (s *syncBuffer) String() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.b.String()
-}
-
-func shortTempDir(t *testing.T) string {
-	t.Helper()
-	dir, err := os.MkdirTemp("", "rhrec-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	return dir
 }
 
 func copyFile(t *testing.T, src, dst string) {
@@ -317,11 +308,11 @@ func TestRecoveryFailClosed(t *testing.T) {
 
 	t.Run("missing_and_wrong_master_key", func(t *testing.T) {
 		src := startServer(t)
-		backup := filepath.Join(shortTempDir(t), store.File)
+		backup := filepath.Join(clienttest.SocketDir(t), store.File)
 		if err := store.Copy(t.Context(), src.cfg.DataDir, backup); err != nil {
 			t.Fatal(err)
 		}
-		dir := shortTempDir(t)
+		dir := clienttest.SocketDir(t)
 		copyFile(t, backup, filepath.Join(dir, store.File))
 		cfg := makeCfg(dir)
 		if _, err := NewRecovery(t.Context(), cfg, log); err == nil {
@@ -436,7 +427,7 @@ func TestRecoveryModeHTTPFlow(t *testing.T) {
 	}
 
 	origCA, origFP := orig.ca.PEM(), orig.ca.Fingerprint()
-	backup := filepath.Join(shortTempDir(t), store.File)
+	backup := filepath.Join(clienttest.SocketDir(t), store.File)
 	if err := store.Copy(t.Context(), orig.cfg.DataDir, backup); err != nil {
 		t.Fatal(err)
 	}
@@ -446,7 +437,7 @@ func TestRecoveryModeHTTPFlow(t *testing.T) {
 	newerDir, newerLink := join("newer-host")
 	newerID := newerLink.AgentID()
 
-	recDir := shortTempDir(t)
+	recDir := clienttest.SocketDir(t)
 	copyFile(t, backup, filepath.Join(recDir, store.File))
 	copyFile(t, orig.cfg.MasterKey.File, filepath.Join(recDir, "master.key"))
 	var logs syncBuffer
@@ -577,13 +568,13 @@ func TestRecoveryKeepsRealAgentVMsAlive(t *testing.T) {
 		return dir
 	}
 	knownDir := join("live-known")
-	backup := filepath.Join(shortTempDir(t), store.File)
+	backup := filepath.Join(clienttest.SocketDir(t), store.File)
 	if err := store.Copy(t.Context(), orig.cfg.DataDir, backup); err != nil {
 		t.Fatal(err)
 	}
 	newerDir := join("live-newer")
 
-	recDir := shortTempDir(t)
+	recDir := clienttest.SocketDir(t)
 	copyFile(t, backup, filepath.Join(recDir, store.File))
 	copyFile(t, orig.cfg.MasterKey.File, filepath.Join(recDir, "master.key"))
 	var logs syncBuffer
@@ -741,7 +732,7 @@ func TestRecoveryBoundsAndSanitization(t *testing.T) {
 
 func TestRecoveryPostgresLeadership(t *testing.T) {
 	pgURL := storetest.PostgresURL(t)
-	dir1, dir2 := shortTempDir(t), shortTempDir(t)
+	dir1, dir2 := clienttest.SocketDir(t), clienttest.SocketDir(t)
 	keyPath := filepath.Join(dir1, "master.key")
 	box, err := secrets.Open(t.Context(), config.KeySource{File: keyPath}, true)
 	if err != nil {

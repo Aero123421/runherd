@@ -30,6 +30,7 @@ import (
 	"github.com/Aero123421/runherd/internal/blob"
 	"github.com/Aero123421/runherd/internal/cache"
 	"github.com/Aero123421/runherd/internal/client"
+	"github.com/Aero123421/runherd/internal/client/clienttest"
 	"github.com/Aero123421/runherd/internal/config"
 	"github.com/Aero123421/runherd/internal/github/githubtest"
 	"github.com/Aero123421/runherd/internal/hostinfo"
@@ -91,7 +92,7 @@ func newWorldIdle(t *testing.T, edit ...func(*config.Server)) *world {
 		out = &testWriter{t: t}
 	}
 	w.log = slog.New(slog.NewTextHandler(out, nil))
-	dir := t.TempDir()
+	dir := clienttest.SocketDir(t)
 	key, ca := filepath.Join(dir, "app.pem"), filepath.Join(dir, "github-ca.pem")
 	if err := errors.Join(os.WriteFile(key, w.github.KeyPEM, 0o600), os.WriteFile(ca, w.github.CAPEM(), 0o600)); err != nil {
 		t.Fatal(err)
@@ -505,7 +506,7 @@ func TestTakeover(t *testing.T) {
 		other := freeAddr(t)
 		c.URLs = append(c.URLs, "https://"+other)
 		standby = *c
-		standby.Listen, standby.DataDir = other, t.TempDir()
+		standby.Listen, standby.DataDir = other, clienttest.SocketDir(t)
 		// Before the first server runs, because both have the same list of Apps.
 		if err := standby.Finish(); err != nil {
 			t.Fatal(err)
@@ -595,7 +596,7 @@ func TestTakeoverLostLock(t *testing.T) {
 		other := freeAddr(t)
 		c.URLs = append(c.URLs, "https://"+other)
 		standby = *c
-		standby.Listen, standby.DataDir = other, t.TempDir()
+		standby.Listen, standby.DataDir = other, clienttest.SocketDir(t)
 		if err := standby.Finish(); err != nil {
 			t.Fatal(err)
 		}

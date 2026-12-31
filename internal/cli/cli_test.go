@@ -19,6 +19,7 @@ import (
 
 	"github.com/Aero123421/runherd/internal/api"
 	"github.com/Aero123421/runherd/internal/client"
+	"github.com/Aero123421/runherd/internal/client/clienttest"
 	"github.com/Aero123421/runherd/internal/config"
 	"github.com/Aero123421/runherd/internal/hostinfo"
 	"github.com/Aero123421/runherd/internal/httpjson"
@@ -27,7 +28,7 @@ import (
 
 // To stand by is no failure, except for a program that wants to see the state.
 func TestStatusOfStandby(t *testing.T) {
-	socket := filepath.Join(t.TempDir(), client.SocketName)
+	socket := filepath.Join(clienttest.SocketDir(t), client.SocketName)
 	l, err := net.Listen("unix", socket)
 	if err != nil {
 		t.Fatal(err)
@@ -52,7 +53,7 @@ func TestStatusOfStandby(t *testing.T) {
 
 // Memory need not be a whole number of GiB.
 func TestSizeList(t *testing.T) {
-	socket := filepath.Join(t.TempDir(), client.SocketName)
+	socket := filepath.Join(clienttest.SocketDir(t), client.SocketName)
 	l, err := net.Listen("unix", socket)
 	if err != nil {
 		t.Fatal(err)
