@@ -514,8 +514,9 @@ func (f *Fleet) warmExcluding(pending *store.Instance, skip map[string]bool) *st
 		if a == nil || a.unsynced || !a.free(now) || now.Before(a.restUntil) || !hasLabels(a.row.Labels, pending.Machines) || !hasLabels(a.row.Labels, i.Machines) {
 			continue
 		}
-		if best == nil || (i.State == api.InstanceReady) != (best.State == api.InstanceReady) && i.State == api.InstanceReady ||
-			i.State == best.State && i.CreatedAt.Before(best.CreatedAt) {
+		if best == nil ||
+			(i.State == api.InstanceReady) != (best.State == api.InstanceReady) && i.State == api.InstanceReady ||
+			i.State == best.State && (i.CreatedAt.Before(best.CreatedAt) || i.CreatedAt.Equal(best.CreatedAt) && i.ID < best.ID) {
 			best = i
 		}
 	}
@@ -704,6 +705,7 @@ func (f *Fleet) machines() []*scheduler.Machine {
 	for _, a := range f.agents {
 		out = append(out, f.machineFor(now, a, true))
 	}
+	slices.SortFunc(out, func(a, b *scheduler.Machine) int { return cmp.Compare(a.ID, b.ID) })
 	return out
 }
 
@@ -805,7 +807,7 @@ func (f *Fleet) placeWith(ctx context.Context, requested *store.Instance, prefer
 				switch {
 				case v.State == api.InstanceEnding:
 					ending[v.AgentID] = append(ending[v.AgentID], v)
-				case v.Purpose == api.PurposeWarm && v.AssignedAt.IsZero():
+				case v.Purpose == api.PurposeWarm && v.AssignedAt.IsZero() && !v.HadJob() && v.Runner == "":
 					idle[v.AgentID] = append(idle[v.AgentID], v)
 				}
 			}
@@ -956,6 +958,15 @@ func (f *Fleet) makeRoom(ctx context.Context, now time.Time, machines []*schedul
 	r := request(i)
 	var hold *scheduler.Machine
 	var give []*store.Instance // the fewest that are enough
+	readyCount := func(list []*store.Instance) int {
+		n := 0
+		for _, v := range list {
+			if v.State == api.InstanceReady {
+				n++
+			}
+		}
+		return n
+	}
 	for _, m := range machines {
 		// Pick already tried the machine with its current reservations.
 		if len(ending[m.ID]) == 0 && len(idle[m.ID]) == 0 {
@@ -965,18 +976,24 @@ func (f *Fleet) makeRoom(ctx context.Context, now time.Time, machines []*schedul
 		for _, v := range ending[m.ID] {
 			plan.Release(request(v))
 		}
+		idleOn := slices.Clone(idle[m.ID])
+		slices.SortFunc(idleOn, warmEvictOrder)
 		var cand []*store.Instance
-		for _, v := range idle[m.ID] {
+		for _, v := range idleOn {
 			if plan.Fits(now, r) {
 				break
 			}
-			if v.Purpose != api.PurposeWarm || v.State == api.InstanceEnding {
+			if v.Purpose != api.PurposeWarm || v.State == api.InstanceEnding || v.HadJob() || v.Runner != "" || !v.AssignedAt.IsZero() {
 				continue
 			}
 			plan.Release(request(v))
 			cand = append(cand, v)
 		}
-		if plan.Fits(now, r) && (hold == nil || len(cand) < len(give)) {
+		if plan.Fits(now, r) && (hold == nil || cmp.Or(
+			cmp.Compare(len(cand), len(give)),
+			cmp.Compare(readyCount(cand), readyCount(give)),
+			cmp.Compare(m.ID, hold.ID),
+		) < 0) {
 			hold, give = m, cand
 		}
 	}
@@ -993,6 +1010,28 @@ func (f *Fleet) makeRoom(ctx context.Context, now time.Time, machines []*schedul
 		hold.Reserve(r) // or others would be faster
 	}
 	return hold, nil
+}
+
+// warmEvictOrder orders idle warm VMs least useful first, deterministically:
+// pending before booting before ready, newest first, then ID ascending.
+func warmEvictOrder(a, b *store.Instance) int {
+	rank := func(s api.InstanceState) int {
+		switch s {
+		case api.InstancePending:
+			return 0
+		case api.InstanceBooting:
+			return 1
+		case api.InstanceReady:
+			return 2
+		default:
+			return 3
+		}
+	}
+	return cmp.Or(
+		cmp.Compare(rank(a.State), rank(b.State)),
+		b.CreatedAt.Compare(a.CreatedAt),
+		cmp.Compare(a.ID, b.ID),
+	)
 }
 
 // Offered reports whether at least one enrolled machine could ever run a size.
@@ -1053,6 +1092,9 @@ func (f *Fleet) Update(ctx context.Context, id string, change func(*store.Instan
 // ErrState means the instance is no longer in a state that allows the operation.
 var ErrState = errors.New("the VM is not in the right state")
 
+// ErrDrained means the instance's machine is drained and must not receive new work.
+var ErrDrained = fmt.Errorf("the machine is drained: %w", ErrState)
+
 // Assign gives a ready VM its work.
 func (f *Fleet) Assign(ctx context.Context, instanceID string, a api.Assignment) error {
 	a.ID = id.New("asg")
@@ -1072,6 +1114,11 @@ func (f *Fleet) Assign(ctx context.Context, instanceID string, a api.Assignment)
 	i, ok := f.live[instanceID]
 	if !ok || i.State != api.InstanceReady {
 		return ErrState
+	}
+	if ag := f.agents[i.AgentID]; ag == nil {
+		return ErrState
+	} else if ag.row.Drained {
+		return ErrDrained
 	}
 	return f.save(ctx, i, func(i *store.Instance) {
 		i.Assignment, i.State, i.AssignedAt = sealed, api.InstanceAssigned, f.now()
@@ -1740,7 +1787,7 @@ func (f *Fleet) keepWarm(ctx context.Context) error {
 	}
 	have := map[string][]*store.Instance{}
 	for _, i := range slices.Collect(maps.Values(f.live)) {
-		if i.Purpose != api.PurposeWarm || i.State == api.InstanceEnding || !i.AssignedAt.IsZero() {
+		if i.Purpose != api.PurposeWarm || i.State == api.InstanceEnding || !i.AssignedAt.IsZero() || i.HadJob() || i.Runner != "" {
 			continue
 		}
 		if reason, stale := f.staleWarm(i); stale {
@@ -1763,6 +1810,7 @@ func (f *Fleet) keepWarm(ctx context.Context) error {
 			sizes = append(sizes, s)
 		}
 	}
+	slices.Sort(sizes)
 	for _, name := range sizes {
 		w := f.cfg.Warm[name]
 		size, ok := f.cfg.Sizes[name]
@@ -1776,7 +1824,11 @@ func (f *Fleet) keepWarm(ctx context.Context) error {
 		waiting := have[name]
 		order := []api.InstanceState{api.InstanceReady, api.InstanceBooting, api.InstancePending}
 		slices.SortFunc(waiting, func(a, b *store.Instance) int {
-			return cmp.Or(cmp.Compare(slices.Index(order, a.State), slices.Index(order, b.State)), a.CreatedAt.Compare(b.CreatedAt))
+			return cmp.Or(
+				cmp.Compare(slices.Index(order, a.State), slices.Index(order, b.State)),
+				a.CreatedAt.Compare(b.CreatedAt),
+				cmp.Compare(a.ID, b.ID),
+			)
 		})
 		// One at a time, so that there is always one.
 		if n := len(waiting); n > 0 && n == want && waiting[n-1].State == api.InstanceReady && now.Sub(waiting[0].ReadyAt) > warmFor {

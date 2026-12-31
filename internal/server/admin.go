@@ -18,6 +18,7 @@ import (
 
 	"github.com/Aero123421/runherd/internal/api"
 	"github.com/Aero123421/runherd/internal/auth"
+	"github.com/Aero123421/runherd/internal/fleet"
 	"github.com/Aero123421/runherd/internal/httpjson"
 	"github.com/Aero123421/runherd/internal/id"
 	"github.com/Aero123421/runherd/internal/pki"
@@ -173,6 +174,23 @@ func adminLabels(labels map[string]string) error {
 	return nil
 }
 
+func adminLabelChanges(changes map[string]*string) error {
+	if len(changes) > 50 {
+		return httpjson.Errorf(api.CodeBadRequest, "labels: up to 50, please")
+	}
+	for k, v := range changes {
+		if !adminName.MatchString(k) {
+			return httpjson.Errorf(api.CodeBadRequest, "labels: %q is not a good name; use letters, digits and . _ -", k)
+		}
+		if v != nil {
+			if _, err := adminText("label "+k, *v, 100); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 var adminName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
 
 // adminNumber reads a whole number from the query.
@@ -232,17 +250,28 @@ func (a adminAPI) updateMachine(r *http.Request, who auth.Identity) (any, error)
 	if reason != "" {
 		detail["reason"] = reason
 	}
-	if in.Labels != nil {
+	if in.Labels != nil || in.LabelChanges != nil {
 		if !who.Can(api.RoleAdmin) {
 			return nil, httpjson.Errorf(api.CodeForbidden, "labels decide which jobs a machine gets, so changing them needs the role %s", api.RoleAdmin)
 		}
+		if in.Labels != nil && in.LabelChanges != nil {
+			return nil, httpjson.Errorf(api.CodeBadRequest, "set either labels or label_changes, not both")
+		}
+	}
+	if in.Labels != nil {
 		if err := adminLabels(in.Labels); err != nil {
 			return nil, err
 		}
 		detail["labels"] = in.Labels
 	}
-	if in.Labels == nil && in.Drained == nil {
-		return nil, httpjson.Errorf(api.CodeBadRequest, "nothing to change; set drained or labels")
+	if len(in.LabelChanges) > 0 {
+		if err := adminLabelChanges(in.LabelChanges); err != nil {
+			return nil, err
+		}
+		detail["label_changes"] = in.LabelChanges
+	}
+	if in.Labels == nil && len(in.LabelChanges) == 0 && in.Drained == nil {
+		return nil, httpjson.Errorf(api.CodeBadRequest, "nothing to change; set drained, labels or label_changes")
 	}
 	if err := a.audit(ctx, who, "machine.update", m.Name, detail); err != nil {
 		return nil, err
@@ -250,6 +279,20 @@ func (a adminAPI) updateMachine(r *http.Request, who auth.Identity) (any, error)
 	_, err = a.fleet.UpdateAgent(ctx, m.ID, func(row *store.Agent) error {
 		if in.Labels != nil {
 			row.Labels = in.Labels
+		} else if len(in.LabelChanges) > 0 {
+			if row.Labels == nil {
+				row.Labels = map[string]string{}
+			}
+			for k, v := range in.LabelChanges {
+				if v == nil {
+					delete(row.Labels, k)
+				} else {
+					row.Labels[k] = *v
+				}
+			}
+			if len(row.Labels) > 50 {
+				return httpjson.Errorf(api.CodeBadRequest, "labels: up to 50, please")
+			}
 		}
 		if in.Drained != nil {
 			row.Drained, row.DrainReason = *in.Drained, ""
@@ -263,10 +306,14 @@ func (a adminAPI) updateMachine(r *http.Request, who auth.Identity) (any, error)
 		return nil, err
 	}
 	if in.Drained != nil && *in.Drained {
-		// VMs that were started ahead of time would still get jobs. When one just
-		// got its job, the job gets another VM.
-		for _, i := range a.fleet.Instances(func(i *store.Instance) bool { return i.AgentID == m.ID && i.Purpose == api.PurposeWarm }) {
-			if err := a.fleet.End(ctx, i.ID, "the machine is drained"); err != nil && !errors.Is(err, store.ErrNotFound) {
+		// VMs that were started ahead of time would still get jobs. Recheck under
+		// the fleet lock so a resume or a concurrent claim spares the VM.
+		isIdleWarm := func(i *store.Instance) bool {
+			return i.AgentID == m.ID && i.Purpose == api.PurposeWarm && !i.HadJob() && i.Runner == "" && i.AssignedAt.IsZero()
+		}
+		for _, i := range a.fleet.Instances(isIdleWarm) {
+			err := a.fleet.EndIfDrained(ctx, i.ID, "the machine is drained", isIdleWarm)
+			if err != nil && !errors.Is(err, store.ErrNotFound) && !errors.Is(err, fleet.ErrState) {
 				return nil, err
 			}
 		}

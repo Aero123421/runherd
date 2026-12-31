@@ -75,7 +75,7 @@ func judge(now time.Time, m *Machine, r Request) (Verdict, bool) {
 		return no(true, "has %s of memory for jobs, %s needed", api.GiB(m.Room.MemoryMiB), api.GiB(r.Resources.MemoryMiB))
 	}
 	if r.Resources.DiskGiB > m.Room.DiskGiB {
-		return no(true, "has %d GiB of disk for jobs, %d needed", m.Room.DiskGiB, r.Resources.DiskGiB)
+		return no(false, "has %d GiB of disk for jobs, %d needed", m.Room.DiskGiB, r.Resources.DiskGiB)
 	}
 	switch {
 	case !m.Accepting:
@@ -189,10 +189,17 @@ func Hold(now time.Time, machines []*Machine, r Request) *Machine {
 // lacks returns how much room is missing for r, as a share of what r needs.
 func (m *Machine) lacks(r Request) float64 {
 	share := func(used, need, room int64) float64 { return float64(used+need-room) / float64(max(need, 1)) }
-	return max(0,
+	miss := max(0,
 		share(int64(m.Used.CPU), int64(r.Resources.CPU), int64(m.cpus())),
 		share(m.Used.MemoryMiB, r.Resources.MemoryMiB, m.Room.MemoryMiB),
 		share(m.Used.DiskGiB, r.Resources.DiskGiB, m.Room.DiskGiB))
+	if m.MaxVMs > 0 {
+		miss = max(miss, share(int64(m.vms()), 1, int64(m.MaxVMs)))
+	}
+	if i := slices.IndexFunc(m.Guests, func(g Guest) bool { return g.Platform == r.Platform }); i >= 0 && m.Guests[i].Max > 0 {
+		miss = max(miss, share(int64(m.Count[r.Platform.OS]), 1, int64(m.Guests[i].Max)))
+	}
+	return miss
 }
 
 // cpus is how many CPUs all guests together may have.
