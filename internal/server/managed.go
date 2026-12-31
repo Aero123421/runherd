@@ -157,7 +157,12 @@ func PrepareSetupFor(ctx context.Context, cfg config.Server, resolveOwner func()
 		return err
 	}
 	if defaultKey {
-		if _, err := secrets.Open(ctx, cfg.MasterKey, true); err != nil {
+		if dir != nil {
+			err = dir.createKey(owner)
+		} else {
+			_, err = secrets.Open(ctx, cfg.MasterKey, true)
+		}
+		if err != nil {
 			cleanup(false)
 			return err
 		}
@@ -166,12 +171,6 @@ func PrepareSetupFor(ctx context.Context, cfg config.Server, resolveOwner func()
 		if err := fchownRegularNoFollow(dbPath, owner); err != nil {
 			cleanup(defaultKey)
 			return err
-		}
-		if defaultKey {
-			if err := fchownRegularNoFollow(cfg.MasterKey.File, owner); err != nil {
-				cleanup(true)
-				return err
-			}
 		}
 		if err := dir.chown(owner); err != nil {
 			cleanup(defaultKey)

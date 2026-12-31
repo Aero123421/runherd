@@ -12,6 +12,10 @@ type setupDir struct {
 
 func (d *setupDir) close() {}
 
+func (d *setupDir) createKey(*SetupOwner) error {
+	return errors.New("setup ownership handoff is only supported on Unix")
+}
+
 func (d *setupDir) chown(*SetupOwner) error { return nil }
 
 func openSetupDir(string, *SetupOwner) (*setupDir, error) {

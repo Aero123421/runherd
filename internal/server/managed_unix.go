@@ -12,6 +12,8 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/Aero123421/runherd/internal/secrets"
 )
 
 type setupDir struct {
@@ -19,6 +21,10 @@ type setupDir struct {
 	path    string
 	created bool
 	handoff bool
+}
+
+func (d *setupDir) createKey(owner *SetupOwner) error {
+	return secrets.CreateServiceKey(d.fd, owner.UID, owner.GID)
 }
 
 func (d *setupDir) close() {

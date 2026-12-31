@@ -60,17 +60,21 @@ func parse(data []byte) (*Box, error) {
 	return &Box{master: key}, nil
 }
 
-func generate(path string) (*Box, error) {
+func newKey() (*Box, []byte) {
 	key := make([]byte, keySize)
 	_, _ = rand.Read(key) // never fails
+	return &Box{master: key}, []byte(base64.StdEncoding.EncodeToString(key) + "\n")
+}
+
+func generate(path string) (*Box, error) {
 	if err := private.Dir(filepath.Dir(path)); err != nil {
 		return nil, err
 	}
-	data := []byte(base64.StdEncoding.EncodeToString(key) + "\n")
+	box, data := newKey()
 	if err := writeKeyFile(path, data); err != nil {
 		return nil, fmt.Errorf("master key: %w", err)
 	}
-	return &Box{master: key}, nil
+	return box, nil
 }
 
 func (b *Box) aead(purpose string) (cipher.AEAD, error) {

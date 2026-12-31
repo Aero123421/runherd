@@ -304,6 +304,18 @@ func writeKeyFile(path string, data []byte) error {
 		return err
 	}
 	defer unix.Close(parentFD)
+	return writeKeyFileAt(parentFD, base, path, data, -1, -1)
+}
+
+// CreateServiceKey creates the default key in the private data directory
+// already opened and verified by setup. The directory may already belong to
+// the service account. Assign the new file using the same descriptor we wrote.
+func CreateServiceKey(dirFD, uid, gid int) error {
+	_, data := newKey()
+	return writeKeyFileAt(dirFD, "master.key", "master.key", data, uid, gid)
+}
+
+func writeKeyFileAt(parentFD int, base, path string, data []byte, uid, gid int) error {
 	fd, err := unix.Openat(parentFD, base, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 	if errors.Is(err, unix.ELOOP) {
 		return fmt.Errorf("%s must not be a symlink", path)
@@ -329,6 +341,9 @@ func writeKeyFile(path string, data []byte) error {
 	}
 	f := os.NewFile(uintptr(fd), path)
 	_, err = f.Write(data)
+	if err == nil && uid >= 0 {
+		err = f.Chown(uid, gid)
+	}
 	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
 		_ = unix.Unlinkat(parentFD, base, 0)
 		return err
