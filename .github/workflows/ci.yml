@@ -79,6 +79,10 @@ jobs:
           $dir = Join-Path $env:ProgramData 'Runherd\server'
           if (Test-Path $dir) {
             Get-ChildItem -LiteralPath $dir | Select-Object Name, Length
+            $log = Join-Path $dir 'server.log'
+            if (Test-Path $log) {
+              Select-String -LiteralPath $log -SimpleMatch 'msg="rejected local admin connection"' | Select-Object -Last 1 -ExpandProperty Line
+            }
           }
 
   # What needs Linux: the race detector everywhere, PostgreSQL, and what needs root.

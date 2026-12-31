@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/windows"
 
@@ -55,6 +56,39 @@ func TestAdminSocketWindowsFailClosed(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized || called {
 		t.Fatalf("code=%d called=%v; want 401 and handler not called", rec.Code, called)
+	}
+}
+
+func TestAdminSocketWindowsPeerPID(t *testing.T) {
+	dir := clienttest.SocketDir(t)
+	if err := private.Own(dir); err != nil {
+		t.Fatal(err)
+	}
+	l, err := adminListen(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	a := l.(*adminListener)
+	unix := a.Listener.(*net.UnixListener)
+	if err := unix.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	client, err := net.DialTimeout("unix", filepath.Join(dir, adminSocketName), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	c, err := unix.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if pid, err := adminWindowsPeerPID(c); err != nil || pid != uint32(os.Getpid()) {
+		t.Fatalf("peer PID = %d, want %d, error = %v", pid, os.Getpid(), err)
+	}
+	if name, err := a.verify(c); err != nil || name == "" {
+		t.Fatalf("local peer = %q, error = %v", name, err)
 	}
 }
 

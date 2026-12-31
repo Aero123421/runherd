@@ -32,6 +32,7 @@ type adminConn struct {
 type adminListener struct {
 	net.Listener
 	verify     func(net.Conn) (string, error)
+	onReject   func(error)
 	closeExtra func()
 	closeOnce  sync.Once
 }
@@ -49,6 +50,9 @@ func (l *adminListener) Accept() (net.Conn, error) {
 		peer, err := l.verify(c)
 		if err != nil || peer == "" {
 			_ = c.Close()
+			if l.onReject != nil {
+				l.onReject(err)
+			}
 			continue
 		}
 		return &adminConn{Conn: c, peer: peer}, nil
@@ -69,7 +73,7 @@ func (l *adminListener) Close() error {
 // verified local service account (or root / Administrators) is granted access.
 func (p *adminPart) socket(ctx context.Context, s *Server) {
 	admin := p.api()
-	p.keep(ctx, s, adminSocketName, func() (net.Listener, error) { return adminListen(ctx, s.cfg.DataDir) }, &http.Server{
+	p.keep(ctx, s, adminSocketName, func() (net.Listener, error) { return s.listenAdmin(ctx) }, &http.Server{
 		Handler: adminSocketHandler(admin),
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 			ac, ok := c.(*adminConn)
@@ -100,7 +104,7 @@ func adminSocketHandler(admin http.Handler) http.Handler {
 
 // standBy tells people on this machine until ctx ends that another server leads.
 func (s *Server) standBy(ctx context.Context) {
-	l, err := adminListen(ctx, s.cfg.DataDir)
+	l, err := s.listenAdmin(ctx)
 	if err == nil {
 		err = adminServe(ctx, l, &http.Server{Handler: httpjson.Handle(s.log, func(*http.Request) (any, error) {
 			return nil, httpjson.Errorf(api.CodeNotLeader, "another server leads, this one stands by")
@@ -109,6 +113,19 @@ func (s *Server) standBy(ctx context.Context) {
 	if err != nil {
 		s.log.Warn("commands on this machine do not work", "error", err)
 	}
+}
+
+// Log the first refused connection on a listener. Otherwise a service
+// configuration error looks like a connection reset on every CLI retry.
+func (s *Server) listenAdmin(ctx context.Context) (net.Listener, error) {
+	l, err := adminListen(ctx, s.cfg.DataDir)
+	if a, ok := l.(*adminListener); ok && s.log != nil {
+		var once sync.Once
+		a.onReject = func(err error) {
+			once.Do(func() { s.log.Warn("rejected local admin connection", "error", err) })
+		}
+	}
+	return l, err
 }
 
 // api is the admin API without anything else that the main listener serves.

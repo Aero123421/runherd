@@ -512,7 +512,7 @@ func adminWindowsPeerPID(c net.Conn) (uint32, error) {
 		return 0, fmt.Errorf("query local peer pid: %w", ioctlEr)
 	}
 	if ret != uint32(unsafe.Sizeof(pid)) || pid == 0 {
-		return 0, errors.New("local peer pid was unavailable")
+		return 0, fmt.Errorf("local peer pid was unavailable (returned %d bytes, nonzero PID %t)", ret, pid != 0)
 	}
 	return pid, nil
 }
