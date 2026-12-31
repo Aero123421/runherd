@@ -325,7 +325,7 @@ func TestBuildCoordinatorUsesBuildCleanerAndSkipsTartGuestDestroy(t *testing.T) 
 	c := newBuildCoordinator(buildOptions{
 		backend: bc,
 		state: func() api.AgentState {
-			return api.AgentState{Accepting: true, Room: api.Resources{CPU: 8, MemoryMiB: 16 << 10}}
+			return api.AgentState{Accepting: true, Room: api.Resources{CPU: 8, MemoryMiB: 16 << 10, DiskGiB: 200}}
 		},
 		vmDir:   "/vms",
 		vmSpace: roomyDisk,
@@ -349,7 +349,7 @@ func TestBuildCoordinatorUsesBuildCleanerAndSkipsTartGuestDestroy(t *testing.T) 
 	tc := newBuildCoordinator(buildOptions{
 		backend: tb,
 		state: func() api.AgentState {
-			return api.AgentState{Accepting: true, Room: api.Resources{CPU: 8, MemoryMiB: 16 << 10}}
+			return api.AgentState{Accepting: true, Room: api.Resources{CPU: 8, MemoryMiB: 16 << 10, DiskGiB: 200}}
 		},
 		vmDir:   "/vms",
 		vmSpace: roomyDisk,
@@ -537,5 +537,194 @@ func TestBuildCoordinatorGatesMacOSOnLimitsAndDoesNotSelfCancel(t *testing.T) {
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatalf("runPreparer() = %v, want nil", err)
+	}
+}
+
+type preparingFakePreparer struct {
+	fakePreparer
+	preparing atomic.Bool
+}
+
+func (p *preparingFakePreparer) Preparing() bool { return p.preparing.Load() }
+
+func TestBuildCoordinatorChecksDiskGiB(t *testing.T) {
+	b := &fakeBuildBackend{}
+	state := api.AgentState{
+		Accepting: true,
+		Room:      api.Resources{CPU: 8, MemoryMiB: 16 << 10, DiskGiB: 128},
+		CPURatio:  1,
+	}
+	used := api.Resources{DiskGiB: 80} // 48 GiB remaining
+	c := newBuildCoordinator(buildOptions{
+		backend: b,
+		state:   func() api.AgentState { return state },
+		usage:   func() (api.Resources, int) { return used, 1 },
+		vmDir:   "/vms",
+		vmSpace: roomyDisk,
+	})
+
+	if c.canStartMacOS() {
+		t.Fatal("canStartMacOS() = true with only 48 GiB disk remaining, want false")
+	}
+	err := c.Build(t.Context(), vm.Build{ID: "bld_disk", Resources: api.Resources{CPU: 2, MemoryMiB: 2 << 10, DiskGiB: 64}})
+	if err == nil || !strings.Contains(err.Error(), "disk") {
+		t.Fatalf("Build() err = %v, want insufficient disk error", err)
+	}
+	if b.buildCalls.Load() != 0 {
+		t.Fatal("backend.Build should not run when DiskGiB is insufficient")
+	}
+
+	used.DiskGiB = 28 // 100 GiB remaining
+	if !c.canStartMacOS() {
+		t.Fatal("canStartMacOS() = false with 100 GiB disk remaining, want true")
+	}
+}
+
+func TestBuildCoordinatorIsBuildingIncludesPreparing(t *testing.T) {
+	prep := &preparingFakePreparer{}
+	var imgBuild atomic.Bool
+	c := newBuildCoordinator(buildOptions{
+		backend: &fakeBuildBackend{name: "tart"},
+		own:     prep,
+		imagesBuilding: func() api.Resources {
+			if imgBuild.Load() {
+				return api.Resources{CPU: 2, MemoryMiB: 2 << 10, DiskGiB: 64}
+			}
+			return api.Resources{}
+		},
+	})
+	if c.isBuilding() {
+		t.Fatal("isBuilding() = true when idle")
+	}
+	prep.preparing.Store(true)
+	if !c.isBuilding() {
+		t.Fatal("isBuilding() = false while preparer is downloading/preparing")
+	}
+	prep.preparing.Store(false)
+	imgBuild.Store(true)
+	if !c.isBuilding() {
+		t.Fatal("isBuilding() = false while Linux image build is active")
+	}
+	imgBuild.Store(false)
+	prep.setBuilding(api.Resources{CPU: 2, MemoryMiB: 4 << 10, DiskGiB: 100})
+	if !c.isBuilding() {
+		t.Fatal("isBuilding() = false while macOS build VM is reserved")
+	}
+}
+
+func TestBuildCoordinatorReapIsNonBlocking(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+	var calls atomic.Int32
+	b := &fakeBuildBackend{
+		destroyFn: func(context.Context, string) error {
+			if calls.Add(1) == 1 {
+				close(started)
+				<-release
+			}
+			return nil
+		},
+	}
+	c := newBuildCoordinator(buildOptions{
+		backend: b,
+		vmDir:   "/vms",
+		vmSpace: roomyDisk,
+	})
+	c.mu.Lock()
+	c.leaked = &leakedBuild{id: "bld_slow", size: api.Resources{CPU: 2, MemoryMiB: 2 << 10, DiskGiB: 64}}
+	c.nextReap = time.Now().Add(-time.Second)
+	c.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		c.reap(t.Context())
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("reap() blocked waiting for slow cleanup")
+	}
+	<-started
+	// Repeated ticks while reap is in flight must not start duplicate cleanups.
+	c.reap(t.Context())
+	if calls.Load() != 1 {
+		t.Fatalf("duplicate reap started while first was in flight: calls=%d", calls.Load())
+	}
+	close(release)
+	waitUntil(t, "leaked build cleared", func() bool { return !c.hasLeaked() })
+}
+
+func TestBuildCoordinatorWaitReapAndCanceledReapNow(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+	var calls atomic.Int32
+	b := &fakeBuildBackend{
+		destroyFn: func(context.Context, string) error {
+			calls.Add(1)
+			close(started)
+			<-release
+			return nil
+		},
+	}
+	c := newBuildCoordinator(buildOptions{
+		backend: b,
+		vmDir:   "/vms",
+		vmSpace: roomyDisk,
+	})
+	c.mu.Lock()
+	c.leaked = &leakedBuild{id: "bld_wait", size: api.Resources{CPU: 2, MemoryMiB: 2 << 10, DiskGiB: 64}}
+	c.nextReap = time.Now().Add(-time.Second)
+	c.mu.Unlock()
+
+	c.reap(t.Context())
+	<-started
+
+	waited := make(chan struct{})
+	go func() {
+		c.waitReap()
+		close(waited)
+	}()
+	select {
+	case <-waited:
+		t.Fatal("waitReap() returned while reap goroutine was still running")
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-waited:
+	case <-time.After(time.Second):
+		t.Fatal("waitReap() did not return after reap goroutine finished")
+	}
+	if c.reaping.Load() {
+		t.Fatal("reaping flag still true after waitReap()")
+	}
+
+	// Non-forced reapNow with an already-canceled context must not start cleanup.
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	c.mu.Lock()
+	c.leaked = &leakedBuild{id: "bld_canceled", size: api.Resources{CPU: 2, MemoryMiB: 2 << 10, DiskGiB: 64}}
+	c.nextReap = time.Now().Add(-time.Second)
+	c.mu.Unlock()
+	if err := c.reapNow(canceled, false); !errors.Is(err, context.Canceled) {
+		t.Fatalf("reapNow(canceled, false) = %v, want context.Canceled", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("canceled reapNow started backend cleanup: calls=%d", calls.Load())
 	}
 }

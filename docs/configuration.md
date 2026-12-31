@@ -68,7 +68,7 @@ master_key:                         # encrypts the secrets in the database
   # command: [vault, kv, get, -field=key, secret/runherd]   prints the key instead
 
 proxy: http://proxy.example.com:3128                    # example. For the server itself. Default: as in the environment.
-ca_file: /etc/ssl/company-ca.pem                        # example. More certificates to trust, here and in Linux images.
+ca_file: /etc/ssl/company-ca.pem                        # example. Extra certificates for the server and Linux and macOS images.
 
 log:
   level: info                       # debug, info, warn, error

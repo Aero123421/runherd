@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/netip"
 	"net/url"
@@ -167,8 +168,9 @@ type Backend struct {
 	configGen   uint64              // incremented on every Configure call
 	controls    map[string]*control // by name of the VM
 	yielding    bool
-	listOwn     func() ([]netip.Prefix, error) // nil uses ownAddresses; overridden in tests
-	listBridges func() ([]netip.Prefix, error) // nil uses bridgePrefixes; overridden in tests
+	listOwn     func() ([]netip.Prefix, error)                          // nil uses ownAddresses; overridden in tests
+	listBridges func() ([]netip.Prefix, error)                          // nil uses bridgePrefixes; overridden in tests
+	dial        func(context.Context, string, string) (net.Conn, error) // nil uses net.Dialer.DialContext; overridden in tests
 }
 
 var _ interface {
@@ -216,6 +218,13 @@ func (b *Backend) Building() api.Resources {
 	b.images.mu.Lock()
 	defer b.images.mu.Unlock()
 	return b.images.reserved
+}
+
+// Preparing reports whether a macOS image download or build is currently in progress.
+func (b *Backend) Preparing() bool {
+	b.images.mu.Lock()
+	defer b.images.mu.Unlock()
+	return b.images.building != "" || b.images.reserved != (api.Resources{})
 }
 
 // Changed is signalled when a state of a macOS image has changed.
@@ -338,10 +347,44 @@ func (b *Backend) macOSUsedLocked(exclude string) (int, error) {
 	}
 	if b.macOSBuilding {
 		n++
-	} else if b.exists(workPrefix + "macos") {
+	} else if b.macOSWorkExists() {
 		n++
 	}
 	return n, nil
+}
+
+func (b *Backend) macOSWorkExists() bool {
+	_, err := os.Lstat(filepath.Join(b.vmDir(workPrefix+"macos"), "config.json"))
+	return !errors.Is(err, os.ErrNotExist)
+}
+
+func (b *Backend) macOSBuildSlotUsed() bool {
+	b.slotMu.Lock()
+	defer b.slotMu.Unlock()
+	return b.macOSBuilding || b.macOSWorkExists()
+}
+
+// cleanStaleMacOSWork removes a leftover runherd-work-macos VM when no macOS
+// image build holds the builder slot. It reports whether anything was removed.
+func (b *Backend) cleanStaleMacOSWork(ctx context.Context) (bool, error) {
+	b.slotMu.Lock()
+	busy := b.macOSBuilding
+	b.slotMu.Unlock()
+	if busy {
+		return false, nil
+	}
+	const name = workPrefix + "macos"
+	_, vmErr := os.Lstat(b.vmDir(name))
+	_, guestErr := os.Lstat(b.guestDir(name))
+	if errors.Is(vmErr, os.ErrNotExist) && errors.Is(guestErr, os.ErrNotExist) {
+		return false, nil
+	}
+	cleanCtx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	if err := b.remove(cleanCtx, name); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (b *Backend) acquireMacOSSlot(name string) (func(), error) {
@@ -385,14 +428,19 @@ func (b *Backend) tryAcquireMacOSBuild() (bool, error) {
 	return true, nil
 }
 
-func (b *Backend) releaseMacOSBuild() {
+func (b *Backend) releaseMacOSBuild() bool {
 	b.slotMu.Lock()
+	was := b.macOSBuilding
 	b.macOSBuilding = false
 	b.slotMu.Unlock()
+	return was
 }
 
 // Start boots a clone of an image.
 func (b *Backend) Start(ctx context.Context, s vm.Spec) error {
+	if s.Platform != (api.Platform{OS: api.MacOS, Arch: api.ARM64}) && s.Platform != (api.Platform{OS: api.Linux, Arch: api.ARM64}) {
+		return fmt.Errorf("%w: platform %s/%s", vm.ErrUnsupported, s.Platform.OS, s.Platform.Arch)
+	}
 	if !validID(s.ID) {
 		return fmt.Errorf("invalid VM ID %q", s.ID)
 	}
@@ -502,6 +550,20 @@ func (b *Backend) clone(ctx context.Context, name string, s vm.Spec) error {
 	return err
 }
 
+func diskGiBToGB(gib int64) (int64, error) {
+	if gib < 0 {
+		return 0, fmt.Errorf("invalid disk size %dGiB", gib)
+	}
+	if gib == 0 {
+		return 0, nil
+	}
+	if gib > math.MaxInt64>>30 {
+		return 0, fmt.Errorf("disk size %dGiB overflows", gib)
+	}
+	bytes := gib << 30
+	return (bytes-1)/1e9 + 1, nil
+}
+
 // configure gives a stopped VM its share of the Mac and a network address of its
 // own. A disk can only grow; guests grow their file systems themselves.
 func (b *Backend) configure(ctx context.Context, name string, r api.Resources) error {
@@ -517,8 +579,14 @@ func (b *Backend) configure(ctx context.Context, name string, r api.Resources) e
 		return fmt.Errorf("tart get: %w", err)
 	}
 	args := []string{"set", "--random-mac", fmt.Sprintf("--cpu=%d", r.CPU), fmt.Sprintf("--memory=%d", r.MemoryMiB)}
-	if gb := (r.DiskGiB<<30 + 1e9 - 1) / 1e9; is.Disk != nil && gb > *is.Disk {
-		args = append(args, fmt.Sprintf("--disk-size=%d", gb))
+	if is.Disk != nil {
+		gb, err := diskGiBToGB(r.DiskGiB)
+		if err != nil {
+			return err
+		}
+		if gb > *is.Disk {
+			args = append(args, fmt.Sprintf("--disk-size=%d", gb))
+		}
 	}
 	args = append(args, "--", name)
 	_, err = b.tart(ctx, args...)
@@ -575,15 +643,16 @@ func (b *Backend) boot(ctx context.Context, name string, args ...string) (*machi
 			b.configMu.Unlock()
 			return nil, err
 		}
-		defer theirs.Close()
 		cmd.Args = append(cmd.Args, control.sent.flags(3)...)
 		cmd.Args = append(cmd.Args, "--", name)
 		cmd.ExtraFiles = []*os.File{theirs} // number 3 in the new process
 		if err := cmd.Start(); err != nil {
+			_ = theirs.Close()
 			b.configMu.Unlock()
 			control.conn.Close()
 			return nil, err
 		}
+		_ = theirs.Close() // child inherited its own dup; close ours so EOF is observed immediately
 		ctrl = control
 		b.mu.Lock()
 		b.controls[name] = control
@@ -879,7 +948,15 @@ func (b *Backend) Dial(ctx context.Context, id string, port int) (net.Conn, erro
 	if err != nil {
 		return nil, err
 	}
-	c, err := new(net.Dialer).DialContext(ctx, "tcp4", net.JoinHostPort(address, strconv.Itoa(port)))
+	addr, err := netip.ParseAddr(strings.TrimSpace(address))
+	if err != nil || !addr.Is4() || addr.IsUnspecified() || addr.IsLoopback() || addr.IsMulticast() {
+		return nil, fmt.Errorf("tart ip: invalid guest IPv4 address %q", address)
+	}
+	dial := b.dial
+	if dial == nil {
+		dial = new(net.Dialer).DialContext
+	}
+	c, err := dial(ctx, "tcp4", net.JoinHostPort(addr.String(), strconv.Itoa(port)))
 	if errors.Is(err, syscall.EHOSTUNREACH) {
 		err = fmt.Errorf("%w; if it stays like this, allow Runherd to use the local network in System Settings > Privacy & Security > Local Network", err)
 	}

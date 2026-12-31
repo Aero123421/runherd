@@ -366,6 +366,59 @@ func TestPolicyBridgePrefixProxyExclusion(t *testing.T) {
 	}
 }
 
+func TestSyncBootedControlRecomputesProxyAfterBridgeAppears(t *testing.T) {
+	b := testBackend()
+	var currentBridges []netip.Prefix
+	b.listBridges = func() ([]netip.Prefix, error) {
+		return slices.Clone(currentBridges), nil
+	}
+	guestSubnetProxy := netip.MustParseAddrPort("192.168.64.7:3128")
+	b.reach = api.Reach{AllowProxy: &guestSubnetProxy}
+
+	// Simulate newControl() before bridge100 exists: proxy is initially allowed.
+	initial, gen, err := b.policyWithGen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(initial.Allow, "out proto tcp 192.168.64.7/32 port 3128") {
+		t.Fatalf("expected proxy allowed before bridge100 exists, got %+v", initial)
+	}
+	ours, theirs := controlPair(t)
+	c := &control{conn: ours, sent: initial, gen: gen, timeout: 500 * time.Millisecond}
+	b.controls["vm"] = c
+
+	applied := make(chan policy, 1)
+	go func() {
+		in := bufio.NewScanner(theirs)
+		for in.Scan() {
+			var r struct {
+				ID     string `json:"id"`
+				Params policy `json:"params"`
+			}
+			if err := json.Unmarshal(in.Bytes(), &r); err != nil {
+				return
+			}
+			applied <- r.Params
+			_, _ = io.WriteString(theirs, `{"jsonrpc":"2.0","id":"`+r.ID+`","result":{}}`+"\n")
+		}
+	}()
+
+	// bridge100 now exists, without any Configure call or configGen bump.
+	currentBridges = prefixes("192.168.64.1/24")
+	if err := b.syncBootedControlContext(t.Context(), "vm", c); err != nil {
+		t.Fatalf("syncBootedControlContext failed: %v", err)
+	}
+	select {
+	case got := <-applied:
+		if slices.Contains(got.Allow, "out proto tcp 192.168.64.7/32 port 3128") {
+			t.Fatalf("post-boot sync failed to strip bridge100 proxy: %+v", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for post-boot policy update")
+	}
+	_ = ours.Close()
+}
+
 func TestBootSerializedWithConfigure(t *testing.T) {
 	dir := t.TempDir()
 	b := fakeMac(t, dir)

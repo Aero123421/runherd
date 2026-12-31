@@ -300,3 +300,112 @@ func TestCancelBeforeRestoreReleasesTiers(t *testing.T) {
 		}
 	}
 }
+
+type dynamicLimitHypervisor struct {
+	hypervisor
+	limit atomic.Int32
+}
+
+func (h *dynamicLimitHypervisor) Probe(context.Context) (api.BackendFacts, error) {
+	return api.BackendFacts{Name: "tart", MaxPerOS: map[api.OS]int{api.MacOS: int(h.limit.Load())}}, nil
+}
+
+func TestProbeOnChangeRefreshesFacts(t *testing.T) {
+	h := &dynamicLimitHypervisor{}
+	h.limit.Store(2)
+	m := newMachine(h, func() (hostinfo.Disk, error) { return hostinfo.Disk{Total: 500 << 30, Free: 400 << 30}, nil })
+	m.probe(t.Context())
+	if got := m.facts.Backends[0].MaxPerOS[api.MacOS]; got != 2 {
+		t.Fatalf("initial MaxPerOS = %d, want 2", got)
+	}
+	// Drain initial wake.
+	select {
+	case <-m.wake:
+	default:
+	}
+	changed := make(chan struct{}, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go m.probeOnChange(ctx, changed)
+
+	h.limit.Store(1)
+	changed <- struct{}{}
+	waitUntil(t, "facts updated to MaxPerOS=1", func() bool {
+		f, _ := m.currentFacts(ctx)
+		return len(f.Backends) == 1 && f.Backends[0].MaxPerOS[api.MacOS] == 1
+	})
+	select {
+	case <-m.wake:
+	case <-time.After(time.Second):
+		t.Fatal("expected poke after probeOnChange")
+	}
+}
+
+type blockingLimitHypervisor struct {
+	hypervisor
+	calls   atomic.Int32
+	entered chan struct{}
+	release chan struct{}
+	limit   atomic.Int32
+}
+
+func (h *blockingLimitHypervisor) Probe(context.Context) (api.BackendFacts, error) {
+	n := h.calls.Add(1)
+	if n == 1 {
+		close(h.entered)
+		<-h.release
+		// Return stale value captured before probeOnChange fired.
+		return api.BackendFacts{Name: "tart", MaxPerOS: map[api.OS]int{api.MacOS: 2}}, nil
+	}
+	return api.BackendFacts{Name: "tart", MaxPerOS: map[api.OS]int{api.MacOS: int(h.limit.Load())}}, nil
+}
+
+func TestProbeSerializedWithProbeOnChange(t *testing.T) {
+	h := &blockingLimitHypervisor{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	h.limit.Store(1)
+	m := newMachine(h, func() (hostinfo.Disk, error) { return hostinfo.Disk{Total: 500 << 30, Free: 400 << 30}, nil })
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		m.probe(ctx)
+	}()
+	<-h.entered
+
+	changed := make(chan struct{}, 1)
+	pocDone := make(chan struct{})
+	go func() {
+		defer close(pocDone)
+		m.probeOnChange(ctx, changed)
+	}()
+	changed <- struct{}{}
+	// Give probeOnChange time to block on probeMu; it must not enter Probe concurrently.
+	time.Sleep(30 * time.Millisecond)
+	if got := h.calls.Load(); got != 1 {
+		t.Fatalf("concurrent Probe entered while first probe was running: calls=%d", got)
+	}
+
+	// Release the stale first probe; probeOnChange must run afterwards and win with fresh MaxPerOS=1.
+	close(h.release)
+	<-watchDone
+	waitUntil(t, "fresher MaxPerOS=1 wins after serialized probe", func() bool {
+		f, _ := m.currentFacts(ctx)
+		return len(f.Backends) == 1 && f.Backends[0].MaxPerOS[api.MacOS] == 1
+	})
+	if h.calls.Load() != 2 {
+		t.Fatalf("Probe calls = %d, want 2", h.calls.Load())
+	}
+
+	// Closing changed exits probeOnChange cleanly without looping.
+	close(changed)
+	select {
+	case <-pocDone:
+	case <-time.After(time.Second):
+		t.Fatal("probeOnChange did not exit when channel closed")
+	}
+}

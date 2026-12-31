@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -119,13 +120,22 @@ func openConsole(out io.Writer) (path string, finish func(), err error) {
 		_, _ = io.Copy(out, ours) // ends with the last user of the other end
 		close(done)
 	}()
+	var once sync.Once
 	return path, func() {
-		unix.Close(theirs)
-		select {
-		case <-done:
-		case <-time.After(10 * time.Second):
-		}
-		ours.Close()
+		once.Do(func() {
+			_ = unix.Close(theirs)
+			select {
+			case <-done:
+				_ = ours.Close()
+			case <-time.After(10 * time.Second):
+				_ = ours.Close()
+				// Closing ours should wake io.Copy; wait briefly so callers can safely flush/close out.
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+				}
+			}
+		})
 	}, nil
 }
 

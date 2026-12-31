@@ -476,11 +476,12 @@ func (b *Backend) syncBootedControlContext(ctx context.Context, name string, c *
 	b.mu.Lock()
 	live := b.controls[name] == c
 	gen := b.configGen
+	hasProxy := b.reach.AllowProxy != nil
 	b.mu.Unlock()
 	if !live {
 		return fmt.Errorf("lost network control of %s during boot", name)
 	}
-	if !c.needsSync(gen) {
+	if !c.needsSync(gen) && !hasProxy {
 		return nil
 	}
 	p, pgen, err := b.policyWithGen()

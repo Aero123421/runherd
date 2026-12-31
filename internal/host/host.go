@@ -207,9 +207,21 @@ func Run(parent context.Context, cfg config.Agent, log *slog.Logger) error {
 	g.Go(func() error { m.pass(ctx, images.Changed()); return nil })
 	if own != nil {
 		g.Go(func() error { return builds.runPreparer(ctx) })
-		g.Go(func() error { m.pass(ctx, own.Changed()); return nil })
+		g.Go(func() error { m.probeOnChange(ctx, own.Changed()); return nil })
 	}
-	g.Go(func() error { m.watch(ctx, a.VMs); return nil })
+	g.Go(func() error {
+		defer builds.waitReap()
+		m.watch(ctx, func() int {
+			if n := a.VMs(); n > 0 {
+				return n
+			}
+			if builds.isBuilding() {
+				return 1
+			}
+			return 0
+		})
+		return nil
+	})
 	g.Go(func() error { return a.Run(ctx) })
 	log.Info("ready", "machine", cfg.Name)
 	return end()
@@ -359,6 +371,7 @@ type machine struct {
 	looked  time.Time
 	free    peak
 
+	probeMu sync.Mutex // serializes probe calls so slower probes cannot overwrite fresher facts
 	mu      sync.Mutex
 	peers   bool // ServePeers is running and other machines can copy blobs from this one
 	facts   api.Facts
@@ -415,6 +428,25 @@ func (m *machine) poke() {
 	}
 }
 
+// probeOnChange refreshes backend facts (such as MaxPerOS after a macOS build
+// slot reservation) and notifies the agent whenever c is signalled.
+func (m *machine) probeOnChange(ctx context.Context, c <-chan struct{}) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case _, ok := <-c:
+			if !ok {
+				return
+			}
+			m.probe(ctx)
+			if ctx.Err() == nil {
+				m.poke()
+			}
+		}
+	}
+}
+
 // pass makes the agent report whenever c is signalled.
 func (m *machine) pass(ctx context.Context, c <-chan struct{}) {
 	for {
@@ -465,6 +497,11 @@ func (m *machine) await(ctx context.Context) error {
 // probe finds out what this machine can run. People install or repair a
 // hypervisor while the agent runs.
 func (m *machine) probe(ctx context.Context) {
+	m.probeMu.Lock()
+	defer m.probeMu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
 	limited, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	b, err := m.backend.Probe(limited)

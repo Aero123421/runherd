@@ -1198,10 +1198,39 @@ try {
                 'Windows\Temp\*', 'Windows\SoftwareDistribution\Download\*', 'Users\runner\AppData\Local\Temp\*') {
                 Remove-Item -Path $drive\$rubbish -Recurse -Force -ErrorAction SilentlyContinue
             }
-            foreach ($sensitive in 'runherd\setup', 'unattend.xml', 'Windows\Panther\unattend.xml',
-                'Windows\Panther\UnattendGC', 'Windows\Panther\Unattend', 'Windows\System32\Sysprep\unattend.xml') {
-                if (Test-Path -LiteralPath "$drive\$sensitive") {
-                    throw "Sensitive unattended build artifact could not be removed: $drive\$sensitive"
+            $sensitivePaths = @(
+                'runherd\setup', 'unattend.xml',
+                'Windows\Panther\UnattendGC', 'Windows\Panther\Unattend', 'Windows\Panther\unattend*.xml',
+                'Windows\Panther\*.log', 'Windows\Panther\*.xml', 'Windows\Panther\*.etl',
+                'Windows\System32\Sysprep\Panther', 'Windows\System32\Sysprep\unattend*.xml'
+            )
+            foreach ($sensitive in $sensitivePaths) {
+                $target = "$drive\$sensitive"
+                $leftover = @()
+                if ($sensitive.Contains('*') -or $sensitive.Contains('?')) {
+                    $parent = Split-Path -Path $target -Parent
+                    $leaf = Split-Path -Path $target -Leaf
+                    if (Test-Path -LiteralPath $parent) {
+                        $leftover = @(Get-ChildItem -LiteralPath $parent -Force -ErrorAction Stop |
+                            Where-Object { $_.Name -like $leaf } |
+                            Select-Object -ExpandProperty FullName)
+                    }
+                } elseif (Test-Path -LiteralPath $target) {
+                    $leftover = @($target)
+                }
+                if ($leftover.Count -gt 0) {
+                    throw "Sensitive unattended build artifact could not be removed: $($leftover -join ', ')"
+                }
+            }
+            foreach ($dir in 'Windows\Panther', 'Windows\System32\Sysprep') {
+                $dirPath = "$drive\$dir"
+                if (Test-Path -LiteralPath $dirPath) {
+                    $nested = @(Get-ChildItem -LiteralPath $dirPath -Recurse -Force -ErrorAction Stop |
+                        Where-Object { $_.Name -like 'unattend*.xml' } |
+                        Select-Object -ExpandProperty FullName)
+                    if ($nested.Count -gt 0) {
+                        throw "Sensitive unattended build artifact could not be removed: $($nested -join ', ')"
+                    }
                 }
             }
             Set-BootManager (Get-Drive $disk $system) $drive

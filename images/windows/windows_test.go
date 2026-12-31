@@ -162,6 +162,15 @@ func TestBuildScriptHardening(t *testing.T) {
 		"S-M26 remove UnattendGC":               `Windows\Panther\UnattendGC`,
 		"S-M26 remove Sysprep unattend":         `Windows\System32\Sysprep\unattend*.xml`,
 		"S-M26 verify sensitive cleanup":        "Sensitive unattended build artifact could not be removed",
+		"verify Panther unattend wildcard":      `'Windows\Panther\unattend*.xml'`,
+		"verify Panther logs wildcard":          `'Windows\Panther\*.log'`,
+		"verify Panther xml wildcard":           `'Windows\Panther\*.xml'`,
+		"verify Panther etl wildcard":           `'Windows\Panther\*.etl'`,
+		"verify Sysprep Panther":                `'Windows\System32\Sysprep\Panther'`,
+		"verify Sysprep unattend wildcard":      `'Windows\System32\Sysprep\unattend*.xml'`,
+		"wildcard literal scan":                 `Get-ChildItem -LiteralPath $parent -Force -ErrorAction Stop`,
+		"exact wildcard match":                  `Where-Object { $_.Name -like $leaf }`,
+		"recursive unattend scan":               `Get-ChildItem -LiteralPath $dirPath -Recurse -Force -ErrorAction Stop`,
 		"S-M26 warning omits password":          "(user runner; the password is not printed)",
 		"Low ISO mount ownership flag":          "$mountedIso = $false",
 		"Low conditional dismount":              "if ($mountedIso -and $Iso)",
@@ -184,6 +193,7 @@ func TestBuildScriptHardening(t *testing.T) {
 		"B-M25 silent extend noerr":            `extend noerr`,
 		"S-M26 password in failure warning":    `password $password`,
 		"S-M26 GUID-based password":            `$password = 'Rh-' + [guid]::NewGuid()`,
+		"overwrite automatic Matches var":      `$matches = @(`,
 		"Low unconditional ISO dismount":       `if ($Iso) { $null = Dismount-DiskImage`,
 	}
 	for label, needle := range mustNotContain {

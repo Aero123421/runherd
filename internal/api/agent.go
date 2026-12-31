@@ -232,7 +232,7 @@ type ImageBuild struct {
 	Source string `json:"source"`
 	// Provision is a script that runs as root at the end.
 	Provision string `json:"provision,omitempty"`
-	// CA holds more certificates to trust, in PEM form. Only for Linux images.
+	// CA holds more certificates to trust, in PEM form. For Linux and macOS images.
 	CA string `json:"ca,omitempty"`
 	// Proxy is for downloads during the build. It does not stay in the image.
 	Proxy *Proxy `json:"proxy,omitempty"`

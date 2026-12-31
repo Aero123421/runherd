@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"syscall"
 
@@ -48,9 +49,15 @@ func lockHolder(path string) (int, error) {
 // allocated is the space that a file takes up. Disks of VMs have large holes.
 func allocated(info fs.FileInfo) int64 {
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		if st.Blocks <= 0 {
+			return 0
+		}
+		if st.Blocks > math.MaxInt64/512 {
+			return math.MaxInt64
+		}
 		return st.Blocks * 512
 	}
-	return info.Size()
+	return max(info.Size(), 0)
 }
 
 // socketPair returns two sockets that are connected to each other.

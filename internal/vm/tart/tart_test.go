@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -371,20 +370,35 @@ func TestBuild(t *testing.T) {
 
 func TestDial(t *testing.T) {
 	b := fakeMac(t, t.TempDir())
-	l, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	var dialed string
+	b.dial = func(_ context.Context, network, addr string) (net.Conn, error) {
+		dialed = network + " " + addr
+		c1, c2 := net.Pipe()
+		_ = c2.Close()
+		return c1, nil
 	}
-	defer l.Close()
-	_, port, _ := net.SplitHostPort(l.Addr().String())
-	n, _ := strconv.Atoi(port)
-	c, err := b.Dial(context.Background(), "ins_1", n)
+	c, err := b.Dial(context.Background(), "ins_1", 2222)
 	if err != nil {
 		t.Fatal(err)
 	}
 	c.Close()
+	if dialed != "tcp4 192.168.64.5:2222" {
+		t.Errorf("dialed %q, want tcp4 192.168.64.5:2222", dialed)
+	}
 	if calls := b.calls(t); calls[0] != "tart|ip|--|runherd-vm-ins_1" {
 		t.Errorf("asked %q", calls)
+	}
+	for _, bad := range []string{"", "   ", "not-an-ip", "0.0.0.0", "127.0.0.1", "::1", "224.0.0.1"} {
+		if err := os.WriteFile(filepath.Join(b.path("fake"), "ip"), []byte(bad), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dialed = ""
+		if _, err := b.Dial(context.Background(), "ins_1", 2222); err == nil {
+			t.Errorf("Dial accepted bad tart ip output %q", bad)
+		}
+		if dialed != "" {
+			t.Errorf("Dial called dialer for bad tart ip output %q: %q", bad, dialed)
+		}
 	}
 }
 

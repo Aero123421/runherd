@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -327,13 +328,31 @@ func TestSmallParts(t *testing.T) {
 	}
 	for line, want := range map[string]int64{
 		"pulling disk (24.9 GB compressed)...": 24_900_000_000, "pulling disk (812,3\u00a0MB compressed)...": 812_300_000, "pulling disk (zero)": 0,
+		"pulling disk (1,234.5 GB compressed)...": 1_234_500_000_000,
+		"pulling disk (1.234,5 GB compressed)...": 1_234_500_000_000,
+		"pulling disk (500 B compressed)...":      500,
 	} {
 		var got int64
 		if m := pullSize.FindStringSubmatch(line); m != nil {
-			got = size64(m[1], m[2])
+			var err error
+			got, err = size64(m[1], m[2])
+			if err != nil {
+				t.Errorf("%q: unexpected error %v", line, err)
+			}
 		}
 		if got != want {
-			t.Errorf("%q: %d", line, got)
+			t.Errorf("%q: %d, want %d", line, got, want)
+		}
+	}
+	for _, bad := range [][2]string{
+		{"", "GB"},
+		{"abc", "GB"},
+		{"-1", "GB"},
+		{"24.9", "XB"},
+		{"999999999999999", "TB"},
+	} {
+		if got, err := size64(bad[0], bad[1]); err == nil {
+			t.Errorf("size64(%q, %q) = %d, want error", bad[0], bad[1], got)
 		}
 	}
 
@@ -369,5 +388,93 @@ func TestSmallParts(t *testing.T) {
 	}
 	if got := lastLines(strings.Repeat("a line\n", 9)); strings.Count(got, "a line") != 5 {
 		t.Errorf("lastLines: %q", got)
+	}
+}
+
+func TestSizeSpaceAndDiskOverflow(t *testing.T) {
+	// size64 near int64 max must reject overflow rather than wrapping.
+	for _, tc := range [][2]string{
+		{"9223372036854775807", "B"},
+		{"9223372.036855", "TB"},
+		{"1e500", "GB"},
+		{"+1", "GB"},
+	} {
+		got, err := size64(tc[0], tc[1])
+		if tc[0] == "+1" {
+			if err != nil || got != 1e9 {
+				t.Errorf("size64(%q, %q) = (%d, %v), want (1e9, nil)", tc[0], tc[1], got, err)
+			}
+			continue
+		}
+		if err == nil {
+			t.Errorf("size64(%q, %q) = %d, want overflow error", tc[0], tc[1], got)
+		}
+	}
+
+	// downloadNeed must reject 2*parsed overflow and rem+workSpace overflow.
+	if _, err := downloadNeed(math.MaxInt64/2, 0, workSpace); err == nil {
+		t.Fatal("downloadNeed accepted 2*(MaxInt64/2)+workSpace overflow")
+	}
+	if _, err := downloadNeed(math.MaxInt64/2+1, 0, workSpace); err == nil {
+		t.Fatal("downloadNeed accepted parsed > MaxInt64/2")
+	}
+	if _, err := downloadNeed(-1, 0, workSpace); err == nil {
+		t.Fatal("downloadNeed accepted negative parsed")
+	}
+	got, err := downloadNeed(math.MaxInt64/2, 100e9, 20e9)
+	if err != nil || got != (2*(math.MaxInt64/2)-100e9)+20e9 {
+		t.Fatalf("downloadNeed with large usedSpace = (%d, %v)", got, err)
+	}
+	if got, err := downloadNeed(10e9, 50e9, 20e9); err != nil || got != 20e9 {
+		t.Fatalf("downloadNeed clamped rem = (%d, %v), want (20e9, nil)", got, err)
+	}
+
+	// Backend.space must never wrap on huge need, huge missing, or negative disk.Free.
+	b := fakeMac(t, t.TempDir())
+	b.o.Space = func(string) (hostinfo.Disk, error) {
+		return hostinfo.Disk{Total: 100e9, Free: 10e9}, nil
+	}
+	if err := b.space(math.MaxInt64 - 10); err == nil {
+		t.Fatal("space(MaxInt64-10) returned nil (overflowed)")
+	}
+	if err := b.space(-1); err == nil {
+		t.Fatal("space(-1) returned nil")
+	}
+	b.o.Space = func(string) (hostinfo.Disk, error) {
+		return hostinfo.Disk{Total: 0, Free: 0}, nil
+	}
+	if err := b.space(math.MaxInt64); err == nil || !strings.Contains(err.Error(), "9223372037 GB more") {
+		t.Fatalf("space(MaxInt64) on empty disk = %v, want 9223372037 GB more", err)
+	}
+	if err := b.space(1e9); err == nil || !strings.Contains(err.Error(), "1 GB more") {
+		t.Fatalf("space(1e9) on empty disk = %v, want 1 GB more", err)
+	}
+	if err := b.space(1e9 + 1); err == nil || !strings.Contains(err.Error(), "2 GB more") {
+		t.Fatalf("space(1e9+1) on empty disk = %v, want 2 GB more", err)
+	}
+	b.o.Space = func(string) (hostinfo.Disk, error) {
+		return hostinfo.Disk{Total: 0, Free: -50}, nil
+	}
+	if err := b.space(1); err == nil || !strings.Contains(err.Error(), "1 GB more") {
+		t.Fatalf("space(1) with negative Free = %v, want 1 GB more", err)
+	}
+
+	// diskGiBToGB ceiling and overflow checks.
+	for _, tc := range []struct {
+		gib     int64
+		want    int64
+		wantErr bool
+	}{
+		{-1, 0, true},
+		{0, 0, false},
+		{1, 2, false},
+		{100, 108, false},
+		{math.MaxInt64 >> 30, 9_223_372_036, false},
+		{(math.MaxInt64 >> 30) + 1, 0, true},
+	} {
+		got, err := diskGiBToGB(tc.gib)
+		if (err != nil) != tc.wantErr || got != tc.want {
+			t.Errorf("diskGiBToGB(%d) = (%d, %v), want (%d, err=%v)", tc.gib, got, err, tc.want, tc.wantErr)
+		}
 	}
 }

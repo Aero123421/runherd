@@ -38,6 +38,8 @@ trap 'rm -rf "$tmp"' EXIT
 
 # Trust enterprise CA certificates before making any HTTPS requests.
 ca_file=${RUNHERD_CA_FILE:-/Volumes/My Shared Files/runherd-build/ca.pem}
+ca_env_plist=""
+ca_zshenv=""
 if [ -f "$ca_file" ]; then
 	step "Trusting the certificates in ca_file"
 	ca_dir="$tmp/ca"
@@ -54,12 +56,42 @@ if [ -f "$ca_file" ]; then
 	done
 	install -m 644 "$ca_file" /etc/ssl/runherd.pem
 	export NODE_EXTRA_CA_CERTS=/etc/ssl/runherd.pem
-	if [ -f /etc/ssl/cert.pem ]; then
+	ca_env_plist="		<key>NODE_EXTRA_CA_CERTS</key>
+		<string>/etc/ssl/runherd.pem</string>
+"
+	ca_zshenv="export NODE_EXTRA_CA_CERTS=/etc/ssl/runherd.pem
+"
+	if [ -s /etc/ssl/cert.pem ]; then
 		{ cat /etc/ssl/cert.pem; printf '\n'; cat "$ca_file"; } >"$tmp/ca-bundle.pem"
 		install -m 644 "$tmp/ca-bundle.pem" /etc/ssl/runherd-bundle.pem
 		export SSL_CERT_FILE=/etc/ssl/runherd-bundle.pem
 		export CURL_CA_BUNDLE=/etc/ssl/runherd-bundle.pem
+		ca_env_plist="${ca_env_plist}		<key>SSL_CERT_FILE</key>
+		<string>/etc/ssl/runherd-bundle.pem</string>
+		<key>CURL_CA_BUNDLE</key>
+		<string>/etc/ssl/runherd-bundle.pem</string>
+"
+		ca_zshenv="${ca_zshenv}export SSL_CERT_FILE=/etc/ssl/runherd-bundle.pem
+export CURL_CA_BUNDLE=/etc/ssl/runherd-bundle.pem
+"
+	else
+		fail "missing system CA bundle /etc/ssl/cert.pem"
 	fi
+	# Persist CA env vars for login and non-login zsh job shells (including GitLab SSH).
+	if [ -f /etc/zshenv ]; then
+		awk '
+			/^# >>> runherd-ca >>>$/ { skip = 1; next }
+			/^# <<< runherd-ca <<<$/ { skip = 0; next }
+			!skip { print }
+		' /etc/zshenv >"$tmp/zshenv"
+	else
+		: >"$tmp/zshenv"
+	fi
+	if [ -s "$tmp/zshenv" ] && [ -n "$(tail -c 1 "$tmp/zshenv")" ]; then
+		printf '\n' >>"$tmp/zshenv"
+	fi
+	printf '# >>> runherd-ca >>>\n%s# <<< runherd-ca <<<\n' "$ca_zshenv" >>"$tmp/zshenv"
+	install -m 644 "$tmp/zshenv" /etc/zshenv
 fi
 
 step "GitHub's runner"
@@ -95,7 +127,8 @@ until [ -f "$medium/bootstrap.json" ]; do sleep 0.1; done
 exec "$medium/runherd-guest" run --bootstrap "$medium/bootstrap.json" --runner $root/runner --state $root/state
 END
 # Jobs see what ~/.zprofile sets, as in a terminal, because this is a login shell.
-cat >/Library/LaunchAgents/dev.runherd.guest.plist <<END
+{
+	cat <<END
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -116,9 +149,12 @@ cat >/Library/LaunchAgents/dev.runherd.guest.plist <<END
 	<string>$root/state/guest.log</string>
 	<key>StandardErrorPath</key>
 	<string>$root/state/guest.log</string>
-</dict>
-</plist>
 END
+	if [ -n "$ca_env_plist" ]; then
+		printf '\t<key>EnvironmentVariables</key>\n\t<dict>\n%s\t</dict>\n' "$ca_env_plist"
+	fi
+	printf '</dict>\n</plist>\n'
+} >/Library/LaunchAgents/dev.runherd.guest.plist
 chown -R "$user" "$root"
 # Fails here and not in the first job if the runner lacks anything.
 [ "$(sudo -H -u "$user" "$root/runner/bin/Runner.Listener" --version)" = "$version" ] || fail "GitHub's runner does not start"
@@ -152,12 +188,35 @@ step "SSH"
 # Jobs of GitLab come over SSH, and the server is started only for them. Everybody
 # knows the password of the user and the host keys of a public image. Commands get no
 # login shell from SSH, and would miss what ~/.zprofile sets.
+mkdir -p /etc/ssh/sshd_config.d
 cat >/etc/ssh/sshd_config.d/000-runherd.conf <<'END'
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 PermitRootLogin no
 ForceCommand exec /bin/zsh -l -c "$SSH_ORIGINAL_COMMAND"
 END
+# Verify effective sshd settings before removing host keys so a base image that
+# omits Include or overrides directives with Match fails the build.
+ssh_check_key="$tmp/sshd-check-key"
+ssh-keygen -q -t ed25519 -N '' -f "$ssh_check_key" ||
+	fail "could not generate temporary host key to validate sshd configuration"
+sshd -t -h "$ssh_check_key" || fail "sshd configuration is invalid"
+check_sshd() {
+	ssh_ctx="user=$1,host=localhost,addr=127.0.0.1"
+	ssh_effective=$(sshd -T -h "$ssh_check_key" -C "$ssh_ctx") ||
+		fail "could not inspect effective sshd configuration for $1"
+	while IFS= read -r setting; do
+		printf '%s\n' "$ssh_effective" | grep -Fqx -- "$setting" ||
+			fail "effective sshd configuration for $1 is missing: $setting"
+	done <<'END'
+passwordauthentication no
+kbdinteractiveauthentication no
+permitrootlogin no
+forcecommand exec /bin/zsh -l -c "$SSH_ORIGINAL_COMMAND"
+END
+}
+check_sshd "$user"
+check_sshd root
 for service in com.openssh.sshd com.apple.screensharing; do
 	launchctl disable "system/$service"
 	launchctl bootout "system/$service" 2>/dev/null || true # it may not run

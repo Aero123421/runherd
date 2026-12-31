@@ -43,8 +43,13 @@ differs:
 | admin | everything: machines, credentials, tokens, images, the audit log |
 
 With `targets`, a role only counts for these accounts (`acme`) or repositories (`acme/website`). What concerns everyone,
-such as machines and images, needs a role without them. Changed roles apply at the next request, and removing somebody
-from a group ends what they may do as soon as their session ends (`auth.session`, 12 hours).
+such as machines and images, needs a role without them. Changed roles apply at the next request.
+
+Sessions last at most `auth.session` (12 hours by default). When the provider offers UserInfo, Runherd
+normally rechecks group membership every 15 minutes (`auth.oidc.revalidate_every`). If the provider
+requires `offline_access` to issue refresh tokens, add it to `auth.oidc.scopes` alongside `openid`,
+`email` and `profile` to keep sessions active past access token expiry. Keep the server clock in sync
+with the identity provider.
 
 The interface is a listener of its own that has nothing in common with the port for machines. It loads nothing from
 elsewhere, has no function that shows a secret or opens a shell, and answers only to its own name.
@@ -173,7 +178,7 @@ that run VMs do not work in containers.
   overrides it, set `environment` in `config.toml` and keep those bypasses. Docker pulls in the VM use the
   configured proxy. Containers a job starts may need [Docker's own setting](https://docs.docker.com/engine/cli/proxy/).
   The Windows image build script cannot use a proxy.
-- **Own certificates**: the server and the Linux images trust those in `ca_file` in `server.yaml`. Machines need them in
+- **Own certificates**: the server and Linux and macOS images trust those in `ca_file` in `server.yaml`. Machines need them in
   the system's own list, and images for macOS and Windows in your own script.
 
 ## Separate pools

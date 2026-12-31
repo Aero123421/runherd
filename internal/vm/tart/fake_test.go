@@ -125,7 +125,11 @@ func fakeTart(args []string) error {
 			return fmt.Errorf("the specified VM %q does not exist", p[0])
 		}
 	case "ip":
-		fmt.Println("127.0.0.1")
+		if ip, ok := told("ip"); ok {
+			fmt.Println(ip)
+		} else {
+			fmt.Println("192.168.64.5")
+		}
 	case "exec":
 		if args[1] == "-i" {
 			text, err := io.ReadAll(os.Stdin)

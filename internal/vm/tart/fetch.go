@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -78,8 +79,17 @@ func (i *images) fetch(ctx context.Context, build, source string) error {
 				size = " of " + m[1] + " " + m[2]
 				i.report(build, "fetching", fmt.Sprintf("downloading %s:%s", source, strings.TrimPrefix(size, " of")))
 				// The disk in it is about twice as large. Part of it may be here.
-				need := 2*size64(m[1], m[2]) - usedSpace(filepath.Join(b.pullHome(), "tmp"))
-				if err := b.space(max(need, 0) + workSpace); err != nil {
+				parsed, err := size64(m[1], m[2])
+				if err != nil {
+					stop(fmt.Errorf("could not parse download size %q %q: %w", m[1], m[2], err))
+					continue
+				}
+				need, err := downloadNeed(parsed, usedSpace(filepath.Join(b.pullHome(), "tmp")), workSpace)
+				if err != nil {
+					stop(fmt.Errorf("download size %q %q exceeds limit: %w", m[1], m[2], err))
+					continue
+				}
+				if err := b.space(need); err != nil {
 					stop(err)
 				}
 			}
@@ -125,13 +135,33 @@ func (b *Backend) linkVMs() error {
 	return err
 }
 
+func downloadNeed(parsed, used, work int64) (int64, error) {
+	if parsed < 0 || used < 0 || work < 0 {
+		return 0, errors.New("negative size")
+	}
+	if parsed > math.MaxInt64/2 {
+		return 0, errors.New("size exceeds limit")
+	}
+	rem := max(2*parsed-used, 0)
+	if rem > math.MaxInt64-work {
+		return 0, errors.New("required space exceeds limit")
+	}
+	return rem + work, nil
+}
+
 // usedSpace is what the files in a directory take up on the disk.
 func usedSpace(dir string) int64 {
 	var sum int64
 	_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
 		if err == nil && d.Type().IsRegular() {
 			if info, err := d.Info(); err == nil {
-				sum += allocated(info)
+				if a := allocated(info); a > 0 {
+					if a > math.MaxInt64-sum {
+						sum = math.MaxInt64
+					} else {
+						sum += a
+					}
+				}
 			}
 		}
 		return nil // what cannot be read does not count
@@ -139,16 +169,53 @@ func usedSpace(dir string) int64 {
 	return sum
 }
 
-// size64 reads sizes such as 24.9 GB. Some languages write a comma.
-func size64(number, unit string) int64 {
-	n, _ := strconv.ParseFloat(strings.Replace(number, ",", ".", 1), 64)
-	for _, u := range []string{"KB", "MB", "GB", "TB"} {
-		n *= 1000
-		if u == unit {
-			return int64(n)
+// size64 reads sizes such as 24.9 GB, 812,3 MB, or 1,234.5 GB.
+func size64(number, unit string) (int64, error) {
+	s := strings.TrimSpace(number)
+	if s == "" {
+		return 0, fmt.Errorf("empty size")
+	}
+	lastComma := strings.LastIndexByte(s, ',')
+	lastDot := strings.LastIndexByte(s, '.')
+	switch {
+	case lastComma >= 0 && lastDot >= 0:
+		if lastComma > lastDot {
+			s = strings.ReplaceAll(s, ".", "")
+			s = strings.Replace(s, ",", ".", 1)
+		} else {
+			s = strings.ReplaceAll(s, ",", "")
+		}
+	case lastComma >= 0:
+		if strings.Count(s, ",") > 1 || len(s)-lastComma-1 == 3 {
+			s = strings.ReplaceAll(s, ",", "")
+		} else {
+			s = strings.Replace(s, ",", ".", 1)
 		}
 	}
-	return 0
+	n, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(n) || math.IsInf(n, 0) || n < 0 {
+		return 0, fmt.Errorf("invalid size %q", number)
+	}
+	var mult float64
+	switch unit {
+	case "B":
+		mult = 1
+	case "KB":
+		mult = 1e3
+	case "MB":
+		mult = 1e6
+	case "GB":
+		mult = 1e9
+	case "TB":
+		mult = 1e12
+	default:
+		return 0, fmt.Errorf("unknown unit %q", unit)
+	}
+	total := n * mult
+	if math.IsNaN(total) || math.IsInf(total, 0) || total >= float64(math.MaxInt64) {
+		return 0, fmt.Errorf("size %q %q overflows", number, unit)
+	}
+	return int64(total), nil
 }
 
 // lineWriter sends every line that is written to it.

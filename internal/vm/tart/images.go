@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -35,6 +36,7 @@ type images struct {
 
 	mu       sync.Mutex
 	known    bool            // whether the server has said what it wants
+	wantGen  uint64          // incremented whenever Want updates i.want or i.files
 	want     []api.ImageSpec // with macOS
 	files    []string        // names of the other ones
 	progress map[string]*progress
@@ -82,6 +84,7 @@ func (i *images) Want(s api.AgentSettings) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	i.known, i.want, i.files = true, macOS, files
+	i.wantGen++
 	wanted := func(build string) bool {
 		return slices.ContainsFunc(macOS, func(s api.ImageSpec) bool { return s.Build.ID == build })
 	}
@@ -165,8 +168,9 @@ func (i *images) ready(image string) (string, error) {
 // guestLimit is how many guests with macOS may run.
 func (i *images) guestLimit() int {
 	i.mu.Lock()
-	defer i.mu.Unlock()
-	if i.reserved != (api.Resources{}) {
+	reserved := i.reserved != (api.Resources{})
+	i.mu.Unlock()
+	if reserved || (i.b != nil && i.b.macOSBuildSlotUsed()) {
 		return maxMacOS - 1
 	}
 	return maxMacOS
@@ -175,6 +179,13 @@ func (i *images) guestLimit() int {
 func (i *images) run(ctx context.Context, room func() api.Resources) error {
 	i.b.tidy(ctx)
 	for ctx.Err() == nil {
+		if removed, err := i.b.cleanStaleMacOSWork(ctx); err != nil {
+			if ctx.Err() == nil {
+				i.b.o.Log.Warn("could not remove leftover macOS build VM", "error", err)
+			}
+		} else if removed {
+			poke(i.changed)
+		}
 		i.clean(ctx)
 		spec, wait := i.next(time.Now())
 		if spec != nil {
@@ -229,29 +240,66 @@ func (i *images) next(now time.Time) (*api.ImageSpec, time.Duration) {
 	return nil, wait
 }
 
+func (i *images) wantedLocked(build string) bool {
+	return slices.ContainsFunc(i.want, func(s api.ImageSpec) bool { return s.Build.ID == build })
+}
+
 func (i *images) attempt(ctx context.Context, spec api.ImageSpec, room func() api.Resources) bool {
 	id, log := spec.Build.ID, i.b.o.Log.With("image", spec.Name, "build", spec.Build.ID)
-	if _, err := i.b.check(ctx); err != nil {
-		i.fail(id, err, false) // somebody has to do something on this Mac
-		return true
-	}
-	log.Info("preparing a macOS image", "source", spec.Build.Source)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	i.mu.Lock()
+	if !i.wantedLocked(id) {
+		i.mu.Unlock()
+		return true
+	}
 	i.building, i.cancel = id, cancel
 	i.mu.Unlock()
-
-	err := i.prepare(ctx, spec, room)
-
-	i.b.releaseMacOSBuild()
-	i.mu.Lock()
-	i.building, i.cancel, i.reserved = "", nil, api.Resources{}
-	if err == nil {
-		delete(i.progress, id)
+	released := false
+	release := func() bool {
+		if released {
+			return false
+		}
+		released = true
+		releasedSlot := i.b.releaseMacOSBuild()
+		i.mu.Lock()
+		hadReserved := i.reserved != (api.Resources{})
+		i.building, i.cancel, i.reserved = "", nil, api.Resources{}
+		i.mu.Unlock()
+		return releasedSlot || hadReserved
 	}
+	defer func() {
+		if release() {
+			poke(i.changed)
+		}
+	}()
+
+	if _, err := i.b.check(ctx); err != nil {
+		release()
+		if ctx.Err() == nil {
+			i.fail(id, err, false) // somebody has to do something on this Mac
+			poke(i.changed)
+		}
+		return true
+	}
+	i.mu.Lock()
+	stillWanted := i.wantedLocked(id)
 	i.mu.Unlock()
+	if !stillWanted || ctx.Err() != nil {
+		return true
+	}
+
+	log.Info("preparing a macOS image", "source", spec.Build.Source)
+	err := i.prepare(ctx, spec, room)
+	releasedSlot := release()
+
+	if err == nil {
+		i.mu.Lock()
+		delete(i.progress, id)
+		i.mu.Unlock()
+	}
 	var nr *noRoomError
+	ok := true
 	switch {
 	case err == nil:
 		log.Info("the macOS image is ready")
@@ -259,14 +307,15 @@ func (i *images) attempt(ctx context.Context, spec api.ImageSpec, room func() ap
 	case errors.As(err, &nr):
 		log.Info("postponing macOS image build until the Mac has room", "reason", nr.err)
 		i.postpone(id, nr.err)
-		poke(i.changed)
-		return false
+		ok = false
 	default:
 		log.Warn("could not prepare a macOS image", "error", err)
 		i.fail(id, err, true)
 	}
-	poke(i.changed)
-	return true
+	if releasedSlot || ctx.Err() == nil {
+		poke(i.changed)
+	}
+	return ok
 }
 
 // postpone records that a build is waiting for host resources without entering
@@ -296,6 +345,9 @@ func (i *images) fail(build string, err error, grow bool) {
 	i.report(build, "failed", err.Error())
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	if i.known && !i.wantedLocked(build) {
+		return
+	}
 	p := i.progress[build]
 	if p == nil {
 		return // nobody wants it any more
@@ -312,6 +364,9 @@ func (i *images) fail(build string, err error, grow bool) {
 func (i *images) report(build, phase, message string) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	if i.known && !i.wantedLocked(build) {
+		return
+	}
 	p := i.progress[build]
 	if p == nil {
 		p = &progress{}
@@ -373,6 +428,7 @@ func (i *images) build(ctx context.Context, spec api.ImageSpec, source string, s
 	defer func() {
 		if err := b.remove(context.WithoutCancel(ctx), name); err != nil {
 			b.o.Log.Warn("could not remove an unfinished image", "error", err)
+			poke(i.changed)
 		}
 	}()
 	ctx, cancel := context.WithTimeoutCause(ctx, 4*time.Hour, errors.New("it took more than four hours"))
@@ -424,6 +480,10 @@ func builderSize(room api.Resources) (api.Resources, error) {
 		return api.Resources{}, fmt.Errorf("it takes a VM with at least 2 CPUs and 4GiB of memory, but on this Mac VMs may only use %d and %s (see limits in agent.yaml)",
 			room.CPU, config.Bytes(room.MemoryMiB)*config.MiB)
 	}
+	if room.DiskGiB < 100 {
+		return api.Resources{}, fmt.Errorf("it takes a VM with at least 100GiB of disk, but on this Mac VMs may only use %dGiB (see limits in agent.yaml)",
+			room.DiskGiB)
+	}
 	return api.Resources{CPU: min(4, room.CPU), MemoryMiB: min(8<<10, room.MemoryMiB), DiskGiB: 100}, nil
 }
 
@@ -440,6 +500,11 @@ func (i *images) reserve(ctx context.Context, build string, room func() api.Reso
 	i.mu.Unlock()
 	i.report(build, "building", "waiting for room for a macOS VM")
 	poke(i.changed)
+	// Clear any leftover runherd-work-macos before checking the 2-VM limit so a
+	// failed prior cleanup cannot deadlock slot acquisition.
+	if _, err := i.b.cleanStaleMacOSWork(ctx); err != nil {
+		return api.Resources{}, err
+	}
 	// Without a finished image there are no guests that could be on their way.
 	finished, err := i.b.vms(macosPrefix)
 	if err != nil {
@@ -500,7 +565,11 @@ func (i *images) provision(ctx context.Context, name string, m *machine, spec ap
 	var setupEnv, userEnv []string
 	if spec.Build.CA != "" {
 		setupEnv = []string{"RUNHERD_CA_FILE=/Volumes/My Shared Files/runherd-build/ca.pem"}
-		userEnv = []string{"NODE_EXTRA_CA_CERTS=/etc/ssl/runherd.pem"}
+		userEnv = []string{
+			"NODE_EXTRA_CA_CERTS=/etc/ssl/runherd.pem",
+			"SSL_CERT_FILE=/etc/ssl/runherd-bundle.pem",
+			"CURL_CA_BUNDLE=/etc/ssl/runherd-bundle.pem",
+		}
 	}
 	for _, s := range []struct {
 		name, text string
@@ -599,7 +668,7 @@ func (i *images) clean(ctx context.Context) {
 		return
 	}
 	i.mu.Lock()
-	known, files := i.known, i.files
+	known, gen, files := i.known, i.wantGen, i.files
 	keep, sources := map[string]bool{}, map[string]bool{}
 	for _, spec := range i.want {
 		if name, _ := i.find(spec.Name, spec.Build.ID); name != "" {
@@ -614,6 +683,12 @@ func (i *images) clean(ctx context.Context) {
 		return
 	}
 	defer b.bases.Unlock()
+	unchanged := func() bool {
+		i.mu.Lock()
+		same := i.wantGen == gen
+		i.mu.Unlock()
+		return same
+	}
 	for _, image := range files {
 		if !validImage(image) {
 			continue
@@ -643,8 +718,14 @@ func (i *images) clean(ctx context.Context) {
 	var err error
 	for _, name := range append(macOS, linux...) {
 		if !keep[name] {
+			if !unchanged() {
+				return
+			}
 			err = errors.Join(err, b.remove(ctx, name))
 		}
+	}
+	if !unchanged() {
+		return
 	}
 	if err = errors.Join(err, b.dropSources(ctx, sources)); err != nil && ctx.Err() == nil {
 		b.o.Log.Warn("could not remove old images", "error", err)
@@ -657,8 +738,27 @@ func (b *Backend) space(need int64) error {
 	if err != nil {
 		return err
 	}
-	if missing := need + hostinfo.DiskReserve(disk.Total) - disk.Free; missing > 0 {
-		return fmt.Errorf("%d GB more of free disk space are needed for %s", (missing+1e9-1)/1e9, b.o.Dir)
+	if need < 0 {
+		return fmt.Errorf("invalid required disk space %d", need)
+	}
+	reserve := max(hostinfo.DiskReserve(disk.Total), 0)
+	free := max(disk.Free, 0)
+	// Compute missing = need + reserve - free without int64 overflow.
+	var missing int64
+	if need <= free {
+		remaining := free - need
+		if reserve > remaining {
+			missing = reserve - remaining
+		}
+	} else {
+		short := need - free
+		if short > math.MaxInt64-reserve {
+			return fmt.Errorf("required disk space exceeds limit for %s", b.o.Dir)
+		}
+		missing = short + reserve
+	}
+	if missing > 0 {
+		return fmt.Errorf("%d GB more of free disk space are needed for %s", (missing-1)/1e9+1, b.o.Dir)
 	}
 	return nil
 }

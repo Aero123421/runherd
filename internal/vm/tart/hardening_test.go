@@ -246,8 +246,10 @@ func TestPreparePassesCA(t *testing.T) {
 	if !strings.Contains(calls, "RUNHERD_CA_FILE=/Volumes/My Shared Files/runherd-build/ca.pem") {
 		t.Fatalf("setup script did not receive RUNHERD_CA_FILE:\n%s", calls)
 	}
-	if !strings.Contains(calls, "NODE_EXTRA_CA_CERTS=/etc/ssl/runherd.pem") {
-		t.Fatalf("user provision script did not receive NODE_EXTRA_CA_CERTS:\n%s", calls)
+	for _, name := range []string{"NODE_EXTRA_CA_CERTS=/etc/ssl/runherd.pem", "SSL_CERT_FILE=/etc/ssl/runherd-bundle.pem", "CURL_CA_BUNDLE=/etc/ssl/runherd-bundle.pem"} {
+		if !strings.Contains(calls, name) {
+			t.Fatalf("user provision script did not receive %s:\n%s", name, calls)
+		}
 	}
 }
 
@@ -612,6 +614,229 @@ func TestPreparePostponesWithoutBackoffAndRechecksAfterFetch(t *testing.T) {
 		calls := strings.Join(b.calls(t), "\n")
 		if !strings.Contains(calls, "tart|set|--random-mac|--cpu=2|--memory=4096|") {
 			t.Fatalf("build VM overcommitted past shrunk room:\n%s", calls)
+		}
+	})
+}
+
+func TestStartRejectsUnsupportedPlatform(t *testing.T) {
+	b := fakeMac(t, t.TempDir())
+	for _, p := range []api.Platform{
+		{},
+		{OS: api.Windows, Arch: api.X64},
+		{OS: api.Linux, Arch: api.X64},
+		{OS: api.MacOS, Arch: api.X64},
+	} {
+		s := guest(t, "ins_bad", p.OS, "img")
+		s.Platform = p
+		if err := b.Start(t.Context(), s); !errors.Is(err, vm.ErrUnsupported) {
+			t.Errorf("Start(%+v) = %v, want ErrUnsupported", p, err)
+		}
+	}
+}
+
+func TestAttemptCanceledDuringCheck(t *testing.T) {
+	b := fakeMac(t, t.TempDir())
+	inCheck := make(chan struct{})
+	releaseCheck := make(chan struct{})
+	b.look = func(context.Context) facts {
+		close(inCheck)
+		<-releaseCheck
+		return goodMac
+	}
+	spec := wanted("macos-arm64", "bld_cancel", base, "")
+	want(b, spec)
+	done := make(chan bool, 1)
+	go func() {
+		done <- b.images.attempt(t.Context(), spec, func() api.Resources { return roomy })
+	}()
+	<-inCheck
+	// Drop build while check() is still running.
+	want(b)
+	close(releaseCheck)
+	<-done
+	b.images.mu.Lock()
+	_, hasProgress := b.images.progress["bld_cancel"]
+	b.images.mu.Unlock()
+	if hasProgress {
+		t.Fatal("canceled build recreated progress entry")
+	}
+	if calls := strings.Join(b.calls(t), "\n"); strings.Contains(calls, "pull|") || strings.Contains(calls, "clone|") {
+		t.Fatalf("canceled build proceeded into pull/clone:\n%s", calls)
+	}
+}
+
+func TestStaleMacOSWorkLimitAndRecovery(t *testing.T) {
+	ctx := context.Background()
+	b := fakeMac(t, t.TempDir())
+	b.images.settle = 20 * time.Millisecond
+	b.image(t, "macos-arm64", "bld_1")
+
+	// A leftover runherd-work-macos reduces advertised MaxPerOS to 1.
+	const work = workPrefix + "macos"
+	if err := newVM(b.vmDir(work), []byte(`{"os":"darwin"}`), nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := room(t, b); got != 1 {
+		t.Fatalf("Probe MaxPerOS with leftover work VM = %d, want 1", got)
+	}
+
+	// With 1 guest running and 1 leftover work VM, reserve() must clean up the stale
+	// work VM instead of deadlocking on maxMacOS.
+	if err := b.Start(ctx, guest(t, "ins_1", api.MacOS, "macos-arm64")); err != nil {
+		t.Fatal(err)
+	}
+	size, err := b.images.reserve(ctx, "bld_2", func() api.Resources { return roomy })
+	if err != nil {
+		t.Fatalf("reserve() failed to recover from stale work VM: %v", err)
+	}
+	if size.DiskGiB != 100 {
+		t.Fatalf("unexpected reserve size: %+v", size)
+	}
+	if b.macOSWorkExists() {
+		t.Fatal("stale work VM still exists after reserve()")
+	}
+	b.releaseMacOSBuild()
+	b.images.mu.Lock()
+	b.images.reserved = api.Resources{}
+	b.images.mu.Unlock()
+	if got := room(t, b); got != 2 {
+		t.Fatalf("Probe MaxPerOS after stale work VM removal = %d, want 2", got)
+	}
+
+	// ELOOP symlink at runherd-work-macos/config.json still counts conservatively.
+	if err := os.MkdirAll(b.vmDir(work), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(b.vmDir(work), "config.json")
+	if err := os.Symlink(cfg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := room(t, b); got != 1 {
+		t.Fatalf("Probe MaxPerOS with ELOOP work config.json = %d, want 1", got)
+	}
+	if err := os.Remove(cfg); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type hookFiles struct {
+	files
+	onFile func(name string)
+}
+
+func (f *hookFiles) File(name string) (string, func(), error) {
+	if f.onFile != nil {
+		f.onFile(name)
+	}
+	return f.files.File(name)
+}
+
+func TestCleanAbortsWhenWantChanges(t *testing.T) {
+	b := fakeMac(t, t.TempDir())
+	hf := &hookFiles{}
+	b.o.Images = hf
+	b.image(t, "macos-arm64", "bld_keep")
+	// Set initial want to only a Linux file so macos-arm64 is initially not in keep.
+	want(b, api.ImageSpec{Name: "linux-arm64", Platform: api.Platform{OS: api.Linux, Arch: api.ARM64}})
+	hf.onFile = func(string) {
+		// While clean() is running after snapshotting want, request macos-arm64 again.
+		hf.onFile = nil
+		want(b,
+			api.ImageSpec{Name: "linux-arm64", Platform: api.Platform{OS: api.Linux, Arch: api.ARM64}},
+			wanted("macos-arm64", "bld_keep", base, ""),
+		)
+	}
+	b.images.clean(t.Context())
+	if !b.exists(imageName(macosPrefix, "macos-arm64", "bld_keep")) {
+		t.Fatal("clean() deleted a macOS image that Want() re-requested concurrently")
+	}
+}
+
+func TestAttemptPokesAfterRelease(t *testing.T) {
+	drain := func(ch <-chan struct{}) {
+		for {
+			select {
+			case <-ch:
+			default:
+				return
+			}
+		}
+	}
+	assertReleasedAndQuiet := func(t *testing.T, b *Backend) {
+		t.Helper()
+		select {
+		case <-b.Changed():
+		case <-time.After(time.Second):
+			t.Fatal("expected post-release Changed notification after attempt")
+		}
+		if b.Preparing() || b.macOSBuildSlotUsed() || room(t, b) != maxMacOS {
+			t.Fatalf("stale state after final Changed notification: preparing=%v slotUsed=%v maxPerOS=%d",
+				b.Preparing(), b.macOSBuildSlotUsed(), room(t, b))
+		}
+		select {
+		case <-b.Changed():
+			t.Fatal("unexpected extra Changed notification after draining post-release poke")
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+
+	t.Run("failure_after_slot_acquire", func(t *testing.T) {
+		b := fakeMac(t, t.TempDir())
+		b.images.settle = 10 * time.Millisecond
+		b.image(t, "macos-arm64", "bld_old")
+		spec := wanted("macos-arm64", "bld_fail", base, "this fails")
+		want(b, spec)
+		drain(b.Changed())
+
+		if got := b.images.attempt(t.Context(), spec, func() api.Resources { return roomy }); !got {
+			t.Fatal("attempt returned false, want true")
+		}
+		b.images.mu.Lock()
+		p := b.images.progress["bld_fail"]
+		var phase string
+		if p != nil {
+			phase = p.phase
+		}
+		b.images.mu.Unlock()
+		if phase != "failed" {
+			t.Fatalf("progress phase = %q, want failed", phase)
+		}
+		assertReleasedAndQuiet(t, b)
+	})
+
+	t.Run("success_after_slot_acquire", func(t *testing.T) {
+		b := fakeMac(t, t.TempDir())
+		b.images.settle = 10 * time.Millisecond
+		b.image(t, "macos-arm64", "bld_old")
+		spec := wanted("macos-arm64", "bld_ok", base, "")
+		want(b, spec)
+		drain(b.Changed())
+
+		if got := b.images.attempt(t.Context(), spec, func() api.Resources { return roomy }); !got {
+			t.Fatal("attempt returned false, want true")
+		}
+		if !b.exists(imageName(macosPrefix, "macos-arm64", "bld_ok")) {
+			t.Fatal("expected built image bld_ok to exist")
+		}
+		assertReleasedAndQuiet(t, b)
+	})
+
+	t.Run("canceled_before_prepare", func(t *testing.T) {
+		b := fakeMac(t, t.TempDir())
+		spec := wanted("macos-arm64", "bld_cancel_pre", base, "")
+		want(b, spec)
+		drain(b.Changed())
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		_ = b.images.attempt(ctx, spec, func() api.Resources { return roomy })
+		if b.Preparing() || b.macOSBuildSlotUsed() || room(t, b) != maxMacOS {
+			t.Fatalf("stale state after canceled attempt: preparing=%v slotUsed=%v maxPerOS=%d",
+				b.Preparing(), b.macOSBuildSlotUsed(), room(t, b))
+		}
+		select {
+		case <-b.Changed():
+			t.Fatal("unexpected Changed notification when no slot was acquired and ctx was canceled")
+		case <-time.After(30 * time.Millisecond):
 		}
 	})
 }
