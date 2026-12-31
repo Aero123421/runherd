@@ -1,20 +1,20 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" role="img" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Hiragino Sans','Noto Sans JP','Noto Sans CJK JP',Helvetica,Arial,sans-serif"><title>自分のネットワークにある Runherd のサーバーが、GitHub と GitLab へジョブを取りに行き、各マシンに割り振る。ジョブは 1 つずつ専用の VM で動く。各マシンはディスクにキャッシュを持ち、互いにコピーし合う。</title><defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" fill="#77777a"/></marker></defs>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" role="img" lang="ja" xml:lang="ja" font-family="'Hiragino Sans','Yu Gothic UI','Noto Sans JP','Noto Sans CJK JP',Meiryo,IPAGothic,'IPA Gothic',sans-serif"><title>Runherd は GitHub Actions と GitLab Runner のジョブを各マシンに割り当てます。ジョブごとに専用の VM を起動し、キャッシュはマシン間で共有します。</title><defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" fill="#77777a"/></marker></defs>
 <rect x="286" y="8" width="666" height="424" rx="16" fill="#f4f4f3" stroke="#d2d2d0"/>
-<text x="308" y="38" fill="#5f5f63" font-size="14" font-weight="600" text-anchor="start">自分のネットワーク</text>
+<text x="308" y="38" fill="#5f5f63" font-size="14" font-weight="600" text-anchor="start">プライベートネットワーク</text>
 <rect x="8" y="132" width="130" height="60" rx="10" fill="#ffffff" stroke="#d2d2d0"/>
 <text x="73" y="168" fill="#17171a" font-size="17" font-weight="600" text-anchor="middle">GitHub</text>
 <rect x="8" y="248" width="130" height="60" rx="10" fill="#ffffff" stroke="#d2d2d0"/>
 <text x="73" y="284" fill="#17171a" font-size="17" font-weight="600" text-anchor="middle">GitLab</text>
 <rect x="308" y="164" width="180" height="112" rx="12" fill="#ffc60a"/>
-<text x="398" y="215" fill="#17171a" font-size="16" font-weight="600" text-anchor="middle">司令塔のサーバー</text>
-<text x="398" y="239" fill="#17171a" font-size="13" font-weight="400" text-anchor="middle">ジョブを割り振る</text>
+<text x="398" y="215" fill="#17171a" font-size="16" font-weight="600" text-anchor="middle">Runherd サーバー</text>
+<text x="398" y="239" fill="#17171a" font-size="13" font-weight="400" text-anchor="middle">実行先を選択</text>
 <path d="M306 196 H222 V162 H142" fill="none" stroke="#77777a" stroke-width="2" marker-end="url(#a)"/>
 <path d="M306 244 H222 V278 H142" fill="none" stroke="#77777a" stroke-width="2" marker-end="url(#a)"/>
-<text x="178" y="216" fill="#5f5f63" font-size="13" font-weight="400" text-anchor="middle">ジョブを</text>
-<text x="178" y="234" fill="#5f5f63" font-size="13" font-weight="400" text-anchor="middle">取りに行く</text>
+<text x="216" y="149" fill="#5f5f63" font-size="13" font-weight="400" text-anchor="middle">ジョブを取得</text>
+<text x="212" y="301" fill="#5f5f63" font-size="13" font-weight="400" text-anchor="middle">GitLab Runner 経由</text>
 <rect x="580" y="56" width="350" height="108" rx="12" fill="#ffffff" stroke="#d2d2d0"/>
 <text x="598" y="84" fill="#17171a" font-size="16" font-weight="600" text-anchor="start">Linux サーバー</text>
-<text x="598" y="150" fill="#5f5f63" font-size="13" font-weight="400" text-anchor="start">ジョブ 4 つに VM 4 つ</text>
+<text x="598" y="150" fill="#5f5f63" font-size="13" font-weight="400" text-anchor="start">4 件のジョブを 4 台の VM で実行</text>
 <rect x="598" y="98" width="42" height="30" rx="6" fill="#17171a"/>
 <text x="619" y="118" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">VM</text>
 <rect x="648" y="98" width="42" height="30" rx="6" fill="#17171a"/>
@@ -27,7 +27,7 @@
 <text x="864" y="118" fill="#3a3a3d" font-size="13" font-weight="600" text-anchor="middle">キャッシュ</text>
 <rect x="580" y="180" width="350" height="108" rx="12" fill="#ffffff" stroke="#d2d2d0"/>
 <text x="598" y="208" fill="#17171a" font-size="16" font-weight="600" text-anchor="start">Mac mini</text>
-<text x="598" y="274" fill="#5f5f63" font-size="13" font-weight="400" text-anchor="start">ジョブ 2 つに VM 2 つ</text>
+<text x="598" y="274" fill="#5f5f63" font-size="13" font-weight="400" text-anchor="start">2 件のジョブを 2 台の VM で実行</text>
 <rect x="598" y="222" width="42" height="30" rx="6" fill="#17171a"/>
 <text x="619" y="242" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">VM</text>
 <rect x="648" y="222" width="42" height="30" rx="6" fill="#17171a"/>
@@ -36,7 +36,7 @@
 <text x="864" y="242" fill="#3a3a3d" font-size="13" font-weight="600" text-anchor="middle">キャッシュ</text>
 <rect x="580" y="304" width="350" height="108" rx="12" fill="#ffffff" stroke="#d2d2d0"/>
 <text x="598" y="332" fill="#17171a" font-size="16" font-weight="600" text-anchor="start">普段使いの PC</text>
-<text x="598" y="398" fill="#5f5f63" font-size="13" font-weight="400" text-anchor="start">誰も使っていない間だけ動く</text>
+<text x="598" y="398" fill="#5f5f63" font-size="13" font-weight="400" text-anchor="start">アイドル時のみジョブを受け付ける</text>
 <rect x="598" y="346" width="42" height="30" rx="6" fill="#17171a"/>
 <text x="619" y="366" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">VM</text>
 <rect x="816" y="346" width="96" height="30" rx="6" fill="#e9e9e7"/>
