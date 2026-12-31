@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -68,6 +69,58 @@ func inHomeDir(dir string) bool {
 	return false
 }
 
+// isSystemParentDir reports broad OS directories that must not be granted
+// writable access under ProtectSystem=strict.
+func isSystemParentDir(dir string) bool {
+	switch filepath.Clean(dir) {
+	case "/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib32", "/lib64",
+		"/media", "/mnt", "/opt", "/proc", "/root", "/run", "/run/user",
+		"/sbin", "/srv", "/sys", "/tmp", "/usr", "/usr/bin", "/usr/lib",
+		"/usr/local", "/usr/sbin", "/usr/share", "/var", "/var/cache",
+		"/var/lib", "/var/log", "/var/run", "/var/spool", "/var/tmp":
+		return true
+	}
+	return false
+}
+
+// ValidateWritableDir reports whether dir is safe to list in a systemd
+// ReadWritePaths directive for the agent service.
+func ValidateWritableDir(dir string) error {
+	if err := validateUnitValue("writable path", dir); err != nil {
+		return err
+	}
+	if !filepath.IsAbs(dir) {
+		return fmt.Errorf("writable path %s must be an absolute path", dir)
+	}
+	if isSystemParentDir(dir) {
+		clean := filepath.Clean(dir)
+		return fmt.Errorf("writable path %s is a system directory; use a dedicated subdirectory under %s instead", dir, clean)
+	}
+	return nil
+}
+
+// ServerSetupOwner returns the server service account that should own a
+// freshly initialized SQLite data directory on Linux. allowAdopt is true only
+// for the default StateDirectory, matching letWrite.
+func ServerSetupOwner(ctx context.Context, d Definition) (uid, gid int, name string, allowAdopt, ok bool, err error) {
+	if len(d.Writable) == 0 {
+		return 0, 0, "", false, false, nil
+	}
+	dir := d.Writable[0]
+	if inHomeDir(dir) {
+		return 0, 0, "", false, false, fmt.Errorf("the server has no access to home directories, choose another place than %s", dir)
+	}
+	as, err := account(ctx)
+	if err != nil {
+		return 0, 0, "", false, false, err
+	}
+	return int(as.Uid), int(as.Gid), Account, isDefaultStateDir(dir), true, nil
+}
+
+func isDefaultStateDir(dir string) bool {
+	return dir == stateDir || (filepath.Clean(dir) == stateDir && !slices.Contains(strings.Split(dir, "/"), ".."))
+}
+
 // renderUnit builds and validates the text of the systemd unit.
 func renderUnit(program string, d Definition) (string, error) {
 	if err := validateUnitValue("executable path", program); err != nil {
@@ -82,6 +135,11 @@ func renderUnit(program string, d Definition) (string, error) {
 	}
 	var mounts, writable string
 	for _, dir := range d.Writable {
+		if d.Role == Agent {
+			if err := ValidateWritableDir(dir); err != nil {
+				return "", err
+			}
+		}
 		mounts += "RequiresMountsFor=" + quote(dir) + "\n"
 		writable += "ReadWritePaths=" + quote("-"+dir) + "\n" // it starts without them as well
 	}

@@ -370,3 +370,60 @@ func TestParseShow(t *testing.T) {
 		t.Errorf("got %+v", s)
 	}
 }
+
+func TestValidateWritableDirAndAgentSystemDirs(t *testing.T) {
+	for _, bad := range []string{
+		"/", "/var", "/var/log", "/var/log/", "/var/lib", "/etc", "/home", "/root",
+		"/tmp", "/srv", "/mnt", "/opt", "/usr", "/usr/local", "relative/dir",
+	} {
+		if err := ValidateWritableDir(bad); err == nil {
+			t.Errorf("ValidateWritableDir(%q) = nil, want error", bad)
+		}
+		if _, err := renderUnit("/bin/true", Definition{Role: Agent, Writable: []string{bad}}); err == nil {
+			t.Errorf("renderUnit(Agent, %q) = nil, want error", bad)
+		}
+	}
+	good := []string{
+		"/var/lib/runherd/agent",
+		"/mnt/nvme/vms",
+		"/mnt/hdd/cache",
+		"/var/log/runherd-agent",
+		"/home/alice/vms",
+	}
+	for _, dir := range good {
+		if err := ValidateWritableDir(dir); err != nil {
+			t.Errorf("ValidateWritableDir(%q) = %v, want nil", dir, err)
+		}
+	}
+	u, err := renderUnit("/usr/local/bin/runherd", Definition{Role: Agent, Writable: good[:4]})
+	if err != nil {
+		t.Fatalf("renderUnit(Agent): %v", err)
+	}
+	if !strings.Contains(u, "ProtectSystem=strict\n") || !strings.Contains(u, "ProtectHome=yes\n") {
+		t.Fatalf("expected strict and ProtectHome=yes:\n%s", u)
+	}
+	for _, dir := range good[:4] {
+		if !strings.Contains(u, "RequiresMountsFor="+dir+"\n") || !strings.Contains(u, "ReadWritePaths=-"+dir+"\n") {
+			t.Errorf("missing mount/writable entry for %s:\n%s", dir, u)
+		}
+	}
+}
+
+func TestServerSetupOwnerGuards(t *testing.T) {
+	if _, _, _, _, ok, err := ServerSetupOwner(t.Context(), Definition{Role: Server}); err != nil || ok {
+		t.Fatalf("empty writable: ok=%v err=%v", ok, err)
+	}
+	for _, dir := range []string{"/home/alice/runherd", "/root/runherd"} {
+		if _, _, _, _, _, err := ServerSetupOwner(t.Context(), Definition{Role: Server, Writable: []string{dir}}); err == nil || !strings.Contains(err.Error(), "home directories") {
+			t.Errorf("ServerSetupOwner(%q) = %v, want home directory refusal", dir, err)
+		}
+	}
+	if !isDefaultStateDir(stateDir) || !isDefaultStateDir(stateDir+"/") {
+		t.Error("expected default stateDir to allow adopt")
+	}
+	for _, dir := range []string{"/srv/custom", "/var/lib/runherd/../runherd/server", stateDir + "-other"} {
+		if isDefaultStateDir(dir) {
+			t.Errorf("isDefaultStateDir(%q) = true, want false", dir)
+		}
+	}
+}

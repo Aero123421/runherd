@@ -45,11 +45,19 @@ func NewManaged(ctx context.Context, cfg config.Server, log *slog.Logger) (*Serv
 	return &Server{cfg: cfg, log: log, db: db, box: box, Addr: make(chan string, 1), ready: make(chan struct{})}, nil
 }
 
-// PrepareSetup initializes a fresh private SQLite database and default master
-// key before installing the server service for the first time. It refuses to
-// overwrite or recreate state when any database file, SQLite sidecar, or
-// default master key already exists. PostgreSQL configurations are skipped.
-func PrepareSetup(ctx context.Context, cfg config.Server) error {
+// SetupOwner specifies the dedicated service account that should own a freshly
+// initialized SQLite data directory and the files created inside it.
+type SetupOwner struct {
+	UID                int
+	GID                int
+	User               string
+	AllowAdoptExisting bool
+}
+
+// CheckManagedState verifies that a SQLite server's data directory has an
+// initialized database and required default master key before installing a
+// standalone server service. It is read-only and skips PostgreSQL.
+func CheckManagedState(cfg config.Server) error {
 	if cfg.Database != "" {
 		return nil
 	}
@@ -68,21 +76,105 @@ func PrepareSetup(ctx context.Context, cfg config.Server) error {
 	}
 	switch {
 	case hasDB && defaultKey && !hasKey:
-		return fmt.Errorf("database %s exists without master key %s; refusing to generate a new master key. Restore the matching master key, or if an earlier setup was interrupted before creating the key, remove %s and run setup again", dbPath, cfg.MasterKey.File, dbPath)
+		return fmt.Errorf("database %s exists without master key %s. Check the mount and restore the matching master key before installing the service", dbPath, cfg.MasterKey.File)
+	case !hasDB && hasKey:
+		return fmt.Errorf("master key %s exists without database %s; refusing to install server service. Check that data_dir %s is mounted or restore the matching database", cfg.MasterKey.File, dbPath, cfg.DataDir)
+	case !hasDB:
+		return fmt.Errorf("database %s is not initialized; run `runherd setup` (or `runherd setup --server-only`) first to initialize a new server, or check that data_dir %s is mounted", dbPath, cfg.DataDir)
+	default:
+		return nil
+	}
+}
+
+// PrepareSetup initializes a fresh private SQLite database and default master
+// key before installing the server service for the first time. It refuses to
+// overwrite or recreate state when any database file, SQLite sidecar, or
+// default master key already exists. PostgreSQL configurations are skipped.
+func PrepareSetup(ctx context.Context, cfg config.Server) error {
+	return PrepareSetupFor(ctx, cfg, nil)
+}
+
+// PrepareSetupFor is like PrepareSetup, and when resolveOwner is provided and
+// returns a non-nil SetupOwner, safely coordinates initial ownership of a newly
+// created data directory (or one already owned by that account, or explicitly
+// allowed to be adopted) and only the files created inside it. resolveOwner is
+// only called after verifying fresh initialization is actually needed.
+func PrepareSetupFor(ctx context.Context, cfg config.Server, resolveOwner func() (*SetupOwner, error)) error {
+	if cfg.Database != "" {
+		return nil
+	}
+	dbPath := filepath.Join(cfg.DataDir, store.File)
+	hasDB, err := checkSetupDBState(dbPath)
+	if err != nil {
+		return err
+	}
+	defaultKey := isDefaultMasterKey(cfg)
+	hasKey := false
+	if defaultKey {
+		hasKey, err = checkSetupKeyState(cfg.MasterKey.File)
+		if err != nil {
+			return err
+		}
+	}
+	switch {
+	case hasDB && defaultKey && !hasKey:
+		return fmt.Errorf("database %s exists without master key %s. Check the mount and restore the matching master key before running setup", dbPath, cfg.MasterKey.File)
 	case !hasDB && hasKey:
 		return fmt.Errorf("master key %s exists without database %s; refusing to initialize a new database. Check that data_dir %s is mounted or restore the matching database", cfg.MasterKey.File, dbPath, cfg.DataDir)
 	case hasDB:
 		return nil
 	}
-	if err := private.Ensure(cfg.DataDir, "runherd-server"); err != nil {
+	var owner *SetupOwner
+	if resolveOwner != nil {
+		owner, err = resolveOwner()
+		if err != nil {
+			return err
+		}
+	}
+	var dir *setupDir
+	if owner != nil {
+		dir, err = openSetupDir(cfg.DataDir, owner)
+		if err != nil {
+			return err
+		}
+		defer dir.close()
+	} else if err := private.Ensure(cfg.DataDir, "runherd-server"); err != nil {
 		return err
 	}
+	cleanup := func(removeKey bool) {
+		if removeKey {
+			_ = os.Remove(cfg.MasterKey.File)
+		}
+		_ = os.Remove(dbPath)
+		if dir != nil && dir.created {
+			_ = os.Remove(dir.path)
+		}
+	}
 	if err := store.Prepare(ctx, dbPath); err != nil {
+		if dir != nil && dir.created {
+			_ = os.Remove(dir.path)
+		}
 		return err
 	}
 	if defaultKey {
 		if _, err := secrets.Open(ctx, cfg.MasterKey, true); err != nil {
-			_ = os.Remove(dbPath)
+			cleanup(false)
+			return err
+		}
+	}
+	if owner != nil {
+		if err := fchownRegularNoFollow(dbPath, owner); err != nil {
+			cleanup(defaultKey)
+			return err
+		}
+		if defaultKey {
+			if err := fchownRegularNoFollow(cfg.MasterKey.File, owner); err != nil {
+				cleanup(true)
+				return err
+			}
+		}
+		if err := dir.chown(owner); err != nil {
+			cleanup(defaultKey)
 			return err
 		}
 	}

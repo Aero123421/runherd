@@ -175,6 +175,54 @@ func run(ctx context.Context, role service.Role, l config.Log, managed bool, fn 
 	})
 }
 
+// agentServiceWritable returns the deduplicated absolute directories that the
+// Linux agent service needs write access to under ProtectSystem=strict.
+func agentServiceWritable(cfg config.Agent) ([]string, error) {
+	last, err := readLastVMDir(cfg.DataDir)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read previous vm_dir state: %w", err)
+	}
+	var dirs []string
+	seen := map[string]bool{}
+	add := func(dir string) error {
+		clean := filepath.Clean(dir)
+		if err := service.ValidateWritableDir(clean); err != nil {
+			return err
+		}
+		if !seen[clean] {
+			seen[clean] = true
+			dirs = append(dirs, clean)
+		}
+		return nil
+	}
+	if err := add(cfg.DataDir); err != nil {
+		return nil, err
+	}
+	if err := add(cfg.VMDir); err != nil {
+		return nil, err
+	}
+	if last != "" {
+		if err := add(last); err != nil {
+			return nil, err
+		}
+	}
+	for _, t := range cfg.Cache.Tiers {
+		if err := add(t.Path); err != nil {
+			return nil, err
+		}
+	}
+	if cfg.Log.File != "" {
+		logDir := filepath.Dir(cfg.Log.File)
+		if err := service.ValidateWritableDir(logDir); err != nil {
+			return nil, fmt.Errorf("log.file %s: %w", cfg.Log.File, err)
+		}
+		if err := add(logDir); err != nil {
+			return nil, err
+		}
+	}
+	return dirs, nil
+}
+
 // define returns how a role runs in the background with its present settings.
 func define(role service.Role) (service.Definition, error) {
 	file := config.DefaultFile(string(role))
@@ -184,7 +232,17 @@ func define(role service.Role) (service.Definition, error) {
 		if err != nil {
 			return d, err
 		}
-		return d, validateServiceAgentPaths(file, cfg)
+		if err := validateServiceAgentPaths(file, cfg); err != nil {
+			return d, err
+		}
+		if runtime.GOOS == "linux" {
+			writable, err := agentServiceWritable(cfg)
+			if err != nil {
+				return d, fmt.Errorf("%s: %w", file, err)
+			}
+			d.Writable = writable
+		}
+		return d, nil
 	}
 	cfg, err := config.LoadServer(file)
 	if err != nil {
@@ -205,19 +263,86 @@ func define(role service.Role) (service.Definition, error) {
 	return d, nil
 }
 
+type installOps struct {
+	allowed     func() error
+	define      func(service.Role) (service.Definition, error)
+	loadServer  func(string) (config.Server, error)
+	checkServer func(config.Server) error
+	loadAgent   func(string) (config.Agent, error)
+	ensureDir   func(string) error
+	installSvc  func(context.Context, service.Definition) error
+	goos        string
+}
+
+func defaultInstallOps() installOps {
+	return installOps{
+		allowed:     service.Allowed,
+		define:      define,
+		loadServer:  config.LoadServer,
+		checkServer: server.CheckManagedState,
+		loadAgent:   config.LoadAgent,
+		ensureDir:   private.Dir,
+		installSvc:  service.Install,
+		goos:        runtime.GOOS,
+	}
+}
+
 // install makes a role run in the background from now on.
 func install(ctx context.Context, role service.Role) error {
-	d, err := define(role)
+	return installRole(ctx, role, defaultInstallOps())
+}
+
+func installRole(ctx context.Context, role service.Role, ops installOps) error {
+	if err := ops.allowed(); err != nil {
+		return err
+	}
+	d, err := ops.define(role)
 	if err != nil {
 		return err
 	}
-	return service.Install(ctx, d)
+	if role == service.Server {
+		cfg, err := ops.loadServer(config.DefaultFile(string(service.Server)))
+		if err != nil {
+			return err
+		}
+		if err := ops.checkServer(cfg); err != nil {
+			return err
+		}
+	} else if ops.goos == "linux" {
+		if err := ensureAgentLogDir(config.DefaultFile(string(service.Agent)), ops.loadAgent, ops.ensureDir); err != nil {
+			return err
+		}
+	}
+	return ops.installSvc(ctx, d)
+}
+
+func ensureAgentLogDir(file string, loadAgent func(string) (config.Agent, error), ensureDir func(string) error) error {
+	cfg, err := loadAgent(file)
+	if err != nil || cfg.Log.File == "" {
+		return err
+	}
+	return ensureDir(filepath.Dir(cfg.Log.File))
 }
 
 func restart(ctx context.Context, role service.Role) error {
 	d, err := define(role)
 	if err != nil {
 		return err
+	}
+	if role == service.Agent && runtime.GOOS == "linux" {
+		if err := service.Allowed(); err != nil {
+			return err
+		}
+		st, err := service.Status(ctx, role)
+		if err != nil {
+			return err
+		}
+		if !st.Installed {
+			return service.ErrNotInstalled
+		}
+		if err := ensureAgentLogDir(config.DefaultFile(string(service.Agent)), config.LoadAgent, private.Dir); err != nil {
+			return err
+		}
 	}
 	return service.Restart(ctx, d)
 }
@@ -584,7 +709,23 @@ func (c *cli) setupServer(ctx context.Context) error {
 			return err
 		}
 		if !st.Installed {
-			if err := server.PrepareSetup(ctx, cfg); err != nil {
+			d, err := define(service.Server)
+			if err != nil {
+				return err
+			}
+			resolveOwner := func() (*server.SetupOwner, error) {
+				uid, gid, name, allowAdopt, ok, err := service.ServerSetupOwner(ctx, d)
+				if err != nil || !ok {
+					return nil, err
+				}
+				return &server.SetupOwner{
+					UID:                uid,
+					GID:                gid,
+					User:               name,
+					AllowAdoptExisting: allowAdopt,
+				}, nil
+			}
+			if err := server.PrepareSetupFor(ctx, cfg, resolveOwner); err != nil {
 				return err
 			}
 		}
