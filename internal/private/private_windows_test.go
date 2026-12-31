@@ -12,15 +12,21 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// rights returns who owns a file or directory and who may use it, in Windows'
-// notation, where ID marks what is inherited.
-func rights(t *testing.T, path string) string {
+// securityDescriptor returns who owns a file or directory and its DACL.
+func securityDescriptor(t *testing.T, path string) *windows.SECURITY_DESCRIPTOR {
 	t.Helper()
 	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return sd.String()
+	return sd
+}
+
+// rights returns who owns a file or directory and who may use it, in Windows'
+// notation, where ID marks what is inherited.
+func rights(t *testing.T, path string) string {
+	t.Helper()
+	return securityDescriptor(t, path).String()
 }
 
 func currentUserSID(t *testing.T) *windows.SID {
@@ -62,8 +68,14 @@ func setProtectedDACL(t *testing.T, path, sddl string) {
 
 func assertOwnRights(t *testing.T, path string, me *windows.SID, wantProtected bool) {
 	t.Helper()
-	got := rights(t, path)
-	if wantProtected && !strings.Contains(got, "D:P(") {
+	sd := securityDescriptor(t, path)
+	got := sd.String()
+	// SDDL may include additional control flags between P and the first ACE.
+	control, _, err := sd.Control()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wantProtected && control&windows.SE_DACL_PROTECTED == 0 {
 		t.Errorf("%s is not protected: %s", path, got)
 	}
 	if strings.Count(got, "(") != wantOwnACEs(me) {
@@ -155,7 +167,7 @@ func TestDir(t *testing.T) {
 	if err := os.WriteFile(file, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, bad := range []string{"", file, filepath.Join(file, "sub"), `C:\`, filepath.Join(shared, "..", "other")} {
+	for _, bad := range []string{"", file, filepath.Join(file, "sub"), `C:\`, shared + `\..\other`} {
 		if err := Dir(bad); err == nil {
 			t.Errorf("Dir(%q) succeeded, want error", bad)
 		}

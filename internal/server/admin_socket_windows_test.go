@@ -14,6 +14,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
+	"github.com/Aero123421/runherd/internal/client/clienttest"
 	"github.com/Aero123421/runherd/internal/private"
 )
 
@@ -343,7 +344,7 @@ func TestAdminSocketWindowsDACLAndIdentity(t *testing.T) {
 }
 
 func TestAdminSocketWindowsListenSafeguards(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "data")
+	dir := clienttest.SocketDir(t)
 	if err := private.Own(dir); err != nil {
 		t.Fatalf("private.Own: %v", err)
 	}

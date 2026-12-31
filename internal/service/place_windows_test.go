@@ -15,8 +15,11 @@ func TestValidateWindowsPlaceDir(t *testing.T) {
 	bad := []string{
 		"",
 		`relative\dir`,
+		`\Program Files\Runherd`,
 		`C:\`,
 		`D:`,
+		`D:.`,
+		`D:sub\dir`,
 		`C:\Program Files\..\Temp`,
 		`\\?\C:\Program Files\Runherd`,
 		`\\.\C:\Program Files\Runherd`,
@@ -75,8 +78,8 @@ func TestPlaceSDDLsForOwnerAndACL(t *testing.T) {
 
 func TestVerifyTrustedDirSD(t *testing.T) {
 	okSDDLs := []string{
-		"O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RX;;;BU)",
-		"O:" + trustedInstallerSID + "D:P(A;OICI;FA;;;" + trustedInstallerSID + ")(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RX;;;BU)(A;OICIIO;GA;;;CO)(A;OICI;RX;;;S-1-15-2-1)",
+		"O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)",
+		"O:" + trustedInstallerSID + "D:P(A;OICI;FA;;;" + trustedInstallerSID + ")(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)(A;OICIIO;GA;;;CO)(A;OICI;FRFX;;;S-1-15-2-1)",
 	}
 	for _, sddl := range okSDDLs {
 		sd, err := windows.SecurityDescriptorFromString(sddl)
@@ -89,10 +92,10 @@ func TestVerifyTrustedDirSD(t *testing.T) {
 	}
 
 	badSDDLs := []string{
-		"O:BUD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",                 // untrusted owner
-		"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;M;;;BU)",  // Users modify
-		"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;WD;;;WD)", // Everyone write
-		"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GA;;;CO)", // CREATOR OWNER without inherit-only
+		"O:BUD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",                       // untrusted owner
+		"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)", // Users modify
+		"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;WD;;;WD)",       // Everyone write
+		"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GA;;;CO)",       // CREATOR OWNER without inherit-only
 		"O:BAD:P",                 // empty DACL
 		"O:BAD:NO_ACCESS_CONTROL", // no DACL
 	}

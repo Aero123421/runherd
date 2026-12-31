@@ -65,16 +65,16 @@ func placeSDDLsFor(elevated bool, meSID string) placeSDDLs {
 			elevated:   true,
 			trustedDir: "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
 			trustedTmp: "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)",
-			execDir:    "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RX;;;BU)(A;OICI;RX;;;" + serviceGroupSID + ")(A;OICI;RX;;;" + allServicesSID + ")",
-			execFile:   "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;RX;;;BU)(A;;RX;;;" + serviceGroupSID + ")(A;;RX;;;" + allServicesSID + ")",
+			execDir:    "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)(A;OICI;FRFX;;;" + serviceGroupSID + ")(A;OICI;FRFX;;;" + allServicesSID + ")",
+			execFile:   "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;BU)(A;;FRFX;;;" + serviceGroupSID + ")(A;;FRFX;;;" + allServicesSID + ")",
 		}
 	}
 	return placeSDDLs{
 		elevated:   false,
 		trustedDir: "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + meSID + ")",
 		trustedTmp: "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + meSID + ")",
-		execDir:    "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + meSID + ")(A;OICI;RX;;;BU)(A;OICI;RX;;;" + serviceGroupSID + ")(A;OICI;RX;;;" + allServicesSID + ")",
-		execFile:   "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + meSID + ")(A;;RX;;;BU)(A;;RX;;;" + serviceGroupSID + ")(A;;RX;;;" + allServicesSID + ")",
+		execDir:    "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + meSID + ")(A;OICI;FRFX;;;BU)(A;OICI;FRFX;;;" + serviceGroupSID + ")(A;OICI;FRFX;;;" + allServicesSID + ")",
+		execFile:   "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + meSID + ")(A;;FRFX;;;BU)(A;;FRFX;;;" + serviceGroupSID + ")(A;;FRFX;;;" + allServicesSID + ")",
 	}
 }
 
@@ -257,12 +257,18 @@ func validateWindowsPlaceDir(dir string) (string, error) {
 		}
 	}
 	clean := filepath.Clean(dir)
+	if strings.HasPrefix(clean, `\\?\`) || strings.HasPrefix(clean, `\\.\`) {
+		return "", fmt.Errorf("install directory %q must not use a device path prefix", dir)
+	}
 	vol := filepath.VolumeName(clean)
 	if vol == "" {
 		return "", fmt.Errorf("install directory %q must include a volume name", dir)
 	}
 	if strings.EqualFold(clean, vol) || strings.EqualFold(clean, vol+`\`) {
 		return "", fmt.Errorf("install directory %q must not be a volume root", dir)
+	}
+	if !filepath.IsAbs(clean) {
+		return "", fmt.Errorf("install directory %q must be an absolute path", dir)
 	}
 	return clean, nil
 }
