@@ -161,10 +161,13 @@ func Trade(ctx context.Context, github, code string, client *http.Client) (Creat
 // newApp describes the App to GitHub, and says where to submit that.
 //
 // It asks for no more than what is used. Runners of an organization need one
-// permission that has nothing to do with its code. A personal account has no
-// runners of its own, only its repositories do, and GitHub lets an App manage
-// those only as an administrator of the repository; reading Actions tells which
-// repositories have workflows at all. Every App may read metadata.
+// permission that has nothing to do with its code. (Targeting individual
+// repositories of an organization via policy.only uses the repository runner
+// API and therefore requires granting administration: write separately, plus
+// actions: read to skip repositories without workflows.) A personal account has
+// no runners of its own, only its repositories do, and GitHub lets an App
+// manage those only as an administrator of the repository; reading Actions tells
+// which repositories have workflows at all. Every App may read metadata.
 func newApp(github, organization, name, redirect string) (manifest, action string) {
 	permissions := map[string]string{"metadata": "read"}
 	action, home := github+"/settings/apps/new", github

@@ -45,6 +45,12 @@ func said(err error) (status int, words string) {
 // explain puts what keeps a target from working into words that say what to do.
 // GitHub's own words follow, because it may mean something else than we think.
 func explain(err error, t *store.Target) string {
+	return explainFor(err, t, false)
+}
+
+// explainFor is like explain, with orgRepo indicating a repository selected
+// individually under an organization installation (e.g. via policy.Only).
+func explainFor(err error, t *store.Target, orgRepo bool) string {
 	if p, ok := errors.AsType[problem](err); ok {
 		return string(p)
 	}
@@ -55,7 +61,12 @@ func explain(err error, t *store.Target) string {
 	account, _, _ := strings.Cut(t.Name, "/")
 	permission, installed := `the organization permission "Self-hosted runners"`, settings(t, "/installations")
 	if isRepo(t.Name) {
-		permission, installed = `the repository permission "Administration"`, strings.TrimSuffix(t.URL, "/"+t.Name)+"/settings/installations"
+		permission = `the repository permission "Administration"`
+		if orgRepo {
+			installed = strings.TrimSuffix(t.URL, "/"+t.Name) + "/organizations/" + account + "/settings/installations"
+		} else {
+			installed = strings.TrimSuffix(t.URL, "/"+t.Name) + "/settings/installations"
+		}
 	}
 	has := func(s string) bool { return strings.Contains(strings.ToLower(words), s) }
 	advice := ""
@@ -86,7 +97,11 @@ func explain(err error, t *store.Target) string {
 	case status == 401, has("integration not found"):
 		advice = "GitHub does not accept the App's key. The App was deleted, the key was revoked, or the clock of this server is wrong."
 	case status == 403, status == 404:
-		advice = "The GitHub App may not manage runners for " + t.Name + ". Give it " + permission + " with write access, then accept the change here: " + installed
+		advice = "The GitHub App may not manage runners for " + t.Name + ". Give it " + permission + " with write access"
+		if orgRepo {
+			advice += ` (required for "only" on an organization's repo; Runherd's org App manifest only requests Self-hosted runners)`
+		}
+		advice += ", then accept the change here: " + installed
 	default:
 		return words
 	}

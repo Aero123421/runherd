@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os/exec"
@@ -113,8 +114,9 @@ type rest struct {
 	base string
 	http *http.Client
 
-	mu     sync.Mutex
-	tokens map[int64]token
+	mu      sync.Mutex
+	tokens  map[int64]token
+	flights map[int64]*tokenFlight
 }
 
 type token struct {
@@ -122,8 +124,61 @@ type token struct {
 	expires time.Time
 }
 
+type tokenFlight struct {
+	done  chan struct{}
+	token string
+	err   error
+}
+
 func newREST(app App, client *http.Client) *rest {
-	return &rest{app: app, base: APIBase(app.URL), http: client, tokens: map[int64]token{}}
+	return &rest{
+		app:     app,
+		base:    APIBase(app.URL),
+		http:    restClient(client),
+		tokens:  map[int64]token{},
+		flights: map[int64]*tokenFlight{},
+	}
+}
+
+// restClient returns a shallow copy of client that refuses cross-origin
+// redirects so Authorization headers and tokens never leave the API origin.
+func restClient(client *http.Client) *http.Client {
+	if client == nil {
+		client = http.DefaultClient
+	}
+	own := *client
+	prev := own.CheckRedirect
+	own.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) > 0 && !sameOrigin(via[0].URL, req.URL) {
+			req.Header.Del("Authorization")
+			return fmt.Errorf("refusing redirect to a different origin: %s://%s", req.URL.Scheme, req.URL.Host)
+		}
+		if prev != nil {
+			return prev(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &own
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	return a != nil && b != nil &&
+		strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(normalizedHost(a), normalizedHost(b))
+}
+
+func normalizedHost(u *url.URL) string {
+	host, port := u.Hostname(), u.Port()
+	if (strings.EqualFold(u.Scheme, "https") && port == "443") || (strings.EqualFold(u.Scheme, "http") && port == "80") {
+		port = ""
+	}
+	if port == "" {
+		return host
+	}
+	return net.JoinHostPort(host, port)
 }
 
 // Address checks the address of a GitHub and brings it into the form that this
@@ -216,29 +271,75 @@ func retryAfter(resp *http.Response, message string) time.Duration {
 	return 0
 }
 
-// installationToken returns a token that may act in one installation.
+// installationToken returns a token that may act in one installation, coalescing
+// concurrent refreshes per installation so parallel repository checks do not
+// stampede GitHub.
 func (r *rest) installationToken(ctx context.Context, installation int64) (string, error) {
-	r.mu.Lock()
-	t := r.tokens[installation]
-	r.mu.Unlock()
-	if time.Until(t.expires) > 5*time.Minute {
-		return t.value, nil
+	for {
+		r.mu.Lock()
+		if t := r.tokens[installation]; time.Until(t.expires) > 5*time.Minute {
+			r.mu.Unlock()
+			return t.value, nil
+		}
+		if f := r.flights[installation]; f != nil {
+			r.mu.Unlock()
+			select {
+			case <-f.done:
+				if f.err != nil && errors.Is(f.err, context.Canceled) && ctx.Err() == nil {
+					continue
+				}
+				return f.token, f.err
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+		f := &tokenFlight{done: make(chan struct{})}
+		if r.flights == nil {
+			r.flights = map[int64]*tokenFlight{}
+		}
+		r.flights[installation] = f
+		r.mu.Unlock()
+
+		tok, exp, err := r.fetchInstallationToken(ctx, installation)
+
+		r.mu.Lock()
+		if err == nil {
+			r.tokens[installation] = token{tok, exp}
+		}
+		f.token, f.err = tok, err
+		delete(r.flights, installation)
+		close(f.done)
+		r.mu.Unlock()
+		return tok, err
 	}
+}
+
+func (r *rest) fetchInstallationToken(ctx context.Context, installation int64) (string, time.Time, error) {
 	jwt, err := r.app.Signer.Token(ctx)
 	if err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 	var out struct {
 		Token     string    `json:"token"`
 		ExpiresAt time.Time `json:"expires_at"`
 	}
 	if _, err := r.do(ctx, http.MethodPost, fmt.Sprintf("/app/installations/%d/access_tokens", installation), jwt, &out); err != nil {
-		return "", err
+		return "", time.Time{}, err
+	}
+	return out.Token, out.ExpiresAt, nil
+}
+
+// invalidateToken removes the cached token for installation only if it still
+// equals used, so a delayed 401 never discards a newer refreshed token.
+func (r *rest) invalidateToken(installation int64, used string) {
+	if used == "" {
+		return
 	}
 	r.mu.Lock()
-	r.tokens[installation] = token{out.Token, out.ExpiresAt}
+	if r.tokens[installation].value == used {
+		delete(r.tokens, installation)
+	}
 	r.mu.Unlock()
-	return out.Token, nil
 }
 
 type installation struct {
@@ -269,13 +370,24 @@ type repositoryPage struct {
 }
 
 func (r *rest) repositories(ctx context.Context, installation int64) ([]repository, error) {
-	bearer := func(ctx context.Context) (string, error) { return r.installationToken(ctx, installation) }
+	var usedMu sync.Mutex
+	var lastUsed string
+	bearer := func(ctx context.Context) (string, error) {
+		t, err := r.installationToken(ctx, installation)
+		if err == nil {
+			usedMu.Lock()
+			lastUsed = t
+			usedMu.Unlock()
+		}
+		return t, err
+	}
 	all, err := pages(ctx, r, "/installation/repositories?per_page=100", bearer, func(p repositoryPage) []repository { return p.Repositories })
 	if e, ok := errors.AsType[*Error](err); ok && e.Status == http.StatusUnauthorized {
 		// The token was withdrawn before its time, as after a suspension.
-		r.mu.Lock()
-		delete(r.tokens, installation)
-		r.mu.Unlock()
+		usedMu.Lock()
+		used := lastUsed
+		usedMu.Unlock()
+		r.invalidateToken(installation, used)
 	}
 	return all, err
 }
@@ -290,6 +402,9 @@ func (r *rest) workflows(ctx context.Context, installation int64, repo string) (
 		TotalCount int `json:"total_count"`
 	}
 	_, err = r.do(ctx, http.MethodGet, "/repos/"+repo+"/actions/workflows?per_page=1", t, &out)
+	if e, ok := errors.AsType[*Error](err); ok && e.Status == http.StatusUnauthorized {
+		r.invalidateToken(installation, t)
+	}
 	return out.TotalCount, err
 }
 
@@ -312,17 +427,30 @@ func pages[P, T any](ctx context.Context, r *rest, path string, bearer func(cont
 			return nil, err
 		}
 		all = append(all, items(page)...)
-		if path, err = nextPage(header.Get("Link"), r.base); err != nil {
+		if path, err = nextPages(header.Values("Link"), r.base); err != nil {
 			return nil, err
 		}
 	}
 	return all, nil
 }
 
+func nextPages(links []string, base string) (string, error) {
+	for _, link := range links {
+		path, err := nextPage(link, base)
+		if err != nil {
+			return "", err
+		}
+		if path != "" {
+			return path, nil
+		}
+	}
+	return "", nil
+}
+
 func nextPage(link, base string) (string, error) {
 	for part := range strings.SplitSeq(link, ",") {
 		target, params, _ := strings.Cut(part, ";")
-		if !strings.Contains(params, `rel="next"`) {
+		if !isRelNext(params) {
 			continue
 		}
 		target = strings.Trim(strings.TrimSpace(target), "<>")
@@ -333,4 +461,20 @@ func nextPage(link, base string) (string, error) {
 		return "/" + path, nil
 	}
 	return "", nil
+}
+
+func isRelNext(params string) bool {
+	for param := range strings.SplitSeq(params, ";") {
+		k, v, ok := strings.Cut(param, "=")
+		if !ok || !strings.EqualFold(strings.TrimSpace(k), "rel") {
+			continue
+		}
+		v = strings.Trim(strings.TrimSpace(v), `"`)
+		for rel := range strings.FieldsSeq(v) {
+			if strings.EqualFold(rel, "next") {
+				return true
+			}
+		}
+	}
+	return false
 }

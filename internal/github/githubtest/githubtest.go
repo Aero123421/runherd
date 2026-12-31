@@ -78,6 +78,7 @@ type Server struct {
 
 type install struct {
 	id        int
+	accountID int
 	login     string
 	kind      string // Organization, User
 	repos     []string
@@ -334,12 +335,18 @@ func (s *Server) Connections() (open, accepted int) {
 }
 
 // Install puts the App on an account. kind is Organization or User; repos are
-// full names.
+// full names. Reinstalling on the same account yields a new installation ID
+// while keeping the same account ID, matching GitHub.
 func (s *Server) Install(login, kind string, repos ...string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.nextID++
-	s.installs = append(s.installs, &install{id: s.nextID, login: login, kind: kind, repos: repos})
+	acct := s.ids["account:"+login]
+	if acct == 0 {
+		acct = s.nextID
+		s.ids["account:"+login] = acct
+	}
+	s.installs = append(s.installs, &install{id: s.nextID, accountID: acct, login: login, kind: kind, repos: repos})
 }
 
 // Uninstall takes the App off an account.
@@ -854,7 +861,7 @@ func (s *Server) listInstallations(w http.ResponseWriter, r *http.Request) {
 	// One per page, to exercise paging.
 	if page = max(page, 1); page <= len(s.installs) {
 		in := s.installs[page-1]
-		entry := map[string]any{"id": in.id, "target_type": in.kind, "account": map[string]any{"id": in.id, "login": in.login}}
+		entry := map[string]any{"id": in.id, "target_type": in.kind, "account": map[string]any{"id": in.accountID, "login": in.login}}
 		if in.suspended {
 			entry["suspended_at"] = "2000-01-01T00:00:00Z"
 		}

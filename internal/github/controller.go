@@ -73,9 +73,15 @@ type Controller struct {
 	pendingWake sync.Map // pendingKey -> chan struct{}
 
 	// Only Run uses these.
-	sources []*source
-	running map[duty]*running
-	offered map[string]time.Time // when a machine was last there for an App's size
+	sources  []*source
+	shadowed []*store.App // disconnected DB Apps shadowed by a config-file App
+	running  map[duty]*running
+	offered  map[string]time.Time // when a machine was last there for an App's size
+}
+
+type instKey struct {
+	app          string
+	installation int64
 }
 
 // duty is what one worker does. A worker is restarted when any of it changes.
@@ -146,30 +152,42 @@ func (c *Controller) Run(ctx context.Context) error {
 		c.HTTP = &watched
 	}
 	defer func() { c.stop(func(duty) bool { return true }) }()
+	var roundRetry backoff
 	for all := false; ; {
 		changed, offers := c.Fleet.Changed(fleet.Machines), c.offers()
-		if err := c.round(ctx, all); err != nil && ctx.Err() == nil {
-			c.Log.Error("could not bring the work for GitHub up to date", "error", err)
-		}
+		err := c.round(ctx, all)
 		all = false
 		wait := discoverEvery
-		for _, s := range c.sources {
-			if s.rest != nil {
-				wait = min(wait, time.Until(s.next))
+		if err != nil {
+			if ctx.Err() == nil {
+				c.Log.Error("could not bring the work for GitHub up to date", "error", err)
 			}
+			// Never let a past s.next cause a tight spin while the DB fails.
+			wait = roundRetry.after(err)
+		} else {
+			roundRetry = backoff{}
+			for _, s := range c.sources {
+				if s.rest != nil {
+					wait = min(wait, time.Until(s.next))
+				}
+			}
+			wait = max(wait, 0)
 		}
-		for next := time.After(wait); next != nil; {
+		for next := time.NewTimer(wait); next != nil; {
 			select {
 			case <-ctx.Done():
+				next.Stop()
 				return ctx.Err()
-			case <-next:
+			case <-next.C:
 				next = nil
 			case <-c.kick:
+				next.Stop()
 				all, next = true, nil
 			case <-changed:
 				// Machines change all the time, what they can run hardly ever.
 				changed = c.Fleet.Changed(fleet.Machines)
 				if !slices.Equal(c.offers(), offers) {
+					next.Stop()
 					next = nil
 				}
 			}
@@ -248,8 +266,13 @@ func (c *Controller) load(ctx context.Context) error {
 		}
 		all = append(all, s)
 	}
+	var shadowed []*store.App
 	for _, a := range stored {
 		if slices.ContainsFunc(all, func(s *source) bool { return s.app.Name == a.Name }) {
+			if !a.Removed.IsZero() {
+				shadowed = append(shadowed, a)
+				continue
+			}
 			if c.sources == nil {
 				c.Log.Error("the configuration file has a GitHub App with the name of a connected one, which is ignored now", "app", a.Name)
 			}
@@ -285,6 +308,7 @@ func (c *Controller) load(ctx context.Context) error {
 		}
 	}
 	c.sources = all
+	c.shadowed = shadowed
 	return nil
 }
 
@@ -302,6 +326,9 @@ func (c *Controller) arrange(ctx context.Context, targets []*store.Target) error
 	duties := map[duty]store.Target{}
 	problems := map[string]string{}
 	served := map[string]bool{}
+	unresolved := map[instKey]bool{}
+	unresolvedApp := map[string]bool{}
+	retired := map[string]bool{}
 	leave := func(d duty, t *store.Target, set *store.ScaleSet) {
 		d.label, d.leave = set.Label, true
 		if set.RemoteID != 0 {
@@ -316,9 +343,21 @@ func (c *Controller) arrange(ctx context.Context, targets []*store.Target) error
 				if s.removed() {
 					break
 				}
-				t, err := c.target(ctx, s, installation, f, served)
+				t, retiredID, err := c.target(ctx, s, installation, f, served)
+				if retiredID != "" {
+					retired[retiredID] = true
+					for _, old := range targets {
+						if old.ID == retiredID {
+							old.Gone = true
+							break
+						}
+					}
+				}
 				if err != nil {
 					errs = append(errs, err)
+					unresolved[instKey{s.app.Name, installation}] = true
+					unresolvedApp[s.app.Name] = true
+					continue
 				}
 				if t == nil {
 					continue
@@ -339,9 +378,19 @@ func (c *Controller) arrange(ctx context.Context, targets []*store.Target) error
 		}
 	}
 
+	isUnresolved := func(t *store.Target) bool {
+		if unresolved[instKey{t.App, t.InstallationID}] {
+			return true
+		}
+		if !unresolvedApp[t.App] {
+			return false
+		}
+		n := slices.IndexFunc(c.sources, func(s *source) bool { return s.app.Name == t.App })
+		return n < 0 || c.sources[n].places[t.InstallationID] == nil
+	}
 	idle := map[string]bool{} // targets that cannot send jobs
 	for _, t := range targets {
-		if t.Kind != "github" || served[t.ID] {
+		if t.Kind != "github" || served[t.ID] || isUnresolved(t) {
 			continue
 		}
 		if t.Gone {
@@ -385,13 +434,23 @@ func (c *Controller) arrange(ctx context.Context, targets []*store.Target) error
 		}
 		t.Gone = true
 	}
+	// Stop removed workers before ending idle VMs, and recheck state under the
+	// fleet lock so a job that started just in time is never killed.
+	c.stop(func(d duty) bool {
+		if _, ok := duties[d]; ok {
+			return false
+		}
+		return !unresolved[instKey{d.source.app.Name, d.installation}]
+	})
 	for _, i := range c.Fleet.Instances(func(i *store.Instance) bool { return idle[i.TargetID] && !i.HadJob() }) {
-		if err := c.Fleet.End(ctx, i.ID, "the GitHub App cannot be used there any more"); err != nil && !errors.Is(err, store.ErrNotFound) {
+		targetID := i.TargetID
+		err := c.Fleet.EndIf(ctx, i.ID, "the GitHub App cannot be used there any more", func(cur *store.Instance) bool {
+			return cur.TargetID == targetID && idle[cur.TargetID] && !cur.HadJob()
+		})
+		if err != nil && !errors.Is(err, store.ErrNotFound) && !errors.Is(err, fleet.ErrState) {
 			errs = append(errs, err)
 		}
 	}
-
-	c.stop(func(d duty) bool { _, ok := duties[d]; return !ok })
 	for d, t := range duties {
 		if c.running[d] == nil {
 			errs = append(errs, c.start(ctx, d, t))
@@ -406,18 +465,25 @@ func (c *Controller) arrange(ctx context.Context, targets []*store.Target) error
 	c.problems, c.apps = problems, apps
 	c.errorMu.Unlock()
 	for _, t := range targets {
-		if t.Kind == "github" && t.Error != firstError(problems[t.ID], sets[t.ID]) {
+		if t.Kind == "github" && !retired[t.ID] && !isUnresolved(t) && t.Error != firstError(problems[t.ID], sets[t.ID]) {
 			errs = append(errs, c.report(ctx, t.ID))
 		}
 	}
-	return errors.Join(append(errs, c.disconnect(ctx, targets))...)
+	return errors.Join(append(errs, c.disconnect(ctx, targets, unresolvedApp))...)
 }
 
 // disconnect forgets Apps that an administrator has removed, once their scale
 // sets are deleted.
-func (c *Controller) disconnect(ctx context.Context, targets []*store.Target) error {
+func (c *Controller) disconnect(ctx context.Context, targets []*store.Target, unresolvedApp map[string]bool) error {
+	for _, a := range c.shadowed {
+		c.Log.Info("the disconnected GitHub App is shadowed by the configuration file; removing its stored record", "app", a.Name, "id", a.ID)
+		if err := c.DB.DeleteApp(ctx, a.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		c.Refresh()
+	}
 	for _, s := range c.sources {
-		if !s.removed() {
+		if !s.removed() || unresolvedApp[s.app.Name] {
 			continue
 		}
 		left := slices.ContainsFunc(targets, func(t *store.Target) bool { return t.App == s.app.Name && !t.Gone })
@@ -438,42 +504,19 @@ func (c *Controller) disconnect(ctx context.Context, targets []*store.Target) er
 }
 
 // target returns the record of a target, which may have got a new name since. It
-// returns nil when another App serves it already.
-func (c *Controller) target(ctx context.Context, s *source, installation int64, f found, served map[string]bool) (*store.Target, error) {
-	address := s.app.URL + "/" + f.name
-	key := fmt.Sprintf("github.target/%s/%t/%d", s.app.URL, isRepo(f.name), f.id)
-	known, err := c.DB.Get(ctx, key)
-	var t *store.Target
-	if err == nil {
-		t, err = c.DB.Target(ctx, string(known))
-	}
-	if errors.Is(err, store.ErrNotFound) {
-		t, err = c.DB.TargetByURL(ctx, address)
-	}
-	fresh := errors.Is(err, store.ErrNotFound)
-	if fresh {
-		t, err = &store.Target{ID: id.New("tgt"), Kind: "github", CreatedAt: time.Now().UTC()}, nil
-	}
-	if err != nil || served[t.ID] {
-		return nil, err
-	}
-	if t.URL == address && t.App == s.app.Name && t.InstallationID == installation && !t.Gone {
-		return t, nil
-	}
-	change := func(t *store.Target) error {
-		t.App, t.Name, t.URL, t.InstallationID, t.Gone = s.app.Name, f.name, address, installation, false
-		return nil
-	}
-	if fresh {
-		_ = change(t)
-		err = c.DB.PutTarget(ctx, t)
-	} else {
-		t, err = c.DB.UpdateTarget(ctx, t.ID, change)
-	}
-	if err == nil {
-		err = c.DB.Set(ctx, key, []byte(t.ID))
-	}
-	return t, err
+// returns nil when another App serves it already. Target creation/update and its
+// immutable GitHub ID mapping are persisted in one transaction.
+func (c *Controller) target(ctx context.Context, s *source, installation int64, f found, served map[string]bool) (*store.Target, string, error) {
+	return c.DB.ResolveGitHubTarget(ctx, store.GitHubTargetInput{
+		Key:            fmt.Sprintf("github.target/%s/%t/%d", s.app.URL, isRepo(f.name), f.id),
+		App:            s.app.Name,
+		Name:           f.name,
+		URL:            s.app.URL + "/" + f.name,
+		InstallationID: installation,
+		NewID:          id.New("tgt"),
+		CreatedAt:      time.Now().UTC(),
+		Served:         served,
+	})
 }
 
 // labels returns the sizes to offer at a target: those in the policy, or all that
@@ -544,9 +587,11 @@ func (c *Controller) start(ctx context.Context, d duty, t store.Target) error {
 	ctx, stop := context.WithCancel(ctx)
 	r := &running{stop: stop, done: make(chan struct{})}
 	c.running[d] = r
+	p := d.source.places[d.installation]
 	w := &worker{
-		c: c, duty: d, target: t, set: set, client: client, limit: &d.source.places[d.installation].limit,
-		log: c.Log.With("target", t.Name, "label", d.label), lock: make(chan struct{}, 1), news: make(chan struct{}, 1),
+		c: c, duty: d, target: t, set: set, client: client, limit: &p.limit,
+		orgRepo: p.targetType == "Organization" && isRepo(t.Name),
+		log:     c.Log.With("target", t.Name, "label", d.label), lock: make(chan struct{}, 1), news: make(chan struct{}, 1),
 	}
 	go func() {
 		defer close(r.done)
@@ -593,11 +638,21 @@ type source struct {
 
 // place is one installation of an App.
 type place struct {
-	suspended bool
-	wanted    []found         // whom to serve there
-	usable    map[string]bool // the repositories that could be served, if we asked
-	err       error
-	limit     limit
+	targetType string // Organization, User, Enterprise
+	suspended  bool
+	known      bool            // whether repositories() has succeeded at least once
+	wanted     []found         // whom to serve there
+	usable     map[string]bool // the repositories that could be served, if we asked
+	err        error
+	errSince   time.Time
+	repoErrs   map[string]repoErr // per-repository workflow check failures, by full name
+	limit      limit
+}
+
+type repoErr struct {
+	id    int64
+	err   error
+	since time.Time
 }
 
 // found is a target as GitHub reports it: an organization, or a repository of a
@@ -627,14 +682,29 @@ func (s *source) sign(key []byte, err error) {
 
 // problem says why GitHub gives no list, if that is not just a moment's trouble.
 func (s *source) problem(p *place, t *store.Target) string {
-	err := s.err
-	if err == nil && p != nil {
-		err = p.err
+	orgRepo := p != nil && p.targetType == "Organization" && isRepo(t.Name)
+	if s.err != nil {
+		if s.known && time.Since(s.since) < failingFor {
+			return ""
+		}
+		return explainFor(s.err, t, orgRepo)
 	}
-	if err == nil || s.known && time.Since(s.since) < failingFor {
+	if p == nil {
 		return ""
 	}
-	return explain(err, t)
+	if p.err != nil {
+		if !p.errSince.IsZero() && time.Since(p.errSince) < failingFor {
+			return ""
+		}
+		return explainFor(p.err, t, orgRepo)
+	}
+	if re, ok := p.repoErrs[t.Name]; ok {
+		if time.Since(re.since) < failingFor {
+			return ""
+		}
+		return explainFor(re.err, t, orgRepo)
+	}
+	return ""
 }
 
 // client returns the client for a target, which its workers share.
@@ -678,9 +748,9 @@ func (s *source) ask(ctx context.Context, repos map[int64]bool, log *slog.Logger
 		if p == nil {
 			p = &place{}
 		}
-		places[in.ID], p.suspended = p, in.SuspendedAt != nil
+		places[in.ID], p.targetType, p.suspended = p, in.TargetType, in.SuspendedAt != nil
 		if p.suspended {
-			p.wanted = nil
+			p.wanted, p.repoErrs = nil, nil
 			continue
 		}
 		login := cmp.Or(in.Account.Login, "enterprises/"+in.Account.Slug)
@@ -690,14 +760,28 @@ func (s *source) ask(ctx context.Context, repos map[int64]bool, log *slog.Logger
 				continue
 			}
 			if p.err = s.look(ctx, in.ID, p, single); p.err != nil {
+				if p.known && p.errSince.IsZero() {
+					p.errSince = time.Now()
+				}
 				p.limit.hit(p.err)
 				wait := s.retry.after(p.err)
 				s.next = time.Now().Add(min(wait, discoverEvery))
 				log.Warn("GitHub does not list the repositories of an account", "app", s.app.Name, "account", login, "error", p.err)
+			} else {
+				p.errSince = time.Time{}
+				if len(p.repoErrs) > 0 {
+					var sample error
+					for _, re := range p.repoErrs {
+						sample = re.err
+						break
+					}
+					log.Warn("GitHub did not list workflows for some repositories", "app", s.app.Name, "account", login, "failed", len(p.repoErrs), "error", sample)
+				}
 			}
 		}
 		if !single {
 			p.wanted = nil
+			p.repoErrs = nil
 			if selected(s.policy, login) {
 				p.wanted = []found{{in.Account.ID, login}}
 			}
@@ -707,16 +791,44 @@ func (s *source) ask(ctx context.Context, repos map[int64]bool, log *slog.Logger
 }
 
 // look lists the repositories of an installation, and picks those to serve when
-// they are served one by one.
+// they are served one by one. A failure on one repository's workflow check
+// preserves that repository's prior state without discarding healthy siblings.
+// A rate-limit response cancels remaining workflow checks immediately.
 func (s *source) look(ctx context.Context, installation int64, p *place, single bool) error {
 	repos, err := s.rest.repositories(ctx, installation)
 	if err != nil {
 		return err
 	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	p.known = true
+	prevWanted := map[int64]bool{}
+	for _, f := range p.wanted {
+		prevWanted[f.id] = true
+	}
+	prevErrSince := map[int64]time.Time{}
+	for _, re := range p.repoErrs {
+		prevErrSince[re.id] = re.since
+	}
 	usable, wanted := map[string]bool{}, []found{}
-	var mu sync.Mutex
+	repoErrs := map[string]repoErr{}
+	var (
+		mu          sync.Mutex
+		limitErr    error
+		rateLimited bool
+	)
+	lookCtx, cancelLook := context.WithCancel(ctx)
+	defer cancelLook()
 	var g errgroup.Group
 	g.SetLimit(connecting)
+	keepIfPrev := func(r repository) {
+		if prevWanted[r.ID] {
+			mu.Lock()
+			wanted = append(wanted, found{r.ID, r.FullName})
+			mu.Unlock()
+		}
+	}
 	for _, r := range repos {
 		if r.Archived || r.Disabled {
 			continue
@@ -725,25 +837,72 @@ func (s *source) look(ctx context.Context, installation int64, p *place, single 
 		if !single || !selected(s.policy, r.FullName) {
 			continue
 		}
+		if p.limit.left() > 0 || lookCtx.Err() != nil {
+			mu.Lock()
+			rateLimited = true
+			mu.Unlock()
+			keepIfPrev(r)
+			continue
+		}
 		g.Go(func() error {
-			yes, err := s.hasWorkflows(ctx, installation, r, &mu)
-			if err != nil || !yes {
-				return err
+			if p.limit.left() > 0 || lookCtx.Err() != nil {
+				mu.Lock()
+				rateLimited = true
+				mu.Unlock()
+				keepIfPrev(r)
+				return nil
+			}
+			yes, err := s.hasWorkflows(lookCtx, installation, r, &mu)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
+				keepIfPrev(r)
+				if patience(err) > 0 {
+					p.limit.hit(err)
+					mu.Lock()
+					rateLimited = true
+					if limitErr == nil {
+						limitErr = err
+					}
+					mu.Unlock()
+					cancelLook()
+					return nil
+				}
+				if errors.Is(err, context.Canceled) && lookCtx.Err() != nil {
+					return nil
+				}
+				since := prevErrSince[r.ID]
+				if since.IsZero() {
+					since = time.Now()
+				}
+				mu.Lock()
+				repoErrs[r.FullName] = repoErr{id: r.ID, err: err, since: since}
+				mu.Unlock()
+				return nil
+			}
+			if !yes {
+				return nil
 			}
 			mu.Lock()
-			defer mu.Unlock()
 			wanted = append(wanted, found{r.ID, r.FullName})
+			mu.Unlock()
 			return nil
 		})
 	}
-	if err := g.Wait(); err != nil {
-		return err
+	_ = g.Wait()
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	p.usable = usable
+	p.repoErrs = repoErrs
 	if single {
 		p.wanted = wanted
 	}
-	return nil
+	if limitErr == nil && rateLimited {
+		limitErr = &Error{Status: http.StatusTooManyRequests, Message: "GitHub rate limit active", RetryAfter: max(p.limit.left(), time.Second)}
+	}
+	return limitErr
 }
 
 // hasWorkflows keeps repositories without any CI from costing a connection per
@@ -756,7 +915,7 @@ func (s *source) hasWorkflows(ctx context.Context, installation int64, r reposit
 		return known.workflows, nil
 	}
 	n, err := s.rest.workflows(ctx, installation, r.FullName)
-	if e, ok := errors.AsType[*Error](err); ok && e.RetryAfter == 0 && e.Status/100 == 4 {
+	if e, ok := errors.AsType[*Error](err); ok && e.RetryAfter == 0 && e.Status/100 == 4 && e.Status != http.StatusUnauthorized {
 		return true, nil // the App may not look, so assume there are some
 	}
 	if err != nil {

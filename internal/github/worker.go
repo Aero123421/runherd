@@ -72,11 +72,12 @@ var (
 type worker struct {
 	c *Controller
 	duty
-	target store.Target // as of the start
-	client *scaleset.Client
-	limit  *limit
-	log    *slog.Logger
-	news   chan struct{} // GitHub said something
+	target  store.Target // as of the start
+	client  *scaleset.Client
+	limit   *limit
+	orgRepo bool
+	log     *slog.Logger
+	news    chan struct{} // GitHub said something
 
 	// lock keeps message handling and reconcile apart. It is a channel so that
 	// waiting for it ends with the context.
@@ -198,7 +199,7 @@ func (w *worker) putSet(ctx context.Context, next *store.ScaleSet) error {
 func (w *worker) trouble(ctx context.Context, who int, cause error) {
 	text := ""
 	if cause != nil {
-		text = explain(cause, &w.target)
+		text = explainFor(cause, &w.target, w.orgRepo)
 	}
 	if w.enter(ctx) != nil {
 		return
@@ -313,14 +314,22 @@ func (w *worker) syncRemote(ctx context.Context) (remoteID int, group string, er
 // open makes sure that the scale set is there and opens a session. It returns
 // nothing when the scale set is to be left and is gone already.
 func (w *worker) open(ctx context.Context) (*scaleset.MessageSessionClient, error) {
-	if err := sleep(ctx, w.limit.left()); err != nil {
-		return nil, err
-	}
-	select {
-	case w.source.connect <- struct{}{}:
+	for {
+		if err := sleep(ctx, w.limit.left()); err != nil {
+			return nil, err
+		}
+		select {
+		case w.source.connect <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		// Another worker may have hit a rate limit while we waited for a slot.
+		if w.limit.left() > 0 {
+			<-w.source.connect
+			continue
+		}
 		defer func() { <-w.source.connect }()
-	case <-ctx.Done():
-		return nil, ctx.Err()
+		break
 	}
 	exists, err := w.ensure(ctx)
 	if err != nil || !exists {
@@ -675,7 +684,10 @@ func (w *worker) lost(ctx context.Context) error {
 	defer w.exit()
 	for _, i := range w.c.Fleet.Instances(func(i *store.Instance) bool { return i.ScaleSetID == w.set.ID && i.Runner != "" }) {
 		if !i.HadJob() {
-			if err := w.c.Fleet.End(ctx, i.ID, "its runner was deleted at GitHub"); err != nil && !errors.Is(err, store.ErrNotFound) {
+			err := w.c.Fleet.EndIf(ctx, i.ID, "its runner was deleted at GitHub", func(cur *store.Instance) bool {
+				return cur.ScaleSetID == w.set.ID && !cur.HadJob()
+			})
+			if err != nil && !errors.Is(err, store.ErrNotFound) && !errors.Is(err, fleet.ErrState) {
 				return err
 			}
 		}
@@ -1287,11 +1299,23 @@ func (w *worker) register(ctx context.Context, ready []store.Instance) error {
 	if len(assigned) == 1 { // among several, GitHub decides which runner gets which job
 		waited = time.Since(assigned[0].QueuedAt)
 	}
+	regCtx, cancelReg := context.WithCancel(ctx)
+	defer cancelReg()
 	var g errgroup.Group
 	g.SetLimit(8)
 	for _, i := range ready {
+		if w.limit.left() > 0 || regCtx.Err() != nil {
+			break
+		}
 		g.Go(func() error {
-			if err := w.registerOne(ctx, i, waited); err != nil {
+			if w.limit.left() > 0 || regCtx.Err() != nil {
+				return nil
+			}
+			if err := w.registerOne(ctx, regCtx, i, waited); err != nil {
+				w.limit.hit(err)
+				if patience(err) > 0 {
+					cancelReg()
+				}
 				return fmt.Errorf("register %s: %w", i.ID, err)
 			}
 			return nil
@@ -1300,17 +1324,23 @@ func (w *worker) register(ctx context.Context, ready []store.Instance) error {
 	return g.Wait()
 }
 
-func (w *worker) registerOne(ctx context.Context, i store.Instance, waited time.Duration) error {
+func (w *worker) registerOne(ctx, regCtx context.Context, i store.Instance, waited time.Duration) error {
+	if w.limit.left() > 0 || regCtx.Err() != nil {
+		return regCtx.Err()
+	}
 	name := w.label + "-" + strings.TrimPrefix(i.ID, "ins-")
 	if i.Runner == "" {
 		if err := w.c.Fleet.Update(ctx, i.ID, func(i *store.Instance) { i.Runner = name }); err != nil {
 			return err
 		}
-	} else if err := w.removeRunner(ctx, &i); err != nil {
+	} else if err := w.removeRunner(regCtx, &i); err != nil {
 		// An earlier attempt may have got through to GitHub.
 		return err
 	}
-	jit, err := w.client.GenerateJitRunnerConfig(ctx, &scaleset.RunnerScaleSetJitRunnerSetting{Name: name, WorkFolder: "_work"}, w.set.RemoteID)
+	if w.limit.left() > 0 || regCtx.Err() != nil {
+		return regCtx.Err()
+	}
+	jit, err := w.client.GenerateJitRunnerConfig(regCtx, &scaleset.RunnerScaleSetJitRunnerSetting{Name: name, WorkFolder: "_work"}, w.set.RemoteID)
 	if err != nil {
 		return err
 	}
