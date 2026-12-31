@@ -21,7 +21,7 @@ Runherd pauses new jobs on `office-pc` while someone is using it.
 
 ## Quick start
 
-[Runherd v0.1.0](https://github.com/Aero123421/runherd/releases/tag/v0.1.0) is an evaluation release.
+[Runherd v0.1.1](https://github.com/Aero123421/runherd/releases/tag/v0.1.1) is an evaluation release.
 Start with one Linux machine that runs both the server and the jobs. See [what we've tested](#test-coverage).
 
 ### 1. Install Runherd
@@ -125,14 +125,14 @@ When you return, the workstation stops accepting new jobs. Running jobs continue
 ## Test coverage
 
 - **Linux.** We ran jobs in real VMs against simulated GitHub and GitLab services. We also tested cache transfers and server failover across two Linux machines.
-- **Windows.** The executable is unsigned. The [Windows service test](https://github.com/Aero123421/runherd/actions/runs/53008916205/job/164133853431) timed out during the setup, restart and removal sequence.
+- **Windows.** The executable is unsigned. The [v0.1.0 Windows service test](https://github.com/Aero123421/runherd/actions/runs/53008916205/job/164133853431) timed out during the setup, restart and removal sequence.
 - **Still untested.** Jobs from live GitHub or GitLab, VM jobs on macOS and Windows hosts, and Kubernetes deployments.
 
 ## Documentation
 
 | Task | Guides |
 |---|---|
-| Install and maintain Runherd | [Downloads and verification](docs/releases/v0.1.0.md) · [Installation](docs/install.md) · [Upgrades](docs/install.md#update) · [Backups](docs/install.md#back-up-and-restore) |
+| Install and maintain Runherd | [Downloads and verification](docs/releases/v0.1.1.md) · [Installation](docs/install.md) · [Upgrades](docs/install.md#update) · [Backups](docs/install.md#back-up-and-restore) |
 | Configure jobs | [GitHub Actions](docs/github.md) · [GitLab CI](docs/gitlab.md) · [VM images](docs/images.md) · [Cache volumes on Linux](actions/cache/README.md) |
 | Operate a pool | [Configuration](docs/configuration.md) · [Single sign-on and roles](docs/enterprise.md) · [High availability](docs/ha.md) |
 | Understand the design | [Architecture](docs/architecture.md) · [Threat model](docs/threat-model.md) |
