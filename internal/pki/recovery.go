@@ -2,7 +2,6 @@ package pki
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"github.com/Aero123421/runherd/internal/secrets"
@@ -11,7 +10,11 @@ import (
 
 // OpenExisting loads an existing CA and signing key without generating new ones.
 func OpenExisting(ctx context.Context, s *store.Store, box *secrets.Box) (*CA, error) {
-	caPlain, err := openSealed(ctx, s, box, keyCA)
+	vals, err := s.GetValues(ctx, keyCA, keySigning)
+	if err != nil {
+		return nil, err
+	}
+	caPlain, err := openSealedValue(vals, box, keyCA)
 	if err != nil {
 		return nil, err
 	}
@@ -19,7 +22,7 @@ func OpenExisting(ctx context.Context, s *store.Store, box *secrets.Box) (*CA, e
 	if err != nil {
 		return nil, err
 	}
-	seed, err := openSealed(ctx, s, box, keySigning)
+	seed, err := openSealedValue(vals, box, keySigning)
 	if err != nil {
 		return nil, err
 	}
@@ -29,13 +32,10 @@ func OpenExisting(ctx context.Context, s *store.Store, box *secrets.Box) (*CA, e
 	return ca, nil
 }
 
-func openSealed(ctx context.Context, s *store.Store, box *secrets.Box, key string) ([]byte, error) {
-	sealed, err := s.Get(ctx, key)
-	if errors.Is(err, store.ErrNotFound) {
+func openSealedValue(vals map[string][]byte, box *secrets.Box, key string) ([]byte, error) {
+	sealed, ok := vals[key]
+	if !ok {
 		return nil, fmt.Errorf("recovery database is missing %s (wrong or uninitialized database)", key)
-	}
-	if err != nil {
-		return nil, err
 	}
 	plain, err := box.Open(key, sealed)
 	if err != nil {

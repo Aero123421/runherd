@@ -375,15 +375,18 @@ func (c *Cache) ServePeers(ctx context.Context, l net.Listener) error {
 	checks := make(chan struct{}, maxPeerChecks)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+api.PeerBlobPath+"{digest}", func(w http.ResponseWriter, r *http.Request) {
+		// Verify admission before claiming a stream slot so deleted or
+		// unauthorized peers cannot occupy transfer capacity while their check
+		// waits on the server.
+		if status, msg := c.allowPeer(r.Context(), r.TLS, checks); status != 0 {
+			http.Error(w, msg, status)
+			return
+		}
 		select {
 		case streams <- struct{}{}:
 			defer func() { <-streams }()
 		default:
 			http.Error(w, "too many transfers", http.StatusServiceUnavailable)
-			return
-		}
-		if status, msg := c.allowPeer(r.Context(), r.TLS, checks); status != 0 {
-			http.Error(w, msg, status)
 			return
 		}
 		digest := r.PathValue("digest")

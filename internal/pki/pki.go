@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -46,8 +47,10 @@ const (
 	// one that was switched off for a while can renew its certificate.
 	agentGrace = 90 * 24 * time.Hour
 
-	keyCA      = "pki.ca"
-	keySigning = "pki.signing"
+	keyCA             = "pki.ca"
+	keySigning        = "pki.signing"
+	keyInitialized    = "pki.initialized"
+	initializedMarker = "1"
 )
 
 // always is when every certificate becomes valid. The time at which it was made
@@ -65,49 +68,121 @@ type CA struct {
 	server *tls.Certificate
 }
 
-// Exists reports whether a server has run with this database before. It is an error
-// if that one had another master key.
-func Exists(ctx context.Context, s *store.Store, box *secrets.Box) (bool, error) {
-	sealed, err := s.Get(ctx, keyCA)
-	if errors.Is(err, store.ErrNotFound) {
-		return false, nil
+// checkPKIPresence inspects a consistent snapshot of the PKI kv keys and fails
+// closed when only part of the PKI state is present or the initialization
+// marker exists without keys.
+func checkPKIPresence(vals map[string][]byte) (caSealed, signingSealed []byte, hasMarker, ready bool, err error) {
+	caSealed, hasCA := vals[keyCA]
+	signingSealed, hasSigning := vals[keySigning]
+	_, hasMarker = vals[keyInitialized]
+	switch {
+	case !hasCA && !hasSigning && !hasMarker:
+		return nil, nil, false, false, nil
+	case !hasCA && !hasSigning && hasMarker:
+		return nil, nil, true, false, fmt.Errorf("database %s is set, but %s and %s are missing (refusing to regenerate)", keyInitialized, keyCA, keySigning)
+	case !hasCA && hasSigning:
+		return nil, nil, hasMarker, false, fmt.Errorf("database is missing %s while %s is present (refusing to regenerate)", keyCA, keySigning)
+	case hasCA && !hasSigning:
+		return nil, nil, hasMarker, false, fmt.Errorf("database is missing %s while %s is present (refusing to regenerate)", keySigning, keyCA)
+	default:
+		return caSealed, signingSealed, hasMarker, true, nil
 	}
+}
+
+// Exists reports whether a server has run with this database before. It is an error
+// if that one had another master key or if its PKI state is incomplete. It never
+// writes to the database, so standbys may call it before leading.
+func Exists(ctx context.Context, s *store.Store, box *secrets.Box) (bool, error) {
+	vals, err := s.GetValues(ctx, keyCA, keySigning, keyInitialized)
 	if err != nil {
 		return false, err
 	}
-	if _, err := box.Open(keyCA, sealed); err != nil {
+	caSealed, signingSealed, _, ready, err := checkPKIPresence(vals)
+	if err != nil {
+		return false, err
+	}
+	if !ready {
+		return false, nil
+	}
+	if _, err := box.Open(keyCA, caSealed); err != nil {
+		return false, fmt.Errorf("the server needs the master key that its database was made with: %w", err)
+	}
+	if _, err := box.Open(keySigning, signingSealed); err != nil {
 		return false, fmt.Errorf("the server needs the master key that its database was made with: %w", err)
 	}
 	return true, nil
 }
 
-// Open loads the CA from the database, or makes it on first start.
+// Open loads the CA and signing key from the database, or initializes them and
+// the initialization marker atomically on first start. Partial or damaged PKI
+// state fails closed without regenerating keys. Pre-upgrade databases that have
+// both valid keys without the marker are preserved and backfilled with it.
 func Open(ctx context.Context, s *store.Store, box *secrets.Box) (*CA, error) {
-	der, err := loadOrMake(ctx, s, box, keyCA, func() ([]byte, error) {
-		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		if err != nil {
-			return nil, err
-		}
-		tmpl := &x509.Certificate{
-			SerialNumber:          serial(""),
-			Subject:               pkix.Name{CommonName: "Runherd CA"},
-			NotBefore:             always,
-			NotAfter:              time.Now().Add(caLife),
-			KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
-			BasicConstraintsValid: true,
-			IsCA:                  true,
-			MaxPathLenZero:        true,
-		}
-		cert, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
-		if err != nil {
-			return nil, err
-		}
-		pkcs8, err := x509.MarshalPKCS8PrivateKey(key)
-		if err != nil {
-			return nil, err
-		}
-		return json.Marshal([2][]byte{cert, pkcs8})
+	vals, err := s.GetValues(ctx, keyCA, keySigning, keyInitialized)
+	if err != nil {
+		return nil, err
+	}
+	caSealed, signingSealed, hasMarker, ready, err := checkPKIPresence(vals)
+	if err != nil {
+		return nil, err
+	}
+	if ready {
+		return loadAndBackfill(ctx, s, box, caSealed, signingSealed, hasMarker)
+	}
+
+	caPlain, err := generateCA()
+	if err != nil {
+		return nil, err
+	}
+	ca, err := parseCA(caPlain)
+	if err != nil {
+		return nil, err
+	}
+	_, signingKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	seed := signingKey.Seed()
+	if err := ca.setSigningSeed(seed); err != nil {
+		return nil, err
+	}
+	sealedCA, err := box.Seal(keyCA, caPlain)
+	if err != nil {
+		return nil, err
+	}
+	sealedSigning, err := box.Seal(keySigning, seed)
+	if err != nil {
+		return nil, err
+	}
+	err = s.PutValuesIfAbsent(ctx, map[string][]byte{
+		keyCA:          sealedCA,
+		keySigning:     sealedSigning,
+		keyInitialized: []byte(initializedMarker),
 	})
+	if err == nil {
+		return ca, nil
+	}
+	if !errors.Is(err, store.ErrExists) {
+		return nil, err
+	}
+	// Another writer initialized or partially wrote PKI state concurrently;
+	// re-read once and either load the winner's keys or fail closed.
+	retryVals, retryErr := s.GetValues(ctx, keyCA, keySigning, keyInitialized)
+	if retryErr != nil {
+		return nil, retryErr
+	}
+	caSealed, signingSealed, hasMarker, ready, retryErr = checkPKIPresence(retryVals)
+	if retryErr != nil {
+		return nil, retryErr
+	}
+	if !ready {
+		return nil, err
+	}
+	return loadAndBackfill(ctx, s, box, caSealed, signingSealed, hasMarker)
+}
+
+func loadAndBackfill(ctx context.Context, s *store.Store, box *secrets.Box, caSealed, signingSealed []byte, hasMarker bool) (*CA, error) {
+	der, err := box.Open(keyCA, caSealed)
 	if err != nil {
 		return nil, err
 	}
@@ -115,18 +190,45 @@ func Open(ctx context.Context, s *store.Store, box *secrets.Box) (*CA, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	seed, err := loadOrMake(ctx, s, box, keySigning, func() ([]byte, error) {
-		_, key, err := ed25519.GenerateKey(rand.Reader)
-		return key.Seed(), err
-	})
+	seed, err := box.Open(keySigning, signingSealed)
 	if err != nil {
 		return nil, err
 	}
 	if err := ca.setSigningSeed(seed); err != nil {
 		return nil, err
 	}
+	if !hasMarker {
+		if err := s.PutValuesIfAbsent(ctx, map[string][]byte{keyInitialized: []byte(initializedMarker)}); err != nil && !errors.Is(err, store.ErrExists) {
+			return nil, err
+		}
+	}
 	return ca, nil
+}
+
+func generateCA() ([]byte, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          serial(""),
+		Subject:               pkix.Name{CommonName: "Runherd CA"},
+		NotBefore:             always,
+		NotAfter:              time.Now().Add(caLife),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		MaxPathLenZero:        true,
+	}
+	cert, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
+	if err != nil {
+		return nil, err
+	}
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal([2][]byte{cert, pkcs8})
 }
 
 func parseCA(der []byte) (*CA, error) {
@@ -150,9 +252,25 @@ func parseCA(der []byte) (*CA, error) {
 	if !cert.IsCA || !cert.BasicConstraintsValid || cert.KeyUsage&x509.KeyUsageCertSign == 0 {
 		return nil, fmt.Errorf("database %s certificate is not a signing CA", keyCA)
 	}
+	if !cert.MaxPathLenZero || cert.MaxPathLen != 0 {
+		return nil, fmt.Errorf("database %s certificate must disallow subordinate CAs (pathLen=0)", keyCA)
+	}
+	now := time.Now()
+	if !cert.NotAfter.After(cert.NotBefore) {
+		return nil, fmt.Errorf("database %s certificate has invalid validity window", keyCA)
+	}
+	if now.Before(cert.NotBefore) {
+		return nil, fmt.Errorf("database %s certificate is not yet valid", keyCA)
+	}
+	if now.After(cert.NotAfter) {
+		return nil, fmt.Errorf("database %s certificate has expired", keyCA)
+	}
 	pub, ok := cert.PublicKey.(interface{ Equal(crypto.PublicKey) bool })
 	if !ok || !pub.Equal(signer.Public()) {
 		return nil, fmt.Errorf("database %s certificate and private key do not match", keyCA)
+	}
+	if err := cert.CheckSignatureFrom(cert); err != nil {
+		return nil, fmt.Errorf("database %s certificate signature is invalid: %w", keyCA, err)
 	}
 	return &CA{cert: cert, key: signer}, nil
 }
@@ -163,24 +281,6 @@ func (ca *CA) setSigningSeed(seed []byte) error {
 	}
 	ca.signing = ed25519.NewKeyFromSeed(seed)
 	return nil
-}
-
-func loadOrMake(ctx context.Context, s *store.Store, box *secrets.Box, name string, create func() ([]byte, error)) ([]byte, error) {
-	sealed, err := s.Get(ctx, name)
-	if err == nil {
-		return box.Open(name, sealed)
-	}
-	if !errors.Is(err, store.ErrNotFound) {
-		return nil, err
-	}
-	plain, err := create()
-	if err != nil {
-		return nil, err
-	}
-	if sealed, err = box.Seal(name, plain); err != nil {
-		return nil, err
-	}
-	return plain, s.Set(ctx, name, sealed)
 }
 
 const serialRandom = 80 // bits
@@ -366,7 +466,17 @@ func (ca *CA) Agent(state *tls.ConnectionState) (agentID, serialNumber string) {
 		return "", ""
 	}
 	leaf := state.PeerCertificates[0]
-	if time.Now().After(leaf.NotAfter.Add(agentGrace)) || leaf.CheckSignatureFrom(ca.cert) != nil {
+	now := time.Now()
+	if now.Before(ca.cert.NotBefore) || now.After(ca.cert.NotAfter) {
+		return "", ""
+	}
+	if leaf.IsCA || !leaf.NotAfter.After(leaf.NotBefore) || now.Before(leaf.NotBefore) || now.After(leaf.NotAfter.Add(agentGrace)) {
+		return "", ""
+	}
+	if leaf.KeyUsage&x509.KeyUsageDigitalSignature == 0 || !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageClientAuth) {
+		return "", ""
+	}
+	if leaf.CheckSignatureFrom(ca.cert) != nil {
 		return "", ""
 	}
 	return agentIdentity(leaf)
@@ -444,8 +554,14 @@ func PeerTLS(caPEM string, getCert func() (*tls.Certificate, error)) (*tls.Confi
 			return errors.New("the peer has no certificate")
 		}
 		leaf := cs.PeerCertificates[0]
+		if leaf.IsCA {
+			return errors.New("the peer certificate must not be a CA")
+		}
 		if _, err := leaf.Verify(x509.VerifyOptions{Roots: pool, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
 			return err
+		}
+		if leaf.KeyUsage&x509.KeyUsageDigitalSignature == 0 {
+			return errors.New("the peer certificate cannot sign")
 		}
 		if id, _ := agentIdentity(leaf); id == "" {
 			return errors.New("the peer is not an agent")
@@ -453,6 +569,68 @@ func PeerTLS(caPEM string, getCert func() (*tls.Certificate, error)) (*tls.Confi
 		return nil
 	}
 	return c, nil
+}
+
+// PinPeerTLS returns a clone of base (created by PeerTLS) that additionally
+// requires the remote peer certificate to be valid for server authentication
+// and match agentID and/or serialNumber when non-empty.
+func PinPeerTLS(base *tls.Config, agentID, serialNumber string) *tls.Config {
+	if base == nil {
+		return nil
+	}
+	c := base.Clone()
+	prevVerify := c.VerifyConnection
+	pool := c.RootCAs
+	nowFn := c.Time
+	wantID := agentID
+	wantSerial := strings.TrimSpace(serialNumber)
+	c.VerifyConnection = func(cs tls.ConnectionState) error {
+		if prevVerify == nil && pool == nil {
+			return errors.New("the peer CA is not configured")
+		}
+		if prevVerify != nil {
+			if err := prevVerify(cs); err != nil {
+				return err
+			}
+		}
+		if len(cs.PeerCertificates) == 0 {
+			return errors.New("the peer has no certificate")
+		}
+		leaf := cs.PeerCertificates[0]
+		if leaf.IsCA {
+			return errors.New("the peer certificate must not be a CA")
+		}
+		if pool != nil {
+			opts := x509.VerifyOptions{
+				Roots:     pool,
+				KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			}
+			if nowFn != nil {
+				opts.CurrentTime = nowFn()
+			}
+			if _, err := leaf.Verify(opts); err != nil {
+				return err
+			}
+		}
+		gotID, gotSerial := agentIdentity(leaf)
+		if gotID == "" || gotSerial == "" {
+			return errors.New("the peer is not an agent")
+		}
+		if wantID != "" && gotID != wantID {
+			return fmt.Errorf("the peer is agent %q, expected %q", gotID, wantID)
+		}
+		if wantSerial != "" && !sameSerial(gotSerial, wantSerial) {
+			return fmt.Errorf("the peer certificate serial %s does not match expected %s", gotSerial, wantSerial)
+		}
+		return nil
+	}
+	return c
+}
+
+func sameSerial(a, b string) bool {
+	x, okX := new(big.Int).SetString(a, 16)
+	y, okY := new(big.Int).SetString(b, 16)
+	return okX && okY && x.Sign() > 0 && x.Cmp(y) == 0
 }
 
 func encode(kind string, der []byte) string {
