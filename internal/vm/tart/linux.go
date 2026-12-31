@@ -143,17 +143,21 @@ func (b *Backend) Build(ctx context.Context, job vm.Build) (err error) {
 }
 
 // runBuild runs the VM until its guest switches it off.
-func (b *Backend) runBuild(ctx context.Context, name string, job vm.Build) error {
+func (b *Backend) runBuild(ctx context.Context, name string, job vm.Build) (err error) {
 	out, err := os.Create(job.Console)
 	if err != nil {
 		return err
 	}
 	defer out.Close()
-	serial, finish, err := b.console(&capped{w: out, left: 64 << 20})
+	log := vm.NewConsoleLog(out, vm.DefaultConsoleLimit, vm.DefaultConsoleTail)
+	serial, finish, err := b.console(log)
 	if err != nil {
 		return err
 	}
-	defer finish() // returns when everything is in the file
+	defer func() {
+		finish() // returns when everything is in the log
+		err = errors.Join(err, log.Flush())
+	}()
 	m, err := b.boot(ctx, name, "--serial-path="+serial, "--disk="+job.Seed+":ro")
 	if err != nil {
 		return err

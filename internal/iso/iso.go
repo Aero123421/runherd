@@ -9,16 +9,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"slices"
 	"strings"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // File is one file of an image.
 type File struct {
-	Name string // no directories, at most 60 characters
+	Name string // no directories, at most 60 BMP characters
 	Size int64
 	Open func() (io.ReadCloser, error)
 }
@@ -54,17 +56,11 @@ const (
 // Write creates an image with the label at path. The names survive in the Joliet
 // part, which Linux, macOS and Windows all prefer to the plain ISO 9660 part.
 func Write(path, label string, files ...File) (err error) {
-	files = slices.Clone(files)
-	slices.SortFunc(files, func(a, b File) int { return slices.Compare(utf16.Encode([]rune(a.Name)), utf16.Encode([]rune(b.Name))) })
-	for i, f := range files {
-		switch {
-		case f.Name == "" || len(f.Name) > 60 || strings.ContainsAny(f.Name, `*/:;?\`) || i > 0 && files[i-1].Name == f.Name:
-			return fmt.Errorf("a CD image cannot hold the file name %q", f.Name)
-		case f.Size > 1<<32-1:
-			return fmt.Errorf("%s is too large for a CD image", f.Name)
-		}
+	files, err = validateFiles(files)
+	if err != nil {
+		return err
 	}
-	if len(label) > 16 || label == "" {
+	if !validText(label, 16, "") {
 		return errors.New("the label of a CD image needs 1 to 16 characters")
 	}
 	out, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
@@ -82,17 +78,87 @@ func Write(path, label string, files ...File) (err error) {
 	return write(out, label, files, time.Now().UTC())
 }
 
+// validText reports whether s holds 1..maxUnits valid UCS-2 (BMP) characters
+// without control characters or any rune in reject.
+func validText(s string, maxUnits int, reject string) bool {
+	if s == "" || !utf8.ValidString(s) {
+		return false
+	}
+	units := 0
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || r > 0xffff || (r >= 0xd800 && r <= 0xdfff) {
+			return false
+		}
+		if reject != "" && strings.ContainsRune(reject, r) {
+			return false
+		}
+		units++
+		if units > maxUnits {
+			return false
+		}
+	}
+	return true
+}
+
+func validateFiles(files []File) ([]File, error) {
+	files = slices.Clone(files)
+	seen := make(map[string]struct{}, len(files))
+	for _, f := range files {
+		if !validText(f.Name, 60, `*/:;?\`) || f.Name == "." || f.Name == ".." {
+			return nil, fmt.Errorf("a CD image cannot hold the file name %q", f.Name)
+		}
+		key := strings.ToLower(f.Name)
+		if _, dup := seen[key]; dup {
+			return nil, fmt.Errorf("a CD image cannot hold the file name %q", f.Name)
+		}
+		seen[key] = struct{}{}
+		if f.Size < 0 || f.Size > math.MaxUint32 {
+			return nil, fmt.Errorf("%s is too large for a CD image", f.Name)
+		}
+		if f.Open == nil {
+			return nil, fmt.Errorf("%s has no reader", f.Name)
+		}
+	}
+	slices.SortFunc(files, func(a, b File) int { return slices.Compare(utf16.Encode([]rune(a.Name)), utf16.Encode([]rune(b.Name))) })
+	return files, nil
+}
+
+func layout(files []File, now time.Time) (at []uint32, jolietRoot, total uint32, err error) {
+	at = make([]uint32, len(files))
+	proot := directory(0, files, at, now, plainName)
+	jroot := directory(0, files, at, now, jolietName)
+	if uint64(len(proot)) > math.MaxUint32 || uint64(len(jroot)) > math.MaxUint32 {
+		return nil, 0, 0, errors.New("a CD image directory is too large")
+	}
+	next := uint64(primaryRoot) + uint64(sectors(len(proot)))
+	if next > math.MaxUint32 {
+		return nil, 0, 0, errors.New("the CD image is too large")
+	}
+	jolietRoot = uint32(next)
+	next += uint64(sectors(len(jroot)))
+	for i, f := range files {
+		if next > math.MaxUint32 {
+			return nil, 0, 0, errors.New("the CD image is too large")
+		}
+		at[i] = uint32(next)
+		count := (uint64(f.Size) + sector - 1) / sector
+		if count > math.MaxUint32-next {
+			return nil, 0, 0, errors.New("the CD image is too large")
+		}
+		next += count
+	}
+	if next > math.MaxUint32 {
+		return nil, 0, 0, errors.New("the CD image is too large")
+	}
+	return at, jolietRoot, uint32(next), nil
+}
+
 func write(out io.Writer, label string, files []File, now time.Time) error {
 	// Directories first, to know where the files begin. Their size does not
 	// depend on the positions in them.
-	at := make([]uint32, len(files))
-	primary := func(self uint32) []byte { return directory(self, files, at, now, plainName) }
-	joliet := func(self uint32) []byte { return directory(self, files, at, now, jolietName) }
-	jolietRoot := primaryRoot + sectors(len(primary(0)))
-	next := jolietRoot + sectors(len(joliet(0)))
-	for i, f := range files {
-		at[i] = next
-		next += uint32((f.Size + sector - 1) / sector)
+	at, jolietRoot, next, err := layout(files, now)
+	if err != nil {
+		return err
 	}
 
 	w := bufio.NewWriterSize(out, 1<<20)
@@ -101,7 +167,8 @@ func write(out io.Writer, label string, files []File, now time.Time) error {
 		w.Write(make([]byte, (sector-len(b)%sector)%sector))
 	}
 	pad(make([]byte, 16*sector))
-	proot, jroot := primary(primaryRoot), joliet(jolietRoot)
+	proot := directory(primaryRoot, files, at, now, plainName)
+	jroot := directory(jolietRoot, files, at, now, jolietName)
 	pad(descriptor(1, label, next, primaryTableL, primaryTableM, primaryRoot, len(proot), now))
 	pad(descriptor(2, label, next, jolietTableL, jolietTableM, jolietRoot, len(jroot), now))
 	pad(append([]byte{255}, "CD001\x01"...))
@@ -117,7 +184,9 @@ func write(out io.Writer, label string, files []File, now time.Time) error {
 			return err
 		}
 		n, err := io.Copy(w, io.LimitReader(r, f.Size))
-		r.Close()
+		if closeErr := r.Close(); err == nil {
+			err = closeErr
+		}
 		if err == nil && n != f.Size {
 			err = fmt.Errorf("%s has changed its size", f.Name)
 		}
@@ -215,7 +284,17 @@ func descriptor(kind byte, label string, total, tableL, tableM, root uint32, roo
 			return
 		}
 		copy(b[from:to], bytes.Repeat([]byte{' '}, to-from))
-		copy(b[from:to], s)
+		// Preserve ASCII verbatim (including lowercase "cidata" required by
+		// LABEL=cidata in images/linux/user-data); replace non-ASCII runes.
+		p := make([]byte, 0, len(s))
+		for _, r := range s {
+			if r > 0x7f {
+				p = append(p, '_')
+			} else {
+				p = append(p, byte(r))
+			}
+		}
+		copy(b[from:to], p)
 	}
 	b[0] = kind
 	copy(b[1:], "CD001\x01")

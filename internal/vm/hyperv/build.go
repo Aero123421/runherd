@@ -17,7 +17,7 @@ import (
 )
 
 // maxConsole bounds what a build can print into its file.
-const maxConsole = 64 << 20
+const maxConsole = vm.DefaultConsoleLimit
 
 // Build implements vm.Builder. Hyper-V does not know QCOW2, so the VM works on a
 // VHDX copy of the disk, which replaces it in the end.
@@ -94,11 +94,16 @@ func (b *Backend) boot(ctx context.Context, background *sync.WaitGroup, v vm.Bui
 }
 
 // follow writes what a VM prints on its serial console to out. The pipe exists as
-// long as the VM runs. Once out is full the rest is still read, because the guest
-// would wait for that.
+// long as the VM runs. Once out reaches maxConsole, the head and the last
+// vm.DefaultConsoleTail bytes are kept and the rest is still read, because the
+// guest would wait for that.
 func (b *Backend) follow(ctx context.Context, pipe string, out *os.File) {
-	defer out.Close()
-	for left := int64(maxConsole); ctx.Err() == nil; {
+	log := vm.NewConsoleLog(out, maxConsole, vm.DefaultConsoleTail)
+	defer func() {
+		_ = log.Flush()
+		_ = out.Close()
+	}()
+	for ctx.Err() == nil {
 		in, err := b.sys.pipe(pipe)
 		if err == nil {
 			if ctx.Err() != nil {
@@ -106,9 +111,7 @@ func (b *Backend) follow(ctx context.Context, pipe string, out *os.File) {
 				return
 			}
 			stop := context.AfterFunc(ctx, func() { in.Close() })
-			n, _ := io.Copy(out, io.LimitReader(in, left))
-			left -= n
-			if ctx.Err() == nil {
+			if _, err := io.Copy(log, in); err != nil && ctx.Err() == nil {
 				_, _ = io.Copy(io.Discard, in)
 			}
 			stop()

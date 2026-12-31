@@ -3,11 +3,13 @@ package iso
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestWrite reads images back with tools that others wrote.
@@ -63,7 +65,24 @@ func TestWrite(t *testing.T) {
 func TestWriteErrors(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "a.iso")
 	for _, files := range [][]File{
-		{Bytes("a/b", nil)}, {Bytes("", nil)}, {Bytes("a", nil), Bytes("a", nil)}, {Bytes(strings.Repeat("a", 61), nil)},
+		{Bytes("a/b", nil)},
+		{Bytes(`a\b`, nil)},
+		{Bytes("", nil)},
+		{Bytes(".", nil)},
+		{Bytes("..", nil)},
+		{Bytes("a\nb", nil)},
+		{Bytes("a\x00b", nil)},
+		{Bytes("a\x7fb", nil)},
+		{Bytes(string([]byte{0xff, 'a'}), nil)},
+		{Bytes("😀.txt", nil)},
+		{Bytes("a", nil), Bytes("a", nil)},
+		{Bytes("README.md", nil), Bytes("readme.md", nil)},
+		{Bytes("Café.txt", nil), Bytes("café.txt", nil)},
+		{Bytes(strings.Repeat("a", 61), nil)},
+		{Bytes(strings.Repeat("é", 61), nil)},
+		{{Name: "neg", Size: -1, Open: Bytes("", nil).Open}},
+		{{Name: "huge", Size: math.MaxUint32 + 1, Open: Bytes("", nil).Open}},
+		{{Name: "noreader", Size: 0, Open: nil}},
 		{{Name: "short", Size: 5, Open: Bytes("", []byte("abc")).Open}},
 	} {
 		if err := Write(path, "X", files...); err == nil {
@@ -72,5 +91,71 @@ func TestWriteErrors(t *testing.T) {
 		if _, err := os.Stat(path); err == nil {
 			t.Error("a broken image was left behind")
 		}
+	}
+	for _, label := range []string{"", strings.Repeat("A", 17), strings.Repeat("é", 17), "bad\nlabel", "bad\x00", "😀", string([]byte{0xff})} {
+		if err := Write(path, label, Bytes("a", nil)); err == nil {
+			t.Errorf("label %q: want an error", label)
+		}
+	}
+}
+
+func TestWriteUnicodeAndLabels(t *testing.T) {
+	dir := t.TempDir()
+	// 60 two-byte BMP runes (120 UTF-8 bytes) must be accepted.
+	longBMP := strings.Repeat("é", 60)
+	// Lowercase "cidata" must survive verbatim in the PVD for LABEL=cidata.
+	cidataISO := filepath.Join(dir, "cidata.iso")
+	if err := Write(cidataISO, "cidata", Bytes(longBMP, []byte("ok"))); err != nil {
+		t.Fatalf("valid BMP name and cidata label rejected: %v", err)
+	}
+	data, err := os.ReadFile(cidataISO)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pvd := data[primaryAt*sector : (primaryAt+1)*sector]
+	svd := data[jolietAt*sector : (jolietAt+1)*sector]
+	if got := strings.TrimRight(string(pvd[40:72]), " "); got != "cidata" {
+		t.Errorf("PVD label = %q, want %q", got, "cidata")
+	}
+	if !bytes.HasPrefix(svd[40:72], ucs2("cidata")) {
+		t.Errorf("Joliet label missing UCS-2 cidata")
+	}
+
+	// 16-rune non-ASCII label (32 UTF-8 bytes) must be accepted; PVD replaces
+	// non-ASCII with '_' while Joliet retains the UCS-2 text.
+	nonASCII := strings.Repeat("é", 16)
+	isoPath := filepath.Join(dir, "label.iso")
+	if err := Write(isoPath, nonASCII, Bytes("a", nil)); err != nil {
+		t.Fatalf("valid 16-rune BMP label rejected: %v", err)
+	}
+	data, err = os.ReadFile(isoPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pvd = data[primaryAt*sector : (primaryAt+1)*sector]
+	svd = data[jolietAt*sector : (jolietAt+1)*sector]
+	if got := strings.TrimRight(string(pvd[40:72]), " "); got != strings.Repeat("_", 16) {
+		t.Errorf("PVD non-ASCII label = %q, want underscores", got)
+	}
+	if !bytes.Equal(svd[40:72], ucs2(nonASCII)) {
+		t.Errorf("Joliet non-ASCII label mismatch")
+	}
+}
+
+func TestLayoutSectorOverflow(t *testing.T) {
+	// Each max-sized file takes (2^32 - 1 + 2047) / 2048 = 2,097,152 sectors.
+	// 2048 such files require 2^32 sectors, exceeding the ISO 9660 uint32 field.
+	files := make([]File, 2048)
+	for i := range files {
+		files[i] = File{Name: fmt.Sprintf("f%04d", i), Size: math.MaxUint32}
+	}
+	if _, _, _, err := layout(files, time.Unix(0, 0).UTC()); err == nil {
+		t.Fatal("expected sector count overflow error")
+	}
+	// One fewer file still fits in uint32? Wait: directory sectors + 2047 * 2^21 < 2^32.
+	if _, _, total, err := layout(files[:2047], time.Unix(0, 0).UTC()); err != nil {
+		t.Fatalf("expected 2047 files to fit, got %v", err)
+	} else if total == 0 {
+		t.Fatal("total sectors wrapped to 0")
 	}
 }
