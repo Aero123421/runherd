@@ -148,10 +148,25 @@ for (const file of results.flatMap(r => Object.keys(r.metafile.inputs))) {
 let licenses = ''
 for (const dir of [...packages].sort()) {
   const {name, version, license} = JSON.parse(readFileSync(`${dir}/package.json`, 'utf8'))
-  licenses += `${name} ${version} (${license})\n\n`
-  for (const file of readdirSync(dir).filter(f => /^(licen[cs]e|copying|notice)/i.test(f))) {
-    licenses += readFileSync(`${dir}/${file}`, 'utf8').trim() + '\n\n'
+  const pkgId = `${name}@${version}`
+  const licenseFiles = readdirSync(dir)
+    .filter(f => /^(licen[cs]e|copying|notice)/i.test(f))
+    .sort()
+  const sections = []
+  for (const file of licenseFiles) {
+    const text = readFileSync(`${dir}/${file}`, 'utf8').trim()
+    if (text) sections.push(text)
   }
+  // The npm tarball omits the repository license. Pin the fallback to this version.
+  if (!sections.length && pkgId === '@nodable/entities@3.1.0') {
+    const text = readFileSync(`licenses/${pkgId}/LICENSE`, 'utf8').trim()
+    if (text) sections.push('Source: https://github.com/nodable/val-parsers/blob/b89ecb0d419969e2989b74c5304bc9b66931727e/LICENSE', text)
+  }
+  if (sections.length === 0) {
+    throw new Error(`Missing license text for bundled package ${pkgId} (${dir})`)
+  }
+  licenses += `${name} ${version} (${license})\n\n`
+  licenses += sections.join('\n\n') + '\n\n'
   licenses += '-'.repeat(80) + '\n\n'
 }
 writeFileSync('dist/licenses.txt', licenses)
