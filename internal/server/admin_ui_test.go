@@ -524,17 +524,25 @@ func TestAdminSession(t *testing.T) {
 		}
 		cookies = b.cookies()
 	})
-	// Somebody changes the roles. The session is still there, but not its rights.
-	for role, rules := range map[api.Role][]config.RoleRule{
-		api.RoleAdmin: {{Role: api.RoleAdmin, Users: []string{"jane@example.com"}}},
-		"":            {{Role: api.RoleAdmin, Users: []string{"eve@example.com"}}},
+	// Each restart uses the same session. Losing the last role revokes it,
+	// even if the user is subsequently granted a role again.
+	for _, step := range []struct {
+		name, user string
+		role       api.Role
+		code       int
+	}{
+		{"now admin", "jane@example.com", api.RoleAdmin, http.StatusOK},
+		{"access revoked", "eve@example.com", "", http.StatusUnauthorized},
+		{"access restored requires sign-in", "jane@example.com", "", http.StatusUnauthorized},
 	} {
-		t.Run("now "+string(role), func(t *testing.T) {
-			s := startServer(t, here, func(c *config.Server) { c.Auth.Roles = rules })
+		t.Run(step.name, func(t *testing.T) {
+			s := startServer(t, here, func(c *config.Server) {
+				c.Auth.Roles = []config.RoleRule{{Role: api.RoleAdmin, Users: []string{step.user}}}
+			})
 			b := uiOpen(s)
 			u, _ := url.Parse(b.base)
 			b.http.Jar.SetCookies(u, cookies)
-			if who, code := b.who(); who.Role != role || role == "" && code != http.StatusUnauthorized {
+			if who, code := b.who(); who.Role != step.role || code != step.code {
 				t.Errorf("whoami = %+v, %d", who, code)
 			}
 		})
