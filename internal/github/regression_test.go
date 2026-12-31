@@ -939,3 +939,71 @@ func TestRepoErrIdentityAndDurableOwnershipChecks(t *testing.T) {
 		t.Fatalf("expected no leave workers started, got %d", len(c.running))
 	}
 }
+
+// Renaming invalidates the workflow cache without changing the repository ID.
+func TestDisconnectDuringWorkflowOutage(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%t", restart), func(t *testing.T) {
+			inWorld(t, func(w *world) {
+				w.github.Install("ann", "User", "ann/a")
+				app := w.connect("connected")
+				w.within(time.Minute, "initial set", w.sets("ann/a linux"))
+				id := w.target("ann/a").ID
+				w.github.Fail(func(r *http.Request) int {
+					if strings.HasSuffix(r.URL.Path, "/actions/workflows") {
+						return http.StatusBadGateway
+					}
+					return 0
+				})
+				w.github.Rename("ann/a", "ann/b")
+				w.within(2*time.Minute, "same target during the outage", func() bool {
+					return w.target("ann/b").ID == id
+				})
+				if restart {
+					w.stop()
+				}
+				app.Removed = time.Now()
+				if err := w.db.PutApp(w.Context(), app); err != nil {
+					w.Fatal(err)
+				}
+				if restart {
+					w.serve()
+				} else {
+					w.c.Refresh()
+				}
+				w.within(3*time.Minute, "scale set and App removed", func() bool {
+					if w.apps() != 0 {
+						return false
+					}
+					if got := w.github.ScaleSets(); len(got) != 0 {
+						w.Fatalf("lost App before deleting scale sets: %v", got)
+					}
+					return true
+				})
+			}, func(w *world) { w.config = config.GitHub{Name: "connected"} })
+		})
+	}
+}
+
+func TestResumeInstallationDuringWorkflowOutage(t *testing.T) {
+	inWorld(t, func(w *world) {
+		w.github.Install("ann", "User", "ann/a")
+		w.within(time.Minute, "initial set", w.sets("ann/a linux"))
+		id := w.target("ann/a").ID
+		w.github.Suspend("ann", true)
+		w.within(2*time.Minute, "suspended", w.says("ann/a", "suspended"))
+		w.github.Rename("ann/a", "ann/b")
+		w.github.Fail(func(r *http.Request) int {
+			if strings.HasSuffix(r.URL.Path, "/actions/workflows") {
+				return http.StatusBadGateway
+			}
+			return 0
+		})
+		w.github.Suspend("ann", false)
+		w.within(3*time.Minute, "resumed the original target", func() bool {
+			got := w.target("ann/b")
+			return got.ID == id && !got.Gone
+		})
+		w.succeeds(3*time.Minute, w.job("ann/b", "linux", time.Second))
+	})
+}

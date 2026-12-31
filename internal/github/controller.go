@@ -370,6 +370,12 @@ func (c *Controller) arrange(ctx context.Context, targets []*store.Target) error
 				if t == nil {
 					continue
 				}
+				// A disconnect can reuse this discovery result. Remember which
+				// target we resolved even if the workflow check failed.
+				if re, ok := p.repoErrs[f.name]; ok && re.id == f.id {
+					re.targetID = t.ID
+					p.repoErrs[f.name] = re
+				}
 				served[t.ID] = true
 				problems[t.ID] = s.problem(p, t)
 				d := duty{source: s, target: t.ID, name: t.Name, installation: installation}
@@ -419,13 +425,13 @@ func (c *Controller) arrange(ctx context.Context, targets []*store.Target) error
 				idle[t.ID] = true
 				problems[t.ID] = explain(&Error{Status: http.StatusForbidden, Message: "This installation has been suspended"}, t)
 				continue
-			case isRepo(t.Name) && p.err != nil:
+			case isRepo(t.Name) && (!p.known || p.err != nil):
 				problems[t.ID] = s.problem(p, t)
 				continue
-			case isRepo(t.Name) && p.matchesRepoErr(t):
+			case isRepo(t.Name) && !s.removed() && p.matchesRepoErr(t):
 				problems[t.ID] = s.problem(p, t)
 				continue
-			case len(sets[t.ID]) > 0 && (!isRepo(t.Name) || p.usable[t.Name] && !p.hasRepoErr(t.Name)):
+			case len(sets[t.ID]) > 0 && (!isRepo(t.Name) || p.canRemoveSets(t)):
 				problems[t.ID] = s.problem(p, t)
 				for _, set := range sets[t.ID] {
 					leave(duty{source: s, target: t.ID, name: t.Name, installation: t.InstallationID}, t, set)
@@ -514,13 +520,13 @@ func (c *Controller) disconnect(ctx context.Context, targets []*store.Target, un
 	return nil
 }
 
-// target returns the record of a target, which may have got a new name since. It
-// returns nil when another App serves it already. Target creation/update and its
-// immutable GitHub ID mapping are persisted in one transaction.
 func targetKey(appURL string, repo bool, id int64) string {
 	return fmt.Sprintf("github.target/%s/%t/%d", appURL, repo, id)
 }
 
+// target returns the record of a target, which may have got a new name since. It
+// returns nil when another App serves it already. Target creation/update and its
+// immutable GitHub ID mapping are persisted in one transaction.
 func (c *Controller) target(ctx context.Context, s *source, installation int64, f found, served map[string]bool) (*store.Target, string, error) {
 	return c.DB.ResolveGitHubTarget(ctx, store.GitHubTargetInput{
 		Key:            targetKey(s.app.URL, isRepo(f.name), f.id),
@@ -674,9 +680,11 @@ type repoErr struct {
 	since    time.Time
 }
 
-func (p *place) hasRepoErr(name string) bool {
-	_, ok := p.repoErrs[name]
-	return ok
+// An unavailable workflow list does not prevent disconnecting an App.
+// A replacement repository with the same name is a different target.
+func (p *place) canRemoveSets(t *store.Target) bool {
+	re, failed := p.repoErrs[t.Name]
+	return p.usable[t.Name] && (!failed || re.targetID == t.ID)
 }
 
 func (p *place) matchesRepoErr(t *store.Target) bool {
@@ -779,6 +787,7 @@ func (s *source) ask(ctx context.Context, repos map[int64]bool, log *slog.Logger
 		}
 		places[in.ID], p.targetType, p.suspended = p, in.TargetType, in.SuspendedAt != nil
 		if p.suspended {
+			p.known = false // recover the durable identities when it resumes
 			p.wanted, p.repoErrs = nil, nil
 			continue
 		}
@@ -843,14 +852,16 @@ func (s *source) look(ctx context.Context, installation int64, p *place, single 
 			prevTargetID[re.id] = re.targetID
 		}
 	}
-	if single && !p.known {
+	// During disconnect arrange no longer resolves wanted repositories.
+	// Check their recorded IDs before permitting any cleanup.
+	if single && (!p.known || s.removed()) {
 		bound, err := s.durableRepoTargets(ctx, installation, repos)
 		if err != nil {
 			return err
 		}
-		for id, targetID := range bound {
+		prevTargetID = bound
+		for id := range bound {
 			prevWanted[id] = true
-			prevTargetID[id] = targetID
 		}
 	}
 	usable, wanted := map[string]bool{}, []found{}
