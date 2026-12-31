@@ -589,6 +589,346 @@ func TestCheckServiceSDAndUpgradeACL(t *testing.T) {
 	}
 }
 
+func TestGrantHandleWithFallbackWriteOwner(t *testing.T) {
+	adminSID, err := windows.StringToSid("S-1-5-21-1000-2000-3000-1001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svcSID := virtualServiceSID("runherd-server")
+	if svcSID == nil {
+		t.Fatal("virtualServiceSID returned nil")
+	}
+	baSID, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustSD := func(sddl string) *windows.SECURITY_DESCRIPTOR {
+		t.Helper()
+		sd, err := windows.SecurityDescriptorFromString(sddl)
+		if err != nil {
+			t.Fatalf("SecurityDescriptorFromString(%q): %v", sddl, err)
+		}
+		return sd
+	}
+	const (
+		origH   windows.Handle = 10
+		reopenH windows.Handle = 20
+		fileP                  = `C:\ProgramData\Runherd\ui.key`
+	)
+	id1 := windows.ByHandleFileInformation{VolumeSerialNumber: 1, FileIndexHigh: 2, FileIndexLow: 3}
+	id2 := windows.ByHandleFileInformation{VolumeSerialNumber: 1, FileIndexHigh: 2, FileIndexLow: 9}
+
+	t.Run("helpers_match_expected_rights", func(t *testing.T) {
+		roSD := mustSD("O:" + adminSID.String() + "D:P(A;;FR;;;SY)(A;;FR;;;BA)")
+		_, roACL, _, err := checkServiceSD(roSD, fileP, adminSID, svcSID, svcSID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if aclHasWriteOwnerForAdmin(roACL) {
+			t.Error("read-only BA ACE unexpectedly reported WRITE_OWNER")
+		}
+		faSD := mustSD("O:" + adminSID.String() + "D:P(A;;FA;;;SY)(A;;FA;;;BA)")
+		_, faACL, _, err := checkServiceSD(faSD, fileP, adminSID, svcSID, svcSID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !aclHasWriteOwnerForAdmin(faACL) {
+			t.Error("full-access BA ACE did not report WRITE_OWNER")
+		}
+		ioSD := mustSD("O:" + adminSID.String() + "D:P(A;;FR;;;SY)(A;OICIIO;FA;;;BA)")
+		_, ioACL, _, err := checkServiceSD(ioSD, fileP, adminSID, svcSID, svcSID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if aclHasWriteOwnerForAdmin(ioACL) {
+			t.Error("inherit-only BA FA ACE unexpectedly reported WRITE_OWNER")
+		}
+		finalOK := mustSD("O:BAD:P(A;;FR;;;SY)(A;;FR;;;BA)(A;;0x120089;;;" + svcSID.String() + ")")
+		if err := verifyGrantedSD(finalOK, fileP, adminSID, svcSID, svcSID, nil, windows.FILE_GENERIC_READ, true, true); err != nil {
+			t.Errorf("verifyGrantedSD rejected valid read-only final SD: %v", err)
+		}
+		finalTempWO := mustSD("O:BAD:P(A;;FR;;;SY)(A;;FR;;;BA)(A;;WO;;;BA)(A;;0x120089;;;" + svcSID.String() + ")")
+		if err := verifyGrantedSD(finalTempWO, fileP, adminSID, svcSID, svcSID, nil, windows.FILE_GENERIC_READ, true, true); err == nil {
+			t.Error("verifyGrantedSD accepted retained temporary WRITE_OWNER")
+		}
+		finalBadOwner := mustSD("O:" + adminSID.String() + "D:P(A;;FR;;;SY)(A;;FR;;;BA)(A;;0x120089;;;" + svcSID.String() + ")")
+		if err := verifyGrantedSD(finalBadOwner, fileP, adminSID, svcSID, svcSID, nil, windows.FILE_GENERIC_READ, true, true); err == nil {
+			t.Error("verifyGrantedSD accepted unclaimed owner")
+		}
+	})
+
+	t.Run("protected_readonly_dacl_uses_temp_write_owner_and_restores", func(t *testing.T) {
+		initSD := mustSD("O:" + adminSID.String() + "D:P(A;;FR;;;SY)(A;;FR;;;BA)")
+		ownerSetSD := mustSD("O:BAD:P(A;;FR;;;SY)(A;;FR;;;BA)(A;;WO;;;BA)")
+		finalSD := mustSD("O:BAD:P(A;;FR;;;SY)(A;;FR;;;BA)(A;;0x120089;;;" + svcSID.String() + ")")
+		curSD := initSD
+		var calls []string
+		err := grantHandleWith(origH, fileP, svcSID, adminSID, svcSID, windows.FILE_GENERIC_READ, 0, false, false, true, false, grantOps{
+			getSD: func(h windows.Handle) (*windows.SECURITY_DESCRIPTOR, error) {
+				calls = append(calls, "getSD:"+handleName(h, origH, reopenH))
+				return curSD, nil
+			},
+			setSecurity: func(h windows.Handle, secInfo windows.SECURITY_INFORMATION, owner *windows.SID, acl *windows.ACL) error {
+				calls = append(calls, "set:"+handleName(h, origH, reopenH))
+				if secInfo&windows.OWNER_SECURITY_INFORMATION != 0 {
+					if h != reopenH || owner == nil || !owner.Equals(baSID) || secInfo&windows.DACL_SECURITY_INFORMATION != 0 {
+						t.Fatalf("unexpected owner update: h=%v secInfo=0x%x owner=%v", h, secInfo, owner)
+					}
+					curSD = ownerSetSD
+					return nil
+				}
+				if h != origH || secInfo != windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION {
+					t.Fatalf("unexpected DACL update: h=%v secInfo=0x%x", h, secInfo)
+				}
+				if curSD == initSD {
+					if !aclHasWriteOwnerForAdmin(acl) {
+						t.Fatal("temporary ACL missing WRITE_OWNER for BA")
+					}
+					if aclHasGrant(acl, svcSID, windows.FILE_GENERIC_READ) {
+						t.Fatal("temporary ACL unexpectedly granted service SID before owner change")
+					}
+					return nil
+				}
+				if aclHasWriteOwnerForAdmin(acl) {
+					t.Fatal("restored ACL retained temporary WRITE_OWNER for BA")
+				}
+				if !aclHasGrant(acl, svcSID, windows.FILE_GENERIC_READ) {
+					t.Fatal("restored ACL missing service read grant")
+				}
+				curSD = finalSD
+				return nil
+			},
+			fileID: func(h windows.Handle) (windows.ByHandleFileInformation, error) {
+				return id1, nil
+			},
+			finalPath: func(h windows.Handle) (string, error) {
+				return fileP, nil
+			},
+			reopen: func(p string) (windows.Handle, error) {
+				if p != fileP {
+					t.Fatalf("reopen path = %q, want %q", p, fileP)
+				}
+				calls = append(calls, "reopen")
+				return reopenH, nil
+			},
+			close: func(h windows.Handle) {
+				if h == reopenH {
+					calls = append(calls, "close")
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("grantHandleWith: %v", err)
+		}
+		want := []string{"getSD:orig", "set:orig", "reopen", "getSD:reopen", "set:reopen", "set:orig", "getSD:reopen", "close"}
+		if !slices.Equal(calls, want) {
+			t.Fatalf("calls = %v, want %v", calls, want)
+		}
+	})
+
+	t.Run("full_admin_dacl_reopens_without_temp_write_owner", func(t *testing.T) {
+		initSD := mustSD("O:" + adminSID.String() + "D:P(A;;FA;;;SY)(A;;FA;;;BA)")
+		daclDoneSD := mustSD("O:" + adminSID.String() + "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x120089;;;" + svcSID.String() + ")")
+		finalSD := mustSD("O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x120089;;;" + svcSID.String() + ")")
+		curSD := initSD
+		var calls []string
+		err := grantHandleWith(origH, fileP, svcSID, adminSID, svcSID, windows.FILE_GENERIC_READ, 0, false, false, true, false, grantOps{
+			getSD: func(h windows.Handle) (*windows.SECURITY_DESCRIPTOR, error) {
+				calls = append(calls, "getSD:"+handleName(h, origH, reopenH))
+				return curSD, nil
+			},
+			setSecurity: func(h windows.Handle, secInfo windows.SECURITY_INFORMATION, owner *windows.SID, acl *windows.ACL) error {
+				calls = append(calls, "set:"+handleName(h, origH, reopenH))
+				if secInfo&windows.OWNER_SECURITY_INFORMATION != 0 {
+					curSD = finalSD
+					return nil
+				}
+				if !aclHasGrant(acl, svcSID, windows.FILE_GENERIC_READ) {
+					t.Fatal("expected direct DACL update to grant service read access")
+				}
+				curSD = daclDoneSD
+				return nil
+			},
+			fileID:    func(windows.Handle) (windows.ByHandleFileInformation, error) { return id1, nil },
+			finalPath: func(windows.Handle) (string, error) { return fileP, nil },
+			reopen: func(string) (windows.Handle, error) {
+				calls = append(calls, "reopen")
+				return reopenH, nil
+			},
+			close: func(h windows.Handle) {
+				if h == reopenH {
+					calls = append(calls, "close")
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("grantHandleWith: %v", err)
+		}
+		want := []string{"getSD:orig", "set:orig", "reopen", "getSD:reopen", "set:reopen", "getSD:reopen", "close"}
+		if !slices.Equal(calls, want) {
+			t.Fatalf("calls = %v, want %v", calls, want)
+		}
+	})
+
+	t.Run("rejects_file_id_change_and_rolls_back_temp_acl", func(t *testing.T) {
+		initSD := mustSD("O:" + adminSID.String() + "D:P(A;;FR;;;SY)(A;;FR;;;BA)")
+		setCalls := 0
+		rolledBack := false
+		err := grantHandleWith(origH, fileP, svcSID, adminSID, svcSID, windows.FILE_GENERIC_READ, 0, false, false, true, false, grantOps{
+			getSD: func(windows.Handle) (*windows.SECURITY_DESCRIPTOR, error) { return initSD, nil },
+			setSecurity: func(h windows.Handle, secInfo windows.SECURITY_INFORMATION, owner *windows.SID, acl *windows.ACL) error {
+				setCalls++
+				if secInfo&windows.OWNER_SECURITY_INFORMATION != 0 {
+					t.Fatal("owner must not be modified after file ID mismatch")
+				}
+				if setCalls == 2 {
+					if h != origH || secInfo != windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION || aclHasWriteOwnerForAdmin(acl) {
+						t.Fatalf("unexpected rollback: h=%v secInfo=0x%x hasWO=%v", h, secInfo, aclHasWriteOwnerForAdmin(acl))
+					}
+					rolledBack = true
+				}
+				return nil
+			},
+			fileID: func(h windows.Handle) (windows.ByHandleFileInformation, error) {
+				if h == origH {
+					return id1, nil
+				}
+				return id2, nil
+			},
+			finalPath: func(windows.Handle) (string, error) { return fileP, nil },
+			reopen:    func(string) (windows.Handle, error) { return reopenH, nil },
+			close:     func(windows.Handle) {},
+		})
+		if err == nil || !strings.Contains(err.Error(), "changed while claiming ownership") {
+			t.Fatalf("err = %v, want file ID change error", err)
+		}
+		if !rolledBack {
+			t.Fatal("temporary ACL was not rolled back")
+		}
+	})
+
+	t.Run("rejects_final_path_change_and_rolls_back_temp_acl", func(t *testing.T) {
+		initSD := mustSD("O:" + adminSID.String() + "D:P(A;;FR;;;SY)(A;;FR;;;BA)")
+		setCalls := 0
+		rolledBack := false
+		err := grantHandleWith(origH, fileP, svcSID, adminSID, svcSID, windows.FILE_GENERIC_READ, 0, false, false, true, false, grantOps{
+			getSD: func(windows.Handle) (*windows.SECURITY_DESCRIPTOR, error) { return initSD, nil },
+			setSecurity: func(h windows.Handle, secInfo windows.SECURITY_INFORMATION, owner *windows.SID, acl *windows.ACL) error {
+				setCalls++
+				if secInfo&windows.OWNER_SECURITY_INFORMATION != 0 {
+					t.Fatal("owner must not be modified after path mismatch")
+				}
+				if setCalls == 2 {
+					rolledBack = !aclHasWriteOwnerForAdmin(acl)
+				}
+				return nil
+			},
+			fileID: func(windows.Handle) (windows.ByHandleFileInformation, error) { return id1, nil },
+			finalPath: func(h windows.Handle) (string, error) {
+				if h == origH {
+					return fileP, nil
+				}
+				return `C:\ProgramData\Runherd\other.key`, nil
+			},
+			reopen: func(string) (windows.Handle, error) { return reopenH, nil },
+			close:  func(windows.Handle) {},
+		})
+		if err == nil || !strings.Contains(err.Error(), "path changed while claiming ownership") {
+			t.Fatalf("err = %v, want path change error", err)
+		}
+		if !rolledBack {
+			t.Fatal("temporary ACL was not rolled back")
+		}
+	})
+
+	t.Run("failed_final_grant_restores_original_acl", func(t *testing.T) {
+		initSD := mustSD("O:" + adminSID.String() + "D:P(A;;FR;;;SY)(A;;FR;;;BA)")
+		failGrant := errors.New("final grant failed")
+		var daclWrites int
+		err := grantHandleWith(origH, fileP, svcSID, adminSID, svcSID, windows.FILE_GENERIC_READ, 0, false, false, true, false, grantOps{
+			getSD: func(windows.Handle) (*windows.SECURITY_DESCRIPTOR, error) { return initSD, nil },
+			setSecurity: func(h windows.Handle, info windows.SECURITY_INFORMATION, owner *windows.SID, acl *windows.ACL) error {
+				if info&windows.DACL_SECURITY_INFORMATION == 0 {
+					return nil
+				}
+				daclWrites++
+				switch daclWrites {
+				case 2:
+					return failGrant
+				case 3:
+					if h != origH || aclHasWriteOwnerForAdmin(acl) || aclHasGrant(acl, svcSID, windows.FILE_GENERIC_READ) {
+						t.Fatal("failed to restore the original ACL on the pinned handle")
+					}
+				}
+				return nil
+			},
+			fileID:    func(windows.Handle) (windows.ByHandleFileInformation, error) { return id1, nil },
+			finalPath: func(windows.Handle) (string, error) { return fileP, nil },
+			reopen:    func(string) (windows.Handle, error) { return reopenH, nil },
+			close:     func(windows.Handle) {},
+		})
+		if !errors.Is(err, failGrant) || daclWrites != 3 {
+			t.Fatalf("err = %v, DACL writes = %d, want grant error and rollback", err, daclWrites)
+		}
+	})
+
+	t.Run("rejects_final_sd_retaining_temp_write_owner", func(t *testing.T) {
+		initSD := mustSD("O:" + adminSID.String() + "D:P(A;;FR;;;SY)(A;;FR;;;BA)")
+		ownerSetSD := mustSD("O:BAD:P(A;;FR;;;SY)(A;;FR;;;BA)(A;;WO;;;BA)")
+		curSD := initSD
+		err := grantHandleWith(origH, fileP, svcSID, adminSID, svcSID, windows.FILE_GENERIC_READ, 0, false, false, true, false, grantOps{
+			getSD: func(windows.Handle) (*windows.SECURITY_DESCRIPTOR, error) { return curSD, nil },
+			setSecurity: func(h windows.Handle, secInfo windows.SECURITY_INFORMATION, owner *windows.SID, acl *windows.ACL) error {
+				if secInfo&windows.OWNER_SECURITY_INFORMATION != 0 {
+					curSD = ownerSetSD
+				}
+				return nil
+			},
+			fileID:    func(windows.Handle) (windows.ByHandleFileInformation, error) { return id1, nil },
+			finalPath: func(windows.Handle) (string, error) { return fileP, nil },
+			reopen:    func(string) (windows.Handle, error) { return reopenH, nil },
+			close:     func(windows.Handle) {},
+		})
+		if err == nil {
+			t.Fatal("expected final verification failure when temporary WRITE_OWNER remains")
+		}
+	})
+
+	t.Run("direct_apply_when_has_write_owner", func(t *testing.T) {
+		initSD := mustSD("O:" + adminSID.String() + "D:P(A;;FR;;;SY)(A;;FR;;;BA)")
+		reopened := false
+		setCalls := 0
+		err := grantHandleWith(origH, fileP, svcSID, adminSID, svcSID, windows.FILE_GENERIC_READ, 0, false, false, true, true, grantOps{
+			getSD: func(windows.Handle) (*windows.SECURITY_DESCRIPTOR, error) { return initSD, nil },
+			setSecurity: func(h windows.Handle, secInfo windows.SECURITY_INFORMATION, owner *windows.SID, acl *windows.ACL) error {
+				setCalls++
+				if h != origH || secInfo&windows.OWNER_SECURITY_INFORMATION == 0 || secInfo&windows.DACL_SECURITY_INFORMATION == 0 {
+					t.Fatalf("unexpected direct setSecurity: h=%v secInfo=0x%x", h, secInfo)
+				}
+				return nil
+			},
+			reopen: func(string) (windows.Handle, error) {
+				reopened = true
+				return reopenH, nil
+			},
+		})
+		if err != nil || reopened || setCalls != 1 {
+			t.Fatalf("err=%v reopened=%v setCalls=%d", err, reopened, setCalls)
+		}
+	})
+}
+
+func handleName(h, origH, reopenH windows.Handle) string {
+	switch h {
+	case origH:
+		return "orig"
+	case reopenH:
+		return "reopen"
+	default:
+		return "other"
+	}
+}
+
 func TestValidateInstallDirsAndLetUseRejectBadPaths(t *testing.T) {
 	t.Setenv("ProgramData", t.TempDir())
 	fakeRoot := t.TempDir()
