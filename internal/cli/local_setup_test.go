@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -606,4 +607,198 @@ func TestLinuxAgentServiceDirsPrecreateAndGuards(t *testing.T) {
 			t.Fatalf("dataDir %s was created despite invalid vm_dir: %v", dataDir, err)
 		}
 	})
+}
+
+func TestRunWithManagedConnectsBeforePrepareAndLog(t *testing.T) {
+	const usualLog = "/var/log/runherd/server.log"
+
+	t.Run("managed_calls_runSvc_before_prepare_and_openLog", func(t *testing.T) {
+		var steps []string
+		ops := runOps{
+			runSvc: func(ctx context.Context, r service.Role, fn func(context.Context) error) error {
+				if r != service.Server {
+					t.Fatalf("role = %q, want %q", r, service.Server)
+				}
+				steps = append(steps, "runSvc")
+				return fn(ctx)
+			},
+			openLog: func(l config.Log) (*slog.Logger, error) {
+				if l.File != usualLog {
+					t.Fatalf("log file = %q, want %q", l.File, usualLog)
+				}
+				steps = append(steps, "openLog")
+				return slog.New(slog.NewTextHandler(&strings.Builder{}, nil)), nil
+			},
+			logFile: func(service.Role) string { return usualLog },
+		}
+		err := runWith(t.Context(), service.Server, true, func() (config.Log, error) {
+			steps = append(steps, "prepare")
+			return config.Log{Level: "info"}, nil
+		}, func(context.Context, *slog.Logger) error {
+			steps = append(steps, "fn")
+			return nil
+		}, ops)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := []string{"runSvc", "prepare", "openLog", "fn"}
+		if !reflect.DeepEqual(steps, want) {
+			t.Fatalf("steps = %v, want %v", steps, want)
+		}
+	})
+
+	t.Run("managed_prepare_failure_logs_to_usual_and_returns_original", func(t *testing.T) {
+		cfgErr := errors.New("bad server.yaml")
+		var logBuf strings.Builder
+		var steps []string
+		ops := runOps{
+			runSvc: func(ctx context.Context, _ service.Role, fn func(context.Context) error) error {
+				steps = append(steps, "runSvc")
+				return fn(ctx)
+			},
+			openLog: func(l config.Log) (*slog.Logger, error) {
+				if l.File != usualLog {
+					t.Fatalf("fallback log file = %q, want %q", l.File, usualLog)
+				}
+				steps = append(steps, "openLog")
+				return slog.New(slog.NewTextHandler(&logBuf, nil)), nil
+			},
+			logFile: func(service.Role) string { return usualLog },
+		}
+		err := runWith(t.Context(), service.Server, true, func() (config.Log, error) {
+			steps = append(steps, "prepare")
+			return config.Log{}, cfgErr
+		}, func(context.Context, *slog.Logger) error {
+			t.Fatal("fn must not run when prepare fails")
+			return nil
+		}, ops)
+		if !errors.Is(err, cfgErr) {
+			t.Fatalf("err = %v, want %v", err, cfgErr)
+		}
+		if want := []string{"runSvc", "prepare", "openLog"}; !reflect.DeepEqual(steps, want) {
+			t.Fatalf("steps = %v, want %v", steps, want)
+		}
+		if !strings.Contains(logBuf.String(), "bad server.yaml") {
+			t.Fatalf("usual log missing config error: %q", logBuf.String())
+		}
+	})
+
+	t.Run("managed_prepare_and_log_failure_preserves_both_errors", func(t *testing.T) {
+		cfgErr := errors.New("bad server.yaml")
+		logErr := errors.New("access denied")
+		var steps []string
+		ops := runOps{
+			runSvc: func(ctx context.Context, _ service.Role, fn func(context.Context) error) error {
+				steps = append(steps, "runSvc")
+				return fn(ctx)
+			},
+			openLog: func(config.Log) (*slog.Logger, error) {
+				steps = append(steps, "openLog")
+				return nil, logErr
+			},
+			logFile: func(service.Role) string { return usualLog },
+		}
+		err := runWith(t.Context(), service.Server, true, func() (config.Log, error) {
+			steps = append(steps, "prepare")
+			return config.Log{}, cfgErr
+		}, func(context.Context, *slog.Logger) error {
+			t.Fatal("fn must not run when prepare fails")
+			return nil
+		}, ops)
+		if !errors.Is(err, cfgErr) || !strings.Contains(err.Error(), usualLog) || !strings.Contains(err.Error(), "access denied") {
+			t.Fatalf("err = %v, want both config and log errors with path", err)
+		}
+		if want := []string{"runSvc", "prepare", "openLog"}; !reflect.DeepEqual(steps, want) {
+			t.Fatalf("steps = %v, want %v", steps, want)
+		}
+	})
+
+	t.Run("managed_log_open_failure_happens_inside_runSvc_with_context", func(t *testing.T) {
+		customErr := errors.New("custom missing")
+		usualErr := errors.New("permission denied")
+		var steps []string
+		ops := runOps{
+			runSvc: func(ctx context.Context, _ service.Role, fn func(context.Context) error) error {
+				steps = append(steps, "runSvc")
+				return fn(ctx)
+			},
+			openLog: func(l config.Log) (*slog.Logger, error) {
+				steps = append(steps, "openLog:"+l.File)
+				if l.File == usualLog {
+					return nil, usualErr
+				}
+				return nil, customErr
+			},
+			logFile: func(service.Role) string { return usualLog },
+		}
+		err := runWith(t.Context(), service.Server, true, func() (config.Log, error) {
+			steps = append(steps, "prepare")
+			return config.Log{Level: "info", File: "/custom/server.log"}, nil
+		}, func(context.Context, *slog.Logger) error {
+			t.Fatal("fn must not run when log open fails")
+			return nil
+		}, ops)
+		if !errors.Is(err, usualErr) || !strings.Contains(err.Error(), usualLog) || !strings.Contains(err.Error(), "/custom/server.log") || !strings.Contains(err.Error(), "custom missing") {
+			t.Fatalf("err = %v, want wrapped usual and custom log errors", err)
+		}
+		want := []string{"runSvc", "prepare", "openLog:/custom/server.log", "openLog:" + usualLog}
+		if !reflect.DeepEqual(steps, want) {
+			t.Fatalf("steps = %v, want %v", steps, want)
+		}
+	})
+
+	t.Run("foreground_prepares_and_opens_log_before_runSvc", func(t *testing.T) {
+		var steps []string
+		ops := runOps{
+			runSvc: func(ctx context.Context, _ service.Role, fn func(context.Context) error) error {
+				steps = append(steps, "runSvc")
+				return fn(ctx)
+			},
+			openLog: func(l config.Log) (*slog.Logger, error) {
+				if l.File != "" {
+					t.Fatalf("foreground log file = %q, want empty", l.File)
+				}
+				steps = append(steps, "openLog")
+				return slog.New(slog.NewTextHandler(&strings.Builder{}, nil)), nil
+			},
+			logFile: func(service.Role) string { t.Fatal("logFile called in foreground"); return "" },
+		}
+		err := runWith(t.Context(), service.Server, false, func() (config.Log, error) {
+			steps = append(steps, "prepare")
+			return config.Log{Level: "info"}, nil
+		}, func(context.Context, *slog.Logger) error {
+			steps = append(steps, "fn")
+			return nil
+		}, ops)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := []string{"prepare", "openLog", "runSvc", "fn"}
+		if !reflect.DeepEqual(steps, want) {
+			t.Fatalf("steps = %v, want %v", steps, want)
+		}
+
+		// Foreground prepare failure returns immediately without runSvc or openLog.
+		wantErr := errors.New("bad config")
+		fgErr := runWith(t.Context(), service.Server, false, func() (config.Log, error) {
+			return config.Log{}, wantErr
+		}, func(context.Context, *slog.Logger) error {
+			t.Fatal("fn called")
+			return nil
+		}, runOps{
+			runSvc: func(context.Context, service.Role, func(context.Context) error) error {
+				t.Fatal("runSvc called")
+				return nil
+			},
+			openLog: func(config.Log) (*slog.Logger, error) { t.Fatal("openLog called"); return nil, nil },
+			logFile: func(service.Role) string { t.Fatal("logFile called"); return "" },
+		})
+		if !errors.Is(fgErr, wantErr) {
+			t.Fatalf("fgErr = %v, want %v", fgErr, wantErr)
+		}
+	})
+}
+
+func run(ctx context.Context, role service.Role, l config.Log, managed bool, fn func(context.Context, *slog.Logger) error) error {
+	return runWith(ctx, role, managed, func() (config.Log, error) { return l, nil }, fn, defaultRunOps())
 }

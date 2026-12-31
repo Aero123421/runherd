@@ -41,21 +41,25 @@ func (c *cli) serverCommand() *cobra.Command {
 	var file string
 	var managed, recovery bool
 	cmd := command("server", "Run the server in the foreground", cobra.NoArgs, func(ctx context.Context, _ []string) error {
-		cfg, err := config.LoadServer(file)
-		if err != nil {
-			return refuse(ctx, service.Server, managed, err)
-		}
-		if recovery && managed {
-			return refuse(ctx, service.Server, managed, errors.New("--recovery is for foreground recovery only and cannot be used with --service"))
-		}
-		if recovery {
-			// The inventory and recovery instructions are the output of this command.
-			var level slog.Level
-			if level.UnmarshalText([]byte(cfg.Log.Level)) == nil && level > slog.LevelInfo {
-				cfg.Log.Level = "info"
+		var cfg config.Server
+		return runWith(ctx, service.Server, managed, func() (config.Log, error) {
+			var err error
+			cfg, err = config.LoadServer(file)
+			if err != nil {
+				return config.Log{}, err
 			}
-		}
-		return run(ctx, service.Server, cfg.Log, managed, func(ctx context.Context, log *slog.Logger) error {
+			if recovery && managed {
+				return config.Log{}, errors.New("--recovery is for foreground recovery only and cannot be used with --service")
+			}
+			if recovery {
+				// The inventory and recovery instructions are the output of this command.
+				var level slog.Level
+				if level.UnmarshalText([]byte(cfg.Log.Level)) == nil && level > slog.LevelInfo {
+					cfg.Log.Level = "info"
+				}
+			}
+			return cfg.Log, nil
+		}, func(ctx context.Context, log *slog.Logger) error {
 			var (
 				s   *server.Server
 				err error
@@ -72,7 +76,7 @@ func (c *cli) serverCommand() *cobra.Command {
 				return err
 			}
 			return s.Run(ctx)
-		})
+		}, defaultRunOps())
 	})
 	runFlags(cmd, service.Server, &file, &managed)
 	cmd.Flags().BoolVar(&recovery, "recovery", false, "observe agent inventories without scheduling or removing VMs after a restore")
@@ -87,11 +91,15 @@ func (c *cli) agentCommand() *cobra.Command {
 		if token != "" && token != "-" {
 			warnJoinTokenArg(cmd, "--join -")
 		}
-		cfg, err := config.LoadAgent(file)
-		if err != nil {
-			return refuse(ctx, service.Agent, managed, err)
-		}
-		return run(ctx, service.Agent, cfg.Log, managed, func(ctx context.Context, log *slog.Logger) error {
+		var cfg config.Agent
+		return runWith(ctx, service.Agent, managed, func() (config.Log, error) {
+			var err error
+			cfg, err = config.LoadAgent(file)
+			if err != nil {
+				return config.Log{}, err
+			}
+			return cfg.Log, nil
+		}, func(ctx context.Context, log *slog.Logger) error {
 			if _, err := agent.OpenLink(cfg.DataDir); token != "" && errors.Is(err, agent.ErrNotJoined) {
 				facts, _, err := host.Check(ctx, cfg)
 				if err != nil {
@@ -113,7 +121,7 @@ func (c *cli) agentCommand() *cobra.Command {
 				cfg.VMDir = vmDir
 			}
 			return host.Run(ctx, cfg, log)
-		})
+		}, defaultRunOps())
 	})
 	runFlags(cmd, service.Agent, &file, &managed)
 	cmd.Flags().StringVar(&token, "join", "", "join a server with this token first, unless that has happened already; prefer - to read it from the standard input (passing a token as an argument exposes it to other users)")
@@ -127,39 +135,61 @@ func warnJoinTokenArg(cmd *cobra.Command, preferred string) {
 	fmt.Fprintf(cmd.ErrOrStderr(), "warning: passing the join token as an argument exposes it to other users on this machine; use %s to read it from standard input\n", preferred)
 }
 
-// refuse ends a part whose configuration does not work. Nobody sees what a service
-// prints on Windows, so it says why in its usual log.
-func refuse(ctx context.Context, role service.Role, managed bool, err error) error {
-	if !managed || service.LogFile(role) == "" {
-		return err
-	}
-	return run(ctx, role, config.Log{Level: "info"}, managed, func(context.Context, *slog.Logger) error { return err })
-}
-
 func runFlags(cmd *cobra.Command, role service.Role, file *string, managed *bool) {
 	cmd.Flags().StringVar(file, "config", config.DefaultFile(string(role)), "configuration file")
 	cmd.Flags().BoolVar(managed, asService, false, "")
 	_ = cmd.Flags().MarkHidden(asService)
 }
 
-func run(ctx context.Context, role service.Role, l config.Log, managed bool, fn func(context.Context, *slog.Logger) error) error {
-	usual := ""
-	if managed {
-		usual = service.LogFile(role)
+type runOps struct {
+	runSvc  func(context.Context, service.Role, func(context.Context) error) error
+	openLog func(config.Log) (*slog.Logger, error)
+	logFile func(service.Role) string
+}
+
+func defaultRunOps() runOps {
+	return runOps{
+		runSvc:  service.Run,
+		openLog: logging.Open,
+		logFile: service.LogFile,
 	}
+}
+
+func openRunLog(l config.Log, usual string, openLog func(config.Log) (*slog.Logger, error)) (*slog.Logger, error) {
 	l.File = cmp.Or(l.File, usual)
-	log, err := logging.Open(l)
+	log, err := openLog(l)
 	if err != nil && l.File != usual { // no reason not to run at all
 		bad := err
+		badFile := l.File
 		l.File = usual
-		if log, err = logging.Open(l); err == nil {
+		if log, err = openLog(l); err == nil {
 			log.Error("log.file does not work, so the log is here", "error", bad)
+		} else if usual != "" {
+			return nil, fmt.Errorf("open service log %s (after %s failed: %v): %w", usual, badFile, bad, err)
 		}
 	}
-	if err != nil {
-		return err
+	if err != nil && usual != "" {
+		return nil, fmt.Errorf("open service log %s: %w", usual, err)
 	}
-	return service.Run(ctx, role, func(ctx context.Context) error {
+	return log, err
+}
+
+// runWith connects to the service manager before loading configuration or
+// opening logs when managed is true, so Windows SCM receives a prompt status
+// report instead of timing out with error 1053 on startup failures.
+func runWith(
+	ctx context.Context,
+	role service.Role,
+	managed bool,
+	prepare func() (config.Log, error),
+	fn func(context.Context, *slog.Logger) error,
+	ops runOps,
+) error {
+	usual := ""
+	if managed {
+		usual = ops.logFile(role)
+	}
+	runBody := func(ctx context.Context, log *slog.Logger) error {
 		err := fn(ctx, log)
 		if ctx.Err() != nil {
 			return nil // it was told to end, perhaps before it had really begun
@@ -172,6 +202,45 @@ func run(ctx context.Context, role service.Role, l config.Log, managed bool, fn 
 			return nil
 		}
 		return err
+	}
+	if !managed {
+		l, err := prepare()
+		if err != nil {
+			return err
+		}
+		log, err := openRunLog(l, usual, ops.openLog)
+		if err != nil {
+			return err
+		}
+		return ops.runSvc(ctx, role, func(ctx context.Context) error {
+			return runBody(ctx, log)
+		})
+	}
+	return ops.runSvc(ctx, role, func(ctx context.Context) error {
+		l, err := prepare()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			if usual != "" {
+				if log, logErr := ops.openLog(config.Log{Level: "info", File: usual}); logErr == nil {
+					log.Error("ended", "error", err)
+				} else if ctx.Err() == nil {
+					return fmt.Errorf("%w (also could not open service log %s: %v)", err, usual, logErr)
+				} else {
+					return nil
+				}
+			}
+			return err
+		}
+		log, err := openRunLog(l, usual, ops.openLog)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		return runBody(ctx, log)
 	})
 }
 

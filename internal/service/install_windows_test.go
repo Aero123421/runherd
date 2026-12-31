@@ -604,3 +604,98 @@ func TestShouldDropPersonalSIDAndInheritedSID(t *testing.T) {
 		t.Error("grant SID must not be dropped")
 	}
 }
+
+func TestBeginWithTimeoutAndLogonErrors(t *testing.T) {
+	t.Run("1053 timeout directs to log and Event Viewer", func(t *testing.T) {
+		err := beginWith(
+			"runherd-server",
+			func() error { return windows.ERROR_SERVICE_REQUEST_TIMEOUT },
+			func() error { t.Fatal("waitFn called"); return nil },
+		)
+		if !errors.Is(err, windows.ERROR_SERVICE_REQUEST_TIMEOUT) {
+			t.Fatalf("err = %v, want ERROR_SERVICE_REQUEST_TIMEOUT", err)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "Windows Event Viewer") || !strings.Contains(msg, LogFile(Server)) {
+			t.Fatalf("unexpected 1053 hint: %q", msg)
+		}
+	})
+
+	t.Run("1069 logon failed keeps ALL SERVICES guidance", func(t *testing.T) {
+		err := beginWith(
+			"runherd-server",
+			func() error { return windows.ERROR_SERVICE_LOGON_FAILED },
+			func() error { t.Fatal("waitFn called"); return nil },
+		)
+		if !errors.Is(err, windows.ERROR_SERVICE_LOGON_FAILED) || !strings.Contains(err.Error(), `NT SERVICE\ALL SERVICES`) {
+			t.Fatalf("err = %v", err)
+		}
+	})
+
+	t.Run("waitWith wraps errStoppedBeforeRunning", func(t *testing.T) {
+		err := waitWith(
+			t.Context(),
+			"runherd-server",
+			svc.Running,
+			func() (svc.Status, error) {
+				return svc.Status{State: svc.Stopped, Win32ExitCode: 1066, ServiceSpecificExitCode: 1}, nil
+			},
+			time.Second,
+			5*time.Millisecond,
+		)
+		if !errors.Is(err, errStoppedBeforeRunning) {
+			t.Fatalf("err = %v, want errStoppedBeforeRunning", err)
+		}
+	})
+}
+
+func TestHandlerExecuteReportsFailure(t *testing.T) {
+	t.Run("reports error before returning service failure", func(t *testing.T) {
+		wantErr := errors.New("open service log failed")
+		var gotName string
+		var gotErr error
+		h := &handler{
+			name: "runherd-server",
+			fn:   func(context.Context) error { return wantErr },
+			report: func(name string, err error) {
+				gotName = name
+				gotErr = err
+			},
+		}
+		reqs := make(chan svc.ChangeRequest)
+		statuses := make(chan svc.Status, 4)
+		svcErr, code := h.Execute(nil, reqs, statuses)
+		if !svcErr || code != 1 {
+			t.Fatalf("Execute = (%v, %d), want (true, 1)", svcErr, code)
+		}
+		if gotName != "runherd-server" || !errors.Is(gotErr, wantErr) {
+			t.Fatalf("report(%q, %v), want (runherd-server, %v)", gotName, gotErr, wantErr)
+		}
+	})
+
+	t.Run("does not report on clean exit", func(t *testing.T) {
+		reported := false
+		h := &handler{
+			name:   "runherd-server",
+			fn:     func(context.Context) error { return nil },
+			report: func(string, error) { reported = true },
+		}
+		reqs := make(chan svc.ChangeRequest)
+		statuses := make(chan svc.Status, 4)
+		svcErr, code := h.Execute(nil, reqs, statuses)
+		if svcErr || code != 0 || reported {
+			t.Fatalf("Execute = (%v, %d) reported=%v", svcErr, code, reported)
+		}
+	})
+}
+
+func TestServiceEventSummary(t *testing.T) {
+	err := fmt.Errorf("private setting: %w", &os.PathError{Op: "open", Path: LogFile(Server), Err: windows.ERROR_ACCESS_DENIED})
+	if got := serviceEventSummary("runherd-server", err); got != "Runherd log file failure (Windows error 5)." {
+		t.Fatal(got)
+	}
+	err = &os.PathError{Op: "open", Path: "private path", Err: errors.New("private detail")}
+	if got := serviceEventSummary("runherd-server", err); got != "Runherd file system failure. Check the service log." {
+		t.Fatal(got)
+	}
+}

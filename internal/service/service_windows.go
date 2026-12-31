@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
+	"golang.org/x/sys/windows/svc/eventlog"
 	"golang.org/x/sys/windows/svc/mgr"
 
 	"github.com/Aero123421/runherd/internal/config"
@@ -1777,15 +1778,34 @@ func rule(ctx context.Context, r Role, verb string, args ...string) error {
 	return err
 }
 
+var errStoppedBeforeRunning = errors.New("stopped before reaching running")
+
+func serviceFailureHint(name string) string {
+	if r, ok := strings.CutPrefix(name, prefix); ok && (Role(r) == Server || Role(r) == Agent) {
+		return fmt.Sprintf("check %s and Windows Event Viewer (Application and System logs) for %s", LogFile(Role(r)), name)
+	}
+	return fmt.Sprintf("check Windows Event Viewer (Application and System logs) for %s", name)
+}
+
 func begin(ctx context.Context, s *mgr.Service) error {
-	err := s.Start()
+	return beginWith(s.Name, func() error { return s.Start() }, func() error {
+		return wait(ctx, s, svc.Running)
+	})
+}
+
+func beginWith(name string, startFn, waitFn func() error) error {
+	err := startFn()
 	if errors.Is(err, windows.ERROR_SERVICE_LOGON_FAILED) {
 		return fmt.Errorf("%w A policy has to allow \"NT SERVICE\\ALL SERVICES\" to log on as a service", err)
+	}
+	if errors.Is(err, windows.ERROR_SERVICE_REQUEST_TIMEOUT) {
+		return fmt.Errorf("%w: the service %s did not connect to the Windows Service Control Manager in time; %s",
+			err, name, serviceFailureHint(name))
 	}
 	if err != nil && !errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
 		return err
 	}
-	return wait(ctx, s, svc.Running)
+	return waitFn()
 }
 
 func waitTimeout(want svc.State) time.Duration {
@@ -1796,7 +1816,11 @@ func waitTimeout(want svc.State) time.Duration {
 }
 
 func wait(ctx context.Context, s *mgr.Service, want svc.State) error {
-	return waitWith(ctx, s.Name, want, s.Query, waitTimeout(want), 200*time.Millisecond)
+	err := waitWith(ctx, s.Name, want, s.Query, waitTimeout(want), 200*time.Millisecond)
+	if err != nil && want == svc.Running && errors.Is(err, errStoppedBeforeRunning) {
+		return fmt.Errorf("%w. %s", err, serviceFailureHint(s.Name))
+	}
+	return err
 }
 
 func waitWith(
@@ -1823,8 +1847,8 @@ func waitWith(
 		}
 		if want != svc.Stopped && st.State == svc.Stopped {
 			if want == svc.Running {
-				return fmt.Errorf("the service %s stopped before reaching running (win32 exit %d, service exit %d)",
-					name, st.Win32ExitCode, st.ServiceSpecificExitCode)
+				return fmt.Errorf("the service %s %w (win32 exit %d, service exit %d)",
+					name, errStoppedBeforeRunning, st.Win32ExitCode, st.ServiceSpecificExitCode)
 			}
 			return fmt.Errorf("the service %s stopped before reaching state %d (win32 exit %d, service exit %d)",
 				name, want, st.Win32ExitCode, st.ServiceSpecificExitCode)
@@ -1990,7 +2014,7 @@ func Run(ctx context.Context, r Role, fn func(context.Context) error) error {
 	if service, err := svc.IsWindowsService(); err != nil {
 		return err
 	} else if service {
-		h := &handler{fn: fn}
+		h := &handler{name: r.name(), fn: fn}
 		return errors.Join(svc.Run(r.name(), h), h.err)
 	}
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
@@ -1999,10 +2023,52 @@ func Run(ctx context.Context, r Role, fn func(context.Context) error) error {
 }
 
 type handler struct {
+	name     string
 	fn       func(context.Context) error
 	err      error
 	waitHint time.Duration
 	tick     time.Duration
+	report   func(name string, err error)
+}
+
+// The Application log can be read more widely than the service log. Do not
+// copy raw errors, configuration values or arbitrary file names into it.
+func serviceEventSummary(name string, err error) string {
+	where := "service"
+	role, ok := strings.CutPrefix(name, prefix)
+	var pathErr *os.PathError
+	if ok && (Role(role) == Server || Role(role) == Agent) && errors.As(err, &pathErr) {
+		path := filepath.Clean(pathErr.Path)
+		switch {
+		case strings.EqualFold(path, config.DefaultDir("")):
+			where = "settings directory"
+		case strings.EqualFold(path, config.DefaultDir(role)):
+			where = "data directory"
+		case strings.EqualFold(path, config.DefaultFile(role)):
+			where = "configuration file"
+		case strings.EqualFold(path, LogFile(Role(role))):
+			where = "log file"
+		default:
+			where = "file system"
+		}
+	}
+	var code syscall.Errno
+	if errors.As(err, &code) {
+		return fmt.Sprintf("Runherd %s failure (Windows error %d).", where, code)
+	}
+	return fmt.Sprintf("Runherd %s failure. Check the service log.", where)
+}
+
+func reportEventLogError(name string, err error) {
+	if err == nil {
+		return
+	}
+	el, oerr := eventlog.Open(name)
+	if oerr != nil {
+		return
+	}
+	defer el.Close()
+	_ = el.Error(1, serviceEventSummary(name, err))
 }
 
 // Execute implements svc.Handler.
@@ -2039,6 +2105,13 @@ func (h *handler) Execute(_ []string, requests <-chan svc.ChangeRequest, status 
 		select {
 		case h.err = <-done:
 			if h.err != nil {
+				if h.name != "" {
+					report := h.report
+					if report == nil {
+						report = reportEventLogError
+					}
+					report(h.name, h.err)
+				}
 				return true, 1 // lets the service manager restart it
 			}
 			return false, 0

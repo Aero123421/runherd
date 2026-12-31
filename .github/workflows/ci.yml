@@ -74,13 +74,11 @@ jobs:
           $events = @{ LogName = 'System'; ProviderName = 'Service Control Manager'; StartTime = (Get-Date).AddMinutes(-15) }
           Get-WinEvent -FilterHashtable $events -ErrorAction SilentlyContinue |
             Where-Object { $_.Message -match 'runherd' } | Select-Object -First 5 TimeCreated, Id, Message | Format-List
+          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1; StartTime = $events.StartTime } -ErrorAction SilentlyContinue |
+            Where-Object { $_.ProviderName -eq 'runherd-server' } | Select-Object -First 3 TimeCreated, Message | Format-List
           $dir = Join-Path $env:ProgramData 'Runherd\server'
           if (Test-Path $dir) {
             Get-ChildItem -LiteralPath $dir | Select-Object Name, Length
-            $log = Join-Path $dir 'server.log'
-            if (Test-Path $log) {
-              Get-Content -LiteralPath $log -Tail 20 | Where-Object { $_ -match 'level=ERROR msg=ended ' }
-            }
           }
 
   # What needs Linux: the race detector everywhere, PostgreSQL, and what needs root.
