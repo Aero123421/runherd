@@ -5,16 +5,36 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/svc"
+	"golang.org/x/sys/windows/svc/mgr"
 
 	"github.com/Aero123421/runherd/internal/config"
 )
 
+func withFakeProtectedDirs(t *testing.T, set protectedDirSet) {
+	t.Helper()
+	prev := systemProtectedDirs
+	systemProtectedDirs = func() (protectedDirSet, error) { return set, nil }
+	t.Cleanup(func() { systemProtectedDirs = prev })
+}
+
 func TestLetUse(t *testing.T) {
 	t.Setenv("ProgramData", t.TempDir())
+	fakeRoot := t.TempDir()
+	withFakeProtectedDirs(t, protectedDirSet{
+		subtrees: []string{
+			filepath.Join(fakeRoot, "Windows"),
+			filepath.Join(fakeRoot, "Program Files"),
+			filepath.Join(fakeRoot, "Users"),
+		},
+		exactOrAncestors: []string{filepath.Join(fakeRoot, "ProgramData")},
+	})
 	if err := Allowed(); errors.Is(err, errElevate) {
 		t.Skip(err)
 	} else if err != nil {
@@ -40,7 +60,7 @@ func TestLetUse(t *testing.T) {
 		if err := os.WriteFile(log, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := output(t.Context(), "icacls", log, "/setowner", "*S-1-5-19"); err != nil {
+		if _, err := systemOutput(t.Context(), "icacls.exe", log, "/setowner", "*S-1-5-19"); err != nil {
 			t.Fatal(err)
 		}
 		if err := Allowed(); err != nil {
@@ -66,11 +86,25 @@ func TestLetUse(t *testing.T) {
 
 func TestValidateInstallDirsAndLetUseRejectBadPaths(t *testing.T) {
 	t.Setenv("ProgramData", t.TempDir())
+	fakeRoot := t.TempDir()
+	fakeWin := filepath.Join(fakeRoot, "Windows")
+	fakePF := filepath.Join(fakeRoot, "Program Files")
+	fakeUsers := filepath.Join(fakeRoot, "Users")
+	fakePD := filepath.Join(fakeRoot, "ProgramData")
+	withFakeProtectedDirs(t, protectedDirSet{
+		subtrees:         []string{fakeWin, fakePF, fakeUsers},
+		exactOrAncestors: []string{fakePD},
+	})
 	base := t.TempDir()
 	good := filepath.Join(base, "data")
 	missing := filepath.Join(base, "never-created")
 	if err := validateInstallDirs(Definition{Role: Server, Writable: []string{good}}); err != nil {
 		t.Fatalf("valid dir rejected: %v", err)
+	}
+	// A dedicated subdirectory under ProgramData remains allowed.
+	pdSub := filepath.Join(fakePD, "RunherdData")
+	if err := validateInstallDirs(Definition{Role: Server, Writable: []string{pdSub}}); err != nil {
+		t.Fatalf("ProgramData subdirectory rejected: %v", err)
 	}
 	badPaths := []string{
 		`D:\`,
@@ -80,6 +114,15 @@ func TestValidateInstallDirsAndLetUseRejectBadPaths(t *testing.T) {
 		`\\?\UNC\server\share\`,
 		`C:\a\b\..`,
 		filepath.Join(base, "child") + `\..`,
+		fakeWin,
+		filepath.Join(fakeWin, "Temp", "runherd"),
+		fakePF,
+		filepath.Join(fakePF, "Runherd", "data"),
+		fakeUsers,
+		filepath.Join(fakeUsers, "alice", "data"),
+		fakePD,
+		fakeRoot, // ancestor of protected dirs
+		config.DefaultDir(""),
 	}
 	for _, bad := range badPaths {
 		d := Definition{Role: Server, Writable: []string{missing, bad}}
@@ -95,7 +138,117 @@ func TestValidateInstallDirsAndLetUseRejectBadPaths(t *testing.T) {
 	}
 }
 
-func TestWithin(t *testing.T) {
+func TestLookupProtectedDirsRealKnownFolders(t *testing.T) {
+	set, err := lookupProtectedDirs()
+	if err != nil {
+		t.Fatalf("lookupProtectedDirs: %v", err)
+	}
+	if len(set.subtrees) < 4 || len(set.exactOrAncestors) < 1 {
+		t.Fatalf("unexpected protected dir set: %+v", set)
+	}
+	for _, p := range append(slices.Clone(set.subtrees), set.exactOrAncestors...) {
+		if err := rejectProtectedDir(p, set); err == nil {
+			t.Errorf("rejectProtectedDir(%q) succeeded, want error", p)
+		}
+	}
+	// Subdirectory under Windows/ProgramFiles/Users must be rejected.
+	for _, p := range set.subtrees {
+		sub := filepath.Join(p, "runherd-test-nonexistent")
+		if err := rejectProtectedDir(sub, set); err == nil {
+			t.Errorf("rejectProtectedDir(%q) succeeded, want error", sub)
+		}
+	}
+	// Dedicated subdirectory under ProgramData must stay allowed.
+	pdSub := filepath.Join(set.exactOrAncestors[0], "Runherd", "logs")
+	if err := rejectProtectedDir(pdSub, set); err != nil {
+		t.Errorf("rejectProtectedDir(%q) returned unexpected error: %v", pdSub, err)
+	}
+}
+
+func TestCheckTrustedSD(t *testing.T) {
+	const ti = trustedInstallerSIDString
+	cases := []struct {
+		name    string
+		sddl    string
+		wantErr bool
+	}{
+		{
+			name: "default Program Files ACL",
+			sddl: "O:" + ti + "D:PAI" +
+				"(A;ID;FA;;;" + ti + ")" +
+				"(A;CIIOID;GA;;;" + ti + ")" +
+				"(A;ID;0x1301bf;;;SY)" +
+				"(A;OICIIOID;GA;;;SY)" +
+				"(A;ID;0x1301bf;;;BA)" +
+				"(A;OICIIOID;GA;;;BA)" +
+				"(A;ID;0x1200a9;;;BU)" +
+				"(A;OICIIOID;GXGR;;;BU)" +
+				"(A;OICIIOID;GA;;;CO)" +
+				"(A;ID;0x1200a9;;;AC)" +
+				"(A;OICIIOID;GXGR;;;AC)",
+			wantErr: false,
+		},
+		{
+			name:    "Administrators owner with read-only Users",
+			sddl:    "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)",
+			wantErr: false,
+		},
+		{
+			name:    "Users owner rejected",
+			sddl:    "O:BUD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+			wantErr: true,
+		},
+		{
+			name:    "Authenticated Users modify rejected",
+			sddl:    "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;AU)",
+			wantErr: true,
+		},
+		{
+			name:    "Everyone write data rejected",
+			sddl:    "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x2;;;WD)",
+			wantErr: true,
+		},
+		{
+			name:    "Users WRITE_DAC rejected",
+			sddl:    "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;WD;;;BU)",
+			wantErr: true,
+		},
+		{
+			name:    "non-inherit-only CREATOR OWNER write rejected",
+			sddl:    "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FA;;;CO)",
+			wantErr: true,
+		},
+		{
+			name:    "missing DACL rejected",
+			sddl:    "O:BA",
+			wantErr: true,
+		},
+		{
+			name:    "null DACL rejected",
+			sddl:    "O:BAD:NO_ACCESS_CONTROL",
+			wantErr: true,
+		},
+		{
+			name:    "deny ACE for Everyone with safe allow ACEs accepted",
+			sddl:    "O:BAD:P(D;;FA;;;WD)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)",
+			wantErr: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sd, err := windows.SecurityDescriptorFromString(tc.sddl)
+			if err != nil {
+				t.Fatalf("SecurityDescriptorFromString(%q): %v", tc.sddl, err)
+			}
+			err = checkTrustedSD(sd, `C:\Program Files\Runherd\runherd.exe`)
+			if (err != nil) != tc.wantErr {
+				t.Errorf("checkTrustedSD() err = %v, wantErr = %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestWithinAndWithinStrict(t *testing.T) {
 	const settings = `C:\ProgramData\Runherd`
 	for dir, want := range map[string]bool{
 		settings: true, `c:/programdata/runherd/`: true, `C:\ProgramData`: true, `C:\`: true,
@@ -104,6 +257,215 @@ func TestWithin(t *testing.T) {
 		if within(dir, settings) != want {
 			t.Errorf("the settings are in %s: %v", dir, !want)
 		}
+	}
+	if withinStrict(settings, settings) {
+		t.Errorf("withinStrict matched identical directory")
+	}
+	if !withinStrict(settings, settings+`\runherd.exe`) {
+		t.Errorf("withinStrict rejected child path")
+	}
+	if withinStrict(settings, settings+`2\runherd.exe`) {
+		t.Errorf("withinStrict matched sibling prefix")
+	}
+}
+
+func TestNormalizeDOSPath(t *testing.T) {
+	cases := map[string]string{
+		`\\?\C:\Program Files\Runherd`: `C:\Program Files\Runherd`,
+		`\\?\UNC\server\share\data`:    `\\server\share\data`,
+		`C:\Program Files\Runherd`:     `C:\Program Files\Runherd`,
+		`\\?\Volume{1234}\foo`:         `\\?\Volume{1234}\foo`,
+	}
+	for in, want := range cases {
+		if got := normalizeDOSPath(in); got != want {
+			t.Errorf("normalizeDOSPath(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestFirewallPortsAndRuleArgs(t *testing.T) {
+	if got := configArg([]string{"--service", "--config", `C:\cfg\server.yaml`}); got != `C:\cfg\server.yaml` {
+		t.Errorf("configArg separate = %q", got)
+	}
+	if got := configArg([]string{"--service", `--config=C:\cfg\agent.yaml`}); got != `C:\cfg\agent.yaml` {
+		t.Errorf("configArg equals = %q", got)
+	}
+	sPorts := serverFirewallPorts(config.Server{
+		Listen:  ":8443",
+		UI:      config.UI{Listen: "127.0.0.1:7480"},
+		Metrics: config.Metrics{Listen: "0.0.0.0:9090"},
+	})
+	if !slices.Equal(sPorts, []string{"8443", "9090"}) {
+		t.Errorf("serverFirewallPorts = %v, want [8443 9090]", sPorts)
+	}
+	sLoopback := serverFirewallPorts(config.Server{
+		Listen:  "127.0.0.1:7443",
+		UI:      config.UI{Listen: "localhost:7480"},
+		Metrics: config.Metrics{Listen: "[::1]:9090"},
+	})
+	if len(sLoopback) != 0 {
+		t.Errorf("serverFirewallPorts loopback = %v, want empty", sLoopback)
+	}
+	if got := agentFirewallPorts(config.Agent{Peer: config.Peer{Listen: ":7444"}}); !slices.Equal(got, []string{"7444"}) {
+		t.Errorf("agentFirewallPorts default = %v", got)
+	}
+	if got := agentFirewallPorts(config.Agent{Peer: config.Peer{Listen: "off"}}); len(got) != 0 {
+		t.Errorf("agentFirewallPorts off = %v, want empty", got)
+	}
+	for _, bad := range []string{"", "off", "7443", ":0", ":65536", ":07443", ":abc", "127.0.0.1:7443"} {
+		if _, ok := parseListenPort(bad); ok {
+			t.Errorf("parseListenPort(%q) accepted, want rejected", bad)
+		}
+	}
+	args := netshAddRuleArgs(`C:\Program Files\Runherd\runherd.exe`, []string{"7443", "9090"})
+	want := []string{
+		"dir=in", "action=allow", "protocol=TCP",
+		"profile=domain,private",
+		"localport=7443,9090",
+		`program=C:\Program Files\Runherd\runherd.exe`,
+	}
+	if !slices.Equal(args, want) {
+		t.Errorf("netshAddRuleArgs = %v, want %v", args, want)
+	}
+}
+
+func TestMergeStartConfig(t *testing.T) {
+	base := mgr.Config{StartType: mgr.StartAutomatic, DelayedAutoStart: false, BinaryPathName: `C:\Program Files\Runherd\runherd.exe`}
+	got := mergeStartConfig(base, mgr.Config{StartType: mgr.StartManual, DelayedAutoStart: true})
+	if got.StartType != mgr.StartManual || !got.DelayedAutoStart {
+		t.Errorf("mergeStartConfig did not preserve StartManual/DelayedAutoStart: %+v", got)
+	}
+	if got.BinaryPathName != base.BinaryPathName {
+		t.Errorf("mergeStartConfig altered BinaryPathName: %q", got.BinaryPathName)
+	}
+	gotDisabled := mergeStartConfig(base, mgr.Config{StartType: mgr.StartDisabled})
+	if gotDisabled.StartType != mgr.StartDisabled {
+		t.Errorf("mergeStartConfig did not preserve StartDisabled: %+v", gotDisabled)
+	}
+}
+
+func TestRemoveSequential(t *testing.T) {
+	t.Run("stop failure aborts delete and rule removal", func(t *testing.T) {
+		var calls []string
+		err := removeSequential(removeOps{
+			name:       "runherd-agent",
+			stop:       func() error { calls = append(calls, "stop"); return errors.New("timeout") },
+			del:        func() error { calls = append(calls, "delete"); return nil },
+			ruleExists: func() bool { calls = append(calls, "ruleExists"); return true },
+			ruleDelete: func() error { calls = append(calls, "ruleDelete"); return nil },
+		})
+		if err == nil || !slices.Equal(calls, []string{"stop"}) {
+			t.Fatalf("err=%v calls=%v, want error and only [stop]", err, calls)
+		}
+	})
+	t.Run("delete failure skips rule removal", func(t *testing.T) {
+		var calls []string
+		err := removeSequential(removeOps{
+			name:       "runherd-agent",
+			stop:       func() error { calls = append(calls, "stop"); return nil },
+			del:        func() error { calls = append(calls, "delete"); return errors.New("marked") },
+			ruleExists: func() bool { calls = append(calls, "ruleExists"); return true },
+			ruleDelete: func() error { calls = append(calls, "ruleDelete"); return nil },
+		})
+		if err == nil || !slices.Equal(calls, []string{"stop", "delete"}) {
+			t.Fatalf("err=%v calls=%v, want error and [stop delete]", err, calls)
+		}
+	})
+	t.Run("success removes service then rule", func(t *testing.T) {
+		var calls []string
+		err := removeSequential(removeOps{
+			name:       "runherd-agent",
+			stop:       func() error { calls = append(calls, "stop"); return nil },
+			del:        func() error { calls = append(calls, "delete"); return nil },
+			ruleExists: func() bool { calls = append(calls, "ruleExists"); return true },
+			ruleDelete: func() error { calls = append(calls, "ruleDelete"); return nil },
+		})
+		if err != nil || !slices.Equal(calls, []string{"stop", "delete", "ruleExists", "ruleDelete"}) {
+			t.Fatalf("err=%v calls=%v", err, calls)
+		}
+	})
+	t.Run("success without rule", func(t *testing.T) {
+		var calls []string
+		err := removeSequential(removeOps{
+			name:       "runherd-agent",
+			stop:       func() error { calls = append(calls, "stop"); return nil },
+			del:        func() error { calls = append(calls, "delete"); return nil },
+			ruleExists: func() bool { calls = append(calls, "ruleExists"); return false },
+			ruleDelete: func() error { calls = append(calls, "ruleDelete"); return nil },
+		})
+		if err != nil || !slices.Equal(calls, []string{"stop", "delete", "ruleExists"}) {
+			t.Fatalf("err=%v calls=%v", err, calls)
+		}
+	})
+}
+
+func TestWaitTimeout(t *testing.T) {
+	if got := waitTimeout(svc.Stopped); got < 2*time.Minute {
+		t.Errorf("stop wait timeout = %v, want >= 2m for VM teardown", got)
+	}
+	if got := waitTimeout(svc.Running); got != startWaitTimeout {
+		t.Errorf("start wait timeout = %v, want %v", got, startWaitTimeout)
+	}
+}
+
+func TestHandlerExecuteAdvancesCheckPointWhileStopping(t *testing.T) {
+	release := make(chan struct{})
+	h := &handler{
+		waitHint: 120 * time.Millisecond,
+		tick:     15 * time.Millisecond,
+		fn: func(ctx context.Context) error {
+			<-ctx.Done()
+			<-release
+			return nil
+		},
+	}
+	reqs := make(chan svc.ChangeRequest, 4)
+	statuses := make(chan svc.Status, 32)
+	done := make(chan struct {
+		svcErr bool
+		code   uint32
+	}, 1)
+	go func() {
+		s, c := h.Execute(nil, reqs, statuses)
+		done <- struct {
+			svcErr bool
+			code   uint32
+		}{s, c}
+	}()
+
+	if st := <-statuses; st.State != svc.Running {
+		t.Fatalf("initial status = %+v, want Running", st)
+	}
+	reqs <- svc.ChangeRequest{Cmd: svc.Stop}
+	// Duplicate Stop while stopping must not reset CheckPoint.
+	reqs <- svc.ChangeRequest{Cmd: svc.Shutdown}
+
+	first := <-statuses
+	if first.State != svc.StopPending || first.CheckPoint != 1 || first.WaitHint != 120 {
+		t.Fatalf("first StopPending = %+v", first)
+	}
+	var last svc.Status = first
+	for last.CheckPoint < 3 {
+		select {
+		case st := <-statuses:
+			if st.State != svc.StopPending || st.CheckPoint <= last.CheckPoint || st.WaitHint != 120 {
+				t.Fatalf("unexpected progress status = %+v after %+v", st, last)
+			}
+			last = st
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for CheckPoint >= 3, last = %+v", last)
+		}
+	}
+	// Interrogate during StopPending reports current StopPending status.
+	reqs <- svc.ChangeRequest{Cmd: svc.Interrogate, CurrentStatus: svc.Status{State: svc.Running}}
+	interrogated := <-statuses
+	if interrogated.State != svc.StopPending || interrogated.CheckPoint < last.CheckPoint {
+		t.Fatalf("interrogated status = %+v, want StopPending >= %d", interrogated, last.CheckPoint)
+	}
+	close(release)
+	res := <-done
+	if res.svcErr || res.code != 0 || h.err != nil {
+		t.Fatalf("Execute result = %+v err=%v", res, h.err)
 	}
 }
 
@@ -117,12 +479,15 @@ func TestLetIn(t *testing.T) {
 	}
 	defer rule(context.Background(), r, "delete")
 	for _, program := range []string{`C:\Program Files\Runherd\old.exe`, `C:\Program Files\Runherd\new.exe`} {
-		if err := letIn(t.Context(), r, program); err != nil {
+		if err := letInPorts(t.Context(), r, program, []string{"7443"}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	out, err := output(t.Context(), "netsh", "advfirewall", "firewall", "show", "rule", "name="+r.name(), "verbose")
+	out, err := systemOutput(t.Context(), "netsh.exe", "advfirewall", "firewall", "show", "rule", "name="+r.name(), "verbose")
 	if err != nil || !strings.Contains(out, `C:\Program Files\Runherd\new.exe`) || strings.Contains(out, "old.exe") {
 		t.Errorf("%v: %s", err, out)
+	}
+	if !strings.Contains(out, "7443") || strings.Contains(out, "Public") {
+		t.Errorf("unexpected firewall scope: %s", out)
 	}
 }

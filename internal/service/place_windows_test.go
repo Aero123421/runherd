@@ -1,0 +1,132 @@
+//go:build windows
+
+package service
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"golang.org/x/sys/windows"
+)
+
+func TestValidateWindowsPlaceDir(t *testing.T) {
+	bad := []string{
+		"",
+		`relative\dir`,
+		`C:\`,
+		`D:`,
+		`C:\Program Files\..\Temp`,
+		`\\?\C:\Program Files\Runherd`,
+		`\\.\C:\Program Files\Runherd`,
+	}
+	for _, dir := range bad {
+		if _, err := validateWindowsPlaceDir(dir); err == nil {
+			t.Errorf("validateWindowsPlaceDir(%q) succeeded, want error", dir)
+		}
+	}
+	if got, err := validateWindowsPlaceDir(`C:\Program Files\Runherd\`); err != nil || got != `C:\Program Files\Runherd` {
+		t.Errorf("validateWindowsPlaceDir valid path = (%q, %v)", got, err)
+	}
+}
+
+func TestVerifyTrustedDirSD(t *testing.T) {
+	okSDDLs := []string{
+		"O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RX;;;BU)",
+		"O:" + trustedInstallerSID + "D:P(A;OICI;FA;;;" + trustedInstallerSID + ")(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RX;;;BU)(A;OICIIO;GA;;;CO)(A;OICI;RX;;;S-1-15-2-1)",
+	}
+	for _, sddl := range okSDDLs {
+		sd, err := windows.SecurityDescriptorFromString(sddl)
+		if err != nil {
+			t.Fatalf("parse %q: %v", sddl, err)
+		}
+		if err := verifyTrustedDirSD(`C:\Program Files\Runherd`, sd); err != nil {
+			t.Errorf("verifyTrustedDirSD(%q) failed: %v", sddl, err)
+		}
+	}
+
+	badSDDLs := []string{
+		"O:BUD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",                 // untrusted owner
+		"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;M;;;BU)",  // Users modify
+		"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;WD;;;WD)", // Everyone write
+		"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GA;;;CO)", // CREATOR OWNER without inherit-only
+		"O:BAD:P",                 // empty DACL
+		"O:BAD:NO_ACCESS_CONTROL", // no DACL
+	}
+	for _, sddl := range badSDDLs {
+		sd, err := windows.SecurityDescriptorFromString(sddl)
+		if err != nil {
+			t.Fatalf("parse %q: %v", sddl, err)
+		}
+		if err := verifyTrustedDirSD(`C:\Program Files\Runherd`, sd); err == nil {
+			t.Errorf("verifyTrustedDirSD(%q) succeeded, want error", sddl)
+		}
+	}
+}
+
+func TestPlaceWindowsInstallUpgradeAndCleanup(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "bin")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "runherd.exe.new"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sddls, err := buildPlaceSDDLs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Use current user's temp dir without requiring Program Files ACL when running unprivileged or in CI temp.
+	v1 := filepath.Join(t.TempDir(), "v1.exe")
+	v2 := filepath.Join(t.TempDir(), "v2.exe")
+	if err := os.WriteFile(v1, []byte("version-1-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(v2, []byte("version-2-binary-longer"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, src := range []string{v1, v2} {
+		got, err := placeFileWithSDDLs(src, dir, "runherd.exe", sddls, false)
+		if err != nil {
+			t.Fatalf("placeFileWithSDDLs(%s): %v", src, err)
+		}
+		if got != filepath.Join(dir, "runherd.exe") {
+			t.Fatalf("got %q", got)
+		}
+		assertNoStageDirs(t, dir)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "runherd.exe"))
+	if err != nil || string(data) != "version-2-binary-longer" {
+		t.Fatalf("got %q, %v", data, err)
+	}
+
+	// Empty source fails and leaves existing binary intact.
+	empty := filepath.Join(t.TempDir(), "empty.exe")
+	if err := os.WriteFile(empty, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := placeFileWithSDDLs(empty, dir, "runherd.exe", sddls, false); err == nil {
+		t.Fatal("empty source succeeded, want error")
+	}
+	data, err = os.ReadFile(filepath.Join(dir, "runherd.exe"))
+	if err != nil || string(data) != "version-2-binary-longer" {
+		t.Fatalf("existing binary changed after failed place: %q, %v", data, err)
+	}
+	assertNoStageDirs(t, dir)
+}
+
+func assertNoStageDirs(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".runherd-stage-") {
+			t.Errorf("leftover staging directory in %s: %s", dir, e.Name())
+		}
+	}
+}
