@@ -121,6 +121,7 @@ main() {
 	mkdir_bin=$(find_bin /bin/mkdir /usr/bin/mkdir) || fail "mkdir is not installed."
 	chmod_bin=$(find_bin /bin/chmod /usr/bin/chmod) || fail "chmod is not installed."
 	mv_bin=$(find_bin /bin/mv /usr/bin/mv) || fail "mv is not installed."
+	cp_bin=$(find_bin /bin/cp /usr/bin/cp) || fail "cp is not installed."
 	ln_bin=$(find_bin /bin/ln /usr/bin/ln) || fail "ln is not installed."
 	mktemp_bin=$(find_bin /usr/bin/mktemp /bin/mktemp) || fail "mktemp is not installed."
 	install_bin=$(find_bin /usr/bin/install /bin/install) || fail "install is not installed."
@@ -168,7 +169,7 @@ main() {
 			sudo=$(find_bin /usr/bin/sudo /bin/sudo) || fail "Writing to $dir needs sudo, which is not installed."
 		fi
 	fi
-	if [ -n "$sudo" ] && [ -L "$dir" ]; then
+	if { [ "$uid" = 0 ] || [ -n "$sudo" ]; } && [ -L "$dir" ]; then
 		fail "$dir is a symlink; refusing to install there with administrator rights."
 	fi
 
@@ -232,17 +233,45 @@ main() {
 	[ "${have_staged%% *}" = "$want" ] || fail "The staged binary does not have the expected checksum."
 
 	updated=
+	backup=
 	[ ! -e "$dir/runherd" ] || updated=yes # who has it knows the first steps
+	if [ -f "$dir/runherd" ] && [ ! -L "$dir/runherd" ]; then
+		backup=$staged_dir/runherd.old
+		if [ -n "$sudo" ]; then
+			"$sudo" "$ln_bin" -- "$dir/runherd" "$backup" 2>/dev/null || "$sudo" "$cp_bin" -p -- "$dir/runherd" "$backup"
+		else
+			"$ln_bin" -- "$dir/runherd" "$backup" 2>/dev/null || "$cp_bin" -p -- "$dir/runherd" "$backup"
+		fi
+	fi
 	if [ -n "$sudo" ]; then
 		"$sudo" "$mv_bin" -f -- "$staged" "$dir/runherd"
-		"$sudo" "$rm_bin" -rf -- "$staged_dir"
 	else
 		"$mv_bin" -f -- "$staged" "$dir/runherd"
+	fi
+
+	if ! "$dir/runherd" version; then
+		if [ -n "$backup" ]; then
+			if [ -n "$sudo" ]; then
+				"$sudo" "$mv_bin" -f -- "$backup" "$dir/runherd" || fail "The downloaded binary failed to run and restoring the previous version failed."
+			else
+				"$mv_bin" -f -- "$backup" "$dir/runherd" || fail "The downloaded binary failed to run and restoring the previous version failed."
+			fi
+			fail "The downloaded binary failed to run; the previous version was kept."
+		fi
+		if [ -n "$sudo" ]; then
+			"$sudo" "$rm_bin" -f -- "$dir/runherd" || true
+		else
+			"$rm_bin" -f -- "$dir/runherd" || true
+		fi
+		fail "The downloaded binary failed to run; it was removed."
+	fi
+
+	if [ -n "$sudo" ]; then
+		"$sudo" "$rm_bin" -rf -- "$staged_dir"
+	else
 		"$rm_bin" -rf -- "$staged_dir"
 	fi
 	staged_dir=
-
-	"$dir/runherd" version
 
 	# Red Hat's sudo does not look into /usr/local/bin.
 	if [ "$os" = Linux ] && [ "$dir" = /usr/local/bin ]; then

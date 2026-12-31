@@ -121,6 +121,7 @@
     function New-TrustedDirectorySecurity {
         param([switch]$AllowExec)
         $sec = New-Object System.Security.AccessControl.DirectorySecurity
+        $sec.SetOwner([System.Security.Principal.SecurityIdentifier]'S-1-5-32-544')
         $sec.SetAccessRuleProtection($true, $false)
         $inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
         $none = [System.Security.AccessControl.PropagationFlags]::None
@@ -142,6 +143,7 @@
 
     function New-ExecutableFileSecurity {
         $sec = New-Object System.Security.AccessControl.FileSecurity
+        $sec.SetOwner([System.Security.Principal.SecurityIdentifier]'S-1-5-32-544')
         $sec.SetAccessRuleProtection($true, $false)
         $allow = [System.Security.AccessControl.AccessControlType]::Allow
         $full = [System.Security.AccessControl.FileSystemRights]::FullControl
@@ -176,6 +178,14 @@
         if ($trustedSids -notcontains $ownerSid) {
             throw "$Path has an untrusted owner ($ownerSid); refusing to install there."
         }
+        $rsd = [System.Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+        if (-not ($rsd.ControlFlags -band [System.Security.AccessControl.ControlFlags]::DiscretionaryAclPresent) -or $null -eq $rsd.DiscretionaryAcl -or $rsd.DiscretionaryAcl.Count -eq 0) {
+            throw "$Path has a null or empty DACL; refusing to install there."
+        }
+        $rules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
+        if ($null -eq $rules -or $rules.Count -eq 0) {
+            throw "$Path has no readable access rules; refusing to install there."
+        }
         $dangerousMask = [int](
             [System.Security.AccessControl.FileSystemRights]::Write -bor
             [System.Security.AccessControl.FileSystemRights]::Delete -bor
@@ -183,11 +193,11 @@
             [System.Security.AccessControl.FileSystemRights]::ChangePermissions -bor
             [System.Security.AccessControl.FileSystemRights]::TakeOwnership
         ) -bor 0x40000000 -bor 0x10000000 -bor 0x00010000 -bor 0x00040000 -bor 0x00080000
-        foreach ($rule in $acl.Access) {
+        foreach ($rule in $rules) {
             if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
                 continue
             }
-            $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+            $sid = $rule.IdentityReference.Value
             if ($trustedSids -contains $sid) {
                 continue
             }
@@ -310,17 +320,28 @@
             throw
         }
 
-        & $program version
-        if ($LASTEXITCODE -ne 0) {
-            $badExit = $LASTEXITCODE
-            if ($backup -and (Test-Path -LiteralPath $backup)) {
-                $failedPath = Join-Path $stagedDir 'runherd.failed.exe'
-                Move-Item -LiteralPath $program -Destination $failedPath -ErrorAction Stop
-                Move-Item -LiteralPath $backup -Destination $program -ErrorAction Stop
-            } else {
-                Remove-Item -LiteralPath $program -Force -ErrorAction SilentlyContinue
+        $versionError = $null
+        try {
+            $global:LASTEXITCODE = 0
+            & $program version
+            if ($global:LASTEXITCODE -ne 0) {
+                $versionError = "exit code $global:LASTEXITCODE"
             }
-            throw "The downloaded binary failed to run (exit code $badExit); the previous version was kept."
+        } catch {
+            $versionError = $_.Exception.Message
+        }
+        if ($versionError) {
+            $replaced = $false
+            if ($backup -and (Test-Path -LiteralPath $backup)) {
+                if (Test-Path -LiteralPath $program) {
+                    $failedPath = Join-Path $stagedDir 'runherd.failed.exe'
+                    Move-Item -LiteralPath $program -Destination $failedPath -ErrorAction Stop
+                }
+                Move-Item -LiteralPath $backup -Destination $program -ErrorAction Stop
+                throw "The downloaded binary failed to run ($versionError); the previous version was kept."
+            }
+            Remove-Item -LiteralPath $program -Force -ErrorAction SilentlyContinue
+            throw "The downloaded binary failed to run ($versionError); it was removed."
         }
     } finally {
         if ($fs) { $fs.Dispose() }

@@ -344,6 +344,42 @@ func TestMergeStartConfig(t *testing.T) {
 	}
 }
 
+func TestApplyExistingStartConfig(t *testing.T) {
+	base := mgr.Config{StartType: mgr.StartAutomatic, DelayedAutoStart: false, BinaryPathName: `C:\Program Files\Runherd\runherd.exe`}
+
+	// keepStart=false (service.Install) must not read existing config and must keep StartAutomatic.
+	called := false
+	got, err := applyExistingStartConfig(base, false, func() (mgr.Config, error) {
+		called = true
+		return mgr.Config{StartType: mgr.StartDisabled, DelayedAutoStart: true}, nil
+	})
+	if err != nil || called || got.StartType != mgr.StartAutomatic || got.DelayedAutoStart {
+		t.Errorf("keepStart=false: got=%+v err=%v called=%v", got, err, called)
+	}
+
+	// keepStart=true (service.Restart) preserves existing StartType and DelayedAutoStart.
+	for _, existing := range []mgr.Config{
+		{StartType: mgr.StartManual, DelayedAutoStart: true},
+		{StartType: mgr.StartDisabled, DelayedAutoStart: false},
+	} {
+		got, err := applyExistingStartConfig(base, true, func() (mgr.Config, error) {
+			return existing, nil
+		})
+		if err != nil || got.StartType != existing.StartType || got.DelayedAutoStart != existing.DelayedAutoStart {
+			t.Errorf("keepStart=true existing=%+v: got=%+v err=%v", existing, got, err)
+		}
+		if got.BinaryPathName != base.BinaryPathName {
+			t.Errorf("keepStart=true altered BinaryPathName: %q", got.BinaryPathName)
+		}
+	}
+
+	// keepStart=true propagates readConfig errors.
+	wantErr := errors.New("read failed")
+	if _, err := applyExistingStartConfig(base, true, func() (mgr.Config, error) { return mgr.Config{}, wantErr }); !errors.Is(err, wantErr) {
+		t.Errorf("keepStart=true error = %v, want %v", err, wantErr)
+	}
+}
+
 func TestRemoveSequential(t *testing.T) {
 	t.Run("stop failure aborts delete and rule removal", func(t *testing.T) {
 		var calls []string

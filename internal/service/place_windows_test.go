@@ -31,6 +31,48 @@ func TestValidateWindowsPlaceDir(t *testing.T) {
 	}
 }
 
+func TestPlaceSDDLsForOwnerAndACL(t *testing.T) {
+	elev := placeSDDLsFor(true, "")
+	for name, sddl := range map[string]string{
+		"trustedDir": elev.trustedDir,
+		"trustedTmp": elev.trustedTmp,
+		"execDir":    elev.execDir,
+		"execFile":   elev.execFile,
+	} {
+		if !strings.HasPrefix(sddl, "O:BAD:P") {
+			t.Errorf("elevated %s = %q, want O:BAD:P prefix", name, sddl)
+		}
+		sd, err := windows.SecurityDescriptorFromString(sddl)
+		if err != nil {
+			t.Fatalf("parse elevated %s (%q): %v", name, sddl, err)
+		}
+		if name == "trustedDir" || name == "execDir" {
+			if err := verifyTrustedDirSD(`C:\Program Files\Runherd`, sd); err != nil {
+				t.Errorf("elevated %s rejected by verifyTrustedDirSD: %v", name, err)
+			}
+		}
+	}
+
+	const userSID = "S-1-5-21-1-2-3-1001"
+	unelev := placeSDDLsFor(false, userSID)
+	for name, sddl := range map[string]string{
+		"trustedDir": unelev.trustedDir,
+		"trustedTmp": unelev.trustedTmp,
+		"execDir":    unelev.execDir,
+		"execFile":   unelev.execFile,
+	} {
+		if strings.HasPrefix(sddl, "O:BA") {
+			t.Errorf("non-elevated %s = %q, should not force O:BA", name, sddl)
+		}
+		if !strings.Contains(sddl, userSID) {
+			t.Errorf("non-elevated %s = %q, missing %s", name, sddl, userSID)
+		}
+		if _, err := windows.SecurityDescriptorFromString(sddl); err != nil {
+			t.Fatalf("parse non-elevated %s (%q): %v", name, sddl, err)
+		}
+	}
+}
+
 func TestVerifyTrustedDirSD(t *testing.T) {
 	okSDDLs := []string{
 		"O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RX;;;BU)",

@@ -49,28 +49,33 @@ type placeSDDLs struct {
 
 func buildPlaceSDDLs() (placeSDDLs, error) {
 	tok := windows.GetCurrentProcessToken()
-	elevated := tok.IsElevated()
-	if elevated {
-		return placeSDDLs{
-			elevated:   true,
-			trustedDir: "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
-			trustedTmp: "D:P(A;;FA;;;SY)(A;;FA;;;BA)",
-			execDir:    "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RX;;;BU)(A;OICI;RX;;;" + serviceGroupSID + ")(A;OICI;RX;;;" + allServicesSID + ")",
-			execFile:   "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;RX;;;BU)(A;;RX;;;" + serviceGroupSID + ")(A;;RX;;;" + allServicesSID + ")",
-		}, nil
+	if tok.IsElevated() {
+		return placeSDDLsFor(true, ""), nil
 	}
 	me, err := tok.GetTokenUser()
 	if err != nil {
 		return placeSDDLs{}, err
 	}
-	meSID := me.User.Sid.String()
+	return placeSDDLsFor(false, me.User.Sid.String()), nil
+}
+
+func placeSDDLsFor(elevated bool, meSID string) placeSDDLs {
+	if elevated {
+		return placeSDDLs{
+			elevated:   true,
+			trustedDir: "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+			trustedTmp: "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)",
+			execDir:    "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RX;;;BU)(A;OICI;RX;;;" + serviceGroupSID + ")(A;OICI;RX;;;" + allServicesSID + ")",
+			execFile:   "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;RX;;;BU)(A;;RX;;;" + serviceGroupSID + ")(A;;RX;;;" + allServicesSID + ")",
+		}
+	}
 	return placeSDDLs{
 		elevated:   false,
 		trustedDir: "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + meSID + ")",
 		trustedTmp: "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + meSID + ")",
 		execDir:    "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + meSID + ")(A;OICI;RX;;;BU)(A;OICI;RX;;;" + serviceGroupSID + ")(A;OICI;RX;;;" + allServicesSID + ")",
 		execFile:   "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + meSID + ")(A;;RX;;;BU)(A;;RX;;;" + serviceGroupSID + ")(A;;RX;;;" + allServicesSID + ")",
-	}, nil
+	}
 }
 
 func placeFile(self, dir, name string) (string, error) {
@@ -130,10 +135,14 @@ func placeFileWithSDDLs(self, dir, name string, sddls placeSDDLs, verifyDirACL b
 		return "", err
 	}
 	// CREATE_NEW with shareMode=0 keeps an exclusive handle until the binary is
-	// copied, synced, verified, and given its final DACL.
+	// copied, synced, verified, and given its final owner and DACL.
+	tmpAccess := uint32(windows.GENERIC_READ | windows.GENERIC_WRITE | windows.WRITE_DAC)
+	if sddls.elevated {
+		tmpAccess |= windows.WRITE_OWNER
+	}
 	hTmp, err := windows.CreateFile(
 		tmpPtr,
-		windows.GENERIC_READ|windows.GENERIC_WRITE|windows.WRITE_DAC,
+		tmpAccess,
 		0,
 		&tmpSA,
 		windows.CREATE_NEW,
@@ -180,11 +189,20 @@ func placeFileWithSDDLs(self, dir, name string, sddls placeSDDLs, verifyDirACL b
 	if err != nil {
 		return "", err
 	}
+	var owner *windows.SID
+	secInfo := windows.SECURITY_INFORMATION(windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION)
+	if sddls.elevated {
+		owner, err = windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+		if err != nil {
+			return "", err
+		}
+		secInfo |= windows.OWNER_SECURITY_INFORMATION
+	}
 	if err := windows.SetSecurityInfo(
 		windows.Handle(tmp.Fd()),
 		windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
-		nil,
+		secInfo,
+		owner,
 		nil,
 		execDACL,
 		nil,

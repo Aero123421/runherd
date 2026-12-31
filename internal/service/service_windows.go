@@ -260,12 +260,10 @@ func install(ctx context.Context, d Definition) error {
 	case err != nil:
 		return err
 	default:
-		existing, err := s.Config()
-		if err != nil {
+		if conf, err = applyExistingStartConfig(conf, d.keepStart, s.Config); err != nil {
 			_ = s.Close()
 			return err
 		}
-		conf = mergeStartConfig(conf, existing)
 		if err := stop(ctx, s); err != nil {
 			_ = s.Close()
 			return err
@@ -296,6 +294,20 @@ func install(ctx context.Context, d Definition) error {
 		return err
 	}
 	return begin(ctx, s)
+}
+
+// applyExistingStartConfig preserves the administrator's startup settings only
+// when keepStart is true (service.Restart). When false (service.Install), conf
+// keeps mgr.StartAutomatic so disabled or manual services are restored.
+func applyExistingStartConfig(conf mgr.Config, keepStart bool, readConfig func() (mgr.Config, error)) (mgr.Config, error) {
+	if !keepStart {
+		return conf, nil
+	}
+	existing, err := readConfig()
+	if err != nil {
+		return mgr.Config{}, err
+	}
+	return mergeStartConfig(conf, existing), nil
 }
 
 // mergeStartConfig preserves the administrator's StartType and DelayedAutoStart
@@ -1046,7 +1058,11 @@ func netshAddRuleArgs(program string, ports []string) []string {
 // without a rule. What administrators have changed about the rule stays.
 func letInPorts(ctx context.Context, r Role, program string, ports []string) error {
 	if rule(ctx, r, "show") == nil {
-		return rule(ctx, r, "set", "new", "program="+program)
+		args := []string{"new", "program=" + program}
+		if len(ports) != 0 {
+			args = append(args, "localport="+strings.Join(ports, ","))
+		}
+		return rule(ctx, r, "set", args...)
 	}
 	if len(ports) == 0 {
 		return nil
