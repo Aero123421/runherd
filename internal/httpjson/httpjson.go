@@ -16,6 +16,7 @@ import (
 	"reflect"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/Aero123421/runherd/internal/api"
 	"github.com/Aero123421/runherd/internal/version"
@@ -133,10 +134,87 @@ func write(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+var errBodyTooLarge = errors.New("body exceeds maximum size")
+
+// defaultClient is used when Client.HTTP is nil so requests do not hang
+// indefinitely without a deadline.
+var defaultClient = &http.Client{Timeout: 60 * time.Second}
+
+type limitedReader struct {
+	r io.Reader
+	n int64
+}
+
+func (l *limitedReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if l.n <= 0 {
+		var extra [1]byte
+		n, err := l.r.Read(extra[:])
+		if n > 0 {
+			return 0, errBodyTooLarge
+		}
+		return 0, err
+	}
+	if int64(len(p)) > l.n {
+		p = p[:l.n]
+	}
+	n, err := l.r.Read(p)
+	l.n -= int64(n)
+	return n, err
+}
+
+func decodeStrict(r io.Reader, v any) error {
+	dec := json.NewDecoder(r)
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		if err == nil {
+			return errors.New("unexpected trailing data")
+		}
+		return err
+	}
+	return nil
+}
+
+// drainJSON verifies that r is empty (or whitespace only) or contains exactly
+// one valid JSON value followed by EOF, without buffering the full value.
+func drainJSON(r io.Reader) error {
+	dec := json.NewDecoder(r)
+	depth := 0
+	seen := false
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			if depth != 0 {
+				return io.ErrUnexpectedEOF
+			}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if seen && depth == 0 {
+			return errors.New("unexpected trailing data")
+		}
+		switch tok {
+		case json.Delim('{'), json.Delim('['):
+			depth++
+		case json.Delim('}'), json.Delim(']'):
+			depth--
+		}
+		if depth == 0 {
+			seen = true
+		}
+	}
+}
+
 // Read decodes a request body. Unknown fields are fine: the other side may be
 // newer.
 func Read(r *http.Request, v any) error {
-	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
+	if err := decodeStrict(&limitedReader{r: r.Body, n: MaxBody}, v); err != nil {
 		return Errorf(api.CodeBadRequest, "the request body is not valid: %v", err)
 	}
 	return nil
@@ -173,7 +251,7 @@ func (c *Client) Do(ctx context.Context, method, path string, in, out any) (bool
 	}
 	hc := c.HTTP
 	if hc == nil {
-		hc = http.DefaultClient
+		hc = defaultClient
 	}
 	if !isSafeMethod(method) && hc.CheckRedirect == nil {
 		cp := *hc
@@ -214,10 +292,10 @@ func (c *Client) Do(ctx context.Context, method, path string, in, out any) (bool
 		return false, err
 	}
 	defer resp.Body.Close()
-	limited := io.LimitReader(resp.Body, MaxBody)
+	limited := &limitedReader{r: resp.Body, n: MaxBody}
 	if resp.StatusCode/100 != 2 {
 		e := &api.Error{}
-		if json.NewDecoder(limited).Decode(e) != nil || e.Code == "" {
+		if decodeStrict(limited, e) != nil || e.Code == "" {
 			e = &api.Error{Code: api.CodeUnavailable, Message: "the server gave an unexpected answer: " + resp.Status}
 		}
 		return false, e
@@ -226,17 +304,20 @@ func (c *Client) Do(ctx context.Context, method, path string, in, out any) (bool
 		return false, nil
 	}
 	if out == nil {
+		if err := drainJSON(limited); err != nil {
+			return true, fmt.Errorf("the server gave an unexpected answer: %s: %w", resp.Status, err)
+		}
 		return true, nil
 	}
 	if rv := reflect.ValueOf(out); rv.Kind() == reflect.Pointer && !rv.IsNil() {
 		tmp := reflect.New(rv.Elem().Type())
-		if err := json.NewDecoder(limited).Decode(tmp.Interface()); err != nil {
+		if err := decodeStrict(limited, tmp.Interface()); err != nil {
 			return true, fmt.Errorf("the server gave an unexpected answer: %s: %w", resp.Status, err)
 		}
 		rv.Elem().Set(tmp.Elem())
 		return true, nil
 	}
-	if err := json.NewDecoder(limited).Decode(out); err != nil {
+	if err := decodeStrict(limited, out); err != nil {
 		return true, fmt.Errorf("the server gave an unexpected answer: %s: %w", resp.Status, err)
 	}
 	return true, nil

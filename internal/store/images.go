@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -49,7 +50,11 @@ func (s *Store) activateImage(ctx context.Context, id string, after func(querier
 		if err != nil {
 			return err
 		}
-		all, err := images.list(ctx, s, q, "WHERE name = ?", chosen.Name)
+		rest := "WHERE name = ? ORDER BY id"
+		if s.postgres {
+			rest += " FOR UPDATE"
+		}
+		all, err := images.list(ctx, s, q, rest, chosen.Name)
 		if err != nil {
 			return err
 		}
@@ -59,13 +64,26 @@ func (s *Store) activateImage(ctx context.Context, id string, after func(querier
 				if !want {
 					i.RetiredAt = s.now()
 				}
-				if err := images.put(ctx, s, q, i); err != nil {
+				doc, err := json.Marshal(i)
+				if err != nil {
 					return err
+				}
+				res, err := s.execOn(ctx, q, s.sql("UPDATE images SET doc = ?, name = ?, created_at = ? WHERE id = ?"), string(doc), i.Name, ms(i.CreatedAt), i.ID)
+				if err != nil {
+					return s.wrap(err)
+				}
+				if n, err := res.RowsAffected(); err != nil {
+					return err
+				} else if n == 0 {
+					return ErrNotFound
 				}
 			}
 			if i.ID == id {
 				out = i
 			}
+		}
+		if out == nil {
+			return ErrNotFound
 		}
 		if after != nil {
 			return after(q)

@@ -159,6 +159,62 @@ type connectorFunc func(context.Context) (driver.Conn, error)
 func (f connectorFunc) Connect(ctx context.Context) (driver.Conn, error) { return f(ctx) }
 func (f connectorFunc) Driver() driver.Driver                            { return &stubCommitDriver{} }
 
+func TestStandaloneCommitErrorFailsClosedSticky(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		postgres bool
+	}{
+		{"sqlite", false},
+		{"standalone_postgres", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := &stubCommitDriver{commitErr: errors.New("disk I/O error")}
+			db := sql.OpenDB(connectorFunc(func(context.Context) (driver.Conn, error) {
+				return &stubCommitConn{d: d}, nil
+			}))
+			defer db.Close()
+
+			s := &Store{db: db, postgres: tc.postgres, now: func() time.Time { return time.Now().UTC() }}
+			if err := s.CheckLead(t.Context()); err != nil {
+				t.Fatalf("initial CheckLead = %v, want nil", err)
+			}
+			err := s.AppendAudit(t.Context(), &api.AuditEvent{Actor: "admin", Action: "test"})
+			if !errors.Is(err, ErrCommitUncertain) {
+				t.Fatalf("AppendAudit = %v, want ErrCommitUncertain", err)
+			}
+			if d.commitCalls.Load() != 1 {
+				t.Fatalf("commitCalls = %d, want 1", d.commitCalls.Load())
+			}
+
+			for name, op := range map[string]func() error{
+				"CheckLead":   func() error { return s.CheckLead(t.Context()) },
+				"exec_Set":    func() error { return s.Set(t.Context(), "k", []byte("v")) },
+				"tx":          func() error { return s.tx(t.Context(), func(querier) error { return nil }) },
+				"txOpts":      func() error { return s.txOpts(t.Context(), nil, func(querier) error { return nil }) },
+				"AppendAudit": func() error { return s.AppendAudit(t.Context(), &api.AuditEvent{Actor: "admin", Action: "after"}) },
+			} {
+				got := op()
+				if !errors.Is(got, ErrCommitUncertain) {
+					t.Errorf("%s after failed commit = %v, want ErrCommitUncertain", name, got)
+				}
+				var u interface{ Uncertain() bool }
+				if !errors.As(got, &u) || !u.Uncertain() {
+					t.Errorf("%s error does not mark Uncertain()=true: %v", name, got)
+				}
+				w := httptest.NewRecorder()
+				r := httptest.NewRequest(http.MethodPost, "/test", nil)
+				httpjson.WriteError(slog.New(slog.DiscardHandler), w, r, got)
+				if w.Code != http.StatusInternalServerError {
+					t.Errorf("%s HTTP status = %d, want 500", name, w.Code)
+				}
+			}
+			if d.commitCalls.Load() != 1 {
+				t.Fatalf("subsequent writes ran after failed commit: commitCalls = %d, want 1", d.commitCalls.Load())
+			}
+		})
+	}
+}
+
 func TestSQLiteVerifyAuditDedicatedReaderSnapshot(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), File)

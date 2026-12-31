@@ -39,6 +39,8 @@ var ErrExists = errors.New("already exists")
 // without confirming whether the database committed or rolled back.
 var ErrCommitUncertain = errors.New("transaction commit outcome is unknown")
 
+var errStoreFailed = &commitUncertainError{err: errors.New("an earlier commit outcome is unknown")}
+
 type commitUncertainError struct {
 	err error
 }
@@ -69,6 +71,7 @@ type Store struct {
 	dsn      string // PostgreSQL address
 	now      func() time.Time
 	lead     atomic.Pointer[leadState] // set only after PostgreSQL Lead succeeds
+	failed   atomic.Bool               // set after COMMIT fails without PostgreSQL leadership
 }
 
 type openMode int
@@ -260,6 +263,9 @@ func (s *Store) sql(q string) string {
 func (s *Store) exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
 	ls := s.lead.Load()
 	if ls == nil {
+		if s.failed.Load() {
+			return nil, errStoreFailed
+		}
 		return s.db.ExecContext(ctx, query, args...)
 	}
 	if ls.lost {
@@ -302,6 +308,9 @@ func (s *Store) txOpts(ctx context.Context, opts *sql.TxOptions, fn func(q queri
 	if ls != nil && ls.lost {
 		return ErrNotLeader
 	}
+	if ls == nil && s.failed.Load() {
+		return errStoreFailed
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -343,6 +352,8 @@ func (s *Store) txOpts(ctx context.Context, opts *sql.TxOptions, fn func(q queri
 	if err != nil {
 		if ls != nil {
 			s.loseLead(ls)
+		} else {
+			s.failed.Store(true)
 		}
 		return commitError(err)
 	}

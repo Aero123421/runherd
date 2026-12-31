@@ -1,7 +1,10 @@
 package store_test
 
 import (
+	"database/sql"
 	"errors"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -147,4 +150,233 @@ func slicesEqual(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+func TestSessionIndexesAndByOIDC(t *testing.T) {
+	eachWithRaw(t, func(t *testing.T, s *store.Store, raw *sql.DB, reopen func() *store.Store) {
+		ctx := t.Context()
+		now := time.Date(2026, 12, 31, 12, 0, 0, 500_500_000, time.UTC)
+		s.SetNow(func() time.Time { return now })
+
+		put := func(v *store.Session) {
+			t.Helper()
+			check(t, s.PutSession(ctx, v))
+		}
+		put(&store.Session{
+			ID:           "s1",
+			Name:         `fake "OIDCSubject":"sub-2"`,
+			Groups:       []string{"ci", "nul\x00group", `"OIDCSID":"sid-2"`},
+			OIDCProvider: "prov-1",
+			OIDCSubject:  "sub-1",
+			OIDCSID:      "sid-1",
+			CreatedAt:    now,
+			SeenAt:       now,
+			ExpiresAt:    now.Add(time.Hour),
+		})
+		put(&store.Session{
+			ID:           "s2",
+			OIDCProvider: "prov-1",
+			OIDCSubject:  "sub-1",
+			OIDCSID:      "sid-2",
+			CreatedAt:    now,
+			SeenAt:       now,
+			ExpiresAt:    now.Add(time.Hour),
+		})
+		put(&store.Session{
+			ID:           "s3",
+			OIDCProvider: "prov-1",
+			OIDCSubject:  "sub-2",
+			OIDCSID:      "sid-3",
+			CreatedAt:    now,
+			SeenAt:       now,
+			ExpiresAt:    now.Add(time.Hour),
+		})
+		put(&store.Session{
+			ID:           "s-other-prov",
+			OIDCProvider: "prov-2",
+			OIDCSubject:  "sub-1",
+			OIDCSID:      "sid-1",
+			CreatedAt:    now,
+			SeenAt:       now,
+			ExpiresAt:    now.Add(time.Hour),
+		})
+		put(&store.Session{
+			ID:           "s-link",
+			Link:         true,
+			OIDCProvider: "prov-1",
+			OIDCSubject:  "sub-1",
+			OIDCSID:      "sid-1",
+			CreatedAt:    now,
+			SeenAt:       now,
+			ExpiresAt:    now.Add(time.Hour),
+		})
+		put(&store.Session{
+			ID:        "s-legacy",
+			Name:      "legacy@example.com",
+			CreatedAt: now,
+			SeenAt:    now,
+			ExpiresAt: now.Add(time.Hour),
+		})
+		put(&store.Session{
+			ID:           "s-exp-same-ms",
+			OIDCProvider: "prov-1",
+			OIDCSubject:  "sub-1",
+			OIDCSID:      "sid-1",
+			CreatedAt:    now.Add(-time.Hour),
+			SeenAt:       now.Add(-time.Hour),
+			ExpiresAt:    now.Add(-200 * time.Microsecond), // same millisecond as now, already expired
+		})
+		put(&store.Session{
+			ID:           "s-exp-exact",
+			OIDCProvider: "prov-1",
+			OIDCSubject:  "sub-1",
+			OIDCSID:      "sid-1",
+			CreatedAt:    now.Add(-time.Hour),
+			SeenAt:       now.Add(-time.Hour),
+			ExpiresAt:    now, // !now.Before(now) => expired
+		})
+		put(&store.Session{
+			ID:           "s-live-same-ms",
+			OIDCProvider: "prov-1",
+			OIDCSubject:  "sub-1",
+			OIDCSID:      "sid-1",
+			CreatedAt:    now.Add(-time.Hour),
+			SeenAt:       now.Add(-time.Hour),
+			ExpiresAt:    now.Add(200 * time.Microsecond), // same millisecond as now, still live
+		})
+		put(&store.Session{
+			ID:           "s-special",
+			OIDCProvider: "prov-1",
+			OIDCSubject:  "sub:special/val",
+			OIDCSID:      "sid:special/val",
+			CreatedAt:    now,
+			SeenAt:       now,
+			ExpiresAt:    now.Add(time.Hour),
+		})
+
+		// Reopening as a standby must not create session indexes.
+		migrated := reopen()
+		migrated.SetNow(func() time.Time { return now })
+		var q string
+		if s.Postgres() {
+			q = "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND indexname IN ('sessions_expires', 'sessions_oidc_sub', 'sessions_oidc_sid') ORDER BY indexname"
+		} else {
+			q = "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('sessions_expires', 'sessions_oidc_sub', 'sessions_oidc_sid') ORDER BY name"
+		}
+		assertIndexes := func(want ...string) {
+			t.Helper()
+			var got []string
+			rows, err := raw.QueryContext(ctx, q)
+			check(t, err)
+			defer rows.Close()
+			for rows.Next() {
+				var name string
+				check(t, rows.Scan(&name))
+				got = append(got, name)
+			}
+			check(t, rows.Err())
+			if d := cmp.Diff(want, got); d != "" {
+				t.Fatalf("session indexes mismatch: %s", d)
+			}
+		}
+		assertIndexes()
+
+		// Exact matching works even before leader startup creates indexes.
+		gotIDs := func(prov, sub, sid string) []string {
+			t.Helper()
+			list, err := migrated.SessionsByOIDC(ctx, prov, sub, sid)
+			check(t, err)
+			ids := make([]string, 0, len(list))
+			for _, v := range list {
+				ids = append(ids, v.ID)
+			}
+			// SQLite and PostgreSQL may collate punctuation differently.
+			slices.Sort(ids)
+			return ids
+		}
+		assertCases := func() {
+			t.Helper()
+			for _, tc := range []struct {
+				name           string
+				prov, sub, sid string
+				want           []string
+			}{
+				{"empty_provider", "", "sub-1", "sid-1", []string{}},
+				{"empty_keys", "prov-1", "", "", []string{}},
+				{"sid_only", "prov-1", "", "sid-1", []string{"s-live-same-ms", "s1"}},
+				{"sub_only", "prov-1", "sub-1", "", []string{"s-live-same-ms", "s1", "s2"}},
+				{"sub_and_sid_match", "prov-1", "sub-1", "sid-2", []string{"s2"}},
+				{"sub_and_sid_mismatch", "prov-1", "sub-2", "sid-2", []string{}},
+				{"other_provider", "prov-2", "sub-1", "sid-1", []string{"s-other-prov"}},
+				{"special_sub_fallback", "prov-1", "sub:special/val", "", []string{"s-special"}},
+				{"special_sid_fallback", "prov-1", "", "sid:special/val", []string{"s-special"}},
+				{"escaped_fake_sub_not_matched", "prov-1", "sub-2", "", []string{"s3"}},
+				{"escaped_fake_sid_not_matched", "prov-1", "", "sid-2", []string{"s2"}},
+			} {
+				if d := cmp.Diff(tc.want, gotIDs(tc.prov, tc.sub, tc.sid)); d != "" {
+					t.Errorf("%s: %s", tc.name, d)
+				}
+			}
+		}
+		assertCases()
+
+		_, release, err := migrated.Lead(ctx, func() { t.Error("unexpected standby") })
+		check(t, err)
+		defer release()
+		check(t, migrated.EnsureSessionIndexes(ctx))
+		check(t, migrated.EnsureSessionIndexes(ctx))
+		assertIndexes("sessions_expires", "sessions_oidc_sid", "sessions_oidc_sub")
+
+		var ver int
+		check(t, raw.QueryRowContext(ctx, "SELECT MAX(version) FROM schema_version").Scan(&ver))
+		if ver != 1 {
+			t.Fatalf("session index preparation changed schema_version to %d", ver)
+		}
+
+		// Exact matching still holds after index creation (including \u0000 in Groups).
+		assertCases()
+
+		// Deleting a session prevents it from being returned.
+		check(t, migrated.DeleteSession(ctx, "s2"))
+		if d := cmp.Diff([]string{"s-live-same-ms", "s1"}, gotIDs("prov-1", "sub-1", "")); d != "" {
+			t.Errorf("after delete: %s", d)
+		}
+
+		// Verify SQLite uses all three indexes directly.
+		if !s.Postgres() {
+			for name, tc := range map[string]struct {
+				query string
+				want  string
+			}{
+				"expires": {
+					query: "EXPLAIN QUERY PLAN DELETE FROM sessions WHERE expires_at < 100",
+					want:  "sessions_expires",
+				},
+				"by_sub": {
+					query: "EXPLAIN QUERY PLAN SELECT doc FROM sessions WHERE json_extract(doc, '$.OIDCSubject') = 'sub-1' AND expires_at >= 100 ORDER BY id",
+					want:  "sessions_oidc_sub",
+				},
+				"by_sid": {
+					query: "EXPLAIN QUERY PLAN SELECT doc FROM sessions WHERE json_extract(doc, '$.OIDCSID') = 'sid-1' AND expires_at >= 100 ORDER BY id",
+					want:  "sessions_oidc_sid",
+				},
+			} {
+				rows, err := raw.QueryContext(ctx, tc.query)
+				check(t, err)
+				var plan strings.Builder
+				for rows.Next() {
+					var id, parent, notused int
+					var detail string
+					check(t, rows.Scan(&id, &parent, &notused, &detail))
+					plan.WriteString(detail)
+					plan.WriteByte('\n')
+				}
+				check(t, rows.Err())
+				rows.Close()
+				if !strings.Contains(plan.String(), tc.want) {
+					t.Errorf("%s plan does not use %s:\n%s", name, tc.want, plan.String())
+				}
+			}
+		}
+	})
 }

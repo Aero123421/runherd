@@ -1,6 +1,7 @@
 package httpjson_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -11,8 +12,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/Aero123421/runherd/internal/api"
@@ -572,11 +575,22 @@ func TestClientDoTruncatedBodies(t *testing.T) {
 		{"post_truncated_200", http.MethodPost, http.StatusOK, `{"name":`, true, true, "", false, io.ErrUnexpectedEOF},
 		{"post_empty_200_with_out", http.MethodPost, http.StatusOK, ``, true, true, "", false, io.EOF},
 		{"post_invalid_200", http.MethodPost, http.StatusOK, `<html>ok</html>`, true, true, "", false, nil},
-		{"post_200_without_out", http.MethodPost, http.StatusOK, `{"name":`, false, false, "", false, nil},
+		{"post_200_without_out", http.MethodPost, http.StatusOK, `{"name":`, false, true, "", false, io.ErrUnexpectedEOF},
+		{"post_empty_200_without_out", http.MethodPost, http.StatusOK, ``, false, false, "", false, nil},
+		{"post_whitespace_200_without_out", http.MethodPost, http.StatusOK, "  \n\t ", false, false, "", false, nil},
+		{"post_valid_200_without_out", http.MethodPost, http.StatusOK, `{"name":"ok"}` + "\n", false, false, "", false, nil},
+		{"post_200_without_out_trailing_garbage", http.MethodPost, http.StatusOK, `{"name":"ok"}junk`, false, true, "", false, nil},
+		{"post_200_without_out_second_json", http.MethodPost, http.StatusOK, `{"name":"ok"}{"extra":1}`, false, true, "", false, nil},
+		{"post_200_with_out_trailing_garbage", http.MethodPost, http.StatusOK, `{"name":"ok"}junk`, true, true, "", false, nil},
+		{"post_200_with_out_second_json", http.MethodPost, http.StatusOK, `{"name":"ok"}{"extra":1}`, true, true, "", false, nil},
+		{"post_200_with_out_trailing_whitespace", http.MethodPost, http.StatusOK, `{"name":"ok"}` + "  \n\t", true, false, "", false, nil},
 		{"put_truncated_200", http.MethodPut, http.StatusOK, `{"name":`, true, true, "", false, io.ErrUnexpectedEOF},
 		{"patch_truncated_200", http.MethodPatch, http.StatusOK, `{"name":`, true, true, "", false, io.ErrUnexpectedEOF},
 		{"delete_truncated_200", http.MethodDelete, http.StatusOK, `{"name":`, true, true, "", false, io.ErrUnexpectedEOF},
 		{"post_truncated_503", http.MethodPost, http.StatusServiceUnavailable, `{"code":"not_lea`, true, true, api.CodeUnavailable, false, nil},
+		{"post_503_not_leader_trailing_garbage", http.MethodPost, http.StatusServiceUnavailable, `{"code":"not_leader","message":"standby"}junk`, true, true, api.CodeUnavailable, false, nil},
+		{"post_503_not_leader_second_json", http.MethodPost, http.StatusServiceUnavailable, `{"code":"not_leader","message":"standby"}{"x":1}`, true, true, api.CodeUnavailable, false, nil},
+		{"post_503_not_leader_trailing_whitespace", http.MethodPost, http.StatusServiceUnavailable, `{"code":"not_leader","message":"standby"}` + " \n", true, true, api.CodeNotLeader, false, nil},
 		{"post_html_502", http.MethodPost, http.StatusBadGateway, `<html>Bad Gateway</html>`, true, true, api.CodeUnavailable, false, nil},
 		{"post_html_503", http.MethodPost, http.StatusServiceUnavailable, `<html>Unavailable</html>`, true, true, api.CodeUnavailable, false, nil},
 		{"post_empty_500", http.MethodPost, http.StatusInternalServerError, ``, true, true, api.CodeUnavailable, false, nil},
@@ -626,6 +640,141 @@ func TestClientDoTruncatedBodies(t *testing.T) {
 			}
 		})
 	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestClientDoTrailingTruncationAndMaxBody(t *testing.T) {
+	t.Run("trailing_garbage_does_not_mutate_out", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"name":"mutated"} trailing`)
+		}))
+		defer srv.Close()
+
+		c := httpjson.Client{HTTP: srv.Client(), Base: srv.URL}
+		out := struct{ Name string }{Name: "orig"}
+		if _, err := c.Do(t.Context(), http.MethodPost, "/test", nil, &out); err == nil {
+			t.Fatal("expected error for trailing garbage")
+		}
+		if out.Name != "orig" {
+			t.Fatalf("out mutated to %q, want orig", out.Name)
+		}
+	})
+
+	t.Run("stream_error_after_valid_json_fails", func(t *testing.T) {
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			body := io.MultiReader(strings.NewReader(`{"name":"ok"}`), iotest.ErrReader(io.ErrUnexpectedEOF))
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Status:     "200 OK",
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(body),
+				Request:    r,
+			}, nil
+		})}
+		c := httpjson.Client{HTTP: hc, Base: "https://example.test"}
+		out := struct{ Name string }{Name: "orig"}
+		if _, err := c.Do(t.Context(), http.MethodPost, "/test", nil, &out); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("err = %v, want io.ErrUnexpectedEOF", err)
+		}
+		if out.Name != "orig" {
+			t.Fatalf("out mutated to %q, want orig", out.Name)
+		}
+	})
+
+	t.Run("max_body_exact_ok_and_over_rejected", func(t *testing.T) {
+		prefix := `{"name":"`
+		suffix := `"}`
+		exact := prefix + strings.Repeat("a", httpjson.MaxBody-len(prefix)-len(suffix)) + suffix
+		trailingSpaces := `{"name":"ok"}` + strings.Repeat(" ", httpjson.MaxBody)
+		errTrailingSpaces := `{"code":"not_leader","message":"standby"}` + strings.Repeat(" ", httpjson.MaxBody)
+
+		cases := []struct {
+			name     string
+			status   int
+			body     string
+			withOut  bool
+			wantErr  bool
+			wantCode string
+		}{
+			{"exact_max_body_with_out", http.StatusOK, exact, true, false, ""},
+			{"exact_max_body_without_out", http.StatusOK, exact, false, false, ""},
+			{"over_max_body_with_out", http.StatusOK, exact + " ", true, true, ""},
+			{"over_max_body_without_out", http.StatusOK, exact + " ", false, true, ""},
+			{"valid_json_plus_spaces_over_max_body", http.StatusOK, trailingSpaces, true, true, ""},
+			{"valid_json_plus_spaces_over_max_body_no_out", http.StatusOK, trailingSpaces, false, true, ""},
+			{"error_over_max_body_becomes_unavailable", http.StatusServiceUnavailable, errTrailingSpaces, true, true, api.CodeUnavailable},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: tc.status,
+						Status:     fmt.Sprintf("%d %s", tc.status, http.StatusText(tc.status)),
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(tc.body)),
+						Request:    r,
+					}, nil
+				})}
+				c := httpjson.Client{HTTP: hc, Base: "https://example.test"}
+				var out any
+				if tc.withOut {
+					out = &struct{ Name string }{Name: "orig"}
+				}
+				_, err := c.Do(t.Context(), http.MethodPost, "/test", nil, out)
+				if (err != nil) != tc.wantErr {
+					t.Fatalf("err = %v, wantErr=%v", err, tc.wantErr)
+				}
+				if tc.wantCode != "" && !httpjson.IsCode(err, tc.wantCode) {
+					t.Fatalf("err = %v, want code %s", err, tc.wantCode)
+				}
+				if tc.wantErr && tc.withOut {
+					if got := out.(*struct{ Name string }).Name; got != "orig" {
+						t.Fatalf("out mutated to %q, want orig", got)
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestReadRejectsTrailingDataAndOversizedBodies(t *testing.T) {
+	t.Run("valid_with_whitespace", func(t *testing.T) {
+		r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"name":"ok"}`+"  \n"))
+		var in struct{ Name string }
+		if err := httpjson.Read(r, &in); err != nil || in.Name != "ok" {
+			t.Fatalf("Read = %v, in=%+v", err, in)
+		}
+	})
+	for name, body := range map[string]string{
+		"empty":            "",
+		"trailing_garbage": `{"name":"ok"}bad`,
+		"second_json":      `{"name":"ok"}{"other":1}`,
+		"truncated":        `{"name":"ok"`,
+		"over_max_body":    `{"name":"ok"}` + strings.Repeat(" ", httpjson.MaxBody),
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, "/", bytes.NewBufferString(body))
+			var in struct{ Name string }
+			err := httpjson.Read(r, &in)
+			if !httpjson.IsCode(err, api.CodeBadRequest) {
+				t.Fatalf("Read(%s) = %v, want bad_request", name, err)
+			}
+		})
+	}
+	t.Run("preserves_max_bytes_error", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"name":"ok"}        `))
+		r.Body = http.MaxBytesReader(w, r.Body, 16)
+		var in struct{ Name string }
+		err := httpjson.Read(r, &in)
+		if !httpjson.IsCode(err, api.CodeBadRequest) || !strings.Contains(err.Error(), "too large") {
+			t.Fatalf("Read with MaxBytesReader = %v, want bad_request body too large", err)
+		}
+	})
 }
 
 func TestReplayableAndCanRetry(t *testing.T) {

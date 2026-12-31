@@ -360,7 +360,7 @@ func TestExpireCachePGConcurrentSameIDCapacityRefresh(t *testing.T) {
 		}{n, err}
 	}()
 
-	waitForPGLockWait(t, ctx, raw, "%FROM cache_entries%WHERE repo_id = ANY%", done)
+	waitForPGLockWait(t, ctx, raw, "%FROM cache_entries%HAVING SUM(size)%FOR UPDATE%", done)
 	check(t, tx.Commit())
 
 	res := <-done
@@ -407,7 +407,7 @@ func TestExpireCachePGConcurrentSameIDSizeShrink(t *testing.T) {
 		}{n, err}
 	}()
 
-	waitForPGLockWait(t, ctx, raw, "%FROM cache_entries%WHERE repo_id = ANY%", done)
+	waitForPGLockWait(t, ctx, raw, "%FROM cache_entries%HAVING SUM(size)%FOR UPDATE%", done)
 	check(t, tx.Commit())
 
 	res := <-done
@@ -551,4 +551,237 @@ func TestCommitCachePGLocksEntriesInIDOrder(t *testing.T) {
 	if digest != "d-shared" || lostSince != 0 {
 		t.Fatalf("rowA digest=%q lost_since=%d, want d-shared and 0", digest, lostSince)
 	}
+}
+
+func TestExpireCachePGCrossPhaseCommitCacheLockOrder(t *testing.T) {
+	s, raw := openPGExpire(t)
+	ctx, c := t.Context(), newClock(s)
+
+	// rowA (smaller id) is fresh and live, only touched by Phase 5 (over-budget repo).
+	// rowB (larger id) is expired (Phase 1) and lost (Phase 3).
+	rowA := c.save(t, s, c.upload("uA", "1", "refs/heads/main", "target"), "d-a", 40)
+	rowB := c.save(t, s, c.upload("uB", "1", "refs/heads/main", "expired-lost"), "d-shared", 40)
+	if rowA.ID >= rowB.ID {
+		t.Fatalf("expected rowA.ID (%d) < rowB.ID (%d)", rowA.ID, rowB.ID)
+	}
+	check(t, s.PutInventory(ctx, "agt", api.InventoryRequest{
+		Full:  true,
+		Blobs: []api.BlobState{{Digest: "d-a", Tier: "ssd", Size: 40}},
+	}))
+	_, err := s.ExpireCache(ctx, c.now.Add(-24*time.Hour), 1000, 100)
+	check(t, err)
+	c.pass(2 * time.Hour)
+	_, err = raw.ExecContext(ctx, "UPDATE cache_entries SET used_at = $1 WHERE id = $2", c.now.UnixMilli(), rowA.ID)
+	check(t, err)
+	_, err = raw.ExecContext(ctx, "UPDATE cache_entries SET used_at = $1 WHERE id = $2", c.now.Add(-48*time.Hour).UnixMilli(), rowB.ID)
+	check(t, err)
+
+	// Hold rowA like CommitCache does (A before B).
+	tx, err := raw.BeginTx(ctx, nil)
+	check(t, err)
+	defer tx.Rollback()
+	var id int64
+	check(t, tx.QueryRowContext(ctx, "SELECT id FROM cache_entries WHERE id = $1 FOR UPDATE", rowA.ID).Scan(&id))
+
+	done := make(chan struct {
+		dropped int64
+		err     error
+	}, 1)
+	go func() {
+		n, err := s.ExpireCache(ctx, c.now.Add(-24*time.Hour), 50, 10)
+		done <- struct {
+			dropped int64
+			err     error
+		}{n, err}
+	}()
+
+	waitForPGLockWait(t, ctx, raw, "%FROM cache_entries%HAVING SUM(size)%FOR UPDATE%", done)
+
+	// ExpireCache must lock rowA before rowB across all phases. Previously Phase 1
+	// locked rowB before Phase 5 waited on rowA, deadlocking against CommitCache.
+	if err := tx.QueryRowContext(ctx, "SELECT id FROM cache_entries WHERE id = $1 FOR UPDATE NOWAIT", rowB.ID).Scan(&id); err != nil {
+		t.Fatalf("rowB was already locked by ExpireCache while waiting on rowA (cross-phase deadlock): %v", err)
+	}
+	check(t, tx.Commit())
+
+	res := <-done
+	check(t, res.err)
+	if res.dropped != 1 {
+		t.Fatalf("dropped = %d, want 1 (only rowB)", res.dropped)
+	}
+	sc := store.CacheScope{RepoID: "1", Ref: "refs/heads/main"}
+	if _, err := s.CacheEntry(ctx, api.CacheActions, sc, "target", "v"); err != nil {
+		t.Fatalf("rowA missing after expire: %v", err)
+	}
+	if _, err := s.CacheEntry(ctx, api.CacheActions, sc, "expired-lost", "v"); err == nil {
+		t.Fatal("rowB should have been deleted")
+	}
+}
+
+func TestExpireCachePGCrossPhasePutInventoryLockOrder(t *testing.T) {
+	s, raw := openPGExpire(t)
+	ctx, c := t.Context(), newClock(s)
+
+	// rowA (smaller id) is a revived lost entry (Phase 2).
+	// rowB (larger id) is an expired lost entry (Phase 1 / Phase 3).
+	rowA := c.save(t, s, c.upload("uA", "1", "refs/heads/main", "revived"), "d-revived", 10)
+	rowB := c.save(t, s, c.upload("uB", "1", "refs/heads/main", "expired-lost"), "d-expired", 10)
+	if rowA.ID >= rowB.ID {
+		t.Fatalf("expected rowA.ID (%d) < rowB.ID (%d)", rowA.ID, rowB.ID)
+	}
+	check(t, s.PutInventory(ctx, "agt", api.InventoryRequest{Full: true}))
+	_, err := s.ExpireCache(ctx, c.now.Add(-24*time.Hour), 1000, 100)
+	check(t, err)
+	c.pass(2 * time.Hour)
+	check(t, s.PutInventory(ctx, "agt", api.InventoryRequest{
+		Blobs: []api.BlobState{{Digest: "d-revived", Tier: "ssd", Size: 10}},
+	}))
+	_, err = raw.ExecContext(ctx, "UPDATE cache_entries SET used_at = $1 WHERE id = $2", c.now.Add(-48*time.Hour).UnixMilli(), rowB.ID)
+	check(t, err)
+
+	// Hold rowA like PutInventory does (A before B).
+	tx, err := raw.BeginTx(ctx, nil)
+	check(t, err)
+	defer tx.Rollback()
+	var id int64
+	check(t, tx.QueryRowContext(ctx, "SELECT id FROM cache_entries WHERE id = $1 FOR UPDATE", rowA.ID).Scan(&id))
+
+	done := make(chan struct {
+		dropped int64
+		err     error
+	}, 1)
+	go func() {
+		n, err := s.ExpireCache(ctx, c.now.Add(-24*time.Hour), 1000, 100)
+		done <- struct {
+			dropped int64
+			err     error
+		}{n, err}
+	}()
+
+	waitForPGLockWait(t, ctx, raw, "%FROM cache_entries%HAVING SUM(size)%FOR UPDATE%", done)
+
+	// Previously Phase 1 locked rowB before Phase 2 waited on rowA, deadlocking
+	// against PutInventory locking lost entries in ORDER BY id FOR KEY SHARE.
+	if err := tx.QueryRowContext(ctx, "SELECT id FROM cache_entries WHERE id = $1 FOR KEY SHARE NOWAIT", rowB.ID).Scan(&id); err != nil {
+		t.Fatalf("rowB was already locked by ExpireCache while waiting on rowA (cross-phase deadlock): %v", err)
+	}
+	check(t, tx.Commit())
+
+	res := <-done
+	check(t, res.err)
+	if res.dropped != 1 {
+		t.Fatalf("dropped = %d, want 1 (only rowB)", res.dropped)
+	}
+	var lostSince int64
+	check(t, raw.QueryRowContext(ctx, "SELECT lost_since FROM cache_entries WHERE id = $1", rowA.ID).Scan(&lostSince))
+	if lostSince != 0 {
+		t.Fatalf("rowA lost_since = %d, want 0", lostSince)
+	}
+	sc := store.CacheScope{RepoID: "1", Ref: "refs/heads/main"}
+	if _, err := s.CacheEntry(ctx, api.CacheActions, sc, "expired-lost", "v"); err == nil {
+		t.Fatal("rowB should have been deleted")
+	}
+}
+
+func TestCacheBlobsPGLockOrder(t *testing.T) {
+	t.Run("expire_locks_blobs_in_digest_agent_order", func(t *testing.T) {
+		s, raw := openPGExpire(t)
+		ctx, c := t.Context(), newClock(s)
+
+		check(t, s.PutInventory(ctx, "agt", api.InventoryRequest{
+			Blobs: []api.BlobState{
+				{Digest: "d-a", Tier: "ssd", Size: 10},
+				{Digest: "d-z", Tier: "ssd", Size: 10},
+			},
+		}))
+
+		tx, err := raw.BeginTx(ctx, nil)
+		check(t, err)
+		defer tx.Rollback()
+		var got string
+		check(t, tx.QueryRowContext(ctx, "SELECT digest FROM cache_blobs WHERE digest = 'd-a' AND agent_id = 'agt' FOR NO KEY UPDATE").Scan(&got))
+
+		done := make(chan struct {
+			dropped int64
+			err     error
+		}, 1)
+		go func() {
+			n, err := s.ExpireCache(ctx, c.now.Add(-24*time.Hour), 1000, 100)
+			done <- struct {
+				dropped int64
+				err     error
+			}{n, err}
+		}()
+
+		waitForPGLockWait(t, ctx, raw, "%FROM cache_blobs%ORDER BY digest, agent_id%FOR NO KEY UPDATE%", done)
+
+		if err := tx.QueryRowContext(ctx, "SELECT digest FROM cache_blobs WHERE digest = 'd-z' AND agent_id = 'agt' FOR NO KEY UPDATE NOWAIT").Scan(&got); err != nil {
+			t.Fatalf("d-z was already locked by ExpireCache while waiting on d-a: %v", err)
+		}
+		check(t, tx.Commit())
+
+		res := <-done
+		check(t, res.err)
+		var unusedA, unusedZ int64
+		check(t, raw.QueryRowContext(ctx, "SELECT unused_since FROM cache_blobs WHERE digest = 'd-a' AND agent_id = 'agt'").Scan(&unusedA))
+		check(t, raw.QueryRowContext(ctx, "SELECT unused_since FROM cache_blobs WHERE digest = 'd-z' AND agent_id = 'agt'").Scan(&unusedZ))
+		if unusedA == 0 || unusedZ == 0 {
+			t.Fatalf("unused_since = (%d, %d), want both > 0", unusedA, unusedZ)
+		}
+	})
+
+	t.Run("commit_locks_blobs_in_agent_order", func(t *testing.T) {
+		s, raw := openPGExpire(t)
+		ctx, c := t.Context(), newClock(s)
+
+		check(t, s.PutInventory(ctx, "agt-a", api.InventoryRequest{
+			Blobs: []api.BlobState{{Digest: "d-blob", Tier: "ssd", Size: 10}},
+		}))
+		check(t, s.PutInventory(ctx, "agt-z", api.InventoryRequest{
+			Blobs: []api.BlobState{{Digest: "d-blob", Tier: "ssd", Size: 10}},
+		}))
+		_, err := s.ExpireCache(ctx, c.now.Add(-24*time.Hour), 1000, 100)
+		check(t, err)
+
+		u := &store.CacheUpload{
+			ID: "u-blob", Agent: "agt-z", Instance: "ins", RepoID: "1",
+			Until: c.now.Add(6 * time.Hour), Replace: true,
+			Entry: api.CacheEntry{Kind: api.CacheActions, Repo: "name/1", Scope: "refs/heads/main", Key: "k", Version: "v"},
+		}
+		check(t, s.ReserveCache(ctx, u))
+
+		tx, err := raw.BeginTx(ctx, nil)
+		check(t, err)
+		defer tx.Rollback()
+		var agt string
+		check(t, tx.QueryRowContext(ctx, "SELECT agent_id FROM cache_blobs WHERE digest = 'd-blob' AND agent_id = 'agt-a' FOR NO KEY UPDATE").Scan(&agt))
+
+		done := make(chan struct {
+			dropped int64
+			err     error
+		}, 1)
+		go func() {
+			_, err := s.CommitCache(ctx, u.ID, u.Instance, u.Agent, "d-blob", 10)
+			done <- struct {
+				dropped int64
+				err     error
+			}{err: err}
+		}()
+
+		waitForPGLockWait(t, ctx, raw, "%FROM cache_blobs%ORDER BY agent_id%FOR NO KEY UPDATE%", done)
+
+		if err := tx.QueryRowContext(ctx, "SELECT agent_id FROM cache_blobs WHERE digest = 'd-blob' AND agent_id = 'agt-z' FOR NO KEY UPDATE NOWAIT").Scan(&agt); err != nil {
+			t.Fatalf("agt-z was already locked by CommitCache while waiting on agt-a: %v", err)
+		}
+		check(t, tx.Commit())
+
+		res := <-done
+		check(t, res.err)
+		var unusedA, unusedZ int64
+		check(t, raw.QueryRowContext(ctx, "SELECT unused_since FROM cache_blobs WHERE digest = 'd-blob' AND agent_id = 'agt-a'").Scan(&unusedA))
+		check(t, raw.QueryRowContext(ctx, "SELECT unused_since FROM cache_blobs WHERE digest = 'd-blob' AND agent_id = 'agt-z'").Scan(&unusedZ))
+		if unusedA != 0 || unusedZ != 0 {
+			t.Fatalf("unused_since = (%d, %d), want both 0", unusedA, unusedZ)
+		}
+	})
 }

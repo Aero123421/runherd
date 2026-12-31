@@ -415,6 +415,16 @@ func (s *Store) CommitCache(ctx context.Context, upload, instance, agent, digest
 			return err
 		}
 		// New data goes to an SSD. Where that is wrong the inventory corrects it.
+		if s.postgres {
+			// Lock existing blob rows for this digest in (digest, agent_id) order,
+			// matching expireCachePG and PutInventory so concurrent updates cannot
+			// deadlock on cache_blobs.
+			if _, err := q.ExecContext(ctx,
+				"SELECT agent_id FROM cache_blobs WHERE digest = $1 ORDER BY agent_id FOR NO KEY UPDATE",
+				digest); err != nil {
+				return err
+			}
+		}
 		if _, err := q.ExecContext(ctx, s.sql("INSERT INTO cache_blobs (digest, agent_id, tier, size, unused_since) VALUES (?, ?, 'ssd', ?, 0) ON CONFLICT (digest, agent_id) DO NOTHING"),
 			digest, agent, size); err != nil {
 			return err
@@ -479,6 +489,13 @@ func (s *Store) PutInventory(ctx context.Context, agent string, in api.Inventory
 		if len(in.Blobs) == 0 {
 			return s.tx(ctx, func(q querier) error {
 				where, args := blobRange(agent, in.From, in.To)
+				if s.postgres {
+					digests, err := queryStrings(ctx, q, s.sql("SELECT digest FROM cache_blobs WHERE "+where+" ORDER BY digest FOR UPDATE"), args...)
+					if err != nil {
+						return err
+					}
+					return s.deleteBlobs(ctx, q, agent, digests)
+				}
 				_, err := q.ExecContext(ctx, s.sql("DELETE FROM cache_blobs WHERE "+where), args...)
 				return err
 			})
@@ -506,6 +523,14 @@ func (s *Store) PutInventory(ctx context.Context, agent string, in api.Inventory
 			if len(removed) > 1 {
 				slices.Sort(removed)
 			}
+			if s.postgres {
+				if err := s.lockLostEntriesPG(ctx, q, changed); err != nil {
+					return err
+				}
+				if err := s.lockBlobsPG(ctx, q, agent, mergeSortedDigests(changed, removed), len(removed) > 0); err != nil {
+					return err
+				}
+			}
 			if err := s.upsertBlobs(ctx, q, agent, changed); err != nil {
 				return err
 			}
@@ -516,6 +541,14 @@ func (s *Store) PutInventory(ctx context.Context, agent string, in api.Inventory
 	return s.tx(ctx, func(q querier) error {
 		if len(blobs) == 0 && len(removed) == 0 {
 			return nil
+		}
+		if s.postgres {
+			if err := s.lockLostEntriesPG(ctx, q, blobs); err != nil {
+				return err
+			}
+			if err := s.lockBlobsPG(ctx, q, agent, mergeSortedDigests(blobs, removed), len(removed) > 0); err != nil {
+				return err
+			}
 		}
 		if err := s.upsertBlobs(ctx, q, agent, blobs); err != nil {
 			return err
@@ -633,26 +666,86 @@ func normalizeInventoryDelta(inBlobs []api.BlobState, inRemoved []string) ([]api
 	return blobs, removed
 }
 
+// lockLostEntriesPG serializes blob revival against ExpireCache's lost-entry
+// deletion on PostgreSQL before locking any cache_blobs row. FOR KEY SHARE does
+// not block UseCache or CommitCache non-key updates.
+func (s *Store) lockLostEntriesPG(ctx context.Context, q querier, blobs []api.BlobState) error {
+	if len(blobs) == 0 {
+		return nil
+	}
+	allDigests := make([]string, len(blobs))
+	for i, b := range blobs {
+		allDigests[i] = b.Digest
+	}
+	_, err := q.ExecContext(ctx,
+		"SELECT id FROM cache_entries WHERE digest = ANY($1::text[]) AND lost_since > 0 ORDER BY id FOR KEY SHARE",
+		allDigests)
+	return err
+}
+
+// mergeSortedDigests merges two sorted, disjoint digest slices into a single
+// sorted slice so cache_blobs row locks are acquired in deterministic order
+// across both upserts and deletes.
+func mergeSortedDigests(blobs []api.BlobState, removed []string) []string {
+	if len(blobs) == 0 {
+		return removed
+	}
+	out := make([]string, 0, len(blobs)+len(removed))
+	i, j := 0, 0
+	for i < len(blobs) && j < len(removed) {
+		switch c := cmp.Compare(blobs[i].Digest, removed[j]); {
+		case c < 0:
+			out = append(out, blobs[i].Digest)
+			i++
+		case c > 0:
+			out = append(out, removed[j])
+			j++
+		default:
+			out = append(out, removed[j])
+			i++
+			j++
+		}
+	}
+	for ; i < len(blobs); i++ {
+		out = append(out, blobs[i].Digest)
+	}
+	out = append(out, removed[j:]...)
+	return out
+}
+
+// lockBlobsPG locks existing cache_blobs rows for agent in ascending digest
+// order, matching expireCachePG and CommitCache.
+func (s *Store) lockBlobsPG(ctx context.Context, q querier, agent string, digests []string, forUpdate bool) error {
+	if len(digests) == 0 {
+		return nil
+	}
+	query := "SELECT digest FROM cache_blobs WHERE agent_id = $1 AND digest = ANY($2::text[]) ORDER BY digest FOR NO KEY UPDATE"
+	if forUpdate {
+		query = "SELECT digest FROM cache_blobs WHERE agent_id = $1 AND digest = ANY($2::text[]) ORDER BY digest FOR UPDATE"
+	}
+	for len(digests) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n := min(len(digests), pgInventoryBatch)
+		chunk := digests[:n]
+		digests = digests[n:]
+		if _, err := q.ExecContext(ctx, query, agent, chunk); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Store) upsertBlobs(ctx context.Context, q querier, agent string, blobs []api.BlobState) error {
 	if len(blobs) == 0 {
 		return nil
 	}
 	if s.postgres {
-		// Serialize blob revival against ExpireCache's lost-entry deletion on
-		// PostgreSQL before locking any cache_blobs row. FOR KEY SHARE does not
-		// block UseCache or CommitCache non-key updates.
-		allDigests := make([]string, len(blobs))
-		for i, b := range blobs {
-			allDigests[i] = b.Digest
-		}
-		if _, err := q.ExecContext(ctx,
-			"SELECT id FROM cache_entries WHERE digest = ANY($1::text[]) AND lost_since > 0 ORDER BY id FOR KEY SHARE",
-			allDigests); err != nil {
-			return err
-		}
 		const pgUpsert = `INSERT INTO cache_blobs (digest, agent_id, tier, size, unused_since)
 SELECT u.digest, $1, u.tier, u.size, 0
 FROM unnest($2::text[], $3::text[], $4::bigint[]) AS u(digest, tier, size)
+ORDER BY u.digest
 ON CONFLICT (digest, agent_id) DO UPDATE SET tier = excluded.tier, size = excluded.size
 WHERE cache_blobs.tier <> excluded.tier OR cache_blobs.size <> excluded.size`
 		capN := min(len(blobs), pgInventoryBatch)
@@ -951,120 +1044,219 @@ func queryStrings(ctx context.Context, q querier, query string, args ...any) ([]
 	return out, rows.Err()
 }
 
-// expireCachePG runs ExpireCache under PostgreSQL READ COMMITTED with row
-// serialization and fresh-snapshot revalidation so concurrent same-ID refreshes
-// or blob revivals cannot be lost.
+func queryCandidateIDs(ctx context.Context, q querier, candidates []int64, query string, args ...any) ([]int64, error) {
+	var out []int64
+	for len(candidates) > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		n := min(len(candidates), pgInventoryBatch)
+		chunk := candidates[:n]
+		candidates = candidates[n:]
+		ids, err := queryInt64s(ctx, q, query, append([]any{chunk}, args...)...)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ids...)
+	}
+	return out, nil
+}
+
+// expireCachePG runs ExpireCache under PostgreSQL READ COMMITTED with a single
+// global ORDER BY id lock pass across all cache_entries phases, deterministic
+// (digest, agent_id) locking on cache_blobs, and fresh-snapshot revalidation so
+// concurrent CommitCache, PutInventory, and same-ID refreshes cannot deadlock
+// or be lost.
 func (s *Store) expireCachePG(ctx context.Context, now, before time.Time, maxBytes, maxEntries int64) (int64, error) {
 	var total int64
 	err := s.txOpts(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(t querier) error {
+		total = 0
 		if _, err := t.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1)", int64(lockCacheExpire)); err != nil {
 			return err
 		}
-		res, err := t.ExecContext(ctx, "DELETE FROM cache_entries WHERE used_at < $1", ms(before))
-		if err != nil {
-			return err
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return err
-		}
-		total += n
-
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if _, err := t.ExecContext(ctx, "UPDATE cache_entries SET lost_since = 0 WHERE lost_since > 0 AND EXISTS (SELECT 1 FROM cache_blobs b WHERE b.digest = cache_entries.digest)"); err != nil {
-			return err
-		}
-
-		// Lock lost candidates in id order, then delete in a separate READ COMMITTED
-		// statement so any blob revival or digest update committed before the lock
-		// was acquired is visible to NOT EXISTS.
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		lostCutoff := ms(now.Add(-time.Hour))
-		locked, err := queryInt64s(ctx, t, `SELECT id FROM cache_entries
-		WHERE lost_since > 0 AND lost_since <= $1
-			AND NOT EXISTS (SELECT 1 FROM cache_blobs b WHERE b.digest = cache_entries.digest)
+		// Lock all candidate cache_entries rows across every phase up front in
+		// global id order so later phases never acquire lower-id locks after an
+		// earlier phase already holds higher-id locks (which would deadlock
+		// against CommitCache or PutInventory).
+		candidates, err := queryInt64s(ctx, t, `SELECT id FROM cache_entries
+		WHERE used_at < $1
+			OR (lost_since > 0 AND (lost_since <= $2 OR EXISTS (SELECT 1 FROM cache_blobs b WHERE b.digest = cache_entries.digest)))
+			OR (lost_since = 0 AND NOT EXISTS (SELECT 1 FROM cache_blobs b WHERE b.digest = cache_entries.digest))
+			OR repo_id IN (
+				SELECT repo_id FROM cache_entries
+				GROUP BY repo_id
+				HAVING SUM(size) > $3 OR COUNT(*) > $4
+			)
 		ORDER BY id
-		FOR UPDATE`, lostCutoff)
+		FOR UPDATE`, ms(before), lostCutoff, maxBytes, maxEntries)
 		if err != nil {
 			return err
 		}
-		for len(locked) > 0 {
+
+		// Phases 1-5 restrict selection and mutation strictly to the already
+		// locked candidate IDs while re-evaluating predicates against a fresh
+		// READ COMMITTED snapshot.
+		if len(candidates) > 0 {
+			expired, err := queryCandidateIDs(ctx, t, candidates, `SELECT id FROM cache_entries
+			WHERE id = ANY($1::bigint[]) AND used_at < $2
+			ORDER BY id
+			FOR UPDATE`, ms(before))
+			if err != nil {
+				return err
+			}
+			for len(expired) > 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				batch := min(len(expired), pgInventoryBatch)
+				chunk := expired[:batch]
+				expired = expired[batch:]
+				res, err := t.ExecContext(ctx, "DELETE FROM cache_entries WHERE id = ANY($1::bigint[]) AND used_at < $2", chunk, ms(before))
+				if err != nil {
+					return err
+				}
+				n, err := res.RowsAffected()
+				if err != nil {
+					return err
+				}
+				total += n
+			}
+
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			batch := min(len(locked), pgInventoryBatch)
-			chunk := locked[:batch]
-			locked = locked[batch:]
-			res, err := t.ExecContext(ctx, `DELETE FROM cache_entries
-			WHERE id = ANY($1::bigint[])
-				AND lost_since > 0 AND lost_since <= $2
-				AND NOT EXISTS (SELECT 1 FROM cache_blobs b WHERE b.digest = cache_entries.digest)`,
-				chunk, lostCutoff)
+			revived, err := queryCandidateIDs(ctx, t, candidates, `SELECT id FROM cache_entries
+			WHERE id = ANY($1::bigint[]) AND lost_since > 0 AND EXISTS (SELECT 1 FROM cache_blobs b WHERE b.digest = cache_entries.digest)
+			ORDER BY id
+			FOR UPDATE`)
 			if err != nil {
 				return err
 			}
-			deleted, err := res.RowsAffected()
-			if err != nil {
-				return err
-			}
-			total += deleted
-			if deleted < int64(len(chunk)) {
+			for len(revived) > 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				batch := min(len(revived), pgInventoryBatch)
+				chunk := revived[:batch]
+				revived = revived[batch:]
 				if _, err := t.ExecContext(ctx, `UPDATE cache_entries SET lost_since = 0
 				WHERE id = ANY($1::bigint[])
 					AND lost_since > 0
-					AND EXISTS (SELECT 1 FROM cache_blobs b WHERE b.digest = cache_entries.digest)`,
-					chunk); err != nil {
+					AND EXISTS (SELECT 1 FROM cache_blobs b WHERE b.digest = cache_entries.digest)`, chunk); err != nil {
 					return err
 				}
 			}
-		}
 
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if _, err := t.ExecContext(ctx, "UPDATE cache_entries SET lost_since = $1 WHERE lost_since = 0 AND NOT EXISTS (SELECT 1 FROM cache_blobs b WHERE b.digest = cache_entries.digest)", ms(now)); err != nil {
-			return err
-		}
-
-		// Find over-budget repositories, lock their rows in id order, and recompute
-		// eviction victims from the post-lock committed values so a concurrent
-		// same-ID refresh (UseCache/CommitCache) is never deleted using a stale rank.
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		repos, err := queryStrings(ctx, t, `SELECT repo_id FROM cache_entries
-		GROUP BY repo_id
-		HAVING SUM(size) > $1 OR COUNT(*) > $2
-		ORDER BY repo_id`, maxBytes, maxEntries)
-		if err != nil {
-			return err
-		}
-		if len(repos) > 0 {
-			rows, err := t.QueryContext(ctx, `SELECT id, repo_id, size, used_at FROM cache_entries
-			WHERE repo_id = ANY($1::text[])
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			locked, err := queryCandidateIDs(ctx, t, candidates, `SELECT id FROM cache_entries
+			WHERE id = ANY($1::bigint[])
+				AND lost_since > 0 AND lost_since <= $2
+				AND NOT EXISTS (SELECT 1 FROM cache_blobs b WHERE b.digest = cache_entries.digest)
 			ORDER BY id
-			FOR UPDATE`, repos)
+			FOR UPDATE`, lostCutoff)
 			if err != nil {
 				return err
 			}
-			byRepo := make(map[string][]cacheEntryRow, len(repos))
-			for rows.Next() {
-				var e cacheEntryRow
-				if err := rows.Scan(&e.id, &e.repoID, &e.size, &e.usedAt); err != nil {
-					rows.Close()
+			for len(locked) > 0 {
+				if err := ctx.Err(); err != nil {
 					return err
 				}
-				byRepo[e.repoID] = append(byRepo[e.repoID], e)
+				batch := min(len(locked), pgInventoryBatch)
+				chunk := locked[:batch]
+				locked = locked[batch:]
+				res, err := t.ExecContext(ctx, `DELETE FROM cache_entries
+				WHERE id = ANY($1::bigint[])
+					AND lost_since > 0 AND lost_since <= $2
+					AND NOT EXISTS (SELECT 1 FROM cache_blobs b WHERE b.digest = cache_entries.digest)`,
+					chunk, lostCutoff)
+				if err != nil {
+					return err
+				}
+				deleted, err := res.RowsAffected()
+				if err != nil {
+					return err
+				}
+				total += deleted
+				if deleted < int64(len(chunk)) {
+					if _, err := t.ExecContext(ctx, `UPDATE cache_entries SET lost_since = 0
+					WHERE id = ANY($1::bigint[])
+						AND lost_since > 0
+						AND EXISTS (SELECT 1 FROM cache_blobs b WHERE b.digest = cache_entries.digest)`,
+						chunk); err != nil {
+						return err
+					}
+				}
 			}
-			err = rows.Err()
-			rows.Close()
+
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			newlyLost, err := queryCandidateIDs(ctx, t, candidates, `SELECT id FROM cache_entries
+			WHERE id = ANY($1::bigint[]) AND lost_since = 0 AND NOT EXISTS (SELECT 1 FROM cache_blobs b WHERE b.digest = cache_entries.digest)
+			ORDER BY id
+			FOR UPDATE`)
 			if err != nil {
 				return err
 			}
+			for len(newlyLost) > 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				batch := min(len(newlyLost), pgInventoryBatch)
+				chunk := newlyLost[:batch]
+				newlyLost = newlyLost[batch:]
+				if _, err := t.ExecContext(ctx, `UPDATE cache_entries SET lost_since = $2
+				WHERE id = ANY($1::bigint[])
+					AND lost_since = 0
+					AND NOT EXISTS (SELECT 1 FROM cache_blobs b WHERE b.digest = cache_entries.digest)`, chunk, ms(now)); err != nil {
+					return err
+				}
+			}
+
+			// Phase 5 recomputes eviction victims strictly from the surviving locked
+			// candidates using post-lock committed values so no new row locks are
+			// acquired after Phase 1 and a concurrent same-ID refresh (UseCache or
+			// CommitCache) is never deleted using a stale rank.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			byRepo := make(map[string][]cacheEntryRow)
+			var repos []string
+			remaining := candidates
+			for len(remaining) > 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				n := min(len(remaining), pgInventoryBatch)
+				chunk := remaining[:n]
+				remaining = remaining[n:]
+				rows, err := t.QueryContext(ctx, `SELECT id, repo_id, size, used_at FROM cache_entries
+				WHERE id = ANY($1::bigint[])
+				ORDER BY id`, chunk)
+				if err != nil {
+					return err
+				}
+				for rows.Next() {
+					var e cacheEntryRow
+					if err := rows.Scan(&e.id, &e.repoID, &e.size, &e.usedAt); err != nil {
+						rows.Close()
+						return err
+					}
+					if _, ok := byRepo[e.repoID]; !ok {
+						repos = append(repos, e.repoID)
+					}
+					byRepo[e.repoID] = append(byRepo[e.repoID], e)
+				}
+				err = rows.Err()
+				rows.Close()
+				if err != nil {
+					return err
+				}
+			}
+			slices.Sort(repos)
 			var victims []int64
 			for _, repoID := range repos {
 				victims = append(victims, pickEvictionIDs(byRepo[repoID], maxBytes, maxEntries)...)
@@ -1091,11 +1283,69 @@ func (s *Store) expireCachePG(ctx context.Context, now, before time.Time, maxByt
 			}
 		}
 
+		// Lock unused blob rows in deterministic (digest, agent_id) order before
+		// updating so concurrent CommitCache and PutInventory cannot deadlock on
+		// cache_blobs, then re-check unused_since and NOT EXISTS on a fresh
+		// READ COMMITTED snapshot.
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if _, err := t.ExecContext(ctx, "UPDATE cache_blobs SET unused_since = $1 WHERE unused_since = 0 AND NOT EXISTS (SELECT 1 FROM cache_entries e WHERE e.digest = cache_blobs.digest)", ms(now)); err != nil {
+		type blobKey struct {
+			digest string
+			agent  string
+		}
+		blobRows, err := t.QueryContext(ctx, `SELECT digest, agent_id FROM cache_blobs
+		WHERE unused_since = 0
+			AND NOT EXISTS (SELECT 1 FROM cache_entries e WHERE e.digest = cache_blobs.digest)
+		ORDER BY digest, agent_id
+		FOR NO KEY UPDATE`)
+		if err != nil {
 			return err
+		}
+		var unused []blobKey
+		for blobRows.Next() {
+			if err := ctx.Err(); err != nil {
+				blobRows.Close()
+				return err
+			}
+			var k blobKey
+			if err := blobRows.Scan(&k.digest, &k.agent); err != nil {
+				blobRows.Close()
+				return err
+			}
+			unused = append(unused, k)
+		}
+		err = blobRows.Err()
+		blobRows.Close()
+		if err != nil {
+			return err
+		}
+		if len(unused) > 0 {
+			capN := min(len(unused), pgInventoryBatch)
+			digests := make([]string, 0, capN)
+			agents := make([]string, 0, capN)
+			nowMS := ms(now)
+			for len(unused) > 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				n := min(len(unused), pgInventoryBatch)
+				chunk := unused[:n]
+				unused = unused[n:]
+				digests, agents = digests[:0], agents[:0]
+				for _, k := range chunk {
+					digests = append(digests, k.digest)
+					agents = append(agents, k.agent)
+				}
+				if _, err := t.ExecContext(ctx, `UPDATE cache_blobs b SET unused_since = $1
+				FROM unnest($2::text[], $3::text[]) AS u(digest, agent_id)
+				WHERE b.digest = u.digest AND b.agent_id = u.agent_id
+					AND b.unused_since = 0
+					AND NOT EXISTS (SELECT 1 FROM cache_entries e WHERE e.digest = b.digest)`,
+					nowMS, digests, agents); err != nil {
+					return err
+				}
+			}
 		}
 		if err := ctx.Err(); err != nil {
 			return err

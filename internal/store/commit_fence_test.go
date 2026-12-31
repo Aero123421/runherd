@@ -275,3 +275,178 @@ func TestRolledBackTransactionReportsCallerCancellation(t *testing.T) {
 		}
 	}
 }
+
+type queryLogConn struct {
+	queries  *[]string
+	rowsFn   func(query string) driver.Rows
+	execFunc func(query string) (driver.Result, error)
+}
+
+func (c *queryLogConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
+func (c *queryLogConn) Close() error                        { return nil }
+func (c *queryLogConn) Begin() (driver.Tx, error)           { return &queryLogTx{}, nil }
+func (c *queryLogConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return &queryLogTx{}, nil
+}
+func (c *queryLogConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	*c.queries = append(*c.queries, query)
+	if c.execFunc != nil {
+		return c.execFunc(query)
+	}
+	return driver.RowsAffected(1), nil
+}
+func (c *queryLogConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	*c.queries = append(*c.queries, query)
+	if c.rowsFn != nil {
+		return c.rowsFn(query), nil
+	}
+	return &stubRows{}, nil
+}
+
+type queryLogTx struct{}
+
+func (t *queryLogTx) Commit() error   { return nil }
+func (t *queryLogTx) Rollback() error { return nil }
+
+type stringRows struct {
+	vals []string
+	idx  int
+}
+
+func (r *stringRows) Columns() []string { return []string{"doc"} }
+func (r *stringRows) Close() error      { return nil }
+func (r *stringRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.vals) {
+		return io.EOF
+	}
+	dest[0] = r.vals[r.idx]
+	r.idx++
+	return nil
+}
+
+func TestActivateImagePGLocksRowsAndUsesUpdate(t *testing.T) {
+	t.Run("locks_in_id_order_and_updates_without_upsert", func(t *testing.T) {
+		var queries []string
+		db := sql.OpenDB(connectorFunc(func(context.Context) (driver.Conn, error) {
+			return &queryLogConn{
+				queries: &queries,
+				rowsFn: func(q string) driver.Rows {
+					if strings.Contains(q, "WHERE id =") {
+						return &stringRows{vals: []string{`{"ID":"b","Name":"linux","Active":false}`}}
+					}
+					return &stringRows{vals: []string{
+						`{"ID":"a","Name":"linux","Active":true}`,
+						`{"ID":"b","Name":"linux","Active":false}`,
+					}}
+				},
+			}, nil
+		}))
+		defer db.Close()
+
+		s := &Store{db: db, postgres: true, now: func() time.Time { return time.Now().UTC() }}
+		got, err := s.ActivateImage(t.Context(), "b")
+		if err != nil {
+			t.Fatalf("ActivateImage = %v", err)
+		}
+		if got == nil || got.ID != "b" || !got.Active {
+			t.Fatalf("got = %+v", got)
+		}
+		sawLock := false
+		updates := 0
+		for _, q := range queries {
+			if strings.Contains(q, "WHERE name = $1 ORDER BY id FOR UPDATE") {
+				sawLock = true
+			}
+			if strings.Contains(q, "INSERT INTO images") {
+				t.Fatalf("ActivateImage must not upsert deleted rows: %s", q)
+			}
+			if strings.HasPrefix(q, "UPDATE images SET doc = $1") {
+				updates++
+			}
+		}
+		if !sawLock || updates != 2 {
+			t.Fatalf("sawLock=%v updates=%d queries=%q", sawLock, updates, queries)
+		}
+	})
+
+	t.Run("concurrent_delete_returns_not_found", func(t *testing.T) {
+		var queries []string
+		db := sql.OpenDB(connectorFunc(func(context.Context) (driver.Conn, error) {
+			return &queryLogConn{
+				queries: &queries,
+				rowsFn: func(q string) driver.Rows {
+					if strings.Contains(q, "WHERE id =") {
+						return &stringRows{vals: []string{`{"ID":"b","Name":"linux","Active":false}`}}
+					}
+					return &stringRows{vals: []string{
+						`{"ID":"a","Name":"linux","Active":true}`,
+					}}
+				},
+			}, nil
+		}))
+		defer db.Close()
+
+		s := &Store{db: db, postgres: true, now: func() time.Time { return time.Now().UTC() }}
+		if _, err := s.ActivateImage(t.Context(), "b"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("err = %v, want ErrNotFound when chosen row vanished", err)
+		}
+	})
+
+	t.Run("zero_rows_updated_returns_not_found", func(t *testing.T) {
+		var queries []string
+		db := sql.OpenDB(connectorFunc(func(context.Context) (driver.Conn, error) {
+			return &queryLogConn{
+				queries: &queries,
+				rowsFn: func(q string) driver.Rows {
+					if strings.Contains(q, "WHERE id =") {
+						return &stringRows{vals: []string{`{"ID":"b","Name":"linux","Active":false}`}}
+					}
+					return &stringRows{vals: []string{
+						`{"ID":"a","Name":"linux","Active":true}`,
+						`{"ID":"b","Name":"linux","Active":false}`,
+					}}
+				},
+				execFunc: func(q string) (driver.Result, error) {
+					if strings.HasPrefix(q, "UPDATE images") {
+						return driver.RowsAffected(0), nil
+					}
+					return driver.RowsAffected(1), nil
+				},
+			}, nil
+		}))
+		defer db.Close()
+
+		s := &Store{db: db, postgres: true, now: func() time.Time { return time.Now().UTC() }}
+		if _, err := s.ActivateImage(t.Context(), "b"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("err = %v, want ErrNotFound when UPDATE affects 0 rows", err)
+		}
+	})
+}
+
+func TestExpireCachePGSkipsEntryMutationsWithoutCandidates(t *testing.T) {
+	var queries []string
+	db := sql.OpenDB(connectorFunc(func(context.Context) (driver.Conn, error) {
+		return &queryLogConn{queries: &queries}, nil
+	}))
+	defer db.Close()
+
+	s := &Store{db: db, postgres: true, now: func() time.Time { return time.Now().UTC() }}
+	if _, err := s.expireCachePG(t.Context(), time.Now().UTC(), time.Now().UTC().Add(-time.Hour), 1024, 10); err != nil {
+		t.Fatalf("expireCachePG = %v", err)
+	}
+	var locked []string
+	for _, q := range queries {
+		if strings.HasPrefix(q, "DELETE FROM cache_entries") || strings.HasPrefix(q, "UPDATE cache_entries") {
+			t.Fatalf("cache_entries mutation without locked candidates: %s", q)
+		}
+		if strings.Contains(q, "FROM cache_entries") && strings.Contains(q, "FOR UPDATE") {
+			if !strings.Contains(q, "ORDER BY id") {
+				t.Fatalf("cache_entries FOR UPDATE missing ORDER BY id: %s", q)
+			}
+			locked = append(locked, q)
+		}
+	}
+	if len(locked) != 1 {
+		t.Fatalf("expected only the initial ORDER BY id FOR UPDATE query, got %d: %q", len(locked), locked)
+	}
+}

@@ -62,6 +62,37 @@ func (s *Store) EnsureCacheIndexes(ctx context.Context) error {
 	})
 }
 
+// EnsureSessionIndexes runs on the normal leader before it serves requests.
+// A standby opening the database must not take table locks on live sessions.
+// These indexes are compatible with earlier binaries and need no schema bump.
+func (s *Store) EnsureSessionIndexes(ctx context.Context) error {
+	stmts := []string{
+		"CREATE INDEX IF NOT EXISTS sessions_expires ON sessions (expires_at)",
+	}
+	if s.postgres {
+		// Extract the opaque base64url OIDC hashes without casting the whole
+		// document to json/jsonb, which can fail on \u0000 escapes in unsanitized
+		// fields such as Groups.
+		stmts = append(stmts,
+			`CREATE INDEX IF NOT EXISTS sessions_oidc_sub ON sessions ((`+pgOIDCSubExpr+`), expires_at) WHERE `+pgOIDCSubExpr+` IS NOT NULL`,
+			`CREATE INDEX IF NOT EXISTS sessions_oidc_sid ON sessions ((`+pgOIDCSIDExpr+`), expires_at) WHERE `+pgOIDCSIDExpr+` IS NOT NULL`,
+		)
+	} else {
+		stmts = append(stmts,
+			`CREATE INDEX IF NOT EXISTS sessions_oidc_sub ON sessions (`+sqliteOIDCSubExpr+`, expires_at) WHERE `+sqliteOIDCSubExpr+` IS NOT NULL`,
+			`CREATE INDEX IF NOT EXISTS sessions_oidc_sid ON sessions (`+sqliteOIDCSIDExpr+`, expires_at) WHERE `+sqliteOIDCSIDExpr+` IS NOT NULL`,
+		)
+	}
+	return s.tx(ctx, func(q querier) error {
+		for _, stmt := range stmts {
+			if _, err := q.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("prepare session indexes: %w", err)
+			}
+		}
+		return nil
+	})
+}
+
 func (s *Store) migrate(ctx context.Context) error {
 	types := strings.NewReplacer("SERIALKEY", "INTEGER PRIMARY KEY AUTOINCREMENT", "BYTES", "BLOB", "BYTEORDER", "TEXT")
 	if s.postgres {

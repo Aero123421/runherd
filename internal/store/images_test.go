@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -211,6 +212,54 @@ func TestActivateImageWithKVDeposedLeader(t *testing.T) {
 	check(t, err)
 	if string(got) != string(orig) {
 		t.Fatalf("kv changed by deposed leader: got %s, want %s", got, orig)
+	}
+}
+
+func TestActivateImagePGConcurrent(t *testing.T) {
+	ctx := t.Context()
+	pgURL := storetest.PostgresURL(t)
+	s, err := store.Open(ctx, pgURL, "")
+	check(t, err)
+	defer s.Close()
+
+	for _, i := range []*store.Image{
+		{ID: "a", Name: "linux", Active: true},
+		{ID: "b", Name: "linux"},
+		{ID: "c", Name: "linux"},
+	} {
+		check(t, s.PutImage(ctx, i))
+	}
+
+	for range 10 {
+		start := make(chan struct{})
+		errs := make(chan error, 2)
+		var wg sync.WaitGroup
+		for _, id := range []string{"b", "c"} {
+			wg.Go(func() {
+				<-start
+				_, err := s.ActivateImage(ctx, id)
+				errs <- err
+			})
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			check(t, err)
+		}
+		all, err := s.Images(ctx)
+		check(t, err)
+		activeCount := 0
+		for _, i := range all {
+			if i.Active {
+				activeCount++
+			}
+		}
+		if activeCount != 1 {
+			t.Fatalf("expected exactly 1 active image after concurrent activations, got %d (%+v)", activeCount, all)
+		}
+		_, err = s.ActivateImage(ctx, "a")
+		check(t, err)
 	}
 }
 

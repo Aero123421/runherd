@@ -13,6 +13,26 @@ CREATE TABLE tokens (id TEXT PRIMARY KEY, doc TEXT NOT NULL, hash TEXT NOT NULL 
 CREATE TABLE sessions (id TEXT PRIMARY KEY, doc TEXT NOT NULL, expires_at BIGINT NOT NULL);
 `
 
+const (
+	sqliteOIDCSubExpr = `json_extract(doc, '$.OIDCSubject')`
+	sqliteOIDCSIDExpr = `json_extract(doc, '$.OIDCSID')`
+	pgOIDCSubExpr     = `substring(doc FROM '"OIDCSubject":"([A-Za-z0-9_-]{1,128})"')`
+	pgOIDCSIDExpr     = `substring(doc FROM '"OIDCSID":"([A-Za-z0-9_-]{1,128})"')`
+)
+
+func isIndexedOIDCKey(k string) bool {
+	if len(k) == 0 || len(k) > 128 {
+		return false
+	}
+	for i := range len(k) {
+		c := k[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 // Token is an API token.
 type Token struct {
 	api.Token
@@ -76,6 +96,62 @@ func (s *Store) Sessions(ctx context.Context) ([]*Session, error) {
 		return nil, err
 	}
 	return slices.DeleteFunc(all, func(v *Session) bool { return !now.Before(v.ExpiresAt) }), nil
+}
+
+// SessionsByOIDC returns unexpired, non-link sessions matching the given opaque
+// OIDC provider key and session ID and/or subject keys. When sidKey is
+// non-empty, OIDCSID must match it (and OIDCSubject must match subKey if
+// non-empty); otherwise OIDCSubject must match subKey.
+func (s *Store) SessionsByOIDC(ctx context.Context, providerKey, subKey, sidKey string) ([]*Session, error) {
+	if providerKey == "" || (subKey == "" && sidKey == "") {
+		return nil, nil
+	}
+	now := s.now()
+	var (
+		rest string
+		args []any
+	)
+	switch {
+	case sidKey != "":
+		if s.postgres {
+			if isIndexedOIDCKey(sidKey) {
+				rest = "WHERE " + pgOIDCSIDExpr + " = ? AND expires_at >= ? ORDER BY id"
+				args = []any{sidKey, ms(now)}
+			} else {
+				rest = "WHERE expires_at >= ? ORDER BY id"
+				args = []any{ms(now)}
+			}
+		} else {
+			rest = "WHERE " + sqliteOIDCSIDExpr + " = ? AND expires_at >= ? ORDER BY id"
+			args = []any{sidKey, ms(now)}
+		}
+	default:
+		if s.postgres {
+			if isIndexedOIDCKey(subKey) {
+				rest = "WHERE " + pgOIDCSubExpr + " = ? AND expires_at >= ? ORDER BY id"
+				args = []any{subKey, ms(now)}
+			} else {
+				rest = "WHERE expires_at >= ? ORDER BY id"
+				args = []any{ms(now)}
+			}
+		} else {
+			rest = "WHERE " + sqliteOIDCSubExpr + " = ? AND expires_at >= ? ORDER BY id"
+			args = []any{subKey, ms(now)}
+		}
+	}
+	all, err := sessions.list(ctx, s, s.db, rest, args...)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(all, func(v *Session) bool {
+		if !now.Before(v.ExpiresAt) || v.Link || v.OIDCProvider != providerKey {
+			return true
+		}
+		if sidKey != "" {
+			return v.OIDCSID != sidKey || (subKey != "" && v.OIDCSubject != subKey)
+		}
+		return v.OIDCSubject != subKey
+	}), nil
 }
 
 func (s *Store) PutSession(ctx context.Context, v *Session) error {

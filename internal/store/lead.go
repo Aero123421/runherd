@@ -106,10 +106,14 @@ func (s *Store) checkLead(ctx context.Context, q querier, ls *leadState) error {
 }
 
 // CheckLead verifies without writing or locking rows that this store still holds
-// PostgreSQL leadership. SQLite and standalone stores always return nil.
+// PostgreSQL leadership. SQLite and standalone stores return nil unless an
+// earlier commit had an unknown outcome.
 func (s *Store) CheckLead(ctx context.Context) error {
 	ls := s.lead.Load()
 	if ls == nil {
+		if s.failed.Load() {
+			return errStoreFailed
+		}
 		return nil
 	}
 	if ls.lost {
