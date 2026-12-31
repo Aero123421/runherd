@@ -125,7 +125,7 @@ When you return, the workstation stops accepting new jobs. Running jobs continue
 ## Test coverage
 
 - **Linux.** We ran jobs in real VMs against simulated GitHub and GitLab services. We also tested cache transfers and server failover across two Linux machines.
-- **Windows.** The executable is unsigned. The [v0.1.0 Windows service test](https://github.com/Aero123421/runherd/actions/runs/53008916205/job/164133853431) timed out during the setup, restart and removal sequence.
+- **Windows.** The executable is unsigned. [CI](https://github.com/Aero123421/runherd/actions/workflows/ci.yml) tests service setup, local CLI access, restart and removal on Windows Server 2025.
 - **Still untested.** Jobs from live GitHub or GitLab, VM jobs on macOS and Windows hosts, and Kubernetes deployments.
 
 ## Documentation

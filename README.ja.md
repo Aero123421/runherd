@@ -128,7 +128,7 @@ sudo runherd join - --shared --cpu 4 --memory 8GiB
 ## 検証状況
 
 - **Linux**　GitHub と GitLab の模擬サービスを使い、実際の VM でジョブを実行しました。Linux マシン 2 台でキャッシュ転送とサーバーのフェイルオーバーも確認しました。
-- **Windows**　実行ファイルは未署名です。[v0.1.0 の Windows サービステスト](https://github.com/Aero123421/runherd/actions/runs/53008916205/job/164133853431)は、セットアップ・再起動・削除の工程でタイムアウトしました。
+- **Windows**　実行ファイルは未署名です。[CI](https://github.com/Aero123421/runherd/actions/workflows/ci.yml) では Windows Server 2025 上でサービスのセットアップ、ローカル CLI からの接続、再起動、削除をテストしています。
 - **未検証の範囲**　実際の GitHub や GitLab からのジョブ受信、macOS・Windows ホスト上の VM でのジョブ実行、Kubernetes へのデプロイ。
 
 ## ドキュメント
