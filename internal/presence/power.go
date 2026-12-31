@@ -15,10 +15,6 @@ const (
 	powerBattery
 )
 
-type cmdRunner func(ctx context.Context, timeout time.Duration, name string, args ...string) ([]byte, error)
-
-const commandTimeout = 5 * time.Second
-
 func runCommand(ctx context.Context, timeout time.Duration, name string, args ...string) ([]byte, error) {
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()

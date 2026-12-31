@@ -45,8 +45,10 @@ func TestLimiterLRUDoesNotResetActiveBuckets(t *testing.T) {
 	d := netip.MustParseAddr("198.51.100.4")
 
 	// Exhaust address a.
-	if !l.allow(a) || !l.allow(a) || l.allow(a) {
-		t.Fatal("expected burst=2 for a")
+	for i := range 3 {
+		if got, want := l.allow(a), i < 2; got != want {
+			t.Fatalf("allow(a) on call %d = %v, want %v", i+1, got, want)
+		}
 	}
 	// Fill remaining active slots.
 	l.allow(b)

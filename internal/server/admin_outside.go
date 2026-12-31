@@ -77,12 +77,8 @@ func adminClockHost(u *url.URL) string {
 	return h
 }
 
-// compare notes when the date of an answer cannot be right. It was written at
-// some time between sent and received, which is long for some requests.
-func (o *adminOutside) compare(date, sent, received time.Time) {
-	o.compareHost("", date, sent, received)
-}
-
+// compareHost checks whether the response date is consistent with the time
+// between sending the request and receiving the response.
 func (o *adminOutside) compareHost(host string, date, sent, received time.Time) {
 	o.mu.Lock()
 	defer o.mu.Unlock()

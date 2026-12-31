@@ -10,6 +10,10 @@ import (
 	"time"
 )
 
+type cmdRunner func(ctx context.Context, timeout time.Duration, name string, args ...string) ([]byte, error)
+
+const commandTimeout = 5 * time.Second
+
 func (w *Watcher) run(ctx context.Context) {
 	every(ctx, 10*time.Second, func() {
 		w.poll(ctx, runCommand)

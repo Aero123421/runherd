@@ -89,12 +89,7 @@ func coexistWith(log *slog.Logger, firewalldAdded *atomic.Bool) {
 	}
 }
 
-// leaveOthers takes back what coexist has added.
-func leaveOthers() error {
-	iptErr, fwErr := leaveOthersWith(false)
-	return errors.Join(iptErr, fwErr)
-}
-
+// leaveOthersWith removes the rules added by coexist.
 func leaveOthersWith(removeFirewalld bool) (iptErr, fwErr error) {
 	have, _ := run("", "iptables", "-w", "5", "-S") // fails without iptables
 	for line := range strings.Lines(have) {

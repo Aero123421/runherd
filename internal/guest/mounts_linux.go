@@ -247,17 +247,6 @@ func inNamespace(to namespace, fn func() error) error {
 	return <-result
 }
 
-// showMount makes what is mounted at source here appear at target in another
-// namespace. Containers have copies of the mounts that existed when they were
-// started, and do not learn of later ones by themselves.
-func showMount(source string, to namespace, target string) error {
-	tree, err := unix.OpenTree(unix.AT_FDCWD, source, unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC)
-	if err != nil {
-		return fmt.Errorf("copy the mount: %w", err)
-	}
-	return moveTreeToNamespace(tree, to, target)
-}
-
 // showMountFD makes the mount pinned by sourceFD appear at target in another
 // namespace without re-resolving source by path.
 func showMountFD(sourceFD int, to namespace, target string) error {

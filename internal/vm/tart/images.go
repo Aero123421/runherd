@@ -410,14 +410,6 @@ func (i *images) reserve(ctx context.Context, build string, size api.Resources) 
 	}
 }
 
-// macOSGuests counts the guests with macOS, including in-flight reservations.
-func (b *Backend) macOSGuests() int {
-	b.slotMu.Lock()
-	defer b.slotMu.Unlock()
-	n, _ := b.macOSUsedLocked("")
-	return n
-}
-
 // provision runs the scripts that turn a plain VM into an image, and switches it
 // off.
 func (i *images) provision(ctx context.Context, name string, m *machine, spec api.ImageSpec) error {
