@@ -25,8 +25,10 @@ contents:
     file_info: { mode: 0755 }
   - src: dist/release/LICENSE.txt
     dst: /usr/share/doc/runherd/LICENSE.txt
+    file_info: { mode: 0644 }
   - src: dist/release/THIRD-PARTY-NOTICES.txt
     dst: /usr/share/doc/runherd/THIRD-PARTY-NOTICES.txt
+    file_info: { mode: 0644 }
 
 scripts:
   postinstall: packaging/postinstall.sh
@@ -37,4 +39,4 @@ overrides:
   deb:
     recommends: ["${QEMU}", nftables]
   rpm:
-    recommends: [qemu-kvm, nftables]
+    recommends: [qemu-kvm, "${RPM_FIRMWARE}", nftables]

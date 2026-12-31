@@ -29,8 +29,10 @@ end with the sizes that fit on the machine, and say what is in the way of the ot
   |---|---|
   | Debian, Ubuntu (x64) | `sudo apt install qemu-system-x86 nftables` |
   | Debian, Ubuntu (arm64) | `sudo apt install qemu-system-arm qemu-efi-aarch64 nftables` |
-  | Fedora, RHEL | `sudo dnf install qemu-kvm nftables` |
-  | Arch | `sudo pacman -S qemu-base nftables` |
+  | Fedora, RHEL (x64) | `sudo dnf install qemu-kvm nftables` |
+  | Fedora, RHEL (arm64) | `sudo dnf install qemu-kvm edk2-aarch64 nftables` |
+  | Arch (x64) | `sudo pacman -S qemu-base nftables` |
+  | Arch (arm64) | `sudo pacman -S qemu-base edk2-aarch64 nftables` |
 
 - systemd, for `runherd setup` and `runherd join`. Without it, let your service manager run `runherd server` and
   `runherd agent`.
@@ -229,6 +231,10 @@ The web interface only listens on the server's own `localhost:7480` until you
 [change that](enterprise.md#web-interface).
 
 ## Update
+
+Use the same installation method for updates. If you installed a `.deb` or `.rpm`, upgrade it with the package
+manager. The package installs into `/usr/bin` while the script defaults to `/usr/local/bin`. Mixing them can leave
+the service running a different version from the one your shell finds.
 
 For multiple servers, follow the [upgrade order](ha.md#upgrades). Run the installer on servers before machines. The parts that run go on with the new version, and jobs of
 GitHub do not notice. Jobs of [GitLab](gitlab.md#updates) would break off, so let them finish first. Machines may lag

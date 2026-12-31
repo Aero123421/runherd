@@ -395,7 +395,7 @@
 
 Next, in a terminal with administrator rights:
   runherd setup          on the first machine
-  runherd join TOKEN     on every other one
+  runherd join -         on every other one, then paste the join token
 '@
     }
 }

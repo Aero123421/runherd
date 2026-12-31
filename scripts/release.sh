@@ -37,9 +37,13 @@ case $number in [0-9]*) ;; *) number=0.0.0-$number ;; esac
 for arch in amd64 arm64; do
 	name=linux-$(echo "$arch" | sed 's/amd64/x64/')
 	qemu='qemu-system-x86' # as Debian calls it
-	[ "$arch" = amd64 ] || qemu='qemu-system-arm, qemu-efi-aarch64'
+	rpm_firmware=
+	if [ "$arch" = arm64 ]; then
+		qemu='qemu-system-arm, qemu-efi-aarch64'
+		rpm_firmware=edk2-aarch64
+	fi
 	for kind in deb rpm; do
-		PROGRAMS=dist/build/linux-$arch ARCH=$arch QEMU=$qemu NUMBER=$number \
+		PROGRAMS=dist/build/linux-$arch ARCH=$arch QEMU=$qemu RPM_FIRMWARE=$rpm_firmware NUMBER=$number \
 			go run github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2 package \
 			--config packaging/nfpm.yaml --packager "$kind" --target "$out/runherd-$name.$kind"
 	done

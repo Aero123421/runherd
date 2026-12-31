@@ -326,7 +326,7 @@ main() {
 
 Next:
   runherd setup          on the first machine
-  runherd join TOKEN     on every other one
+  runherd join -         on every other one, then paste the join token
 On Linux both need sudo.
 END
 }

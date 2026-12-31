@@ -1,0 +1,4 @@
+**
+!dist/build/linux-*/runherd
+!dist/release/LICENSE.txt
+!dist/release/THIRD-PARTY-NOTICES.txt
