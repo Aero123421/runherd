@@ -42,11 +42,21 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go test ./...
+
+  # Run setup on a fresh host, independently of the Go test suite.
+  windows-service:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: go build ./cmd/runherd
       - name: Set up a server as a service of Windows, restart it and remove it
-        if: runner.os == 'Windows'
+        id: service
         shell: bash
         run: |
-          go build ./cmd/runherd
           step() {
             echo "Testing runherd $*" >&2
             timeout --kill-after=15s 3m ./runherd "$@"
@@ -57,6 +67,21 @@ jobs:
           step status
           step service remove server
           step service status | grep 'server: not installed'
+      - name: Show service startup diagnostics
+        if: failure() && steps.service.outcome == 'failure'
+        shell: pwsh
+        run: |
+          $events = @{ LogName = 'System'; ProviderName = 'Service Control Manager'; StartTime = (Get-Date).AddMinutes(-15) }
+          Get-WinEvent -FilterHashtable $events -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -match 'runherd' } | Select-Object -First 5 TimeCreated, Id, Message | Format-List
+          $dir = Join-Path $env:ProgramData 'Runherd\server'
+          if (Test-Path $dir) {
+            Get-ChildItem -LiteralPath $dir | Select-Object Name, Length
+            $log = Join-Path $dir 'server.log'
+            if (Test-Path $log) {
+              Get-Content -LiteralPath $log -Tail 20 | Where-Object { $_ -match 'level=ERROR msg=ended ' }
+            }
+          }
 
   # What needs Linux: the race detector everywhere, PostgreSQL, and what needs root.
   thorough:
