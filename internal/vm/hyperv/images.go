@@ -14,6 +14,7 @@ import (
 	"github.com/Aero123421/runherd/internal/api"
 	"github.com/Aero123421/runherd/internal/disk"
 	"github.com/Aero123421/runherd/internal/hostinfo"
+	"github.com/Aero123421/runherd/internal/vm"
 )
 
 const convertTimeout = 30 * time.Minute
@@ -252,9 +253,9 @@ func (i *images) hasUnknownVM() bool {
 	if len(i.b.broken) > 0 {
 		return true
 	}
-	vmEntries, err := os.ReadDir(i.b.path("vms"))
+	vmEntries, err := vm.ReadStateDir(i.b.path("vms"))
 	if err != nil {
-		return !errors.Is(err, os.ErrNotExist)
+		return true
 	}
 	for _, e := range vmEntries {
 		if !validName.MatchString(e.Name()) {

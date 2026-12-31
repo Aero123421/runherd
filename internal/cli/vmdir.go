@@ -12,6 +12,7 @@ import (
 
 	"github.com/Aero123421/runherd/internal/config"
 	"github.com/Aero123421/runherd/internal/private"
+	"github.com/Aero123421/runherd/internal/vm"
 )
 
 const vmDirFile = "vm_dir"
@@ -57,10 +58,7 @@ func saveLastVMDir(dataDir, vmDir string) error {
 // hasVMEntries reports whether dir still holds agent or backend VM records.
 // Empty backend scaffolding directories and reach.json are ignored.
 func hasVMEntries(dir string) (bool, error) {
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
-	}
+	entries, err := vm.ReadStateDir(dir)
 	if err != nil {
 		return true, err
 	}
@@ -81,10 +79,7 @@ func hasVMEntries(dir string) (bool, error) {
 	}
 	// Tart uses <vm_dir>/guests and <vm_dir>/tart/vms; Hyper-V uses <vm_dir>/hyperv/vms.
 	for _, sub := range []string{"guests", filepath.Join("tart", "vms"), filepath.Join("hyperv", "vms")} {
-		subEntries, err := os.ReadDir(filepath.Join(dir, sub))
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
+		subEntries, err := vm.ReadStateDir(filepath.Join(dir, sub))
 		if err != nil {
 			return true, err
 		}

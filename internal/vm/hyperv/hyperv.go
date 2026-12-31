@@ -369,8 +369,8 @@ func newBackend(o Options, sys system) (*Backend, error) {
 		vms: map[string]record{}, broken: map[string]error{}, staleClosed: map[string]bool{}, next: rand.Uint32(),
 	}
 	b.images = &images{b: b, poke: make(chan struct{}, 1), bases: map[string]base{}, failures: map[string]failure{}}
-	entries, err := os.ReadDir(b.path("vms"))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	entries, err := vm.ReadStateDir(b.path("vms"))
+	if err != nil {
 		return nil, err
 	}
 	for _, e := range entries {
@@ -739,8 +739,8 @@ func (b *Backend) List(ctx context.Context) ([]vm.State, error) {
 		return nil, b.explain(ctx, err)
 	}
 	// A directory is all that is left when Start or Destroy did not get to its end.
-	entries, err := os.ReadDir(b.path("vms"))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	entries, err := vm.ReadStateDir(b.path("vms"))
+	if err != nil {
 		return nil, err
 	}
 	for _, e := range entries {
@@ -795,8 +795,8 @@ func (b *Backend) vmPowerStates(ctx context.Context) (map[string]vmPower, error)
 	b.mu.Unlock()
 
 	localDirs := map[string]bool{}
-	entries, err := os.ReadDir(b.path("vms"))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	entries, err := vm.ReadStateDir(b.path("vms"))
+	if err != nil {
 		return nil, err
 	}
 	for _, e := range entries {

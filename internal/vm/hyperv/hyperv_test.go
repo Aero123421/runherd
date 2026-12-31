@@ -162,6 +162,19 @@ func testBackend(t *testing.T, change ...func(*Options)) (*Backend, *machineForT
 	return openBackend(t, o, m), m
 }
 
+func killIdle(s *shell) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	idle := s.idle
+	s.idle = nil
+	s.mu.Unlock()
+	for _, p := range idle {
+		p.kill()
+	}
+}
+
 func openBackend(t *testing.T, o Options, m *machineForTest) *Backend {
 	t.Helper()
 	b, err := newBackend(o, m)
@@ -171,11 +184,7 @@ func openBackend(t *testing.T, o Options, m *machineForTest) *Backend {
 	if err := b.prepare(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		for _, p := range b.shell.idle {
-			p.kill()
-		}
-	})
+	t.Cleanup(func() { killIdle(b.shell) })
 	return b
 }
 

@@ -302,6 +302,20 @@ func TestCreateSaveFailure(t *testing.T) {
 		}}
 		a.apply(t.Context(), resp)
 		synctest.Wait()
+		// On Windows, os.Rename onto an existing directory returns ERROR_ACCESS_DENIED,
+		// so private.Write retries with backoff via time.Sleep; advance fake time until
+		// the initial save attempt settles.
+		for range 20 {
+			a.mu.Lock()
+			i := a.instances[blocked]
+			pending := i != nil && i.initPending
+			a.mu.Unlock()
+			if !pending {
+				break
+			}
+			time.Sleep(200 * time.Millisecond)
+			synctest.Wait()
+		}
 
 		started, destroyed, ended := b.snap()
 		wantDestroyed := []string{"ins-cancel", "ins-gone"}

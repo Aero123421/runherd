@@ -259,6 +259,9 @@ func TestPruneDefersForUnknownOrCorruptVM(t *testing.T) {
 			b, m := setup(t)
 			tc.corrupt(t, b)
 			b, err := newBackend(b.Options, m)
+			if err == nil {
+				t.Cleanup(func() { killIdle(b.shell) })
+			}
 			if tc.name == "vms directory unreadable" {
 				if err == nil {
 					t.Fatal("expected newBackend to fail when vms is unreadable")

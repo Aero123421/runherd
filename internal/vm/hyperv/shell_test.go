@@ -75,6 +75,7 @@ func standIn(dir string) {
 		fmt.Fprintln(os.Stderr, err)
 		return
 	}
+	defer log.Close()
 	for in.Scan() {
 		_, _ = log.Write(append(in.Bytes(), '\n'))
 		var r struct {
@@ -137,11 +138,7 @@ func standIn(dir string) {
 func testShell(t *testing.T) *shell {
 	dir := t.TempDir()
 	s := newShell(func() *exec.Cmd { return standInCommand(dir) }, func(*os.Process) (func() error, error) { return nil, nil }, slog.New(slog.DiscardHandler))
-	t.Cleanup(func() {
-		for _, p := range s.idle {
-			p.kill()
-		}
-	})
+	t.Cleanup(func() { killIdle(s) })
 	return s
 }
 

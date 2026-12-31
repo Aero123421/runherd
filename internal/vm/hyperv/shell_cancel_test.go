@@ -65,6 +65,7 @@ func TestShellCallDoesNotDispatchAfterCancelDuringTake(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(live.kill)
 	live.used = time.Now()
 	live.started = time.Now()
 
