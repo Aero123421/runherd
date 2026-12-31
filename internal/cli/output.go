@@ -56,7 +56,19 @@ func (c *cli) noteOut() io.Writer {
 		}
 		return io.Discard
 	}
-	return c.out
+	if c.out != nil {
+		return c.out
+	}
+	return io.Discard
+}
+
+func (c *cli) note(format string, args ...any) {
+	if c.writeErr != nil {
+		return
+	}
+	if _, err := fmt.Fprintf(c.noteOut(), format+"\n", args...); err != nil && !c.json {
+		c.setWriteErr(err)
+	}
 }
 
 // print writes v as JSON if that is asked for, and calls human otherwise.

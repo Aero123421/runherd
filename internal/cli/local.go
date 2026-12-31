@@ -488,7 +488,7 @@ func (c *cli) cleanAgent(ctx context.Context, role service.Role, forGood bool, o
 	}
 	ran, err := cleanAgentVMDirs(ctx, cfg, forGood, ops.cleanAgent)
 	if ran > 0 {
-		c.line("%s ended.", count(ran, "virtual machine", "virtual machines"))
+		c.note("%s ended.", count(ran, "virtual machine", "virtual machines"))
 	}
 	if err != nil {
 		// Whoever stopped this command has to hear of it as well.
@@ -552,26 +552,49 @@ func (c *cli) serviceCommand() *cobra.Command {
 			if err := fn(ctx, r); err != nil {
 				return err
 			}
-			c.line("The %s %s.", r, done)
-			return nil
+			return c.print(struct {
+				Role   service.Role `json:"role"`
+				Action string       `json:"action"`
+				OK     bool         `json:"ok"`
+			}{r, name, true}, func() {
+				c.line("The %s %s.", r, done)
+			})
 		})
 	}
+	type serviceStatus struct {
+		Role      service.Role `json:"role"`
+		Installed bool         `json:"installed"`
+		Running   bool         `json:"running"`
+		Detail    string       `json:"detail,omitempty"`
+		Standby   bool         `json:"standby,omitempty"`
+		Log       string       `json:"log,omitempty"`
+	}
 	status := command("status", "Show which parts run on this machine", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+		entries := make([]serviceStatus, 0, len(service.Roles))
 		for _, r := range service.Roles {
 			s, err := service.Status(ctx, r)
-			switch {
-			case err != nil:
+			if err != nil {
 				return err
-			case !s.Installed:
-				c.line("%s: not installed", r)
-			default:
-				if r == service.Server && errors.Is(answers(ctx), client.ErrStandby) {
-					s.Detail += ", stands by because another server leads"
-				}
-				c.line("%s: %s (log: %s)", r, s.Detail, serviceLogs(r))
 			}
+			e := serviceStatus{Role: r, Installed: s.Installed, Running: s.Running, Detail: s.Detail}
+			if s.Installed {
+				if r == service.Server && errors.Is(answers(ctx), client.ErrStandby) {
+					e.Standby = true
+					e.Detail += ", stands by because another server leads"
+				}
+				e.Log = serviceLogs(r)
+			}
+			entries = append(entries, e)
 		}
-		return nil
+		return c.print(entries, func() {
+			for _, e := range entries {
+				if !e.Installed {
+					c.line("%s: not installed", e.Role)
+					continue
+				}
+				c.line("%s: %s (log: %s)", e.Role, e.Detail, e.Log)
+			}
+		})
 	})
 	ops := defaultServiceOps()
 	return group("service", "The background services on this machine", status,
@@ -674,10 +697,23 @@ func (c *cli) joinCommand() *cobra.Command {
 		if err := c.join(ctx, cfg, facts, token); err != nil {
 			return err
 		}
-		if c.offer(ctx, cfg, facts, most) {
-			c.line("\nNothing else to do: it takes jobs as soon as it has the images. `runherd status` on the server shows it.")
+		var offerOK bool
+		var fit, others []api.Size
+		if c.json {
+			offerOK, fit, others = c.loadOfferSizes(ctx, cfg, facts, most)
+		} else {
+			offerOK = c.offer(ctx, cfg, facts, most)
 		}
-		return nil
+		return c.print(struct {
+			Name   string     `json:"name"`
+			Joined bool       `json:"joined"`
+			Fit    []api.Size `json:"fit,omitempty"`
+			Others []api.Size `json:"others,omitempty"`
+		}{Name: cfg.Name, Joined: true, Fit: fit, Others: others}, func() {
+			if offerOK {
+				c.line("\nNothing else to do: it takes jobs as soon as it has the images. `runherd status` on the server shows it.")
+			}
+		})
 	})
 	cmd.Long = "Adds this machine to a server and keeps it running in the background. `runherd machine add` on the\n" +
 		"server prints the command. Prefer - instead of the token so it is read from the standard input, where\n" +
@@ -698,73 +734,53 @@ func (c *cli) join(ctx context.Context, cfg config.Agent, facts api.Facts, token
 	if err := install(ctx, service.Agent); err != nil {
 		return err
 	}
-	c.line("This machine has joined as %s.", cfg.Name)
+	c.note("This machine has joined as %s.", cfg.Name)
 	if runtime.GOOS == "darwin" {
-		c.line("If macOS asks whether runherd may find devices on your local network, allow it: that is how it reaches\nthe server and its virtual machines.")
+		c.note("If macOS asks whether runherd may find devices on your local network, allow it: that is how it reaches\nthe server and its virtual machines.")
 	}
 	return nil
 }
 
 // --- setup
 
+type setupDeps struct {
+	allowed       func() error
+	loadAgent     func() (config.Agent, error)
+	setupServer   func(context.Context) error
+	checkHost     func(context.Context, config.Agent) (api.Facts, api.Resources, error)
+	setupAgent    func(context.Context, config.Agent, api.Facts) error
+	loadOffer     func(context.Context, config.Agent, api.Facts, api.Resources) (bool, []api.Size, []api.Size)
+	connectGitHub func(context.Context, github.ConnectOptions) (api.App, error)
+}
+
+type setupResult struct {
+	Server       string     `json:"server"`
+	Standby      bool       `json:"standby,omitempty"`
+	Agent        string     `json:"agent,omitempty"`
+	AgentProblem string     `json:"agent_problem,omitempty"`
+	GitHub       *api.App   `json:"github,omitempty"`
+	Fit          []api.Size `json:"fit,omitempty"`
+	Others       []api.Size `json:"others,omitempty"`
+}
+
+func (c *cli) defaultSetupDeps(s *share) setupDeps {
+	return setupDeps{
+		allowed:       service.Allowed,
+		loadAgent:     s.config,
+		setupServer:   c.setupServer,
+		checkHost:     host.Check,
+		setupAgent:    c.setupAgent,
+		loadOffer:     c.loadOfferSizes,
+		connectGitHub: c.connectGitHubApp,
+	}
+}
+
 func (c *cli) setupCommand() *cobra.Command {
 	var s share
 	var o github.ConnectOptions
 	var serverOnly, noGitHub bool
 	cmd := command("setup", "Set up everything on this machine in one go", cobra.NoArgs, func(ctx context.Context, _ []string) error {
-		if serverOnly && s != (share{}) {
-			return errors.New("--name, --shared, --hours, --cpu and --memory cannot be used with --server-only")
-		}
-		if err := service.Allowed(); err != nil {
-			return err
-		}
-		var cfg config.Agent
-		if !serverOnly {
-			var err error
-			cfg, err = s.config()
-			if err != nil {
-				return err
-			}
-		}
-		if err := c.setupServer(ctx); errors.Is(err, client.ErrStandby) {
-			c.line(standsBy + "\nOn the one that leads, `runherd machine add` adds machines, and `runherd github connect` connects GitHub.")
-			return nil
-		} else if err != nil {
-			return err
-		}
-		offer := func() bool { return true }
-		if !serverOnly {
-			facts, most, err := host.Check(ctx, cfg)
-			if err == nil {
-				err = c.setupAgent(ctx, cfg, facts)
-			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if err != nil {
-				c.line("This machine does not run jobs itself: %v", err)
-				c.line("Run `runherd setup` again when that is solved, or add other machines with `runherd machine add`.")
-			} else {
-				offer = func() bool { return c.offer(ctx, cfg, facts, most) }
-			}
-		}
-		if !noGitHub {
-			var apps []api.App
-			if err := c.call(ctx, http.MethodGet, "apps", nil, &apps); err != nil {
-				return err
-			}
-			if len(apps) == 0 {
-				c.line("")
-				if err := c.connectGitHub(ctx, o); err != nil {
-					c.line("GitHub is not connected yet. `runherd github connect` does that later.")
-					return err
-				}
-			}
-		}
-		if offer() {
-			c.next(ctx)
-		}
-		return nil
+		return c.runSetup(ctx, s, o, serverOnly, noGitHub, c.defaultSetupDeps(&s))
 	})
 	cmd.Long = "Runs the server on this machine, lets the machine run jobs as well, and connects GitHub. What is\n" +
 		"done already is left alone, so it can be called again at any time."
@@ -773,6 +789,87 @@ func (c *cli) setupCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&serverOnly, "server-only", false, "do not run jobs on this machine")
 	cmd.Flags().BoolVar(&noGitHub, "no-github", false, "do not connect GitHub now")
 	return cmd
+}
+
+func (c *cli) runSetup(ctx context.Context, s share, o github.ConnectOptions, serverOnly, noGitHub bool, deps setupDeps) error {
+	if serverOnly && s != (share{}) {
+		return errors.New("--name, --shared, --hours, --cpu and --memory cannot be used with --server-only")
+	}
+	if err := deps.allowed(); err != nil {
+		return err
+	}
+	var cfg config.Agent
+	if !serverOnly {
+		var err error
+		cfg, err = deps.loadAgent()
+		if err != nil {
+			return err
+		}
+	}
+	if err := deps.setupServer(ctx); errors.Is(err, client.ErrStandby) {
+		return c.print(setupResult{Server: "standby", Standby: true}, func() {
+			c.line(standsBy + "\nOn the one that leads, `runherd machine add` adds machines, and `runherd github connect` connects GitHub.")
+		})
+	} else if err != nil {
+		return err
+	}
+	res := setupResult{Server: "running"}
+	offerOK := true
+	var printOffer func() bool
+	if !serverOnly {
+		facts, most, err := deps.checkHost(ctx, cfg)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			res.AgentProblem = err.Error()
+			c.note("This machine does not run jobs itself: %v", err)
+			c.note("Run `runherd setup` again when that is solved, or add other machines with `runherd machine add`.")
+		} else {
+			if err := deps.setupAgent(ctx, cfg, facts); err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return err
+			}
+			res.Agent = cfg.Name
+			if c.json {
+				offerOK, res.Fit, res.Others = deps.loadOffer(ctx, cfg, facts, most)
+			} else {
+				printOffer = func() bool {
+					ok, fit, others := deps.loadOffer(ctx, cfg, facts, most)
+					c.printOffer(fit, others)
+					return ok
+				}
+			}
+		}
+	}
+	if !noGitHub {
+		var apps []api.App
+		if err := c.call(ctx, http.MethodGet, "apps", nil, &apps); err != nil {
+			return err
+		}
+		if len(apps) == 0 {
+			if !c.json {
+				c.line("")
+			}
+			a, err := deps.connectGitHub(ctx, o)
+			if err != nil {
+				c.note("GitHub is not connected yet. `runherd github connect` does that later.")
+				return err
+			}
+			res.GitHub = &a
+			c.note("GitHub is connected as %s.", a.Name)
+		}
+	}
+	if printOffer != nil {
+		offerOK = printOffer()
+	}
+	return c.print(res, func() {
+		if offerOK {
+			c.next(ctx)
+		}
+	})
 }
 
 func (c *cli) setupServer(ctx context.Context) error {
@@ -787,7 +884,7 @@ func (c *cli) setupServer(ctx context.Context) error {
 	}
 	ask := func() error { return c.call(ctx, http.MethodGet, "whoami", nil, nil) }
 	if err := ask(); err == nil {
-		c.line("The server runs already.")
+		c.note("The server runs already.")
 		return nil
 	} else if errors.Is(err, client.ErrStandby) {
 		return err
@@ -825,7 +922,7 @@ func (c *cli) setupServer(ctx context.Context) error {
 	for deadline := time.Now().Add(30 * time.Second); ; {
 		err := ask()
 		if err == nil {
-			c.line("The server runs.")
+			c.note("The server runs.")
 			return nil
 		}
 		if errors.Is(err, client.ErrStandby) {
@@ -854,7 +951,7 @@ func (c *cli) setupAgent(ctx context.Context, cfg config.Agent, facts api.Facts)
 				"leaving its enrollment unchanged (to join this server instead, remove %s or use `runherd join -`)",
 				l.AgentID(), err, filepath.Join(cfg.DataDir, "identity.json"))
 		}
-		c.line("This machine has joined already as %s.", m.Name)
+		c.note("This machine has joined already as %s.", m.Name)
 		return install(ctx, service.Agent)
 	}
 	if !errors.Is(err, agent.ErrNotJoined) {
@@ -872,17 +969,20 @@ func (c *cli) setupAgent(ctx context.Context, cfg config.Agent, facts api.Facts)
 	return c.join(ctx, cfg, facts, j.Join.Reveal())
 }
 
-// offer tells which sizes this machine can run, as lines for a workflow, and what is
-// in the way of the others. It returns false if none fits.
-func (c *cli) offer(ctx context.Context, cfg config.Agent, facts api.Facts, most api.Resources) bool {
+// loadOfferSizes returns which sizes this machine can run and which do not fit.
+func (c *cli) loadOfferSizes(ctx context.Context, cfg config.Agent, facts api.Facts, most api.Resources) (ok bool, fit, others []api.Size) {
 	l, err := agent.OpenLink(cfg.DataDir)
 	if err != nil {
-		return true // `runherd size list` tells it as well
+		return true, nil, nil // `runherd size list` tells it as well
 	}
-	fit, others, err := fitting(ctx, l, facts, most)
+	fit, others, err = fitting(ctx, l, facts, most)
 	if err != nil {
-		return true
+		return true, nil, nil
 	}
+	return len(fit) > 0, fit, others
+}
+
+func (c *cli) printOffer(fit, others []api.Size) {
 	if len(fit) > 0 {
 		c.line("\nThis machine can run jobs of these sizes. A workflow asks for one of them like this:\n")
 		for _, s := range fit {
@@ -903,7 +1003,14 @@ func (c *cli) offer(ctx context.Context, cfg config.Agent, facts api.Facts, most
 	if slices.ContainsFunc(fit, func(s api.Size) bool { return s.Platform.OS == api.Windows }) {
 		c.line("\nWindows jobs need an image that you make once. The documentation about images explains how.")
 	}
-	return len(fit) > 0
+}
+
+// offer tells which sizes this machine can run, as lines for a workflow, and what is
+// in the way of the others. It returns false if none fits.
+func (c *cli) offer(ctx context.Context, cfg config.Agent, facts api.Facts, most api.Resources) bool {
+	ok, fit, others := c.loadOfferSizes(ctx, cfg, facts, most)
+	c.printOffer(fit, others)
+	return ok
 }
 
 // fitting asks the server for its sizes and returns those that this machine can run

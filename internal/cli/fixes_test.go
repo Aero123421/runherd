@@ -535,3 +535,153 @@ func TestOpenBrowserStripsAccessEnvAndChecksScheme(t *testing.T) {
 	}
 	t.Fatal("xdg-open did not run")
 }
+
+func TestValidDurationRejectsSubSecond(t *testing.T) {
+	var tokenTTL, joinTTL int64
+	open, reqs, mu := startMockAdminServer(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+		switch r.URL.Path {
+		case "/api/v1/tokens":
+			var req api.CreateTokenRequest
+			_ = json.Unmarshal(body, &req)
+			tokenTTL = req.TTLSeconds
+			writeJSON(w, api.CreateTokenResponse{Secret: "rht1.s"})
+		case "/api/v1/join":
+			var req api.CreateJoinRequest
+			_ = json.Unmarshal(body, &req)
+			joinTTL = req.TTLSeconds
+			writeJSON(w, api.CreateJoinResponse{Join: "rhj1.j", ExpiresAt: time.Unix(1800000000, 0)})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	for _, bad := range []string{"0s", "0d", "500ms", "0.5s", "999ms"} {
+		for _, args := range [][]string{
+			{"token", "create", "ci", "--valid", bad},
+			{"machine", "add", "--valid", bad},
+		} {
+			var out, errOut bytes.Buffer
+			if code := runWithClient(t, open, &out, &errOut, args...); code == 0 || !strings.Contains(errOut.String(), "at least 1s") {
+				t.Errorf("%v: code=%d stderr=%q, want at least 1s error", args, code, errOut.String())
+			}
+		}
+	}
+	mu.Lock()
+	if len(*reqs) != 0 {
+		t.Errorf("invalid --valid sent %d requests", len(*reqs))
+	}
+	mu.Unlock()
+
+	var out, errOut bytes.Buffer
+	if code := runWithClient(t, open, &out, &errOut, "token", "create", "ci", "--valid", "1s"); code != 0 || tokenTTL != 1 {
+		t.Errorf("token create --valid 1s: code=%d ttl=%d stderr=%q", code, tokenTTL, errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := runWithClient(t, open, &out, &errOut, "machine", "add", "--valid", "1s"); code != 0 || joinTTL != 1 {
+		t.Errorf("machine add --valid 1s: code=%d ttl=%d stderr=%q", code, joinTTL, errOut.String())
+	}
+}
+
+func TestMachineAddUsesValidation(t *testing.T) {
+	open, reqs, mu := startMockAdminServer(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+		var req api.CreateJoinRequest
+		_ = json.Unmarshal(body, &req)
+		writeJSON(w, api.CreateJoinResponse{Join: "rhj1.j", ExpiresAt: time.Unix(1800000000, 0)})
+	})
+
+	for _, bad := range []string{"0", "-1", "10001"} {
+		var out, errOut bytes.Buffer
+		if code := runWithClient(t, open, &out, &errOut, "machine", "add", "--uses", bad); code == 0 || !strings.Contains(errOut.String(), "--uses") {
+			t.Errorf("machine add --uses %s: code=%d stderr=%q", bad, code, errOut.String())
+		}
+	}
+	mu.Lock()
+	if len(*reqs) != 0 {
+		t.Errorf("invalid --uses sent %d requests", len(*reqs))
+	}
+	mu.Unlock()
+
+	var out, errOut bytes.Buffer
+	if code := runWithClient(t, open, &out, &errOut, "machine", "add", "--uses", "3"); code != 0 || !strings.Contains(out.String(), "for 3 machines until") {
+		t.Errorf("machine add --uses 3: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+	}
+}
+
+func TestGitLabConfigURLValidationAndRedactedWarning(t *testing.T) {
+	const secret = "gitlab-secret-pw"
+	open, reqs, mu := startMockAdminServer(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+		switch r.URL.Path {
+		case "/api/v1/sizes":
+			writeJSON(w, []api.Size{{Name: "runherd-linux", Platform: api.Platform{OS: api.Linux, Arch: api.X64}}})
+		case "/api/v1/gitlab/cache":
+			writeJSON(w, api.GitLabCacheResponse{ServerAddress: "cache:7470"})
+		case "/api/v1/tokens":
+			writeJSON(w, api.CreateTokenResponse{Secret: "rht1.s"})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	badURLs := []string{
+		"https://user:" + secret + "@gitlab.example.com",
+		"http://user:" + secret + "@gitlab.example.com",
+		"https://gitlab.example.com?token=" + secret,
+		"https://gitlab.example.com?",
+		"https://gitlab.example.com#" + secret,
+		"https://gitlab.example.com#",
+		"https://gitlab.example.com:",
+		"https://gitlab.example.com:0",
+		"https://gitlab.example.com:99999",
+		"https://gitlab.example.com:0443",
+		" https://gitlab.example.com",
+		"https://[::1",
+	}
+	for _, raw := range badURLs {
+		var out, errOut bytes.Buffer
+		args := []string{"gitlab", "config", "--url", raw, "--allow-insecure-http"}
+		if code := runWithClient(t, open, &out, &errOut, args...); code == 0 {
+			t.Errorf("expected --url %q to be rejected", raw)
+		}
+		if strings.Contains(errOut.String(), secret) {
+			t.Errorf("--url %q leaked secret in stderr: %q", raw, errOut.String())
+		}
+	}
+	mu.Lock()
+	if len(*reqs) != 0 {
+		t.Errorf("rejected URLs sent %d requests", len(*reqs))
+	}
+	mu.Unlock()
+
+	// Relative path URL on HTTPS is allowed.
+	var out, errOut bytes.Buffer
+	if code := runWithClient(t, open, &out, &errOut, "gitlab", "config", "--url", "https://example.com/gitlab"); code != 0 {
+		t.Fatalf("relative path GitLab URL rejected (%d): %s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), `"https://example.com/gitlab"`) {
+		t.Errorf("expected relative URL in TOML: %s", out.String())
+	}
+}
+
+func TestUISSHForward(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+		ok   bool
+	}{
+		{"https://localhost/login", "ssh -N -L 443:localhost:443 SERVER", true},
+		{"http://localhost/login", "ssh -N -L 80:localhost:80 SERVER", true},
+		{"http://localhost:7480/login", "ssh -N -L 7480:localhost:7480 SERVER", true},
+		{"http://127.0.0.1:7480/login", "ssh -N -L 7480:127.0.0.1:7480 SERVER", true},
+		{"https://127.0.0.1/login", "ssh -N -L 443:127.0.0.1:443 SERVER", true},
+		{"http://[::1]:7480/login", "ssh -N -L 7480:[::1]:7480 SERVER", true},
+		{"https://sub.localhost/login", "ssh -N -L 443:sub.localhost:443 SERVER", true},
+		{"https://ci.example.com/login", "", false},
+	}
+	for _, tc := range cases {
+		got, ok := uiSSHForward(tc.raw)
+		if ok != tc.ok || got != tc.want {
+			t.Errorf("uiSSHForward(%q) = (%q, %v), want (%q, %v)", tc.raw, got, ok, tc.want, tc.ok)
+		}
+	}
+}

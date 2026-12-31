@@ -317,7 +317,7 @@ func TestListenAndOriginValidation(t *testing.T) {
 		})
 	}
 
-	// Single trailing slash is allowed and normalized on server URLs, UI URL, and GitHub URL.
+	// Trailing slash is allowed and normalized on server URLs, UI URL, and GitHub URL.
 	c, err := LoadServer(write(t, `
 urls: ['https://runherd.example.com:7443/']
 ui: {url: 'https://ci.example.com/'}
@@ -393,5 +393,47 @@ func TestEmptySizesAndWriteEventsPreserved(t *testing.T) {
 	}
 	if len(round.Sizes) != 0 || len(round.Cache.WriteEvents) != 0 {
 		t.Errorf("explicit empties replaced with defaults after round-trip: sizes=%d write_events=%v", len(round.Sizes), round.Cache.WriteEvents)
+	}
+}
+
+func TestOriginValidationRedactsSecrets(t *testing.T) {
+	const secret = "super-secret-value-99"
+	cases := []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{"urls userinfo", "urls: ['https://u:" + secret + "@runherd.example.com:7443']\n", "urls[0]"},
+		{"urls query", "urls: ['https://runherd.example.com:7443?token=" + secret + "']\n", "urls[0]"},
+		{"urls fragment", "urls: ['https://runherd.example.com:7443#" + secret + "']\n", "urls[0]"},
+		{"urls unparseable", "urls: ['https://u:" + secret + "%zz@runherd.example.com']\n", "urls[0]"},
+		{"ui userinfo", "ui: {url: 'https://u:" + secret + "@ci.example.com'}\n", "ui.url"},
+		{"ui query", "ui: {url: 'https://ci.example.com?api_key=" + secret + "'}\n", "ui.url"},
+		{"github userinfo", "github: [{name: a, url: 'https://u:" + secret + "@github.example.com'}]\n", "github[0].url"},
+		{"github query", "github: [{name: a, url: 'https://github.example.com?t=" + secret + "'}]\n", "github[0].url"},
+		{"oidc issuer userinfo", "auth: {oidc: {issuer: 'https://u:" + secret + "@idp.example.com/realm', client_id: c}, roles: [{role: viewer, groups: [g]}]}\n", "auth.oidc.issuer"},
+		{"oidc issuer query", "auth: {oidc: {issuer: 'https://idp.example.com/realm?k=" + secret + "', client_id: c}, roles: [{role: viewer, groups: [g]}]}\n", "auth.oidc.issuer"},
+		{"oidc issuer fragment", "auth: {oidc: {issuer: 'https://idp.example.com/realm#" + secret + "', client_id: c}, roles: [{role: viewer, groups: [g]}]}\n", "auth.oidc.issuer"},
+		{"jwks origin userinfo", "auth: {oidc: {issuer: 'https://idp.example.com', client_id: c, trusted_jwks_origins: ['https://u:" + secret + "@keys.example.com']}, roles: [{role: viewer, groups: [g]}]}\n", "auth.oidc.trusted_jwks_origins[0]"},
+		{"jwks origin query", "auth: {oidc: {issuer: 'https://idp.example.com', client_id: c, trusted_jwks_origins: ['https://keys.example.com?key=" + secret + "']}, roles: [{role: viewer, groups: [g]}]}\n", "auth.oidc.trusted_jwks_origins[0]"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := LoadServer(write(t, tc.yaml))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("LoadServer() error = %v, want %q", err, tc.want)
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("error leaked secret: %v", err)
+			}
+		})
+	}
+
+	// Control: clean invalid URL without credentials still reports its visible address.
+	if _, err := LoadServer(write(t, "github: [{name: a, url: 'https://github.com/me'}]\n")); err == nil || !strings.Contains(err.Error(), "https://github.com/me") {
+		t.Errorf("clean invalid URL missing from error: %v", err)
+	}
+	if _, err := LoadServer(write(t, "urls: ['https://u:"+secret+"@runherd.example.com']\n")); err == nil || !strings.Contains(err.Error(), "redacted@runherd.example.com") {
+		t.Errorf("expected redacted marker with host, got: %v", err)
 	}
 }

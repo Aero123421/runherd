@@ -41,12 +41,21 @@ func (c *cli) configCommand() *cobra.Command {
 			return err
 		}
 		path := cmp.Or(file, config.DefaultFile(args[0]))
-		if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
-			c.line("There is no %s, so the defaults apply.", path)
-			return nil
-		}
-		c.line("%s is fine.", path)
-		return nil
+		_, err := os.Stat(path)
+		exists := !errors.Is(err, fs.ErrNotExist)
+		res := struct {
+			Role   string `json:"role"`
+			File   string `json:"file"`
+			Exists bool   `json:"exists"`
+			Valid  bool   `json:"valid"`
+		}{args[0], path, exists, true}
+		return c.print(res, func() {
+			if !exists {
+				c.line("There is no %s, so the defaults apply.", path)
+				return
+			}
+			c.line("%s is fine.", path)
+		})
 	})
 	all := command("show server|agent", "Print effective options with database and proxy credentials hidden", cobra.ExactArgs(1), func(_ context.Context, args []string) error {
 		v, err := load(args[0], file)
@@ -67,7 +76,15 @@ func (c *cli) configCommand() *cobra.Command {
 		if err != nil {
 			return err
 		}
+		if c.json {
+			var doc any
+			if err := yaml.Unmarshal(text, &doc); err != nil {
+				return err
+			}
+			return c.print(doc, nil)
+		}
 		_, err = c.out.Write(text)
+		c.setWriteErr(err)
 		return err
 	})
 	for _, cmd := range []*cobra.Command{check, all} {
@@ -143,12 +160,31 @@ func defaultDoctorDeps() doctorDeps {
 func hasAgentEnrollment(agentFile, defaultDataDir string) bool {
 	dataDir := defaultDataDir
 	if _, err := os.Stat(agentFile); err == nil {
-		if cfg, err := config.LoadAgent(agentFile); err == nil {
-			dataDir = cfg.DataDir
+		cfg, err := config.LoadAgent(agentFile)
+		if err != nil {
+			return true
 		}
+		dataDir = cfg.DataDir
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return true
 	}
 	_, err := os.Stat(filepath.Join(dataDir, "identity.json"))
 	return !errors.Is(err, fs.ErrNotExist)
+}
+
+type doctorCheck struct {
+	Section string `json:"section"`
+	Check   string `json:"check"`
+	OK      bool   `json:"ok"`
+	Problem string `json:"problem,omitempty"`
+}
+
+type doctorReport struct {
+	OK       bool          `json:"ok"`
+	Server   bool          `json:"server"`
+	Agent    bool          `json:"agent"`
+	Checks   []doctorCheck `json:"checks"`
+	Problems int           `json:"problems"`
 }
 
 // doctorCommand looks for what keeps this machine from doing its work. The
@@ -164,13 +200,23 @@ func (c *cli) runDoctor(ctx context.Context, deps doctorDeps) error {
 	if managed != nil && !errors.Is(managed, service.ErrNoManager) {
 		return managed // it would look in the wrong places
 	}
-	bad := 0
+	report := doctorReport{OK: true, Checks: []doctorCheck{}}
+	section := ""
 	check := func(what string, err error) {
+		entry := doctorCheck{Section: section, Check: what, OK: err == nil}
+		if err != nil {
+			entry.Problem = err.Error()
+			report.OK = false
+			report.Problems++
+		}
+		report.Checks = append(report.Checks, entry)
+		if c.json {
+			return
+		}
 		if err == nil {
 			c.line("  ok       %s", what)
 			return
 		}
-		bad++
 		c.line("  PROBLEM  %s: %v", what, err)
 	}
 	runs := func(r service.Role) bool {
@@ -188,10 +234,16 @@ func (c *cli) runDoctor(ctx context.Context, deps doctorDeps) error {
 		return true
 	}
 
-	c.line("Server:")
+	section = "server"
+	if !c.json {
+		c.line("Server:")
+	}
 	serverInstalled := runs(service.Server)
+	report.Server = serverInstalled
 	if !serverInstalled {
-		c.line("  not on this machine")
+		if !c.json {
+			c.line("  not on this machine")
+		}
 	} else {
 		d, err := deps.define(service.Server)
 		check("the configuration is valid", err)
@@ -205,11 +257,17 @@ func (c *cli) runDoctor(ctx context.Context, deps doctorDeps) error {
 		}
 	}
 
-	c.line("Runner machine:")
+	section = "agent"
+	if !c.json {
+		c.line("Runner machine:")
+	}
 	installed := runs(service.Agent)
 	if serverInstalled && !installed && !hasAgentEnrollment(deps.agentConfigFile, deps.agentDefaultDir) {
-		c.line("  not on this machine")
+		if !c.json {
+			c.line("  not on this machine")
+		}
 	} else {
+		report.Agent = true
 		cfg, err := deps.loadAgent(deps.agentConfigFile)
 		if err == nil && installed {
 			err = validateServiceAgentPaths(deps.agentConfigFile, cfg)
@@ -231,7 +289,9 @@ func (c *cli) runDoctor(ctx context.Context, deps doctorDeps) error {
 			l, err := deps.openLink(cfg.DataDir)
 			switch {
 			case errors.Is(err, agent.ErrNotJoined) && !installed:
-				c.line("  not joined to a server yet")
+				if !c.json {
+					c.line("  not joined to a server yet")
+				}
 			case err != nil:
 				check("it has joined a server", err)
 			default:
@@ -244,8 +304,13 @@ func (c *cli) runDoctor(ctx context.Context, deps doctorDeps) error {
 			}
 		}
 	}
-	if bad > 0 {
-		return errors.New(count(bad, "problem", "problems") + " found")
+	if c.json {
+		if err := c.print(report, nil); err != nil {
+			return err
+		}
+	}
+	if report.Problems > 0 {
+		return errors.New(count(report.Problems, "problem", "problems") + " found")
 	}
 	return nil
 }

@@ -32,6 +32,7 @@ import (
 	"github.com/Aero123421/runherd/internal/client"
 	"github.com/Aero123421/runherd/internal/client/clienttest"
 	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/github"
 	"github.com/Aero123421/runherd/internal/hostinfo"
 	"github.com/Aero123421/runherd/internal/httpjson"
 	"github.com/Aero123421/runherd/internal/service"
@@ -515,8 +516,9 @@ func TestDoctorDedicatedServerAndPaths(t *testing.T) {
 		var out strings.Builder
 		c := &cli{out: &out}
 		dir := t.TempDir()
-		brokenAgent := filepath.Join(dir, "agent.yaml")
-		if err := os.WriteFile(brokenAgent, []byte("invalid: [yaml"), 0o600); err != nil {
+		customAgentDir := filepath.Join(dir, "custom-agent")
+		agentYAML := filepath.Join(dir, "agent.yaml")
+		if err := os.WriteFile(agentYAML, []byte("data_dir: "+customAgentDir+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		deps := doctorDeps{
@@ -527,7 +529,7 @@ func TestDoctorDedicatedServerAndPaths(t *testing.T) {
 			define:          func(service.Role) (service.Definition, error) { return service.Definition{Role: service.Server}, nil },
 			checkService:    func(context.Context, service.Definition) error { return nil },
 			answers:         func(context.Context) error { return nil },
-			agentConfigFile: brokenAgent,
+			agentConfigFile: agentYAML,
 			agentDefaultDir: filepath.Join(dir, "agent"),
 			loadAgent:       func(string) (config.Agent, error) { t.Fatal("loadAgent should not run"); return config.Agent{}, nil },
 			checkHost: func(context.Context, config.Agent) (api.Facts, api.Resources, error) {
@@ -544,6 +546,115 @@ func TestDoctorDedicatedServerAndPaths(t *testing.T) {
 		}
 		if !strings.Contains(out.String(), "Runner machine:\n  not on this machine") {
 			t.Fatalf("out = %q", out.String())
+		}
+	})
+
+	t.Run("server with broken agent.yaml reports configuration problem", func(t *testing.T) {
+		var out strings.Builder
+		c := &cli{out: &out}
+		dir := t.TempDir()
+		brokenAgent := filepath.Join(dir, "agent.yaml")
+		if err := os.WriteFile(brokenAgent, []byte("invalid: [yaml"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		deps := doctorDeps{
+			allowed: func() error { return nil },
+			status: func(_ context.Context, r service.Role) (service.State, error) {
+				return service.State{Installed: r == service.Server, Running: r == service.Server}, nil
+			},
+			define:          func(service.Role) (service.Definition, error) { return service.Definition{Role: service.Server}, nil },
+			checkService:    func(context.Context, service.Definition) error { return nil },
+			answers:         func(context.Context) error { return nil },
+			agentConfigFile: brokenAgent,
+			agentDefaultDir: filepath.Join(dir, "agent"),
+			loadAgent:       config.LoadAgent,
+			serviceLogs:     func(r service.Role) string { return "custom-log " + string(r) },
+		}
+		if err := c.runDoctor(t.Context(), deps); err == nil {
+			t.Fatalf("expected error for broken agent.yaml, out=%s", out.String())
+		}
+		if !strings.Contains(out.String(), "PROBLEM  the configuration is valid:") {
+			t.Fatalf("expected configuration problem in out = %q", out.String())
+		}
+	})
+
+	t.Run("server with custom data_dir identity.json checks runner", func(t *testing.T) {
+		var out strings.Builder
+		c := &cli{out: &out}
+		dir := t.TempDir()
+		customAgentDir := filepath.Join(dir, "custom-agent")
+		if err := os.MkdirAll(customAgentDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(customAgentDir, "identity.json"), []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		agentYAML := filepath.Join(dir, "agent.yaml")
+		if err := os.WriteFile(agentYAML, []byte("data_dir: "+customAgentDir+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		hostChecked := false
+		deps := doctorDeps{
+			allowed: func() error { return nil },
+			status: func(_ context.Context, r service.Role) (service.State, error) {
+				return service.State{Installed: r == service.Server, Running: r == service.Server}, nil
+			},
+			define:          func(service.Role) (service.Definition, error) { return service.Definition{Role: service.Server}, nil },
+			checkService:    func(context.Context, service.Definition) error { return nil },
+			answers:         func(context.Context) error { return nil },
+			agentConfigFile: agentYAML,
+			agentDefaultDir: filepath.Join(dir, "default-agent"),
+			loadAgent: func(string) (config.Agent, error) {
+				return config.Agent{DataDir: customAgentDir, VMDir: filepath.Join(dir, "vms")}, nil
+			},
+			checkHost: func(context.Context, config.Agent) (api.Facts, api.Resources, error) {
+				hostChecked = true
+				return api.Facts{}, api.Resources{}, nil
+			},
+			space:       func(string) (hostinfo.Disk, error) { return hostinfo.Disk{Total: 100 << 30, Free: 80 << 30}, nil },
+			openLink:    func(string) (*agent.Link, error) { return nil, agent.ErrNotJoined },
+			fitting:     fitting,
+			serviceLogs: func(r service.Role) string { return "custom-log " + string(r) },
+		}
+		if err := c.runDoctor(t.Context(), deps); err != nil {
+			t.Fatalf("err=%v out=%s", err, out.String())
+		}
+		if !hostChecked {
+			t.Fatal("expected runner host check when custom data_dir has identity.json")
+		}
+	})
+
+	t.Run("doctor --json emits single valid document", func(t *testing.T) {
+		var out strings.Builder
+		c := &cli{out: &out, json: true}
+		dir := t.TempDir()
+		brokenAgent := filepath.Join(dir, "agent.yaml")
+		if err := os.WriteFile(brokenAgent, []byte("invalid: [yaml"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		deps := doctorDeps{
+			allowed: func() error { return nil },
+			status: func(_ context.Context, r service.Role) (service.State, error) {
+				return service.State{Installed: r == service.Server, Running: r == service.Server}, nil
+			},
+			define:          func(service.Role) (service.Definition, error) { return service.Definition{Role: service.Server}, nil },
+			checkService:    func(context.Context, service.Definition) error { return nil },
+			answers:         func(context.Context) error { return nil },
+			agentConfigFile: brokenAgent,
+			agentDefaultDir: filepath.Join(dir, "agent"),
+			loadAgent:       config.LoadAgent,
+			serviceLogs:     func(r service.Role) string { return "custom-log " + string(r) },
+		}
+		err := c.runDoctor(t.Context(), deps)
+		if err == nil {
+			t.Fatal("expected non-nil error when doctor reports problems")
+		}
+		var rep doctorReport
+		if jerr := json.Unmarshal([]byte(out.String()), &rep); jerr != nil {
+			t.Fatalf("invalid JSON: %v\n%s", jerr, out.String())
+		}
+		if rep.OK || rep.Problems != 1 || !rep.Server || !rep.Agent || len(rep.Checks) == 0 {
+			t.Fatalf("unexpected doctor report: %+v", rep)
 		}
 	})
 
@@ -873,4 +984,95 @@ func TestServiceLogsFor(t *testing.T) {
 			t.Fatalf("got %q", got)
 		}
 	}
+}
+
+func TestSetupErrorsAndJSON(t *testing.T) {
+	open, _, _ := startMockAdminServer(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		switch r.URL.Path {
+		case "/api/v1/apps":
+			writeJSON(w, []api.App{})
+		case "/api/v1/overview":
+			writeJSON(w, api.Overview{})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	t.Run("enrollment error fails setup non-zero without connecting github", func(t *testing.T) {
+		var out, errOut strings.Builder
+		c := &cli{out: &out, errOut: &errOut, open: open}
+		enrollErr := errors.New("this machine is already joined (agent a1), but this server could not confirm it")
+		deps := setupDeps{
+			allowed:     func() error { return nil },
+			loadAgent:   func() (config.Agent, error) { return config.Agent{Name: "box"}, nil },
+			setupServer: func(context.Context) error { return nil },
+			checkHost: func(context.Context, config.Agent) (api.Facts, api.Resources, error) {
+				return api.Facts{}, api.Resources{}, nil
+			},
+			setupAgent: func(context.Context, config.Agent, api.Facts) error { return enrollErr },
+			connectGitHub: func(context.Context, github.ConnectOptions) (api.App, error) {
+				t.Fatal("connectGitHub must not run after enrollment failure")
+				return api.App{}, nil
+			},
+		}
+		err := c.runSetup(t.Context(), share{}, github.ConnectOptions{}, false, false, deps)
+		if !errors.Is(err, enrollErr) {
+			t.Fatalf("err = %v, want %v", err, enrollErr)
+		}
+		if strings.Contains(out.String(), "does not run jobs itself") {
+			t.Fatalf("enrollment error was downgraded to host check warning: %q", out.String())
+		}
+	})
+
+	t.Run("host.Check failure stays non-fatal and json stays pure", func(t *testing.T) {
+		var out, errOut strings.Builder
+		c := &cli{out: &out, errOut: &errOut, json: true, open: open}
+		deps := setupDeps{
+			allowed:     func() error { return nil },
+			loadAgent:   func() (config.Agent, error) { return config.Agent{Name: "box"}, nil },
+			setupServer: func(context.Context) error { c.note("The server runs."); return nil },
+			checkHost: func(context.Context, config.Agent) (api.Facts, api.Resources, error) {
+				return api.Facts{}, api.Resources{}, errors.New("no KVM")
+			},
+			setupAgent: func(context.Context, config.Agent, api.Facts) error {
+				t.Fatal("setupAgent must not run when host.Check fails")
+				return nil
+			},
+			connectGitHub: func(context.Context, github.ConnectOptions) (api.App, error) {
+				return api.App{ID: "app-1", Name: "my-app"}, nil
+			},
+		}
+		if err := c.runSetup(t.Context(), share{}, github.ConnectOptions{}, false, false, deps); err != nil {
+			t.Fatalf("expected non-fatal host.Check failure, got %v", err)
+		}
+		var res setupResult
+		if err := json.Unmarshal([]byte(out.String()), &res); err != nil {
+			t.Fatalf("setup --json invalid JSON: %v\nstdout=%q", err, out.String())
+		}
+		if res.Server != "running" || res.AgentProblem != "no KVM" || res.GitHub == nil || res.GitHub.Name != "my-app" {
+			t.Fatalf("unexpected setup --json payload: %+v", res)
+		}
+		if !strings.Contains(errOut.String(), "The server runs.") || !strings.Contains(errOut.String(), "no KVM") {
+			t.Fatalf("expected progress notes on stderr, got %q", errOut.String())
+		}
+	})
+
+	t.Run("standby emits valid json", func(t *testing.T) {
+		var out, errOut strings.Builder
+		c := &cli{out: &out, errOut: &errOut, json: true, open: open}
+		deps := setupDeps{
+			allowed:     func() error { return nil },
+			setupServer: func(context.Context) error { return client.ErrStandby },
+		}
+		if err := c.runSetup(t.Context(), share{}, github.ConnectOptions{}, true, true, deps); err != nil {
+			t.Fatalf("standby setup failed: %v", err)
+		}
+		var res setupResult
+		if err := json.Unmarshal([]byte(out.String()), &res); err != nil {
+			t.Fatalf("invalid JSON: %v\n%s", err, out.String())
+		}
+		if res.Server != "standby" || !res.Standby {
+			t.Fatalf("unexpected standby result: %+v", res)
+		}
+	})
 }

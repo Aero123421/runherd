@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -165,22 +166,26 @@ func connectFlags(cmd *cobra.Command, o *github.ConnectOptions) {
 	cmd.Flags().StringVar(&o.Name, "app-name", "", "name of the GitHub App")
 }
 
-func (c *cli) connectGitHub(ctx context.Context, o github.ConnectOptions) error {
+func (c *cli) connectGitHubApp(ctx context.Context, o github.ConnectOptions) (api.App, error) {
 	// Before anything is made at GitHub: the server only answers people who may also
 	// connect Apps.
 	var apps []api.App
 	if err := c.call(ctx, http.MethodGet, "apps", nil, &apps); err != nil {
-		return err
+		return api.App{}, err
 	}
 	if o.Name != "" && slices.ContainsFunc(apps, func(a api.App) bool { return a.Name == o.Name }) {
-		return fmt.Errorf("there is already a GitHub App named %s, choose another --app-name", o.Name)
+		return api.App{}, fmt.Errorf("there is already a GitHub App named %s, choose another --app-name", o.Name)
 	}
 	o.Open, o.Out = openBrowser, c.noteOut()
 	o.Save = func(ctx context.Context, req api.ConnectGitHubRequest) (a api.App, err error) {
 		err = c.call(ctx, http.MethodPost, "apps", req, &a)
 		return a, err
 	}
-	a, err := github.Connect(ctx, o)
+	return github.Connect(ctx, o)
+}
+
+func (c *cli) connectGitHub(ctx context.Context, o github.ConnectOptions) error {
+	a, err := c.connectGitHubApp(ctx, o)
 	if err != nil {
 		return err
 	}
@@ -215,19 +220,48 @@ func gitlabTokenName(group string, now time.Time) string {
 	return prefix + slug + "-" + hash + "-" + stamp
 }
 
+func validateGitLabURL(raw string) (*url.URL, error) {
+	if raw == "" || raw != strings.TrimSpace(raw) {
+		return nil, errors.New("--url: needs the whole address of your GitLab, such as https://gitlab.example.com")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Opaque != "" || u.Host == "" || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return nil, errors.New("--url: needs the whole address of your GitLab, such as https://gitlab.example.com")
+	}
+	if strings.HasPrefix(u.Host, "[") && !strings.Contains(u.Hostname(), ":") {
+		return nil, errors.New("--url: needs the whole address of your GitLab, such as https://gitlab.example.com")
+	}
+	if u.User != nil {
+		return nil, errors.New("--url: must not contain credentials")
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(raw, "#") {
+		return nil, errors.New("--url: must not have a query or fragment")
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return nil, errors.New("--url: has an empty port")
+	}
+	if portStr := u.Port(); portStr != "" {
+		p, err := strconv.ParseUint(portStr, 10, 16)
+		if err != nil || p == 0 || strconv.FormatUint(p, 10) != portStr {
+			return nil, errors.New("--url: must use a TCP port between 1 and 65535")
+		}
+	}
+	return u, nil
+}
+
 func (c *cli) gitlabCommand() *cobra.Command {
 	var o gitlab.RunnerOptions
 	var allowHTTP bool
 	conf := command("config", "Print the configuration for gitlab-runner", cobra.NoArgs, func(ctx context.Context, _ []string) error {
-		u, err := url.Parse(o.URL)
-		if err != nil || u.Host == "" || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
-			return errors.New("--url: needs the whole address of your GitLab, such as https://gitlab.example.com")
+		u, err := validateGitLabURL(o.URL)
+		if err != nil {
+			return err
 		}
 		if u.Scheme == "http" {
 			if !allowHTTP {
 				return errors.New("--url: GitLab must use https:// (pass --allow-insecure-http only on a trusted private network)")
 			}
-			c.warn("warning: using insecure http:// URL %s; runner tokens and job data will be sent unencrypted", o.URL)
+			c.warn("warning: using insecure http:// URL %s; runner tokens and job data will be sent unencrypted", u.Redacted())
 		}
 		if !gitlabGroupNameRe.MatchString(o.Group) {
 			return errors.New("--group: needs a name of up to 100 letters, digits, dots, dashes, underscores and slashes")
@@ -283,16 +317,28 @@ func (c *cli) gitlabCommand() *cobra.Command {
 
 // --- access
 
+func parseValidSeconds(raw string) (int64, error) {
+	ttl, err := config.ParseDuration(raw)
+	if err != nil {
+		return 0, err
+	}
+	d := ttl.D()
+	if d < time.Second {
+		return 0, errors.New("--valid: must be at least 1s")
+	}
+	return int64(d / time.Second), nil
+}
+
 func (c *cli) tokenCommand() *cobra.Command {
 	var role, valid string
 	var targets []string
 	create := command("create NAME", "Make an access token for a person or a program", cobra.ExactArgs(1), func(ctx context.Context, args []string) error {
-		ttl, err := config.ParseDuration(valid)
+		ttlSeconds, err := parseValidSeconds(valid)
 		if err != nil {
 			return err
 		}
 		var t api.CreateTokenResponse
-		req := api.CreateTokenRequest{Name: args[0], Role: api.Role(role), Targets: targets, TTLSeconds: int64(ttl.D().Seconds())}
+		req := api.CreateTokenRequest{Name: args[0], Role: api.Role(role), Targets: targets, TTLSeconds: ttlSeconds}
 		if err := c.call(ctx, http.MethodPost, "tokens", req, &t); err != nil {
 			return err
 		}
@@ -303,7 +349,7 @@ func (c *cli) tokenCommand() *cobra.Command {
 	})
 	create.Flags().StringVar(&role, "role", "viewer", "viewer, operator, admin or gitlab")
 	create.Flags().StringSliceVar(&targets, "target", nil, "only for these targets")
-	create.Flags().StringVar(&valid, "valid", "90d", "how long it works")
+	create.Flags().StringVar(&valid, "valid", "90d", "how long it works (at least 1s)")
 	list := command("list", "List access tokens", cobra.NoArgs, func(ctx context.Context, _ []string) error {
 		return show(ctx, c, "tokens", func(list []api.Token) {
 			rows := make([][]string, 0, len(list))
@@ -380,6 +426,16 @@ func (c *cli) secret(ctx context.Context, arg string) (string, error) {
 	if arg != "-" {
 		return arg, nil
 	}
+	restore, disabled, err := disableEcho(c.in)
+	if err != nil {
+		return "", err
+	}
+	if disabled {
+		defer func() {
+			restore()
+			_, _ = fmt.Fprintln(c.noteOut())
+		}()
+	}
 	line := make(chan string, 1)
 	go func() { // because nothing ends a read from a terminal
 		text, _ := bufio.NewReader(c.in).ReadString('\n')
@@ -432,6 +488,38 @@ func (c *cli) logoutCommand() *cobra.Command {
 	})
 }
 
+func uiSSHForward(raw string) (string, bool) {
+	u, err := url.Parse(raw)
+	if err != nil || !isLoopbackHost(u.Hostname()) {
+		return "", false
+	}
+	port := u.Port()
+	if port == "" {
+		switch u.Scheme {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		default:
+			return "", false
+		}
+	}
+	host := u.Hostname()
+	if addr, err := netip.ParseAddr(host); err == nil && addr.Is6() {
+		host = "[" + host + "]"
+	}
+	return fmt.Sprintf("ssh -N -L %s:%s:%s SERVER", port, host, port), true
+}
+
+func isLoopbackHost(host string) bool {
+	lower := strings.ToLower(host)
+	if lower == "localhost" || strings.HasSuffix(lower, ".localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.IsLoopback()
+}
+
 func (c *cli) uiCommand() *cobra.Command {
 	return command("ui", "Open the web interface", cobra.NoArgs, func(ctx context.Context, _ []string) error {
 		var l api.LoginLinkResponse
@@ -440,8 +528,8 @@ func (c *cli) uiCommand() *cobra.Command {
 		}
 		return c.print(l, func() {
 			c.line("The web interface is at this address, which works once, until %s:\n\n  %s", l.ExpiresAt.Local().Format("15:04"), l.URL.Reveal())
-			if u, err := url.Parse(l.URL.Reveal()); err == nil && u.Hostname() == "localhost" {
-				c.line("\nIf your browser is not on the server itself, run this first where it is:\n\n  ssh -N -L %[1]s:localhost:%[1]s SERVER", u.Port())
+			if cmd, ok := uiSSHForward(l.URL.Reveal()); ok {
+				c.line("\nIf your browser is not on the server itself, run this first where it is:\n\n  %s", cmd)
 			}
 			openBrowser(l.URL.Reveal())
 		})

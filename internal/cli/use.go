@@ -14,7 +14,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/Aero123421/runherd/internal/api"
-	"github.com/Aero123421/runherd/internal/config"
 )
 
 func ratio(a, b int64) string { return fmt.Sprintf("%d/%d", a, b) }
@@ -89,12 +88,15 @@ func (c *cli) addMachineCommand() *cobra.Command {
 	var valid string
 	var uses int
 	cmd := command("add", "Print the command that adds a machine", cobra.NoArgs, func(ctx context.Context, _ []string) error {
-		ttl, err := config.ParseDuration(valid)
+		ttlSeconds, err := parseValidSeconds(valid)
 		if err != nil {
 			return err
 		}
+		if uses < 1 || uses > 10000 {
+			return errors.New("--uses: a number from 1 to 10000, please")
+		}
 		var j api.CreateJoinResponse
-		if err := c.call(ctx, http.MethodPost, "join", api.CreateJoinRequest{Labels: set, TTLSeconds: int64(ttl.D().Seconds()), Uses: uses}, &j); err != nil {
+		if err := c.call(ctx, http.MethodPost, "join", api.CreateJoinRequest{Labels: set, TTLSeconds: ttlSeconds, Uses: uses}, &j); err != nil {
 			return err
 		}
 		return c.print(j, func() {
@@ -111,8 +113,8 @@ func (c *cli) addMachineCommand() *cobra.Command {
 		})
 	})
 	cmd.Flags().StringToStringVar(&set, "label", nil, "labels for the machine, KEY=VALUE")
-	cmd.Flags().StringVar(&valid, "valid", "1h", "how long the command works")
-	cmd.Flags().IntVar(&uses, "uses", 1, "how many machines may use it")
+	cmd.Flags().StringVar(&valid, "valid", "1h", "how long the command works (at least 1s)")
+	cmd.Flags().IntVar(&uses, "uses", 1, "how many machines may use it (1 to 10000)")
 	return cmd
 }
 

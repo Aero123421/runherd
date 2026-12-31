@@ -664,6 +664,25 @@ func (c *Server) ValidateRevokedAgents() error {
 	return nil
 }
 
+// redactURL formats raw for validation errors without exposing userinfo, query
+// parameters, or fragments.
+func redactURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Opaque != "" || u.Hostname() == "" {
+		return "[redacted]"
+	}
+	if u.User != nil {
+		u.User = url.User("redacted")
+	}
+	if u.RawQuery != "" || u.ForceQuery {
+		u.RawQuery = "redacted"
+		u.ForceQuery = false
+	}
+	u.Fragment = ""
+	u.RawFragment = ""
+	return u.String()
+}
+
 func (c *Server) validate() error {
 	var errs []error
 	bad := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
@@ -674,7 +693,7 @@ func (c *Server) validate() error {
 	}
 	for i, u := range c.URLs {
 		if _, err := parseOriginURL(u, false); err != nil {
-			bad("urls[%d]: %q must look like https://runherd.example.com:7443 (%v)", i, u, err)
+			bad("urls[%d]: %q must look like https://runherd.example.com:7443 (%v)", i, redactURL(u), err)
 		}
 	}
 	errs = append(errs, c.ValidateRevokedAgents())
@@ -712,7 +731,7 @@ func (c *Server) validate() error {
 		if c.UI.URL != "" {
 			var err error
 			if u, err = parseOriginURL(c.UI.URL, true); err != nil {
-				bad("ui.url: %q must look like https://ci.example.com, without a path (%v)", c.UI.URL, err)
+				bad("ui.url: %q must look like https://ci.example.com, without a path (%v)", redactURL(c.UI.URL), err)
 			} else if u.Scheme == "http" && !isLoopbackName(u.Hostname()) {
 				bad("ui.url: use https for anything but localhost, sign-in cookies would travel in the clear")
 			}
@@ -737,7 +756,7 @@ func (c *Server) validate() error {
 		}
 		names[g.Name] = true
 		if _, err := parseOriginURL(g.URL, false); err != nil {
-			bad("%s.url: %q must be https://github.com or the address of your GitHub Enterprise Server; accounts go into `only` (%v)", where, g.URL, err)
+			bad("%s.url: %q must be https://github.com or the address of your GitHub Enterprise Server; accounts go into `only` (%v)", where, redactURL(g.URL), err)
 		}
 		switch hasKey, hasCommand := g.PrivateKeyFile != "", len(g.SignCommand) > 0; {
 		case hasKey && hasCommand, g.ClientID != "" && !hasKey && !hasCommand:
@@ -920,7 +939,7 @@ func (c *Server) validate() error {
 		} else if o.Issuer != strings.TrimSpace(o.Issuer) {
 			bad("auth.oidc.issuer: must not have surrounding space")
 		} else if u, err := url.Parse(o.Issuer); err != nil || u.Scheme != "https" || u.Opaque != "" || u.Host == "" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(o.Issuer, "#") || (strings.HasPrefix(u.Host, "[") && !strings.Contains(u.Hostname(), ":")) {
-			bad("auth.oidc.issuer: %q must start with https:// and must not contain credentials, query or fragment", o.Issuer)
+			bad("auth.oidc.issuer: %q must start with https:// and must not contain credentials, query or fragment", redactURL(o.Issuer))
 		} else if u.Port() != "" || strings.HasSuffix(u.Host, ":") {
 			if _, err := parsePort(u.Port(), strings.HasSuffix(u.Host, ":"), false); err != nil {
 				bad("auth.oidc.issuer: %v", err)
@@ -928,7 +947,7 @@ func (c *Server) validate() error {
 		}
 		for i, origin := range o.TrustedJWKSOrigins {
 			if _, err := parseOriginURL(origin, false); err != nil {
-				bad("auth.oidc.trusted_jwks_origins[%d]: %q must look like https://keys.example.com, without a path (%v)", i, origin, err)
+				bad("auth.oidc.trusted_jwks_origins[%d]: %q must look like https://keys.example.com, without a path (%v)", i, redactURL(origin), err)
 			}
 		}
 		if o.RevalidateEvery < 0 || o.RevalidateEvery > maxDuration {
