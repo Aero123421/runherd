@@ -38,8 +38,9 @@
         <ProtectYourPC>3</ProtectYourPC>
       </OOBE>
       <UserAccounts>
+        <!-- Built-in Administrator receives a separate random password and is disabled during build. -->
         <AdministratorPassword>
-          <Value>{password}</Value>
+          <Value>{adminPassword}</Value>
           <PlainText>true</PlainText>
         </AdministratorPassword>
         <LocalAccounts>
@@ -59,6 +60,7 @@
         <!-- Windows counts down, but every VM starts with the count of the image. -->
         <LogonCount>9999999</LogonCount>
         <Username>runner</Username>
+        <!-- finish.ps1 moves this into LSA secret DefaultPassword and removes the plaintext registry value. -->
         <Password>
           <Value>{password}</Value>
           <PlainText>true</PlainText>

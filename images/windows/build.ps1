@@ -13,6 +13,12 @@ Installs Windows without questions in a new VM, adds what jobs expect, and leave
 .PARAMETER Iso
 Your installation medium: Windows 11, Windows Server 2022 or Windows Server 2025 for x64.
 
+.PARAMETER IsoSha256
+Optional expected SHA-256 hash of the ISO file. When set, the script verifies it before mounting the ISO.
+
+.PARAMETER BuildToolsThumbprint
+Optional expected SHA-1 Authenticode signer thumbprint for vs_buildtools.exe, in addition to Microsoft chain verification.
+
 .PARAMETER Edition
 What to install, if the medium has several editions. Without it, the script lists them.
 
@@ -47,6 +53,14 @@ param(
     [string]$Iso,
 
     [Parameter(ParameterSetName = 'Build')]
+    [ValidatePattern('^[A-Fa-f0-9]{64}$')]
+    [string]$IsoSha256,
+
+    [Parameter(ParameterSetName = 'Build')]
+    [ValidatePattern('^[A-Fa-f0-9]{40}$')]
+    [string]$BuildToolsThumbprint,
+
+    [Parameter(ParameterSetName = 'Build')]
     [string]$Edition,
 
     [Parameter(ParameterSetName = 'Build')]
@@ -77,24 +91,59 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 # --- What runs in the VM, as the user runner ---
 
-# Starts when the user logs on, finds the CD that Runherd gives to a VM and hands over to the helper on it.
+# Starts when the user logs on, extends C: synchronously if the VM disk grew, finds the CD that Runherd gives to a VM and
+# hands over to the helper on it.
 $start = @'
 @echo off
+setlocal
 title runherd
-rem The disk of a VM can be larger than the image.
-start "" /b diskpart.exe /s C:\runherd\extend.txt >nul
+rem The disk of a VM can be larger than the image. Finish extending before starting jobs.
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\runherd\extend.ps1
+set "rc=%ERRORLEVEL%"
+if not "%rc%"=="0" (
+    echo Failed to extend drive C ^(exit code %rc%^).
+    exit /b %rc%
+)
 for /l %%n in (1,1,60) do (
     for %%d in (D E F G H) do (
         if exist %%d:\bootstrap.json (
-            vol %%d: | %SystemRoot%\System32\find.exe /i "RUNHERD" >nul && (
-                %%d:\runherd-guest.exe run --bootstrap %%d:\bootstrap.json
+            vol %%d: | "%SystemRoot%\System32\find.exe" /i "RUNHERD" >nul && (
+                "%%d:\runherd-guest.exe" run --bootstrap "%%d:\bootstrap.json"
                 exit
             )
         )
     )
-    %SystemRoot%\System32\timeout.exe /t 1 /nobreak >nul
+    "%SystemRoot%\System32\timeout.exe" /t 1 /nobreak >nul
 )
+> C:\runherd\start.status echo ok
+if errorlevel 1 exit /b 1
 echo There is no CD labelled RUNHERD, so there is nothing to do.
+exit /b 0
+'@
+
+$extend = @'
+$ErrorActionPreference = 'Stop'
+$part = Get-Partition -DriveLetter C
+$disk = Get-Disk -Number $part.DiskNumber
+$end = [int64]$part.Offset + [int64]$part.Size
+$after = @(Get-Partition -DiskNumber $part.DiskNumber | Where-Object { [int64]$_.Offset -ge $end })
+if ($after.Count -gt 0) { exit 0 }
+$reserve = if ($disk.PartitionStyle -eq 'GPT') { 1MB } else { 0 }
+$available = [int64]$disk.Size - $reserve - $end
+if ($available -lt 16MB) { exit 0 }
+$log = 'C:\runherd\extend.log'
+$errLog = 'C:\runherd\extend.err.log'
+$proc = Start-Process -FilePath "$env:SystemRoot\System32\diskpart.exe" `
+    -ArgumentList '/s', 'C:\runherd\extend.txt' `
+    -NoNewWindow -Wait -PassThru `
+    -RedirectStandardOutput $log `
+    -RedirectStandardError $errLog
+if ($proc.ExitCode -ne 0) {
+    if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log | Write-Output }
+    if (Test-Path -LiteralPath $errLog) { Get-Content -LiteralPath $errLog | Write-Output }
+    exit $proc.ExitCode
+}
+exit 0
 '@
 
 $install = {
@@ -164,6 +213,49 @@ $install = {
     Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope LocalMachine -Force
     # After 42 days Windows would ask for a new password instead of logging on.
     Set-LocalUser -Name runner -PasswordNeverExpires $true
+    # Built-in Administrator is not used by jobs. Rotate its password independently and disable it by SID (-500) so it
+    # works in every display language.
+    $builtinAdmin = Get-LocalUser | Where-Object { $_.SID.Value -like 'S-1-5-21-*-500' }
+    if ($builtinAdmin -and $builtinAdmin.Name -ne 'runner') {
+        $upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ'
+        $lower = 'abcdefghijkmnopqrstuvwxyz'
+        $digits = '23456789'
+        $symbols = '!@#%-_=+'
+        $alphabet = $upper + $lower + $digits + $symbols
+        $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+        try {
+            $pick = {
+                param([string]$set)
+                $b = New-Object byte[] 1
+                $limit = 256 - (256 % $set.Length)
+                do { $rng.GetBytes($b) } while ($b[0] -ge $limit)
+                $set[$b[0] % $set.Length]
+            }
+            $chars = [Collections.Generic.List[char]]::new()
+            $chars.Add((& $pick $upper))
+            $chars.Add((& $pick $lower))
+            $chars.Add((& $pick $digits))
+            $chars.Add((& $pick $symbols))
+            while ($chars.Count -lt 32) { $chars.Add((& $pick $alphabet)) }
+            for ($i = $chars.Count - 1; $i -gt 0; $i--) {
+                $max = [uint64]($i + 1)
+                $b = New-Object byte[] 4
+                $limit = ([uint64][uint32]::MaxValue + 1) - (([uint64][uint32]::MaxValue + 1) % $max)
+                do {
+                    $rng.GetBytes($b)
+                    $v = [uint64][BitConverter]::ToUInt32($b, 0)
+                } while ($v -ge $limit)
+                $j = [int]($v % $max)
+                $t = $chars[$i]; $chars[$i] = $chars[$j]; $chars[$j] = $t
+            }
+            $adminSecret = ConvertTo-SecureString -String (-join $chars) -AsPlainText -Force
+            Set-LocalUser -InputObject $builtinAdmin -Password $adminSecret
+            Disable-LocalUser -InputObject $builtinAdmin
+            $adminSecret = $null
+        } finally {
+            $rng.Dispose()
+        }
+    }
 
     $task = @{
         TaskName = 'runherd'
@@ -179,15 +271,47 @@ $install = {
     if (Get-Command -Name Uninstall-WindowsFeature -ErrorAction Ignore) { $null = Uninstall-WindowsFeature -Name Windows-Defender }
 }
 
+# Shared between finish.ps1 and the final verification boot so both validate the logon task and its status file identically.
+$waitRunherdTaskSource = @'
+function Wait-RunherdTask([int]$startTimeoutSeconds = 60, [int]$runTimeoutSeconds = 180) {
+    $startClock = [Diagnostics.Stopwatch]::StartNew()
+    $result = (Get-ScheduledTaskInfo -TaskName runherd).LastTaskResult
+    # 0x41303 is a task that has never run.
+    while ($result -eq 0x41303) {
+        if ($startClock.Elapsed.TotalSeconds -ge $startTimeoutSeconds) {
+            throw "The task runherd did not start within $startTimeoutSeconds seconds."
+        }
+        Start-Sleep -Seconds 1
+        $result = (Get-ScheduledTaskInfo -TaskName runherd).LastTaskResult
+    }
+    $runClock = [Diagnostics.Stopwatch]::StartNew()
+    # 0x41301 is a task that is still running.
+    while ($result -eq 0x41301) {
+        if ($runClock.Elapsed.TotalSeconds -ge $runTimeoutSeconds) {
+            throw "The task runherd did not finish within $runTimeoutSeconds seconds."
+        }
+        Start-Sleep -Seconds 1
+        $result = (Get-ScheduledTaskInfo -TaskName runherd).LastTaskResult
+    }
+    if ($result -ne 0) {
+        throw ('The task runherd failed with code 0x{0:X8} ({0}).' -f [uint32]$result)
+    }
+    $statusPath = 'C:\runherd\start.status'
+    if (-not (Test-Path -LiteralPath $statusPath)) {
+        throw 'The task runherd exited 0, but C:\runherd\start.status was not written.'
+    }
+    $status = (Get-Content -LiteralPath $statusPath -Raw).Trim()
+    if ($status -ne 'ok') {
+        throw "The task runherd reported unexpected status: $status"
+    }
+}
+'@
+
 # This comes after a restart, when everything is as it will be in a VM for jobs.
 $finish = {
     $ErrorActionPreference = 'Stop'
 
-    # This is the first logon with the task runherd. 0x41303 is a task that has never run.
-    for ($n = 0; (Get-ScheduledTaskInfo -TaskName runherd).LastTaskResult -eq 0x41303; $n++) {
-        if ($n -eq 60) { throw 'The task runherd did not start when the user logged on.' }
-        Start-Sleep -Seconds 1
-    }
+    Wait-RunherdTask
     foreach ($tool in 'git', 'bash', 'node', 'pwsh', 'gitlab-runner') {
         $version = @(& $tool --version)[0]
         if ($LASTEXITCODE) { throw "$tool does not work." }
@@ -208,8 +332,130 @@ $finish = {
     # servers that jobs start.
     Set-NetFirewallProfile -All -Enabled False
 
+    Write-Host 'Moving AutoLogon password to LSA secret'
+    $lsaSource = @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+public static class RunherdLsa {
+    private const uint POLICY_CREATE_SECRET = 0x00000020;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LSA_UNICODE_STRING {
+        public ushort Length;
+        public ushort MaximumLength;
+        public IntPtr Buffer;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LSA_OBJECT_ATTRIBUTES {
+        public int Length;
+        public IntPtr RootDirectory;
+        public IntPtr ObjectName;
+        public uint Attributes;
+        public IntPtr SecurityDescriptor;
+        public IntPtr SecurityQualityOfService;
+    }
+
+    [DllImport("advapi32.dll", SetLastError = false)]
+    private static extern uint LsaOpenPolicy(
+        IntPtr SystemName,
+        ref LSA_OBJECT_ATTRIBUTES ObjectAttributes,
+        uint DesiredAccess,
+        out IntPtr PolicyHandle);
+
+    [DllImport("advapi32.dll", SetLastError = false)]
+    private static extern uint LsaStorePrivateData(
+        IntPtr PolicyHandle,
+        ref LSA_UNICODE_STRING KeyName,
+        ref LSA_UNICODE_STRING PrivateData);
+
+    [DllImport("advapi32.dll", SetLastError = false)]
+    private static extern uint LsaClose(IntPtr ObjectHandle);
+
+    [DllImport("advapi32.dll", SetLastError = false)]
+    private static extern uint LsaNtStatusToWinError(uint Status);
+
+    private static LSA_UNICODE_STRING InitString(string value) {
+        LSA_UNICODE_STRING s = new LSA_UNICODE_STRING();
+        s.Buffer = Marshal.StringToHGlobalUni(value);
+        s.Length = (ushort)(value.Length * 2);
+        s.MaximumLength = (ushort)((value.Length + 1) * 2);
+        return s;
+    }
+
+    private static void FreeString(ref LSA_UNICODE_STRING s) {
+        if (s.Buffer != IntPtr.Zero) {
+            for (int i = 0; i < s.MaximumLength; i++) {
+                Marshal.WriteByte(s.Buffer, i, 0);
+            }
+            Marshal.FreeHGlobal(s.Buffer);
+            s.Buffer = IntPtr.Zero;
+            s.Length = 0;
+            s.MaximumLength = 0;
+        }
+    }
+
+    public static void SetDefaultPassword(string password) {
+        if (string.IsNullOrEmpty(password)) {
+            throw new ArgumentException("Password must not be empty.", "password");
+        }
+        if (password.Length * 2 > ushort.MaxValue - 2) {
+            throw new ArgumentException("Password is too long.", "password");
+        }
+        LSA_OBJECT_ATTRIBUTES attrs = new LSA_OBJECT_ATTRIBUTES();
+        attrs.Length = Marshal.SizeOf(typeof(LSA_OBJECT_ATTRIBUTES));
+        IntPtr policy = IntPtr.Zero;
+        uint status = LsaOpenPolicy(IntPtr.Zero, ref attrs, POLICY_CREATE_SECRET, out policy);
+        if (status != 0) {
+            throw new Win32Exception((int)LsaNtStatusToWinError(status), "LsaOpenPolicy failed");
+        }
+        LSA_UNICODE_STRING key = new LSA_UNICODE_STRING();
+        LSA_UNICODE_STRING secret = new LSA_UNICODE_STRING();
+        try {
+            key = InitString("DefaultPassword");
+            secret = InitString(password);
+            status = LsaStorePrivateData(policy, ref key, ref secret);
+            if (status != 0) {
+                throw new Win32Exception((int)LsaNtStatusToWinError(status), "LsaStorePrivateData failed");
+            }
+        } finally {
+            FreeString(ref secret);
+            FreeString(ref key);
+            if (policy != IntPtr.Zero) {
+                LsaClose(policy);
+            }
+        }
+    }
+}
+'@
+    if (-not ('RunherdLsa' -as [type])) { Add-Type -TypeDefinition $lsaSource }
+    $winlogon = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+    $autoLogonProp = Get-ItemProperty -Path $winlogon -Name 'DefaultPassword' -ErrorAction SilentlyContinue
+    if ($autoLogonProp -and $autoLogonProp.DefaultPassword) {
+        [RunherdLsa]::SetDefaultPassword($autoLogonProp.DefaultPassword)
+        Remove-ItemProperty -Path $winlogon -Name 'DefaultPassword'
+        $autoLogonProp = $null
+    }
+    if (Get-ItemProperty -Path $winlogon -Name 'DefaultPassword' -ErrorAction SilentlyContinue) {
+        throw 'Plaintext Winlogon DefaultPassword is still present.'
+    }
+    $autoAdmin = (Get-ItemProperty -Path $winlogon -Name 'AutoAdminLogon' -ErrorAction SilentlyContinue).AutoAdminLogon
+    if ($autoAdmin -ne '1') {
+        throw "AutoAdminLogon is not enabled (got '$autoAdmin')."
+    }
+
+    $builtinAdmin = Get-LocalUser | Where-Object { $_.SID.Value -like 'S-1-5-21-*-500' }
+    if ($builtinAdmin -and $builtinAdmin.Name -ne 'runner' -and $builtinAdmin.Enabled) {
+        throw 'Built-in Administrator account is still enabled.'
+    }
+
     Write-Host 'Compiling the parts of .NET that Windows would compile later'
     foreach ($ngen in Get-Item -Path C:\Windows\Microsoft.NET\Framework*\v4*\ngen.exe) { $null = & $ngen executeQueuedItems }
+
+    # Clear status file so the final verification boot proves a fresh runherd task execution.
+    Remove-Item -LiteralPath 'C:\runherd\start.status' -Force -ErrorAction SilentlyContinue
 }
 
 # --- What runs here ---
@@ -221,14 +467,222 @@ function Invoke-Native([string]$program) {
     if ($LASTEXITCODE) { throw "$program $args failed with code $LASTEXITCODE" }
 }
 
+# Generates a cryptographically random password meeting Windows complexity requirements without XML metacharacters.
+function New-RandomPassword([int]$length = 32) {
+    $upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ'
+    $lower = 'abcdefghijkmnopqrstuvwxyz'
+    $digits = '23456789'
+    $symbols = '!@#%-_=+'
+    $all = $upper + $lower + $digits + $symbols
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        function Get-RandomChar([string]$alphabet) {
+            $buf = New-Object byte[] 1
+            $limit = 256 - (256 % $alphabet.Length)
+            do { $rng.GetBytes($buf) } while ($buf[0] -ge $limit)
+            $alphabet[$buf[0] % $alphabet.Length]
+        }
+        $chars = [Collections.Generic.List[char]]::new()
+        $chars.Add((Get-RandomChar $upper))
+        $chars.Add((Get-RandomChar $lower))
+        $chars.Add((Get-RandomChar $digits))
+        $chars.Add((Get-RandomChar $symbols))
+        while ($chars.Count -lt $length) { $chars.Add((Get-RandomChar $all)) }
+        for ($i = $chars.Count - 1; $i -gt 0; $i--) {
+            $max = [uint64]($i + 1)
+            $buf = New-Object byte[] 4
+            $span = [uint64][uint32]::MaxValue + 1
+            $limit = $span - ($span % $max)
+            do {
+                $rng.GetBytes($buf)
+                $val = [uint64][BitConverter]::ToUInt32($buf, 0)
+            } while ($val -ge $limit)
+            $j = [int]($val % $max)
+            $tmp = $chars[$i]; $chars[$i] = $chars[$j]; $chars[$j] = $tmp
+        }
+        return -join $chars
+    } finally {
+        $rng.Dispose()
+    }
+}
+
+# Returns the single exact RDN value from an X.500 distinguished name, or $null if absent or duplicated.
+function Get-CertificateRdnValue([string]$distinguishedName, [string]$attribute) {
+    $values = [Collections.Generic.List[string]]::new()
+    $i = 0
+    $len = $distinguishedName.Length
+    while ($i -lt $len) {
+        while ($i -lt $len -and ($distinguishedName[$i] -eq ' ' -or $distinguishedName[$i] -eq ',')) { $i++ }
+        $keyStart = $i
+        while ($i -lt $len -and $distinguishedName[$i] -ne '=') { $i++ }
+        if ($i -ge $len) { break }
+        $key = $distinguishedName.Substring($keyStart, $i - $keyStart).Trim()
+        $i++
+        while ($i -lt $len -and $distinguishedName[$i] -eq ' ') { $i++ }
+        $sb = [Text.StringBuilder]::new()
+        if ($i -lt $len -and $distinguishedName[$i] -eq '"') {
+            $i++
+            while ($i -lt $len) {
+                $ch = $distinguishedName[$i]; $i++
+                if ($ch -eq '\' -and $i -lt $len) {
+                    $null = $sb.Append($distinguishedName[$i]); $i++
+                } elseif ($ch -eq '"') {
+                    break
+                } else {
+                    $null = $sb.Append($ch)
+                }
+            }
+            while ($i -lt $len -and $distinguishedName[$i] -ne ',') { $i++ }
+        } else {
+            while ($i -lt $len -and $distinguishedName[$i] -ne ',') {
+                $ch = $distinguishedName[$i]; $i++
+                if ($ch -eq '\' -and $i -lt $len) {
+                    $null = $sb.Append($distinguishedName[$i]); $i++
+                } else {
+                    $null = $sb.Append($ch)
+                }
+            }
+        }
+        if ($key.Equals($attribute, [StringComparison]::OrdinalIgnoreCase)) {
+            $values.Add($sb.ToString().Trim())
+        }
+    }
+    if ($values.Count -ne 1) { return $null }
+    return $values[0]
+}
+
+# Verifies a Microsoft Authenticode signature by status, exact signer/root O RDN, Code Signing EKU and optional thumbprint.
+function Test-MicrosoftAuthenticode([string]$path, [string]$expectedThumbprint) {
+    $signature = Get-AuthenticodeSignature -LiteralPath $path
+    if ($signature.Status -ne 'Valid' -or -not $signature.SignerCertificate) {
+        return $false
+    }
+    $cert = $signature.SignerCertificate
+    if ($expectedThumbprint -and $cert.Thumbprint.ToUpperInvariant() -ne $expectedThumbprint.ToUpperInvariant()) {
+        return $false
+    }
+    if ((Get-CertificateRdnValue $cert.Subject 'O') -ne 'Microsoft Corporation') {
+        return $false
+    }
+    $hasCodeSigningEku = $false
+    foreach ($ext in $cert.Extensions) {
+        if ($ext -is [Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]) {
+            foreach ($oid in $ext.EnhancedKeyUsages) {
+                if ($oid.Value -eq '1.3.6.1.5.5.7.3.3') { $hasCodeSigningEku = $true }
+            }
+        }
+    }
+    if (-not $hasCodeSigningEku) {
+        return $false
+    }
+    $chain = [Security.Cryptography.X509Certificates.X509Chain]::new()
+    try {
+        # Get-AuthenticodeSignature already validates trust and revocation; inspect chain structure without duplicating online CRL calls.
+        $chain.ChainPolicy.RevocationMode = [Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
+        if (-not $chain.Build($cert) -or $chain.ChainElements.Count -lt 1) {
+            return $false
+        }
+        $rootCert = $chain.ChainElements[$chain.ChainElements.Count - 1].Certificate
+        if ((Get-CertificateRdnValue $rootCert.Subject 'O') -ne 'Microsoft Corporation') {
+            return $false
+        }
+    } finally {
+        $chain.Dispose()
+    }
+    return $true
+}
+
+function Assert-NotReparsePoint([string]$path) {
+    $item = Get-Item -LiteralPath $path -Force
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Refusing to use reparse point: $path"
+    }
+    return $item
+}
+
+function Test-PathUnderDirectory([string]$child, [string]$parent, [switch]$AllowEqual) {
+    $fullChild = [IO.Path]::GetFullPath($child).TrimEnd('\', '/')
+    $fullParent = [IO.Path]::GetFullPath($parent).TrimEnd('\', '/')
+    if ($fullChild.Equals($fullParent, [StringComparison]::OrdinalIgnoreCase)) {
+        return [bool]$AllowEqual
+    }
+    return $fullChild.StartsWith("$fullParent\", [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Read-WorkMarker([string]$path) {
+    $item = Assert-NotReparsePoint $path
+    if ($item.PSIsContainer) { throw "Work marker is not a file: $path" }
+    $raw = [IO.File]::ReadAllText($path, [Text.UTF8Encoding]::new($false))
+    return $raw | ConvertFrom-Json
+}
+
+function Write-WorkMarker([string]$path, [hashtable]$data) {
+    $json = $data | ConvertTo-Json -Depth 4
+    $tmp = "$path.$(([guid]::NewGuid()).ToString('N')).tmp"
+    try {
+        [IO.File]::WriteAllText($tmp, $json, [Text.UTF8Encoding]::new($false))
+        Move-Item -LiteralPath $tmp -Destination $path -Force
+    } finally {
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function Assert-OwnedWorkDirectory([string]$workDir, [string]$markerFile, [string]$expectedOutput) {
+    $item = Assert-NotReparsePoint $workDir
+    if (-not $item.PSIsContainer) {
+        throw "$workDir already exists and is not a directory. Choose another -Output or remove it yourself."
+    }
+    if (-not (Test-Path -LiteralPath $markerFile)) {
+        throw "$workDir already exists without a Runherd ownership marker ($markerFile). Refusing to delete or modify it."
+    }
+    try {
+        $existing = Read-WorkMarker $markerFile
+    } catch {
+        throw "$workDir has an invalid Runherd ownership marker ($markerFile): $($_.Exception.Message)"
+    }
+    if ($existing.schema -ne 1 -or $existing.kind -ne 'runherd-windows-image-build') {
+        throw "$workDir is not owned by Runherd Windows image builder. Refusing to delete or modify it."
+    }
+    $parsedBuildId = [guid]::Empty
+    if (-not $existing.buildId -or -not [guid]::TryParse("$($existing.buildId)", [ref]$parsedBuildId)) {
+        throw "$workDir has an invalid buildId in $markerFile."
+    }
+    if (-not $existing.output) {
+        throw "$workDir has no output recorded in $markerFile."
+    }
+    $recordedOutput = [IO.Path]::GetFullPath("$($existing.output)")
+    if (-not $recordedOutput.Equals([IO.Path]::GetFullPath($expectedOutput), [StringComparison]::OrdinalIgnoreCase)) {
+        throw "$workDir belongs to a different output ($recordedOutput), not $expectedOutput. Refusing to delete or modify it."
+    }
+    if ($existing.vmId) {
+        $parsedVmId = [guid]::Empty
+        if (-not [guid]::TryParse("$($existing.vmId)", [ref]$parsedVmId)) {
+            throw "$workDir has an invalid vmId in $markerFile."
+        }
+    }
+    if ($existing.hiveName -and "$($existing.hiveName)" -notmatch '^runherd-image-[0-9a-fA-F]{32}$') {
+        throw "$workDir has an invalid hiveName in $markerFile."
+    }
+    return $existing
+}
+
 # Downloads a file, unless it is there from an earlier run, and returns its path.
 function Get-File([string]$url, [string]$name, [string]$checksum) {
+    if ($checksum -notmatch '^[A-Fa-f0-9]{64}$') {
+        throw "Invalid SHA-256 checksum for $name."
+    }
     $file = Join-Path $downloads $name
     if (-not (Test-Path -LiteralPath $file) -or (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $checksum) {
         Write-Step "Downloading $url"
-        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $file
-        if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $checksum) {
-            throw "$url does not match the checksum that is published for it. Try again, and do not trust it if this stays."
+        $tmp = "$file.$(([guid]::NewGuid()).ToString('N')).part"
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $tmp
+            if ((Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash -ne $checksum) {
+                throw "$url does not match the checksum that is published for it. Try again, and do not trust it if this stays."
+            }
+            Move-Item -LiteralPath $tmp -Destination $file -Force
+        } finally {
+            if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
         }
     }
     $file
@@ -240,7 +694,7 @@ function Get-Release([string]$repository, [string]$name) {
     $release = Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/$repository/releases/latest"
     $name = $name -f $release.tag_name.TrimStart('v')
     $asset = @($release.assets | Where-Object { $_.name -like $name })
-    if ($asset.Count -ne 1 -or $asset[0].digest -notlike 'sha256:*') {
+    if ($asset.Count -ne 1 -or $asset[0].digest -notmatch '^sha256:[A-Fa-f0-9]{64}$') {
         throw "The latest release of https://github.com/$repository has no file $name with a checksum."
     }
     Get-File $asset[0].browser_download_url $asset[0].name $asset[0].digest.Substring(7)
@@ -248,13 +702,22 @@ function Get-Release([string]$repository, [string]$name) {
 
 # Returns the checksum of a file from a published list.
 function Get-Checksum([string]$url, [string]$name) {
-    $list = Join-Path $downloads 'checksums.txt'
-    Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $list
-    foreach ($line in Get-Content -LiteralPath $list) {
-        $checksum, $file = $line -split '\s+', 2
-        if ($file -eq $name) { return $checksum }
+    $list = Join-Path $downloads "checksums-$(([guid]::NewGuid()).ToString('N')).txt"
+    try {
+        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $list
+        foreach ($line in Get-Content -LiteralPath $list) {
+            $checksum, $file = $line -split '\s+', 2
+            if ($file -eq $name) {
+                if ($checksum -notmatch '^[A-Fa-f0-9]{64}$') {
+                    throw "$url has an invalid SHA-256 checksum for $name."
+                }
+                return $checksum
+            }
+        }
+        throw "$url has no checksum for $name."
+    } finally {
+        if (Test-Path -LiteralPath $list) { Remove-Item -LiteralPath $list -Force -ErrorAction SilentlyContinue }
     }
-    throw "$url has no checksum for $name."
 }
 
 # Runs a script block while the disk is mounted, with the number that Windows gave to it.
@@ -286,8 +749,15 @@ function Set-BootManager([string]$boot, [string]$drive) {
 
 # Changes the registry of the Windows on the disk: values by name, by key. Numbers become DWORDs.
 function Set-Registry([string]$hive, [hashtable]$keys) {
-    Invoke-Native reg.exe load $root $hive
+    $loaded = $false
+    $tryFailed = $false
+    if ($marker) {
+        $marker.hiveName = $hiveName
+        Write-WorkMarker -Path $markerPath -Data $marker
+    }
     try {
+        Invoke-Native reg.exe load $root $hive
+        $loaded = $true
         foreach ($key in $keys.Keys) {
             Invoke-Native reg.exe add "$root\$key" /f
             foreach ($name in $keys[$key].Keys) {
@@ -296,8 +766,39 @@ function Set-Registry([string]$hive, [hashtable]$keys) {
                 Invoke-Native reg.exe add "$root\$key" /v $name /t $type /d $value /f
             }
         }
+    } catch {
+        $tryFailed = $true
+        throw
     } finally {
-        Invoke-Native reg.exe unload $root
+        if ($loaded) {
+            $unloaded = $false
+            $lastErr = $null
+            for ($i = 0; $i -lt 3; $i++) {
+                try {
+                    [GC]::Collect()
+                    [GC]::WaitForPendingFinalizers()
+                    Invoke-Native reg.exe unload $root
+                    $unloaded = $true
+                    break
+                } catch {
+                    $lastErr = $_
+                    Start-Sleep -Milliseconds 500
+                }
+            }
+            if ($unloaded) {
+                if ($marker) {
+                    $marker.hiveName = ''
+                    Write-WorkMarker -Path $markerPath -Data $marker
+                }
+            } elseif (-not $tryFailed) {
+                throw $lastErr
+            } else {
+                Write-Warning "Could not unload registry hive $root : $($lastErr.Exception.Message)"
+            }
+        } elseif ($marker) {
+            $marker.hiveName = ''
+            Write-WorkMarker -Path $markerPath -Data $marker
+        }
     }
 }
 
@@ -392,14 +893,25 @@ function Stop-Guest {
 # --- Checks ---
 
 $paths = $ExecutionContext.SessionState.Path # it knows the current folder, which .NET does not
-$Output = $paths.GetUnresolvedProviderPathFromPSPath($Output)
+$Output = [IO.Path]::GetFullPath($paths.GetUnresolvedProviderPathFromPSPath($Output))
 if ($Output -notmatch '^[A-Za-z]:\\.+\.vhdx$') { throw "-Output has to be a .vhdx file on a disk of this machine, not $Output." }
 if (Test-Path -LiteralPath $Output) { throw "$Output exists already. Choose another name." }
+$work = "$Output.work"
 if ($Refresh) {
     $old = Get-Item -LiteralPath $Refresh
+    if (Test-PathUnderDirectory $old.FullName $work -AllowEqual) {
+        throw "-Refresh cannot point inside the work directory $work."
+    }
     $space = $old.Length + 5GB
 } else {
     $Iso = (Get-Item -LiteralPath $Iso).FullName
+    if ($IsoSha256) {
+        Write-Step "Checking SHA-256 of $Iso"
+        $actualIsoHash = (Get-FileHash -LiteralPath $Iso -Algorithm SHA256).Hash
+        if ($actualIsoHash -ne $IsoSha256.ToUpperInvariant()) {
+            throw "$Iso does not match -IsoSha256 (got $actualIsoHash)."
+        }
+    }
     if ($Provision) { $Provision = (Get-Item -LiteralPath $Provision).FullName }
     $switches = @(Get-VMSwitch | ForEach-Object { $_.Name })
     if ($switches -notcontains $SwitchName) {
@@ -411,24 +923,67 @@ if ($Refresh) {
 # The types of the partitions that Windows is on and that a machine starts from.
 $ordinary = '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}'
 $system = '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'
-$root = 'HKLM\runherd-image'
-$work = "$Output.work"
+$buildId = [guid]::NewGuid().ToString()
+$hiveName = "runherd-image-$(([guid]::NewGuid()).ToString('N'))"
+$root = "HKLM\$hiveName"
+$markerPath = Join-Path $work '.runherd-image-work.json'
 $downloads = "$work\downloads"
 $vhd = "$work\disk.vhdx"
+$marker = $null
+$ownsWork = $false
+$mountedIso = $false
+$password = $null
+$adminPassword = $null
 $vm = $null
 try {
     # --- What an earlier run has left behind ---
 
-    foreach ($leftover in @(Get-VM | Where-Object { "$($_.Path)".StartsWith("$work\", 'OrdinalIgnoreCase') })) {
-        if ($leftover.State -ne 'Off') { Stop-VM -VM $leftover -TurnOff -Force }
-        Remove-VM -VM $leftover -Force
+    $existingMarker = $null
+    if (Test-Path -LiteralPath $work) {
+        $existingMarker = Assert-OwnedWorkDirectory -WorkDir $work -MarkerFile $markerPath -ExpectedOutput $Output
+        $ownsWork = $true
+        if ($existingMarker.vmId) {
+            $leftover = Get-VM -Id ([guid]$existingMarker.vmId) -ErrorAction SilentlyContinue
+            if ($leftover) {
+                if (-not (Test-PathUnderDirectory $leftover.Path $work -AllowEqual)) {
+                    throw "Recorded VM $($leftover.Id) lives at $($leftover.Path), outside $work. Refusing to remove it."
+                }
+                if ($leftover.State -ne 'Off') { Stop-VM -VM $leftover -TurnOff -Force }
+                Remove-VM -VM $leftover -Force
+            }
+        }
+        if ($existingMarker.hiveName) {
+            if ([Microsoft.Win32.Registry]::LocalMachine.GetSubKeyNames() -contains "$($existingMarker.hiveName)") {
+                Invoke-Native reg.exe unload "HKLM\$($existingMarker.hiveName)"
+            }
+        }
+        if (Test-Path -LiteralPath $vhd) {
+            $null = Assert-NotReparsePoint $vhd
+            try {
+                if ((Get-DiskImage -ImagePath $vhd -ErrorAction SilentlyContinue).Attached) {
+                    Dismount-VHD -Path $vhd
+                }
+            } catch { } # it is mounted only if that run was killed
+            Remove-Item -LiteralPath $vhd -Force
+        }
+    } else {
+        $null = New-Item -Path $work -ItemType Directory
+        $null = Assert-NotReparsePoint $work
+        $ownsWork = $true
     }
-    if ([Microsoft.Win32.Registry]::LocalMachine.GetSubKeyNames() -contains 'runherd-image') { Invoke-Native reg.exe unload $root }
-    if (Test-Path -LiteralPath $vhd) {
-        try { Dismount-VHD -Path $vhd } catch { } # it is mounted only if that run was killed
-        Remove-Item -LiteralPath $vhd -Force
+    $marker = @{
+        schema = 1
+        kind = 'runherd-windows-image-build'
+        output = $Output
+        buildId = $buildId
+        hiveName = ''
+        vmId = ''
+        vmName = ''
+        createdAt = (Get-Date).ToUniversalTime().ToString('o')
     }
+    Write-WorkMarker -Path $markerPath -Data $marker
     $null = New-Item -Path $downloads -ItemType Directory -Force
+    $null = Assert-NotReparsePoint $downloads
     $free = [IO.DriveInfo]::new($Output.Substring(0, 2)).AvailableFreeSpace
     if ($free -lt $space) {
         throw ('This needs {0:n0} GB on drive {1}, but only {2:n0} GB are free.' -f ($space / 1GB), $Output.Substring(0, 2), ($free / 1GB))
@@ -438,8 +993,15 @@ try {
 
     if (-not $Refresh) {
         Write-Step "Reading $Iso"
-        if (-not (Get-DiskImage -ImagePath $Iso).Attached) { $null = Mount-DiskImage -ImagePath $Iso }
-        $sources = "$((Get-DiskImage -ImagePath $Iso | Get-Volume).DriveLetter):\sources"
+        if (-not (Get-DiskImage -ImagePath $Iso).Attached) {
+            $null = Mount-DiskImage -ImagePath $Iso -PassThru
+            $mountedIso = $true
+        }
+        $vol = Get-DiskImage -ImagePath $Iso | Get-Volume
+        if (-not $vol -or -not $vol.DriveLetter) {
+            throw "Windows gave no drive letter to $Iso."
+        }
+        $sources = "$($vol.DriveLetter):\sources"
         $wim = Get-Item -Path $sources\install.wim, $sources\install.esd -ErrorAction SilentlyContinue | Select-Object -First 1
         if (-not $wim) { throw "$Iso is not a medium for installing Windows, because it has no install.wim." }
         # 9 is x64. Without a desktop, jobs cannot open windows.
@@ -480,10 +1042,15 @@ try {
         if (-not $WithoutBuildTools) {
             # Microsoft publishes no checksum for this small program, which loads the rest, but signs it.
             $tools = "$downloads\vs_buildtools.exe"
-            Invoke-WebRequest -UseBasicParsing -Uri https://aka.ms/vs/stable/vs_buildtools.exe -OutFile $tools
-            $signature = Get-AuthenticodeSignature -LiteralPath $tools
-            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notlike '*O=Microsoft Corporation*') {
-                throw "$tools has no valid signature of Microsoft."
+            $toolsTmp = "$tools.$(([guid]::NewGuid()).ToString('N')).part"
+            try {
+                Invoke-WebRequest -UseBasicParsing -Uri https://aka.ms/vs/stable/vs_buildtools.exe -OutFile $toolsTmp
+                if (-not (Test-MicrosoftAuthenticode -Path $toolsTmp -ExpectedThumbprint $BuildToolsThumbprint)) {
+                    throw "$toolsTmp has no valid Microsoft Authenticode signature matching the required policy."
+                }
+                Move-Item -LiteralPath $toolsTmp -Destination $tools -Force
+            } finally {
+                if (Test-Path -LiteralPath $toolsTmp) { Remove-Item -LiteralPath $toolsTmp -Force -ErrorAction SilentlyContinue }
             }
             $installers['vs_buildtools.exe'] = $tools
         }
@@ -491,7 +1058,8 @@ try {
         # --- A disk with Windows, ready for its first start ---
 
         Write-Step "Copying $($image.ImageName) to a new disk"
-        $password = 'Rh-' + [guid]::NewGuid().ToString('N')
+        $password = New-RandomPassword 32
+        $adminPassword = New-RandomPassword 32
         $null = New-VHD -Path $vhd -Dynamic -SizeBytes 64GB -BlockSizeBytes 1MB
         Use-Disk {
             param($disk)
@@ -549,18 +1117,29 @@ try {
             Install-Runners $drive
             [IO.Compression.ZipFile]::ExtractToDirectory($powershell, "$drive\Program Files\PowerShell\7")
             Set-Content -Path $drive\runherd\start.cmd -Value ($start -split '\r?\n') -Encoding Ascii
-            Set-Content -Path $drive\runherd\extend.txt -Value 'select volume=C', 'extend noerr' -Encoding Ascii
+            Set-Content -Path $drive\runherd\extend.txt -Value 'select volume=C', 'extend' -Encoding Ascii
+            Set-Content -Path $drive\runherd\extend.ps1 -Value $extend -Encoding Ascii
             $setup = "$drive\runherd\setup"
             $null = New-Item -Path $setup -ItemType Directory
             foreach ($name in $installers.Keys) { Copy-Item -LiteralPath $installers[$name] -Destination $setup\$name }
             Set-Content -Path $setup\install.ps1 -Value $install -Encoding Ascii
-            Set-Content -Path $setup\finish.ps1 -Value $finish -Encoding Ascii
+            Set-Content -Path $setup\finish.ps1 -Value ($waitRunherdTaskSource + "`r`n" + $finish.ToString()) -Encoding Ascii
             if ($Provision) { Copy-Item -LiteralPath $Provision -Destination $setup\provision.ps1 }
 
             $language = "$(@($image.Languages)[0])".Split(' ')[0]
-            $answers = [IO.File]::ReadAllText("$PSScriptRoot\autounattend.xml").Replace('{language}', $language).Replace('{password}', $password)
-            $answers = if ($ProductKey) { $answers.Replace('{key}', $ProductKey) } else { $answers.Replace('<ProductKey>{key}</ProductKey>', '') }
-            [IO.File]::WriteAllText("$drive\unattend.xml", $answers)
+            $answers = [IO.File]::ReadAllText("$PSScriptRoot\autounattend.xml")
+            $answers = $answers.Replace('{language}', [Security.SecurityElement]::Escape($language))
+            $answers = $answers.Replace('{adminPassword}', [Security.SecurityElement]::Escape($adminPassword))
+            $answers = $answers.Replace('{password}', [Security.SecurityElement]::Escape($password))
+            $answers = if ($ProductKey) {
+                $answers.Replace('{key}', [Security.SecurityElement]::Escape($ProductKey))
+            } else {
+                $answers.Replace('<ProductKey>{key}</ProductKey>', '')
+            }
+            if ($answers -match '\{(language|key|password|adminPassword)\}') {
+                throw 'Unresolved placeholder left in autounattend.xml.'
+            }
+            [IO.File]::WriteAllText("$drive\unattend.xml", $answers, [Text.UTF8Encoding]::new($false))
         }
 
         # --- The installation ---
@@ -577,6 +1156,9 @@ try {
             SwitchName = $SwitchName
         }
         $vm = New-VM @machine
+        $marker.vmId = $vm.Id.ToString()
+        $marker.vmName = $vm.Name
+        Write-WorkMarker -Path $markerPath -Data $marker
         $processors = [Math]::Min(8, [Environment]::ProcessorCount)
         Set-VM -VM $vm -ProcessorCount $processors -StaticMemory -CheckpointType Disabled -AutomaticCheckpointsEnabled $false
         Start-VM -VM $vm
@@ -586,21 +1168,41 @@ try {
         Invoke-Step finish 60
         if ($Provision) { Invoke-Step provision 240 }
         Stop-Guest
-        # What Windows does once after such changes, it does now and not in every VM.
+        # What Windows does once after such changes, it does now and not in every VM. This also confirms AutoLogon via
+        # the LSA secret and a fresh runherd task exit code of 0.
         Write-Step 'Starting it once more'
         Start-VM -VM $vm
-        Remove-PSSession -Session (Connect-Guest)
-        Start-Sleep -Seconds 120
+        $session = Connect-Guest
+        try {
+            Start-Sleep -Seconds 120
+            Invoke-Command -Session $session -ScriptBlock ([scriptblock]::Create("$waitRunherdTaskSource`r`nWait-RunherdTask"))
+        } finally {
+            Remove-PSSession -Session $session
+        }
         Stop-Guest
         Remove-VM -VM $vm -Force
         $vm = $null
+        $marker.vmId = ''
+        $marker.vmName = ''
+        Write-WorkMarker -Path $markerPath -Data $marker
 
         Use-Disk {
             param($disk)
             $drive = Get-Drive $disk $ordinary
-            foreach ($rubbish in 'runherd\setup', 'unattend.xml', 'Windows\Panther\unattend.xml', 'pagefile.sys', 'swapfile.sys',
+            foreach ($rubbish in 'runherd\setup', 'runherd\start.status', 'runherd\extend.log', 'runherd\extend.err.log',
+                'unattend.xml', 'Windows\Panther\UnattendGC', 'Windows\Panther\Unattend', 'Windows\Panther\unattend*.xml',
+                'Windows\Panther\*.log', 'Windows\Panther\*.xml', 'Windows\Panther\*.etl',
+                'Windows\System32\Sysprep\Panther', 'Windows\System32\Sysprep\unattend*.xml',
+                'Windows\inf\setupapi*.log', 'Windows\Logs\CBS\*', 'Windows\Logs\DISM\*', 'Windows\Logs\MoSetup\*',
+                'Windows\debug\*', 'pagefile.sys', 'swapfile.sys',
                 'Windows\Temp\*', 'Windows\SoftwareDistribution\Download\*', 'Users\runner\AppData\Local\Temp\*') {
                 Remove-Item -Path $drive\$rubbish -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            foreach ($sensitive in 'runherd\setup', 'unattend.xml', 'Windows\Panther\unattend.xml',
+                'Windows\Panther\UnattendGC', 'Windows\Panther\Unattend', 'Windows\System32\Sysprep\unattend.xml') {
+                if (Test-Path -LiteralPath "$drive\$sensitive") {
+                    throw "Sensitive unattended build artifact could not be removed: $drive\$sensitive"
+                }
             }
             Set-BootManager (Get-Drive $disk $system) $drive
         }
@@ -611,13 +1213,21 @@ try {
     Write-Step 'Compacting the image'
     Use-Disk { Optimize-VHD -Path $vhd -Mode Full } -ReadOnly
     Move-Item -LiteralPath $vhd -Destination $Output
-    Remove-Item -LiteralPath $work -Recurse -Force
+    if ($ownsWork) {
+        $currentMarker = Assert-OwnedWorkDirectory -WorkDir $work -MarkerFile $markerPath -ExpectedOutput $Output
+        if ("$($currentMarker.buildId)" -ne $buildId) {
+            throw "Work directory $work ownership changed during build. Refusing to delete it."
+        }
+        Remove-Item -LiteralPath $work -Recurse -Force
+    }
     Write-Step ('Done: {0} ({1:n1} GB)' -f $Output, ((Get-Item -LiteralPath $Output).Length / 1GB))
     Write-Host "`nNext, on a machine of your Runherd server:`n  runherd image import windows-x64 `"$Output`""
     Write-Host "Then, on the server itself:`n  runherd image list`n  runherd image activate ID"
 } catch {
-    if ($vm) { Write-Warning "The VM stays as it is until the next run, so that you can have a look: vmconnect.exe localhost `"$($vm.Name)`" (user runner, password $password)" }
+    if ($vm) { Write-Warning "The VM stays as it is until the next run, so that you can have a look: vmconnect.exe localhost `"$($vm.Name)`" (user runner; the password is not printed)" }
     throw
 } finally {
-    if ($Iso) { $null = Dismount-DiskImage -ImagePath $Iso -ErrorAction SilentlyContinue }
+    $password = $null
+    $adminPassword = $null
+    if ($mountedIso -and $Iso) { $null = Dismount-DiskImage -ImagePath $Iso -ErrorAction SilentlyContinue }
 }

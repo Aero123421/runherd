@@ -52,6 +52,8 @@ sudo runherd image activate ID
 
 | Option | Effect |
 |---|---|
+| `-IsoSha256 <hex>` | checks the SHA-256 hash of the ISO before mounting it |
+| `-BuildToolsThumbprint <hex>` | additionally pins the expected SHA-1 Authenticode signer thumbprint of `vs_buildtools.exe` |
 | `-ProductKey XXXXX-…` | installs with your product key. If your machines run Windows Server Datacenter, [special keys](https://learn.microsoft.com/windows-server/get-started/automatic-vm-activation) activate VMs with Windows Server on them. |
 | `-Provision my.ps1` | runs your own script at the end, in Windows PowerShell and with all rights, to add what your jobs need |
 | `-WithoutBuildTools` | leaves out the Visual Studio Build Tools |
@@ -88,5 +90,8 @@ for anything else.**
 
 ## If it fails
 
-The script stops at the first error. If it has already made a VM, it tells you how to look at its screen. When you run it
-again, it removes what is left and starts from the beginning, but does not download everything again.
+The script stops at the first error. If it has already made a VM, it tells you how to look at its screen (without printing
+the password). When you run it again for the same `-Output`, it verifies the ownership marker in `<output>.work`, removes
+only what the previous run recorded, and starts from the beginning without downloading everything again. An unrelated
+`<output>.work` directory without a matching marker is left untouched. If you mounted the ISO before running the script,
+it stays mounted when the script finishes.
