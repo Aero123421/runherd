@@ -7,6 +7,8 @@ import (
 	"errors"
 	"os"
 	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -71,5 +73,64 @@ func TestHelperTimeout(t *testing.T) {
 	}
 	if !errors.Is(lines.Err(), errHelperTimeout) {
 		t.Fatalf("err = %v, want %v", lines.Err(), errHelperTimeout)
+	}
+}
+
+func TestReadHelperEOFIsError(t *testing.T) {
+	t.Run("eof before any line fails", func(t *testing.T) {
+		w := newWatched(nil)
+		err := w.readHelper(t.Context(), strings.NewReader(""), func() (uint32, error) { return 0, nil }, nil)
+		if !errors.Is(err, errHelperEnded) {
+			t.Fatalf("err = %v, want %v", err, errHelperEnded)
+		}
+	})
+
+	t.Run("eof after valid line with exit code 0 fails", func(t *testing.T) {
+		w := newWatched(nil)
+		okCalls := 0
+		err := w.readHelper(t.Context(), strings.NewReader("12\n"), func() (uint32, error) { return 0, nil }, func() { okCalls++ })
+		if okCalls != 1 {
+			t.Fatalf("onOK calls = %d, want 1", okCalls)
+		}
+		if !errors.Is(err, errHelperEnded) {
+			t.Fatalf("err = %v, want %v", err, errHelperEnded)
+		}
+	})
+
+	t.Run("eof after valid line with nonzero exit code includes code", func(t *testing.T) {
+		w := newWatched(nil)
+		err := w.readHelper(t.Context(), strings.NewReader("5\n"), func() (uint32, error) { return 42, nil }, nil)
+		if !errors.Is(err, errHelperEnded) || !strings.Contains(err.Error(), "42") {
+			t.Fatalf("err = %v, want errHelperEnded with exit code 42", err)
+		}
+	})
+
+	t.Run("canceled context returns nil", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		w := newWatched(nil)
+		if err := w.readHelper(ctx, strings.NewReader(""), func() (uint32, error) { return 1, nil }, nil); err != nil {
+			t.Fatalf("err = %v, want nil", err)
+		}
+	})
+}
+
+func TestHelperEndCloseIdempotent(t *testing.T) {
+	var h helper
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			h.end()
+		}()
+		go func() {
+			defer wg.Done()
+			_ = h.Close()
+		}()
+	}
+	wg.Wait()
+	if _, err := h.exitCode(); err == nil {
+		t.Fatal("expected error from exitCode after Close")
 	}
 }

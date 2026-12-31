@@ -62,7 +62,7 @@ func Install(ctx context.Context, d Definition) error {
 	if err := Allowed(); err != nil {
 		return err
 	}
-	return settled(ctx, d.Role, install(ctx, d))
+	return install(ctx, d)
 }
 
 // Check finds out whether the server's directories are there and it can write to them.
@@ -125,6 +125,11 @@ const (
 	settleInterval = 500 * time.Millisecond
 )
 
+// errDidNotStayUp marks a confirmed settle failure (the service stopped or
+// exited during the startup window), as opposed to a status query error or
+// caller cancellation where the service state is unknown.
+var errDidNotStayUp = errors.New("the service does not stay up")
+
 // settled notices a service that ends right after its start or fails during a
 // slow initialization.
 func settled(ctx context.Context, r Role, err error) error {
@@ -163,7 +168,7 @@ func settledWith(
 			if w := words(ctx, r); w != "" {
 				said = ", its last words are: " + w
 			}
-			return fmt.Errorf("the service does not stay up%s (see `%s`)", said, Logs(r))
+			return fmt.Errorf("%w%s (see `%s`)", errDidNotStayUp, said, Logs(r))
 		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {

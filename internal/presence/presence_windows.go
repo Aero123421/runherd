@@ -10,6 +10,7 @@ import (
 	"os"
 	"runtime"
 	"strconv"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -47,12 +48,13 @@ func (w *Watcher) run(ctx context.Context) {
 		})
 		return
 	}
-	watched := map[uint32]bool{}
+	pending := map[uint32]bool{}
 	failing := map[uint32]bool{}
 	current := map[uint32]uint64{}
 	var nextGen uint64
 	type end struct {
 		session uint32
+		gen     uint64
 		err     error
 	}
 	type report struct {
@@ -63,7 +65,7 @@ func (w *Watcher) run(ctx context.Context) {
 	healthy := make(chan report, 16)
 	activeErr := false
 	updateBlind := func() {
-		if !activeErr && len(failing) == 0 {
+		if !activeErr && len(failing) == 0 && len(pending) == 0 {
 			w.clearBlind()
 		}
 	}
@@ -85,47 +87,67 @@ func (w *Watcher) run(ctx context.Context) {
 					delete(failing, s)
 				}
 			}
-			updateBlind()
-		}
-		for _, s := range sessions {
-			if watched[s] {
-				continue
-			}
-			watched[s] = true
-			nextGen++
-			gen := nextGen
-			current[s] = gen
-			go func() {
-				err := w.follow(ctx, s, func() {
-					select {
-					case healthy <- report{s, gen}:
-					default:
-					}
-				})
-				select {
-				case ended <- end{s, err}:
-				case <-ctx.Done():
+			for s := range pending {
+				if !present[s] {
+					delete(pending, s)
 				}
-			}()
+			}
+			for _, s := range sessions {
+				// A session can disappear from one enumeration while its
+				// helper is still running. Keep its generation until exit.
+				if _, watched := current[s]; watched {
+					continue
+				}
+				pending[s] = true
+				nextGen++
+				gen := nextGen
+				current[s] = gen
+				go func() {
+					err := w.follow(ctx, s, func() {
+						select {
+						case healthy <- report{s, gen}:
+						default:
+						}
+					})
+					select {
+					case ended <- end{s, gen, err}:
+					case <-ctx.Done():
+					}
+				}()
+			}
+			updateBlind()
 		}
 		select {
 		case <-ctx.Done():
 			return
 		case r := <-healthy:
 			if current[r.session] == r.gen {
+				delete(pending, r.session)
 				delete(failing, r.session)
 				updateBlind()
 			}
 		case e := <-ended:
-			delete(watched, e.session)
-			if e.err != nil {
-				failing[e.session] = true
-				w.blinded(e.err)
+			if current[e.session] != e.gen {
+				continue
 			}
-			select { // not in a hurry when it fails at once
-			case <-ctx.Done():
-				return
-			case <-t.C:
+			delete(current, e.session)
+			if errors.Is(e.err, errNoSessionToken) {
+				delete(pending, e.session)
+				delete(failing, e.session)
+				updateBlind()
+			} else if e.err != nil {
+				delete(pending, e.session)
+				failing[e.session] = true
+				if ctx.Err() == nil {
+					w.blinded(e.err)
+				}
+			}
+			if e.err != nil {
+				select { // not in a hurry when it fails at once
+				case <-ctx.Done():
+					return
+				case <-t.C:
+				}
 			}
 		case <-t.C:
 		}
@@ -161,24 +183,47 @@ func Helper(ctx context.Context, pipe string) error {
 
 const helperTimeout = 20 * time.Second
 
-var errHelperTimeout = errors.New("the program that looks for input stopped responding")
+const stillActive = 259 // STILL_ACTIVE
+
+var (
+	errHelperTimeout  = errors.New("the program that looks for input stopped responding")
+	errHelperEnded    = errors.New("the program that looks for input has ended")
+	errNoSessionToken = errors.New("nobody is signed in to the session")
+)
 
 // follow watches a session until its user signs out or the helper hangs.
 func (w *Watcher) follow(ctx context.Context, session uint32, onOK func()) error {
 	h, err := startHelper(session)
 	if errors.Is(err, windows.ERROR_NO_TOKEN) {
-		return nil // nobody is signed in
+		return errNoSessionToken // nobody is signed in
 	}
 	if err != nil {
 		return err
 	}
 	h.ctx = ctx
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(done)
+		h.end()
+	})
 	defer h.Close()
-	defer context.AfterFunc(ctx, h.end)()
-	heard := false
-	lines := bufio.NewScanner(h)
+	defer func() {
+		if !stop() {
+			<-done
+		}
+	}()
+	return w.readHelper(ctx, h, h.exitCode, onOK)
+}
+
+func (w *Watcher) readHelper(ctx context.Context, r io.Reader, exitCode func() (uint32, error), onOK func()) error {
+	type deadliner interface {
+		setDeadline(time.Time)
+	}
+	lines := bufio.NewScanner(r)
 	for {
-		h.deadline = time.Now().Add(helperTimeout)
+		if d, ok := r.(deadliner); ok {
+			d.setDeadline(time.Now().Add(helperTimeout))
+		}
 		if !lines.Scan() {
 			break
 		}
@@ -190,15 +235,23 @@ func (w *Watcher) follow(ctx context.Context, session uint32, onOK func()) error
 		if onOK != nil {
 			onOK()
 		}
-		heard = true
+	}
+	if ctx.Err() != nil {
+		return nil
 	}
 	if err := lines.Err(); err != nil {
 		return err
 	}
-	if !heard {
-		return errors.New("the program that looks for input has ended")
+	if exitCode != nil {
+		code, err := exitCode()
+		if err != nil {
+			return fmt.Errorf("%w: %v", errHelperEnded, err)
+		}
+		if code != 0 && code != stillActive {
+			return fmt.Errorf("%w (exit code %d)", errHelperEnded, code)
+		}
 	}
-	return nil
+	return errHelperEnded
 }
 
 // helper is this program in the session of somebody else.
@@ -207,6 +260,10 @@ type helper struct {
 	process  windows.Handle
 	ctx      context.Context
 	deadline time.Time
+
+	mu     sync.Mutex
+	ended  bool
+	closed bool
 }
 
 // startHelper starts the helper in a session. Its pipe has a name, because a program
@@ -293,12 +350,54 @@ func (h *helper) Read(b []byte) (int, error) {
 	}
 }
 
-func (h *helper) end() { _ = windows.TerminateProcess(h.process, 0) }
+func (h *helper) setDeadline(t time.Time) { h.deadline = t }
+
+func (h *helper) exitCode() (uint32, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed || h.process == 0 {
+		return 0, errors.New("helper handle closed")
+	}
+	var code uint32
+	if err := windows.GetExitCodeProcess(h.process, &code); err != nil {
+		return 0, err
+	}
+	return code, nil
+}
+
+func (h *helper) end() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed || h.ended || h.process == 0 {
+		return
+	}
+	h.ended = true
+	_ = windows.TerminateProcess(h.process, 0)
+}
 
 func (h *helper) Close() error {
-	h.end()
-	windows.CloseHandle(h.process)
-	return h.File.Close()
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return nil
+	}
+	h.closed = true
+	proc := h.process
+	ended := h.ended
+	h.ended = true
+	h.process = 0
+	f := h.File
+	if proc != 0 {
+		if !ended {
+			_ = windows.TerminateProcess(proc, 0)
+		}
+		_ = windows.CloseHandle(proc)
+	}
+	h.mu.Unlock()
+	if f == nil {
+		return nil
+	}
+	return f.Close()
 }
 
 func activeSessions() ([]uint32, error) {

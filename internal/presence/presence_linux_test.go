@@ -72,9 +72,13 @@ func TestOnBattery(t *testing.T) {
 		}
 	}
 
-	// Missing directory (e.g. container without power_supply) reports AC.
-	if got := powerStatus(filepath.Join(t.TempDir(), "missing")); got != powerAC {
-		t.Errorf("missing dir: got %v, want powerAC", got)
+	// Missing directory (e.g. masked sysfs in container) fails closed to unknown.
+	missingDir := filepath.Join(t.TempDir(), "missing")
+	if got := powerStatus(missingDir); got != powerUnknown {
+		t.Errorf("missing dir: got %v, want powerUnknown", got)
+	}
+	if got := onBattery(missingDir); !got {
+		t.Errorf("missing dir onBattery: got %v, want true", got)
 	}
 	// Non-directory / unreadable power_supply fails closed to unknown.
 	notDir := filepath.Join(t.TempDir(), "power_supply")
@@ -105,7 +109,10 @@ func TestScanBlindAndRecovery(t *testing.T) {
 			ptsDir:      filepath.Join(base, "no-pts"),
 			asoundDir:   filepath.Join(base, "no-asound"),
 		}
-		w := &Watcher{}
+		w := newWatched(nil)
+		if w.Idle() != 0 {
+			t.Fatalf("watched headless before first scan: idle = %v, want 0", w.Idle())
+		}
 		w.scan(t.Context(), p, map[string]bool{}, make(chan string))
 		if w.Idle() < 1000*time.Hour {
 			t.Errorf("headless idle = %v, want very large", w.Idle())

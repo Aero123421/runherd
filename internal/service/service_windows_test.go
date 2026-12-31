@@ -455,16 +455,6 @@ func TestLetUse(t *testing.T) {
 		if err := letUse(t.Context(), `NT AUTHORITY\LOCAL SERVICE`, d); err != nil {
 			t.Fatal(err)
 		}
-		log := filepath.Join(logs, "server.log")
-		if err := os.WriteFile(log, nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := systemOutput(t.Context(), "icacls.exe", log, "/setowner", "*S-1-5-19"); err != nil {
-			t.Fatal(err)
-		}
-		if err := Allowed(); err != nil {
-			t.Error("what the server has written is in the way:", err)
-		}
 	}
 	rights := func(path string) string {
 		sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
@@ -498,6 +488,30 @@ func TestLetUse(t *testing.T) {
 			if strings.Contains(got, ";;;"+me.User.Sid.String()+")") {
 				t.Errorf("%s unexpectedly grants elevated user personal SID %s: %s", path, me.User.Sid, got)
 			}
+		}
+	}
+	// LOCAL SERVICE is only a resolvable stand-in for letUse here; Allowed()
+	// must refuse files owned by extra system users in production and strip
+	// non-runherd-server ACEs once the foreign-owned file is removed.
+	log := filepath.Join(logs, "server.log")
+	if err := os.WriteFile(log, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := systemOutput(t.Context(), "icacls.exe", log, "/setowner", "*S-1-5-19"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Allowed(); err == nil || !strings.Contains(err.Error(), "belongs to ") {
+		t.Errorf("Allowed() accepted file owned by unconfigured LOCAL SERVICE: %v", err)
+	}
+	if err := os.Remove(log); err != nil {
+		t.Fatal(err)
+	}
+	if err := Allowed(); err != nil {
+		t.Errorf("Allowed() failed after removing LOCAL SERVICE file: %v", err)
+	}
+	for _, path := range []string{config.DefaultDir("server"), logs, named} {
+		if got := rights(path); strings.Contains(got, ";;;LS)") {
+			t.Errorf("%s retained unconfigured LS ACE after Allowed(): %s", path, got)
 		}
 	}
 }
@@ -994,6 +1008,182 @@ func TestHandlerExecuteAdvancesCheckPointWhileStopping(t *testing.T) {
 	if res.svcErr || res.code != 0 || h.err != nil {
 		t.Fatalf("Execute result = %+v err=%v", res, h.err)
 	}
+}
+
+func TestCheckRestartStartConfig(t *testing.T) {
+	base := mgr.Config{StartType: mgr.StartAutomatic, DelayedAutoStart: false, BinaryPathName: `C:\Program Files\Runherd\runherd.exe`}
+
+	got, err := checkRestartStartConfig(base, false, Server, func() (mgr.Config, error) {
+		return mgr.Config{StartType: mgr.StartDisabled}, nil
+	})
+	if err != nil || got.StartType != mgr.StartAutomatic {
+		t.Fatalf("keepStart=false: got=%+v err=%v", got, err)
+	}
+
+	got, err = checkRestartStartConfig(base, true, Server, func() (mgr.Config, error) {
+		return mgr.Config{StartType: mgr.StartManual, DelayedAutoStart: true}, nil
+	})
+	if err != nil || got.StartType != mgr.StartManual || !got.DelayedAutoStart {
+		t.Fatalf("keepStart=true manual: got=%+v err=%v", got, err)
+	}
+
+	if _, err := checkRestartStartConfig(base, true, Agent, func() (mgr.Config, error) {
+		return mgr.Config{StartType: mgr.StartDisabled}, nil
+	}); err == nil || !strings.Contains(err.Error(), "disabled") {
+		t.Fatalf("keepStart=true disabled: got err=%v, want disabled error", err)
+	}
+
+	wantErr := errors.New("read failed")
+	if _, err := checkRestartStartConfig(base, true, Server, func() (mgr.Config, error) {
+		return mgr.Config{}, wantErr
+	}); !errors.Is(err, wantErr) {
+		t.Fatalf("keepStart=true read error: got %v, want %v", err, wantErr)
+	}
+}
+
+func TestLetInPortsWith(t *testing.T) {
+	t.Run("existing rule with zero ports deletes rule", func(t *testing.T) {
+		var calls []string
+		err := letInPortsWith(
+			func() bool { return true },
+			func(verb string, args ...string) error {
+				calls = append(calls, strings.TrimSpace(verb+" "+strings.Join(args, " ")))
+				return nil
+			},
+			`C:\Program Files\Runherd\runherd.exe`,
+			nil,
+		)
+		if err != nil || !slices.Equal(calls, []string{"delete"}) {
+			t.Fatalf("got err=%v calls=%v, want [delete]", err, calls)
+		}
+	})
+
+	t.Run("existing rule with ports updates program and localport", func(t *testing.T) {
+		var calls []string
+		err := letInPortsWith(
+			func() bool { return true },
+			func(verb string, args ...string) error {
+				calls = append(calls, verb+" "+strings.Join(args, " "))
+				return nil
+			},
+			`C:\Program Files\Runherd\runherd.exe`,
+			[]string{"7443"},
+		)
+		want := []string{`set new program=C:\Program Files\Runherd\runherd.exe localport=7443`}
+		if err != nil || !slices.Equal(calls, want) {
+			t.Fatalf("got err=%v calls=%v, want %v", err, calls, want)
+		}
+	})
+
+	t.Run("missing rule with zero ports is a no-op", func(t *testing.T) {
+		called := false
+		err := letInPortsWith(
+			func() bool { return false },
+			func(string, ...string) error { called = true; return nil },
+			`C:\Program Files\Runherd\runherd.exe`,
+			nil,
+		)
+		if err != nil || called {
+			t.Fatalf("got err=%v called=%v", err, called)
+		}
+	})
+
+	t.Run("missing rule with ports adds rule", func(t *testing.T) {
+		var calls []string
+		err := letInPortsWith(
+			func() bool { return false },
+			func(verb string, args ...string) error {
+				calls = append(calls, verb+" "+strings.Join(args, " "))
+				return nil
+			},
+			`C:\Program Files\Runherd\runherd.exe`,
+			[]string{"7443", "9090"},
+		)
+		if err != nil || len(calls) != 1 || !strings.HasPrefix(calls[0], "add ") || !strings.Contains(calls[0], "localport=7443,9090") {
+			t.Fatalf("got err=%v calls=%v", err, calls)
+		}
+	})
+}
+
+func TestStopWith(t *testing.T) {
+	t.Run("retries stop after StartPending rejects control", func(t *testing.T) {
+		controls := 0
+		polls := 0
+		states := []svc.State{svc.StartPending, svc.Running, svc.StopPending, svc.Stopped}
+		err := stopWith(
+			t.Context(),
+			"runherd-agent",
+			func() error {
+				controls++
+				if controls == 1 {
+					return windows.ERROR_SERVICE_CANNOT_ACCEPT_CTRL
+				}
+				return nil
+			},
+			func() (svc.State, error) {
+				s := states[min(polls, len(states)-1)]
+				polls++
+				return s, nil
+			},
+			time.Second,
+			5*time.Millisecond,
+		)
+		if err != nil || controls != 2 {
+			t.Fatalf("got err=%v controls=%d polls=%d, want nil and 2 controls", err, controls, polls)
+		}
+	})
+
+	t.Run("does not resend when service enters StopPending", func(t *testing.T) {
+		controls := 0
+		polls := 0
+		states := []svc.State{svc.StopPending, svc.Stopped}
+		err := stopWith(
+			t.Context(),
+			"runherd-agent",
+			func() error {
+				controls++
+				return windows.ERROR_SERVICE_CANNOT_ACCEPT_CTRL
+			},
+			func() (svc.State, error) {
+				s := states[min(polls, len(states)-1)]
+				polls++
+				return s, nil
+			},
+			time.Second,
+			5*time.Millisecond,
+		)
+		if err != nil || controls != 1 {
+			t.Fatalf("got err=%v controls=%d, want nil and 1 control", err, controls)
+		}
+	})
+
+	t.Run("propagates non-retryable control error", func(t *testing.T) {
+		err := stopWith(
+			t.Context(),
+			"runherd-agent",
+			func() error { return windows.ERROR_ACCESS_DENIED },
+			func() (svc.State, error) { return svc.Running, nil },
+			time.Second,
+			5*time.Millisecond,
+		)
+		if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			t.Fatalf("got %v, want ERROR_ACCESS_DENIED", err)
+		}
+	})
+
+	t.Run("times out if service never stops", func(t *testing.T) {
+		err := stopWith(
+			t.Context(),
+			"runherd-agent",
+			func() error { return windows.ERROR_SERVICE_CANNOT_ACCEPT_CTRL },
+			func() (svc.State, error) { return svc.StartPending, nil },
+			30*time.Millisecond,
+			5*time.Millisecond,
+		)
+		if err == nil || !strings.Contains(err.Error(), "does not react") {
+			t.Fatalf("got %v, want timeout error", err)
+		}
+	})
 }
 
 func TestLetIn(t *testing.T) {

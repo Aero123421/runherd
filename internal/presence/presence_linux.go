@@ -204,9 +204,8 @@ func onBattery(dir string) bool { return powerStatus(dir) != powerAC }
 func powerStatus(dir string) powerState {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return powerAC
-		}
+		// Inaccessible or absent power_supply (e.g. masked sysfs in a container)
+		// cannot prove AC power. An existing empty directory means no battery.
 		return powerUnknown
 	}
 	read := func(supply, name string) (string, error) {

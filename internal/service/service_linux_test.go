@@ -409,6 +409,468 @@ func TestValidateWritableDirAndAgentSystemDirs(t *testing.T) {
 	}
 }
 
+func TestCheckLinuxRestartAllowed(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		out     string
+		err     error
+		wantErr string
+	}{
+		{"enabled", "enabled\n", nil, ""},
+		{"disabled allowed", "disabled\n", errors.New("exit 1"), ""},
+		{"disabled-runtime allowed", "disabled-runtime\n", errors.New("exit 1"), ""},
+		{"masked refused", "masked\n", errors.New("exit 1"), "masked"},
+		{"masked-runtime refused", "masked-runtime\n", errors.New("exit 1"), "masked-runtime"},
+		{"empty with error propagated", "", errors.New("dbus down"), "dbus down"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkLinuxRestartAllowed(t.Context(), Server, "runherd-server.service", func(context.Context, ...string) (string, error) {
+				return tc.out, tc.err
+			})
+			if tc.wantErr == "" && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("got err=%v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestInstallLinuxWithRollbackAndPrechecks(t *testing.T) {
+	makeBins := func(t *testing.T) (binDir, v1, v2 string) {
+		t.Helper()
+		tmp := t.TempDir()
+		binDir = filepath.Join(tmp, "bin")
+		if err := os.Mkdir(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		v1 = filepath.Join(tmp, "v1")
+		v2 = filepath.Join(tmp, "v2")
+		if err := os.WriteFile(v1, []byte("old-payload"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(v2, []byte("new-payload-v2"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return binDir, v1, v2
+	}
+
+	t.Run("invalid writable dir fails before checkStart, prepServer, and place", func(t *testing.T) {
+		called := false
+		err := installLinuxWith(t.Context(), Definition{Role: Agent, Writable: []string{"/etc"}, keepStart: true}, linuxInstallDeps{
+			unitDir:    t.TempDir(),
+			checkStart: func(context.Context, Role, string) error { called = true; return nil },
+			prepServer: func(context.Context, Definition) error { called = true; return nil },
+			place:      func() (*placedBinary, error) { called = true; return nil, errors.New("should not run") },
+			run:        func(context.Context, ...string) error { called = true; return nil },
+		})
+		if err == nil || called {
+			t.Fatalf("got err=%v called=%v, want precheck error without side effects", err, called)
+		}
+	})
+
+	t.Run("masked restart fails before prepServer and place", func(t *testing.T) {
+		called := false
+		err := installLinuxWith(t.Context(), Definition{Role: Server, keepStart: true}, linuxInstallDeps{
+			unitDir:    t.TempDir(),
+			checkStart: func(context.Context, Role, string) error { return errors.New("masked") },
+			prepServer: func(context.Context, Definition) error { called = true; return nil },
+			place:      func() (*placedBinary, error) { called = true; return nil, errors.New("should not run") },
+			run:        func(context.Context, ...string) error { called = true; return nil },
+		})
+		if err == nil || !strings.Contains(err.Error(), "masked") || called {
+			t.Fatalf("got err=%v called=%v", err, called)
+		}
+	})
+
+	t.Run("prepServer failure stops before place", func(t *testing.T) {
+		placed := false
+		err := installLinuxWith(t.Context(), Definition{Role: Server}, linuxInstallDeps{
+			unitDir:    t.TempDir(),
+			prepServer: func(context.Context, Definition) error { return errors.New("acl failed") },
+			place:      func() (*placedBinary, error) { placed = true; return nil, nil },
+			run:        func(context.Context, ...string) error { return nil },
+		})
+		if err == nil || !strings.Contains(err.Error(), "acl failed") || placed {
+			t.Fatalf("got err=%v placed=%v", err, placed)
+		}
+	})
+
+	t.Run("restart failure rolls back binary, unit, and slice", func(t *testing.T) {
+		binDir, v1, v2 := makeBins(t)
+		unitDir := t.TempDir()
+		target := filepath.Join(binDir, "runherd")
+		if err := os.WriteFile(target, []byte("old-binary"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		unitPath := filepath.Join(unitDir, "runherd-agent.service")
+		slicePath := filepath.Join(unitDir, sliceName)
+		if err := os.WriteFile(unitPath, []byte("old-unit"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(slicePath, []byte("old-slice"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var calls []string
+		err := installLinuxWith(t.Context(), Definition{Role: Agent, keepStart: true}, linuxInstallDeps{
+			unitDir: unitDir,
+			place: func() (*placedBinary, error) {
+				return placeFileManaged(v2, binDir, "runherd", false, 0, true)
+			},
+			run: func(_ context.Context, args ...string) error {
+				cmd := strings.Join(args, " ")
+				calls = append(calls, cmd)
+				if args[0] == "restart" {
+					return errors.New("restart failed")
+				}
+				return nil
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "restart failed") {
+			t.Fatalf("got err=%v", err)
+		}
+		if got, _ := os.ReadFile(target); string(got) != "old-binary" {
+			t.Fatalf("binary not rolled back: %q", got)
+		}
+		if got, _ := os.ReadFile(unitPath); string(got) != "old-unit" {
+			t.Fatalf("unit not rolled back: %q", got)
+		}
+		if got, _ := os.ReadFile(slicePath); string(got) != "old-slice" {
+			t.Fatalf("slice not rolled back: %q", got)
+		}
+		wantCalls := []string{"daemon-reload", "restart runherd-agent.service", "daemon-reload"}
+		if !slices.Equal(calls, wantCalls) {
+			t.Fatalf("calls = %v, want %v", calls, wantCalls)
+		}
+		_ = v1
+	})
+
+	t.Run("happy path commits binary and drops backup", func(t *testing.T) {
+		binDir, _, v2 := makeBins(t)
+		unitDir := t.TempDir()
+		target := filepath.Join(binDir, "runherd")
+		if err := os.WriteFile(target, []byte("old-binary"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		err := installLinuxWith(t.Context(), Definition{Role: Agent}, linuxInstallDeps{
+			unitDir: unitDir,
+			place: func() (*placedBinary, error) {
+				return placeFileManaged(v2, binDir, "runherd", false, 0, true)
+			},
+			run: func(context.Context, ...string) error { return nil },
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got, _ := os.ReadFile(target); string(got) != "new-payload-v2" {
+			t.Fatalf("binary = %q, want new-payload-v2", got)
+		}
+		entries, err := os.ReadDir(binDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".bak") {
+				t.Errorf("leftover backup file: %s", e.Name())
+			}
+		}
+	})
+
+	t.Run("external unit edit is not clobbered during rollback", func(t *testing.T) {
+		binDir, _, v2 := makeBins(t)
+		unitDir := t.TempDir()
+		unitPath := filepath.Join(unitDir, "runherd-agent.service")
+		if err := os.WriteFile(unitPath, []byte("old-unit"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		err := installLinuxWith(t.Context(), Definition{Role: Agent, keepStart: true}, linuxInstallDeps{
+			unitDir: unitDir,
+			place: func() (*placedBinary, error) {
+				return placeFileManaged(v2, binDir, "runherd", false, 0, true)
+			},
+			run: func(_ context.Context, args ...string) error {
+				if args[0] == "daemon-reload" {
+					if werr := os.WriteFile(unitPath, []byte("external-edit"), 0o644); werr != nil {
+						return werr
+					}
+					return errors.New("reload failed")
+				}
+				return nil
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "changed externally") {
+			t.Fatalf("got err=%v, want external change notice", err)
+		}
+		if got, _ := os.ReadFile(unitPath); string(got) != "external-edit" {
+			t.Fatalf("external unit edit clobbered: %q", got)
+		}
+	})
+
+	t.Run("happy path commits backup only after settle succeeds", func(t *testing.T) {
+		binDir, _, v2 := makeBins(t)
+		unitDir := t.TempDir()
+		target := filepath.Join(binDir, "runherd")
+		if err := os.WriteFile(target, []byte("old-binary"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var bakDuringSettle bool
+		err := installLinuxWith(t.Context(), Definition{Role: Agent}, linuxInstallDeps{
+			unitDir: unitDir,
+			place: func() (*placedBinary, error) {
+				return placeFileManaged(v2, binDir, "runherd", false, 0, true)
+			},
+			run: func(context.Context, ...string) error { return nil },
+			settle: func(context.Context, Role) error {
+				entries, _ := os.ReadDir(binDir)
+				for _, e := range entries {
+					if strings.HasSuffix(e.Name(), ".bak") {
+						bakDuringSettle = true
+					}
+				}
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !bakDuringSettle {
+			t.Fatal("backup was deleted before settle ran")
+		}
+		entries, err := os.ReadDir(binDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".bak") {
+				t.Errorf("leftover backup file after settle succeeded: %s", e.Name())
+			}
+		}
+	})
+
+	t.Run("fresh install settle failure stops, removes dangling wants link, unit, slice, and binary", func(t *testing.T) {
+		binDir, _, v2 := makeBins(t)
+		unitDir := t.TempDir()
+		wantsDir := filepath.Join(unitDir, "multi-user.target.wants")
+		if err := os.MkdirAll(wantsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		unitPath := filepath.Join(unitDir, "runherd-agent.service")
+		slicePath := filepath.Join(unitDir, sliceName)
+		wantsPath := filepath.Join(wantsDir, "runherd-agent.service")
+		var calls []string
+		err := installLinuxWith(t.Context(), Definition{Role: Agent}, linuxInstallDeps{
+			unitDir: unitDir,
+			place: func() (*placedBinary, error) {
+				return placeFileManaged(v2, binDir, "runherd", false, 0, true)
+			},
+			run: func(_ context.Context, args ...string) error {
+				calls = append(calls, strings.Join(args, " "))
+				if args[0] == "enable" {
+					return os.Symlink(unitPath, wantsPath)
+				}
+				// Intentionally do not remove wantsPath on disable to exercise dangling link cleanup.
+				return nil
+			},
+			settle: func(context.Context, Role) error {
+				return fmt.Errorf("%w: crashed on init", errDidNotStayUp)
+			},
+		})
+		if !errors.Is(err, errDidNotStayUp) {
+			t.Fatalf("got err=%v, want errDidNotStayUp", err)
+		}
+		wantCalls := []string{
+			"daemon-reload",
+			"enable runherd-agent.service",
+			"restart runherd-agent.service",
+			"stop runherd-agent.service",
+			"disable runherd-agent.service",
+			"daemon-reload",
+		}
+		if !slices.Equal(calls, wantCalls) {
+			t.Fatalf("calls = %v, want %v", calls, wantCalls)
+		}
+		for _, p := range []string{filepath.Join(binDir, "runherd"), unitPath, slicePath, wantsPath} {
+			if _, statErr := os.Lstat(p); !errors.Is(statErr, fs.ErrNotExist) {
+				t.Errorf("%s still exists after fresh rollback: %v", p, statErr)
+			}
+		}
+	})
+
+	t.Run("fresh install stop failure skips destructive rollback", func(t *testing.T) {
+		binDir, _, v2 := makeBins(t)
+		unitDir := t.TempDir()
+		wantsDir := filepath.Join(unitDir, "multi-user.target.wants")
+		if err := os.MkdirAll(wantsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		unitPath := filepath.Join(unitDir, "runherd-agent.service")
+		wantsPath := filepath.Join(wantsDir, "runherd-agent.service")
+		err := installLinuxWith(t.Context(), Definition{Role: Agent}, linuxInstallDeps{
+			unitDir: unitDir,
+			place: func() (*placedBinary, error) {
+				return placeFileManaged(v2, binDir, "runherd", false, 0, true)
+			},
+			run: func(_ context.Context, args ...string) error {
+				if args[0] == "enable" {
+					return os.Symlink(unitPath, wantsPath)
+				}
+				if args[0] == "stop" {
+					return errors.New("stop hung")
+				}
+				return nil
+			},
+			settle: func(context.Context, Role) error {
+				return fmt.Errorf("%w: crashed", errDidNotStayUp)
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "stop hung") || !strings.Contains(err.Error(), "left as-is") {
+			t.Fatalf("got err=%v", err)
+		}
+		for _, p := range []string{filepath.Join(binDir, "runherd"), unitPath, wantsPath} {
+			if _, statErr := os.Lstat(p); statErr != nil {
+				t.Errorf("%s removed despite stop failure: %v", p, statErr)
+			}
+		}
+	})
+
+	t.Run("upgrade settle failure restores previous binary, unit, slice, and restarts active service", func(t *testing.T) {
+		binDir, _, v2 := makeBins(t)
+		unitDir := t.TempDir()
+		target := filepath.Join(binDir, "runherd")
+		if err := os.WriteFile(target, []byte("old-binary"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		unitPath := filepath.Join(unitDir, "runherd-agent.service")
+		slicePath := filepath.Join(unitDir, sliceName)
+		if err := os.WriteFile(unitPath, []byte("old-unit"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(slicePath, []byte("old-slice"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var calls []string
+		err := installLinuxWith(t.Context(), Definition{Role: Agent, keepStart: true}, linuxInstallDeps{
+			unitDir: unitDir,
+			place: func() (*placedBinary, error) {
+				return placeFileManaged(v2, binDir, "runherd", false, 0, true)
+			},
+			status: func(context.Context, Role) (State, error) {
+				return State{Installed: true, Running: true}, nil
+			},
+			run: func(_ context.Context, args ...string) error {
+				calls = append(calls, strings.Join(args, " "))
+				return nil
+			},
+			settle: func(context.Context, Role) error {
+				return fmt.Errorf("%w: db failed", errDidNotStayUp)
+			},
+		})
+		if !errors.Is(err, errDidNotStayUp) {
+			t.Fatalf("got err=%v", err)
+		}
+		if got, _ := os.ReadFile(target); string(got) != "old-binary" {
+			t.Fatalf("binary = %q, want old-binary", got)
+		}
+		if got, _ := os.ReadFile(unitPath); string(got) != "old-unit" {
+			t.Fatalf("unit = %q, want old-unit", got)
+		}
+		if got, _ := os.ReadFile(slicePath); string(got) != "old-slice" {
+			t.Fatalf("slice = %q, want old-slice", got)
+		}
+		wantCalls := []string{
+			"daemon-reload",
+			"restart runherd-agent.service",
+			"stop runherd-agent.service",
+			"daemon-reload",
+			"restart runherd-agent.service",
+		}
+		if !slices.Equal(calls, wantCalls) {
+			t.Fatalf("calls = %v, want %v", calls, wantCalls)
+		}
+	})
+
+	t.Run("upgrade settle status error skips destructive rollback and retains backup", func(t *testing.T) {
+		binDir, _, v2 := makeBins(t)
+		unitDir := t.TempDir()
+		target := filepath.Join(binDir, "runherd")
+		if err := os.WriteFile(target, []byte("old-binary"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		unitPath := filepath.Join(unitDir, "runherd-agent.service")
+		if err := os.WriteFile(unitPath, []byte("old-unit"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var calls []string
+		err := installLinuxWith(t.Context(), Definition{Role: Agent, keepStart: true}, linuxInstallDeps{
+			unitDir: unitDir,
+			place: func() (*placedBinary, error) {
+				return placeFileManaged(v2, binDir, "runherd", false, 0, true)
+			},
+			run: func(_ context.Context, args ...string) error {
+				calls = append(calls, strings.Join(args, " "))
+				return nil
+			},
+			settle: func(context.Context, Role) error {
+				return errors.New("could not check whether the service stayed up: dbus timeout")
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "backup retained") {
+			t.Fatalf("got err=%v, want backup retained notice", err)
+		}
+		wantCalls := []string{"daemon-reload", "restart runherd-agent.service"}
+		if !slices.Equal(calls, wantCalls) {
+			t.Fatalf("calls = %v, want %v", calls, wantCalls)
+		}
+		if got, _ := os.ReadFile(target); string(got) != "new-payload-v2" {
+			t.Fatalf("new binary overwritten on unknown status: %q", got)
+		}
+		foundBak := false
+		entries, _ := os.ReadDir(binDir)
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".bak") {
+				foundBak = true
+			}
+		}
+		if !foundBak {
+			t.Error("expected previous binary backup to be retained")
+		}
+	})
+
+	t.Run("removeDanglingWantsLink ignores unrelated symlink and regular file", func(t *testing.T) {
+		dir := t.TempDir()
+		unitPath := filepath.Join(dir, "runherd-server.service")
+		otherPath := filepath.Join(dir, "other.service")
+		wantsDir := filepath.Join(dir, "multi-user.target.wants")
+		if err := os.MkdirAll(wantsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(otherPath, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		unrelatedLink := filepath.Join(wantsDir, "unrelated.service")
+		if err := os.Symlink(otherPath, unrelatedLink); err != nil {
+			t.Fatal(err)
+		}
+		if err := removeDanglingWantsLink(unrelatedLink, unitPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(unrelatedLink); err != nil {
+			t.Errorf("unrelated symlink removed: %v", err)
+		}
+		relLink := filepath.Join(wantsDir, "runherd-server.service")
+		if err := os.Symlink("../runherd-server.service", relLink); err != nil {
+			t.Fatal(err)
+		}
+		if err := removeDanglingWantsLink(relLink, unitPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(relLink); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("relative dangling wants link not removed: %v", err)
+		}
+	})
+}
+
 func TestServerSetupOwnerGuards(t *testing.T) {
 	if _, _, _, _, ok, err := ServerSetupOwner(t.Context(), Definition{Role: Server}); err != nil || ok {
 		t.Fatalf("empty writable: ok=%v err=%v", ok, err)

@@ -78,6 +78,124 @@ func placeSDDLsFor(elevated bool, meSID string) placeSDDLs {
 	}
 }
 
+// placedBinary tracks a binary placed by placeManaged so a later install
+// failure can restore the previous binary (or remove a newly created one)
+// only if the target file still matches what this call placed.
+type placedBinary struct {
+	path          string
+	backupPath    string
+	volSerial     uint32
+	fileIndexHigh uint32
+	fileIndexLow  uint32
+	managed       bool
+}
+
+func (p *placedBinary) commit() error {
+	if p == nil || !p.managed {
+		return nil
+	}
+	if p.backupPath != "" {
+		// Best-effort cleanup; if the previous version is still running it stays until next update.
+		_ = os.Remove(p.backupPath)
+		p.backupPath = ""
+	}
+	p.managed = false
+	return nil
+}
+
+func (p *placedBinary) rollback() error {
+	if p == nil || !p.managed {
+		return nil
+	}
+	match, err := fileMatchesPlaced(p.path, p.volSerial, p.fileIndexHigh, p.fileIndexLow)
+	if err != nil {
+		// Target disappeared or could not be opened/stated; keep the backup
+		// intact instead of destroying the only copy of the previous binary.
+		return err
+	}
+	if !match {
+		// Another process replaced the binary; leave it alone and drop our backup.
+		if p.backupPath != "" {
+			_ = os.Remove(p.backupPath)
+			p.backupPath = ""
+		}
+		p.managed = false
+		return fmt.Errorf("%s changed externally; refusing to roll back", p.path)
+	}
+	if p.backupPath != "" {
+		tok, terr := randomToken()
+		if terr != nil {
+			return terr
+		}
+		failedPath := fmt.Sprintf("%s.%d.%s.failed", p.path, time.Now().UnixNano(), tok[:8])
+		if err := moveNoReplace(p.path, failedPath); err != nil {
+			return fmt.Errorf("move failed binary %s aside: %w", p.path, err)
+		}
+		if err := moveNoReplace(p.backupPath, p.path); err != nil {
+			if restoreErr := moveNoReplace(failedPath, p.path); restoreErr != nil {
+				return fmt.Errorf("restore %s from %s: %w (moving %s back failed: %v)", p.path, p.backupPath, err, failedPath, restoreErr)
+			}
+			return fmt.Errorf("restore %s from %s: %w", p.path, p.backupPath, err)
+		}
+		_ = os.Remove(failedPath)
+		p.backupPath = ""
+	} else {
+		if err := os.Remove(p.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	p.managed = false
+	return nil
+}
+
+func fileMatchesPlaced(path string, volSerial, indexHigh, indexLow uint32) (bool, error) {
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return false, err
+	}
+	h, err := windows.CreateFile(
+		p,
+		windows.FILE_READ_ATTRIBUTES,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		return false, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	defer windows.CloseHandle(h)
+	var fi windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
+		return false, &os.PathError{Op: "stat", Path: path, Err: err}
+	}
+	if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || fi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+		return false, nil
+	}
+	return fi.VolumeSerialNumber == volSerial &&
+		fi.FileIndexHigh == indexHigh &&
+		fi.FileIndexLow == indexLow, nil
+}
+
+func placeManaged(dir, name string, safe func(path string) bool) (*placedBinary, error) {
+	self, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	if safe != nil && safe(self) {
+		return &placedBinary{path: self}, nil
+	}
+	if err := validatePlaceTarget(dir, name); err != nil {
+		return nil, err
+	}
+	sddls, err := buildPlaceSDDLs()
+	if err != nil {
+		return nil, err
+	}
+	return placeFileManagedWithSDDLs(self, dir, name, sddls, sddls.elevated, true)
+}
+
 func placeFile(self, dir, name string) (string, error) {
 	sddls, err := buildPlaceSDDLs()
 	if err != nil {
@@ -87,22 +205,30 @@ func placeFile(self, dir, name string) (string, error) {
 }
 
 func placeFileWithSDDLs(self, dir, name string, sddls placeSDDLs, verifyDirACL bool) (string, error) {
-	cleanDir, err := validateWindowsPlaceDir(dir)
+	placed, err := placeFileManagedWithSDDLs(self, dir, name, sddls, verifyDirACL, false)
 	if err != nil {
 		return "", err
 	}
+	return placed.path, nil
+}
+
+func placeFileManagedWithSDDLs(self, dir, name string, sddls placeSDDLs, verifyDirACL, keepBackup bool) (*placedBinary, error) {
+	cleanDir, err := validateWindowsPlaceDir(dir)
+	if err != nil {
+		return nil, err
+	}
 	if err := ensureWindowsPlaceDir(cleanDir, sddls.execDir, verifyDirACL); err != nil {
-		return "", err
+		return nil, err
 	}
 
 	tok, err := randomToken()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	stageDir := filepath.Join(cleanDir, ".runherd-stage-"+tok)
 	stageSD, err := windows.SecurityDescriptorFromString(sddls.trustedDir)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	stageSA := windows.SecurityAttributes{
 		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
@@ -110,21 +236,21 @@ func placeFileWithSDDLs(self, dir, name string, sddls placeSDDLs, verifyDirACL b
 	}
 	stageDirPtr, err := windows.UTF16PtrFromString(stageDir)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if err := windows.CreateDirectory(stageDirPtr, &stageSA); err != nil {
-		return "", &os.PathError{Op: "mkdir", Path: stageDir, Err: err}
+		return nil, &os.PathError{Op: "mkdir", Path: stageDir, Err: err}
 	}
 	defer windows.RemoveDirectory(stageDirPtr)
 
 	if err := verifyDirNoReparse(stageDir, verifyDirACL); err != nil {
-		return "", err
+		return nil, err
 	}
 
 	tmpPath := filepath.Join(stageDir, name)
 	tmpSD, err := windows.SecurityDescriptorFromString(sddls.trustedTmp)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	tmpSA := windows.SecurityAttributes{
 		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
@@ -132,7 +258,7 @@ func placeFileWithSDDLs(self, dir, name string, sddls placeSDDLs, verifyDirACL b
 	}
 	tmpPtr, err := windows.UTF16PtrFromString(tmpPath)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	// CREATE_NEW with shareMode=0 keeps an exclusive handle until the binary is
 	// copied, synced, verified, and given its final owner and DACL.
@@ -150,7 +276,7 @@ func placeFileWithSDDLs(self, dir, name string, sddls placeSDDLs, verifyDirACL b
 		0,
 	)
 	if err != nil {
-		return "", &os.PathError{Op: "create", Path: tmpPath, Err: err}
+		return nil, &os.PathError{Op: "create", Path: tmpPath, Err: err}
 	}
 	tmp := os.NewFile(uintptr(hTmp), tmpPath)
 	moved := false
@@ -165,36 +291,36 @@ func placeFileWithSDDLs(self, dir, name string, sddls placeSDDLs, verifyDirACL b
 
 	src, err := os.Open(self)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	_, copyErr := copyVerified(tmp, src)
 	_ = src.Close()
 	if copyErr != nil {
-		return "", copyErr
+		return nil, copyErr
 	}
 
 	var fi windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(windows.Handle(tmp.Fd()), &fi); err != nil {
-		return "", &os.PathError{Op: "stat", Path: tmpPath, Err: err}
+		return nil, &os.PathError{Op: "stat", Path: tmpPath, Err: err}
 	}
 	if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || fi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
-		return "", fmt.Errorf("staged executable %s is not a regular file", tmpPath)
+		return nil, fmt.Errorf("staged executable %s is not a regular file", tmpPath)
 	}
 
 	execSD, err := windows.SecurityDescriptorFromString(sddls.execFile)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	execDACL, _, err := execSD.DACL()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	var owner *windows.SID
 	secInfo := windows.SECURITY_INFORMATION(windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION)
 	if sddls.elevated {
 		owner, err = windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		secInfo |= windows.OWNER_SECURITY_INFORMATION
 	}
@@ -207,19 +333,19 @@ func placeFileWithSDDLs(self, dir, name string, sddls placeSDDLs, verifyDirACL b
 		execDACL,
 		nil,
 	); err != nil {
-		return "", &os.PathError{Op: "set security", Path: tmpPath, Err: err}
+		return nil, &os.PathError{Op: "set security", Path: tmpPath, Err: err}
 	}
 
 	if err := tmp.Close(); err != nil {
 		tmp = nil
-		return "", err
+		return nil, err
 	}
 	tmp = nil
 
 	path := filepath.Join(cleanDir, name)
 	hadOld, err := inspectTargetFile(path)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	cleanupOldFiles(cleanDir, name)
 
@@ -227,24 +353,34 @@ func placeFileWithSDDLs(self, dir, name string, sddls placeSDDLs, verifyDirACL b
 	if hadOld {
 		backupPath = fmt.Sprintf("%s.%d.%s.old", path, time.Now().UnixNano(), tok[:8])
 		if err := moveNoReplace(path, backupPath); err != nil {
-			return "", &os.PathError{Op: "backup", Path: path, Err: err}
+			return nil, &os.PathError{Op: "backup", Path: path, Err: err}
 		}
 	}
 	if err := moveNoReplace(tmpPath, path); err != nil {
 		if hadOld {
 			if restoreErr := moveNoReplace(backupPath, path); restoreErr != nil {
-				return "", fmt.Errorf("replace %s: %w (rollback from %s failed: %v)", path, err, backupPath, restoreErr)
+				return nil, fmt.Errorf("replace %s: %w (rollback from %s failed: %v)", path, err, backupPath, restoreErr)
 			}
-			return "", fmt.Errorf("replace %s: %w (previous binary restored)", path, err)
+			return nil, fmt.Errorf("replace %s: %w (previous binary restored)", path, err)
 		}
-		return "", err
+		return nil, err
 	}
 	moved = true
+	if keepBackup {
+		return &placedBinary{
+			path:          path,
+			backupPath:    backupPath,
+			volSerial:     fi.VolumeSerialNumber,
+			fileIndexHigh: fi.FileIndexHigh,
+			fileIndexLow:  fi.FileIndexLow,
+			managed:       true,
+		}, nil
+	}
 	if hadOld {
 		// Best-effort cleanup; if the previous version is still running it stays until next update.
 		_ = os.Remove(backupPath)
 	}
-	return path, nil
+	return &placedBinary{path: path}, nil
 }
 
 func validateWindowsPlaceDir(dir string) (string, error) {
@@ -475,17 +611,50 @@ func cleanupOldFiles(dir, name string) {
 	if err != nil {
 		return
 	}
-	prefix := strings.ToLower(name + ".")
 	for _, e := range entries {
-		lower := strings.ToLower(e.Name())
-		if !strings.HasPrefix(lower, prefix) || !strings.HasSuffix(lower, ".old") {
+		if e.IsDir() || e.Type() != 0 {
 			continue
 		}
-		if e.Type()&fs.ModeSymlink != 0 || e.IsDir() {
+		if !isStalePlaceArtifact(e.Name(), name) {
 			continue
 		}
 		_ = os.Remove(filepath.Join(dir, e.Name()))
 	}
+}
+
+// isStalePlaceArtifact matches only backup/failed files created by this package
+// (<name>.<digits>.<8-hex>.old or .failed).
+func isStalePlaceArtifact(entryName, targetName string) bool {
+	lower := strings.ToLower(entryName)
+	prefix := strings.ToLower(targetName + ".")
+	rest, ok := strings.CutPrefix(lower, prefix)
+	if !ok {
+		return false
+	}
+	switch {
+	case strings.HasSuffix(rest, ".old"):
+		rest = strings.TrimSuffix(rest, ".old")
+	case strings.HasSuffix(rest, ".failed"):
+		rest = strings.TrimSuffix(rest, ".failed")
+	default:
+		return false
+	}
+	ts, tok, ok := strings.Cut(rest, ".")
+	if !ok || ts == "" || len(tok) != 8 {
+		return false
+	}
+	for i := 0; i < len(ts); i++ {
+		if ts[i] < '0' || ts[i] > '9' {
+			return false
+		}
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func moveNoReplace(from, to string) error {

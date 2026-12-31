@@ -132,6 +132,12 @@ func TestOwnAndEnsureRejectRootAliases(t *testing.T) {
 		if err := CheckDir(p); err == nil || !strings.Contains(err.Error(), "filesystem root") {
 			t.Errorf("CheckDir(%q) = %v, want filesystem root refusal", p, err)
 		}
+		if err := CheckDirCreation(p); err == nil || !strings.Contains(err.Error(), "filesystem root") {
+			t.Errorf("CheckDirCreation(%q) = %v, want filesystem root refusal", p, err)
+		}
+		if err := Dir(p); err == nil || !strings.Contains(err.Error(), "filesystem root") {
+			t.Errorf("Dir(%q) = %v, want filesystem root refusal", p, err)
+		}
 		if err := Own(p); err == nil || !strings.Contains(err.Error(), "filesystem root") {
 			t.Errorf("Own(%q) = %v, want filesystem root refusal", p, err)
 		}
@@ -151,6 +157,12 @@ func TestOwnAndEnsureRejectRootAliases(t *testing.T) {
 	for _, rel := range []string{"rootlink", "rootlink/.", "rootlink/" + existingTop + "/..", "rootlink/" + missingChild + "/.."} {
 		if err := CheckDir(rel); err == nil || !strings.Contains(err.Error(), "filesystem root") {
 			t.Errorf("CheckDir(%q) = %v, want filesystem root refusal", rel, err)
+		}
+		if err := CheckDirCreation(rel); err == nil || !strings.Contains(err.Error(), "filesystem root") {
+			t.Errorf("CheckDirCreation(%q) = %v, want filesystem root refusal", rel, err)
+		}
+		if err := Dir(rel); err == nil || !strings.Contains(err.Error(), "filesystem root") {
+			t.Errorf("Dir(%q) = %v, want filesystem root refusal", rel, err)
 		}
 		if err := Own(rel); err == nil || !strings.Contains(err.Error(), "filesystem root") {
 			t.Errorf("Own(%q) = %v, want filesystem root refusal", rel, err)

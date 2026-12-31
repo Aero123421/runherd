@@ -217,66 +217,234 @@ func programFilesDir() (string, error) {
 	return filepath.Clean(programs), nil
 }
 
+type windowsService interface {
+	Config() (mgr.Config, error)
+	Query() (svc.Status, error)
+	UpdateConfig(mgr.Config) error
+	SetRecoveryActions([]mgr.RecoveryAction, uint32) error
+	SetRecoveryActionsOnNonCrashFailures(bool) error
+	Delete() error
+	Close() error
+}
+
+type windowsMgr interface {
+	CreateService(name, exepath string, c mgr.Config, args ...string) (windowsService, error)
+	Disconnect() error
+}
+
+type realWindowsMgr struct{ m *mgr.Mgr }
+
+func (r realWindowsMgr) CreateService(name, exepath string, c mgr.Config, args ...string) (windowsService, error) {
+	return r.m.CreateService(name, exepath, c, args...)
+}
+
+func (r realWindowsMgr) Disconnect() error { return r.m.Disconnect() }
+
+type windowsInstallOps struct {
+	validateDirs     func(Definition, *windows.SID) error
+	programFiles     func() (string, error)
+	verifyDir        func(dir, aclRoot string) error
+	verifyFile       func(path, aclRoot string) error
+	open             func(Role) (windowsMgr, windowsService, error)
+	letUse           func(context.Context, string, Definition) error
+	place            func(dir, name string, safe func(string) bool) (*placedBinary, error)
+	isTrustedProgram func(path, programs string) bool
+	firewallPorts    func(Definition) []string
+	ruleExists       func(context.Context, Role) bool
+	letInPorts       func(context.Context, Role, string, []string) error
+	deleteRule       func(context.Context, Role) error
+	stop             func(context.Context, windowsService) error
+	begin            func(context.Context, windowsService) error
+	settle           func(context.Context, Role) error
+}
+
 func install(ctx context.Context, d Definition) error {
-	if err := validateInstallDirsFor(d, serverServiceSID(d.Role)); err != nil {
+	return installWindowsWith(ctx, d, windowsInstallOps{
+		validateDirs: validateInstallDirsFor,
+		programFiles: programFilesDir,
+		verifyDir:    verifyTrustedDirIfExists,
+		verifyFile:   verifyTrustedFile,
+		open: func(r Role) (windowsMgr, windowsService, error) {
+			m, s, err := open(r)
+			var wm windowsMgr
+			if m != nil {
+				wm = realWindowsMgr{m: m}
+			}
+			var ws windowsService
+			if s != nil {
+				ws = s
+			}
+			return wm, ws, err
+		},
+		letUse:           letUse,
+		place:            placeManaged,
+		isTrustedProgram: isTrustedProgram,
+		firewallPorts:    firewallPorts,
+		ruleExists:       func(ctx context.Context, r Role) bool { return rule(ctx, r, "show") == nil },
+		letInPorts:       letInPorts,
+		deleteRule:       func(ctx context.Context, r Role) error { return rule(ctx, r, "delete") },
+		stop: func(ctx context.Context, ws windowsService) error {
+			return stop(ctx, ws.(*mgr.Service))
+		},
+		begin: func(ctx context.Context, ws windowsService) error {
+			return begin(ctx, ws.(*mgr.Service))
+		},
+		settle: func(ctx context.Context, r Role) error {
+			return settled(ctx, r, nil)
+		},
+	})
+}
+
+func installWindowsWith(ctx context.Context, d Definition, ops windowsInstallOps) (retErr error) {
+	if err := ops.validateDirs(d, serverServiceSID(d.Role)); err != nil {
 		return err
 	}
-	programs, err := programFilesDir()
+	programs, err := ops.programFiles()
 	if err != nil {
 		return err
 	}
 	installDir := filepath.Join(programs, "Runherd")
-	if err := verifyTrustedDirIfExists(installDir, programs); err != nil {
+	if err := ops.verifyDir(installDir, programs); err != nil {
 		return fmt.Errorf("service binary directory %q failed security check: %w", installDir, err)
 	}
-	program, err := place(installDir, "runherd.exe", func(path string) bool {
-		return isTrustedProgram(path, programs)
-	})
-	if err != nil {
-		return err
-	}
-	if err := verifyTrustedFile(program, programs); err != nil {
-		return fmt.Errorf("service binary %q failed security check: %w", program, err)
-	}
-	m, s, err := open(d.Role)
+	ports := ops.firewallPorts(d)
+	m, s, err := ops.open(d.Role)
 	if m != nil {
 		defer m.Disconnect()
 	}
+	isNew := errors.Is(err, ErrNotInstalled)
+	if err != nil && !isNew {
+		return err
+	}
+	if d.keepStart && isNew {
+		return ErrNotInstalled
+	}
+	// Register s.Close before the rollback defer so LIFO execution keeps the
+	// service handle open throughout rollback for both new and existing services.
+	defer func() {
+		if s != nil {
+			_ = s.Close()
+		}
+	}()
 	args := append([]string{string(d.Role)}, d.Args...)
 	conf := mgr.Config{
 		ServiceType: windows.SERVICE_WIN32_OWN_PROCESS, StartType: mgr.StartAutomatic, ErrorControl: mgr.ErrorNormal,
 		DisplayName: "Runherd " + string(d.Role), Description: "Runs CI jobs in virtual machines",
-		BinaryPathName: windows.ComposeCommandLine(append([]string{program}, args...)),
 	}
 	if d.Role == Server {
 		// An account that exists only for this service and has no rights.
 		conf.ServiceStartName = `NT SERVICE\` + d.Role.name()
 	}
-	switch {
-	case errors.Is(err, ErrNotInstalled):
-		if s, err = m.CreateService(d.Role.name(), program, conf, args...); err != nil {
+	var (
+		existingConf mgr.Config
+		wasRunning   bool
+	)
+	if !isNew {
+		existingConf, err = s.Config()
+		if err != nil {
 			return err
 		}
-	case err != nil:
-		return err
-	default:
-		if conf, err = applyExistingStartConfig(conf, d.keepStart, s.Config); err != nil {
-			_ = s.Close()
+		conf, err = checkRestartStartConfig(conf, d.keepStart, d.Role, func() (mgr.Config, error) {
+			return existingConf, nil
+		})
+		if err != nil {
 			return err
 		}
-		if err := stop(ctx, s); err != nil {
-			_ = s.Close()
-			return err
+		if q, qErr := s.Query(); qErr == nil {
+			wasRunning = q.State == svc.Running
 		}
-		if err := s.UpdateConfig(conf); errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE) {
-			_ = s.Close()
-			return errors.New("Windows still holds the service that was removed: close Services, Task Manager and whatever else shows it, and try again")
-		} else if err != nil {
-			_ = s.Close()
-			return err
+		if d.Role == Server {
+			if err := ops.letUse(ctx, conf.ServiceStartName, d); err != nil {
+				return err
+			}
 		}
 	}
-	defer s.Close()
+	placed, err := ops.place(installDir, "runherd.exe", func(path string) bool {
+		return ops.isTrustedProgram(path, programs)
+	})
+	if err != nil {
+		return err
+	}
+	var (
+		createdService  bool
+		stopped         bool
+		configUpdated   bool
+		firewallCreated bool
+		startAttempted  bool
+		skipRollback    bool
+	)
+	retainBackupNote := func(base error) error {
+		if placed.backupPath != "" {
+			return fmt.Errorf("%w (service left as-is; previous binary backup retained at %s)", base, placed.backupPath)
+		}
+		return fmt.Errorf("%w (service left as-is)", base)
+	}
+	defer func() {
+		if retErr == nil || skipRollback {
+			return
+		}
+		if startAttempted {
+			if ctx.Err() != nil {
+				retErr = retainBackupNote(retErr)
+				return
+			}
+			if stopErr := ops.stop(ctx, s); stopErr != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("stop %s during rollback: %w", d.Role.name(), stopErr))
+				retErr = retainBackupNote(retErr)
+				return
+			}
+		}
+		if isNew && createdService {
+			if delErr := s.Delete(); delErr != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("remove newly created service %s: %w", d.Role.name(), delErr))
+				retErr = retainBackupNote(retErr)
+				return
+			}
+		}
+		if firewallCreated && ops.ruleExists(ctx, d.Role) {
+			if fwErr := ops.deleteRule(ctx, d.Role); fwErr != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("remove newly created firewall rule for %s: %w", d.Role.name(), fwErr))
+			}
+		}
+		rbErr := placed.rollback()
+		if rbErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("rollback %s: %w", placed.path, rbErr))
+		}
+		var rcErr error
+		if !isNew && configUpdated {
+			rcErr = s.UpdateConfig(existingConf)
+			if rcErr != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("restore service configuration: %w", rcErr))
+			}
+		}
+		if !isNew && stopped && wasRunning && rbErr == nil && rcErr == nil && ctx.Err() == nil {
+			if startErr := ops.begin(ctx, s); startErr != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("restart previous %s: %w", d.Role.name(), startErr))
+			}
+		}
+	}()
+	if err := ops.verifyFile(placed.path, programs); err != nil {
+		return fmt.Errorf("service binary %q failed security check: %w", placed.path, err)
+	}
+	conf.BinaryPathName = windows.ComposeCommandLine(append([]string{placed.path}, args...))
+	if isNew {
+		if s, err = m.CreateService(d.Role.name(), placed.path, conf, args...); err != nil {
+			s = nil
+			return err
+		}
+		createdService = true
+	} else {
+		if err := ops.stop(ctx, s); err != nil {
+			return err
+		}
+		stopped = true
+		if err := s.UpdateConfig(conf); errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE) {
+			return errors.New("Windows still holds the service that was removed: close Services, Task Manager and whatever else shows it, and try again")
+		} else if err != nil {
+			return err
+		}
+		configUpdated = true
+	}
 	if err := s.SetRecoveryActions([]mgr.RecoveryAction{
 		{Type: mgr.ServiceRestart, Delay: 2 * time.Second}, {Type: mgr.ServiceRestart, Delay: 10 * time.Second}, {Type: mgr.ServiceRestart, Delay: time.Minute},
 	}, 24*60*60); err != nil {
@@ -285,15 +453,50 @@ func install(ctx context.Context, d Definition) error {
 	if err := s.SetRecoveryActionsOnNonCrashFailures(true); err != nil {
 		return err
 	}
-	if d.Role == Server {
-		if err := letUse(ctx, conf.ServiceStartName, d); err != nil {
+	if isNew && d.Role == Server {
+		if err := ops.letUse(ctx, conf.ServiceStartName, d); err != nil {
 			return err
 		}
 	}
-	if err := letInPorts(ctx, d.Role, program, firewallPorts(d)); err != nil {
+	ruleExistedBefore := ops.ruleExists(ctx, d.Role)
+	if !ruleExistedBefore && len(ports) > 0 {
+		firewallCreated = true
+	}
+	if err := ops.letInPorts(ctx, d.Role, placed.path, ports); err != nil {
 		return err
 	}
-	return begin(ctx, s)
+	startAttempted = true
+	if err := ops.begin(ctx, s); err != nil {
+		if ctx.Err() != nil {
+			skipRollback = true
+			return retainBackupNote(err)
+		}
+		return err
+	}
+	if ops.settle != nil {
+		if err := ops.settle(ctx, d.Role); err != nil {
+			if errors.Is(err, errDidNotStayUp) {
+				return err
+			}
+			skipRollback = true
+			return retainBackupNote(err)
+		}
+	}
+	_ = placed.commit()
+	return nil
+}
+
+// checkRestartStartConfig preserves existing startup settings during Restart
+// and refuses StartDisabled services before stopping or modifying anything.
+func checkRestartStartConfig(conf mgr.Config, keepStart bool, r Role, readConfig func() (mgr.Config, error)) (mgr.Config, error) {
+	conf, err := applyExistingStartConfig(conf, keepStart, readConfig)
+	if err != nil {
+		return mgr.Config{}, err
+	}
+	if keepStart && conf.StartType == mgr.StartDisabled {
+		return mgr.Config{}, fmt.Errorf("the service %s is disabled; enable it before restarting, or run `runherd service install %s`", r.name(), r)
+	}
+	return conf, nil
 }
 
 // applyExistingStartConfig preserves the administrator's startup settings only
@@ -683,6 +886,34 @@ func buildServiceACL(oldACL *windows.ACL, grantSID *windows.SID, mask windows.AC
 	return windows.ACLFromEntries(entries, oldACL)
 }
 
+func aclHasInheritedSID(acl *windows.ACL, target *windows.SID) bool {
+	if acl == nil || target == nil {
+		return false
+	}
+	for i := uint32(0); i < uint32(acl.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(acl, i, &ace); err != nil || ace == nil {
+			continue
+		}
+		if ace.Header.AceFlags&windows.INHERITED_ACE == 0 {
+			continue
+		}
+		if sid, ok := aceSID(ace); ok && sid.Equals(target) {
+			return true
+		}
+	}
+	return false
+}
+
+func shouldDropPersonalSID(elevated bool, me, grantSID, serviceSID *windows.SID, oldACL *windows.ACL, isDir bool) bool {
+	return elevated && me != nil &&
+		!me.IsWellKnown(windows.WinLocalSystemSid) &&
+		!me.IsWellKnown(windows.WinBuiltinAdministratorsSid) &&
+		!me.Equals(grantSID) &&
+		(serviceSID == nil || !me.Equals(serviceSID)) &&
+		aclHasFullAdmin(oldACL, isDir)
+}
+
 func grantHandle(h windows.Handle, path string, sid, me, serviceSID *windows.SID, mask windows.ACCESS_MASK, inheritance uint32, protect, isDir, elevated bool) error {
 	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
@@ -692,17 +923,12 @@ func grantHandle(h windows.Handle, path string, sid, me, serviceSID *windows.SID
 	if err != nil {
 		return err
 	}
-	makeProtected := protect || control&windows.SE_DACL_PROTECTED != 0
 	var dropSID *windows.SID
-	if elevated && me != nil &&
-		!me.IsWellKnown(windows.WinLocalSystemSid) &&
-		!me.IsWellKnown(windows.WinBuiltinAdministratorsSid) &&
-		!me.Equals(sid) &&
-		(serviceSID == nil || !me.Equals(serviceSID)) &&
-		(isDir || makeProtected) &&
-		aclHasFullAdmin(oldACL, isDir) {
+	if shouldDropPersonalSID(elevated, me, sid, serviceSID, oldACL, isDir) {
 		dropSID = me
 	}
+	makeProtected := protect || control&windows.SE_DACL_PROTECTED != 0 ||
+		(!isDir && dropSID != nil && aclHasInheritedSID(oldACL, dropSID))
 	newACL, err := buildServiceACL(oldACL, sid, mask, inheritance, dropSID, makeProtected)
 	if err != nil {
 		return &os.PathError{Op: "build ACL", Path: path, Err: err}
@@ -1286,19 +1512,28 @@ func netshAddRuleArgs(program string, ports []string) []string {
 }
 
 // letIn opens the firewall for what a service listens on: Windows lets nothing in
-// without a rule. What administrators have changed about the rule stays.
+// without a rule. What administrators have changed about the rule stays while ports
+// remain open; when no non-loopback ports are configured, any existing rule is removed.
 func letInPorts(ctx context.Context, r Role, program string, ports []string) error {
-	if rule(ctx, r, "show") == nil {
-		args := []string{"new", "program=" + program}
-		if len(ports) != 0 {
-			args = append(args, "localport="+strings.Join(ports, ","))
+	return letInPortsWith(
+		func() bool { return rule(ctx, r, "show") == nil },
+		func(verb string, args ...string) error { return rule(ctx, r, verb, args...) },
+		program,
+		ports,
+	)
+}
+
+func letInPortsWith(exists func() bool, exec func(verb string, args ...string) error, program string, ports []string) error {
+	if exists() {
+		if len(ports) == 0 {
+			return exec("delete")
 		}
-		return rule(ctx, r, "set", args...)
+		return exec("set", "new", "program="+program, "localport="+strings.Join(ports, ","))
 	}
 	if len(ports) == 0 {
 		return nil
 	}
-	return rule(ctx, r, "add", netshAddRuleArgs(program, ports)...)
+	return exec("add", netshAddRuleArgs(program, ports)...)
 }
 
 func rule(ctx context.Context, r Role, verb string, args ...string) error {
@@ -1325,33 +1560,123 @@ func waitTimeout(want svc.State) time.Duration {
 }
 
 func wait(ctx context.Context, s *mgr.Service, want svc.State) error {
-	ctx, cancel := context.WithTimeout(ctx, waitTimeout(want))
+	return waitWith(ctx, s.Name, want, s.Query, waitTimeout(want), 200*time.Millisecond)
+}
+
+func waitWith(
+	ctx context.Context,
+	name string,
+	want svc.State,
+	query func() (svc.Status, error),
+	timeout, interval time.Duration,
+) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	timer := time.NewTimer(0)
+	if interval <= 0 {
+		interval = 200 * time.Millisecond
+	}
+	timer := time.NewTimer(interval)
 	defer timer.Stop()
 	for {
-		st, err := s.Query()
+		st, err := query()
 		if err != nil {
 			return err
 		}
-		if st.State == want || st.State == svc.Stopped {
-			return nil // settled notices one that stopped again
+		if st.State == want {
+			return nil
 		}
-		timer.Reset(200 * time.Millisecond)
+		if want != svc.Stopped && st.State == svc.Stopped {
+			if want == svc.Running {
+				return fmt.Errorf("the service %s stopped before reaching running (win32 exit %d, service exit %d)",
+					name, st.Win32ExitCode, st.ServiceSpecificExitCode)
+			}
+			return fmt.Errorf("the service %s stopped before reaching state %d (win32 exit %d, service exit %d)",
+				name, want, st.Win32ExitCode, st.ServiceSpecificExitCode)
+		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("the service %s does not react", s.Name)
+			return fmt.Errorf("the service %s does not react", name)
 		case <-timer.C:
+			timer.Reset(interval)
 		}
 	}
 }
 
 func stop(ctx context.Context, s *mgr.Service) error {
-	_, err := s.Control(svc.Stop)
-	if err != nil && !errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE) && !errors.Is(err, windows.ERROR_SERVICE_CANNOT_ACCEPT_CTRL) { // it is stopping already
+	return stopWith(
+		ctx,
+		s.Name,
+		func() error {
+			_, err := s.Control(svc.Stop)
+			return err
+		},
+		func() (svc.State, error) {
+			st, err := s.Query()
+			if err != nil {
+				return 0, err
+			}
+			return st.State, nil
+		},
+		stopWaitTimeout,
+		200*time.Millisecond,
+	)
+}
+
+func stopWith(
+	ctx context.Context,
+	name string,
+	control func() error,
+	query func() (svc.State, error),
+	timeout, interval time.Duration,
+) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	sendStop := func() (retry bool, err error) {
+		err = control()
+		if err == nil || errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE) {
+			return false, nil
+		}
+		if errors.Is(err, windows.ERROR_SERVICE_CANNOT_ACCEPT_CTRL) {
+			return true, nil
+		}
+		return false, err
+	}
+
+	retryStop, err := sendStop()
+	if err != nil {
 		return err
 	}
-	return wait(ctx, s, svc.Stopped)
+	if interval <= 0 {
+		interval = 200 * time.Millisecond
+	}
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	for {
+		st, err := query()
+		if err != nil {
+			return err
+		}
+		if st == svc.Stopped {
+			return nil
+		}
+		if st == svc.StopPending {
+			retryStop = false
+		} else if retryStop {
+			// StartPending rejected the initial Stop; resend until accepted so
+			// we do not wait for timeout after the service reaches Running.
+			retryStop, err = sendStop()
+			if err != nil {
+				return err
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("the service %s does not react", name)
+		case <-timer.C:
+			timer.Reset(interval)
+		}
+	}
 }
 
 type removeOps struct {

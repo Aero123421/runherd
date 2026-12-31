@@ -101,6 +101,47 @@ func TestRemoveWith(t *testing.T) {
 	}
 }
 
+func TestIsLaunchdDisabledAndRestartCheck(t *testing.T) {
+	sample := `disabled services = {
+	"dev.runherd.agent" => disabled
+	"dev.runherd.server" => enabled
+	"com.example.old.disabled" => true
+	"com.example.old.enabled" => false
+}`
+	for _, tc := range []struct {
+		label string
+		want  bool
+	}{
+		{"dev.runherd.agent", true},
+		{"dev.runherd.server", false},
+		{"com.example.old.disabled", true},
+		{"com.example.old.enabled", false},
+		{"dev.runherd.missing", false},
+	} {
+		if got := isLaunchdDisabled(sample, tc.label); got != tc.want {
+			t.Errorf("isLaunchdDisabled(%q) = %v, want %v", tc.label, got, tc.want)
+		}
+	}
+
+	loc := location{domain: "gui/501", plist: "/tmp/dev.runherd.agent.plist"}
+	if err := checkLaunchdRestartAllowed(t.Context(), loc, Agent, func(context.Context, ...string) (string, error) {
+		return sample, nil
+	}); err == nil || !strings.Contains(err.Error(), "disabled") {
+		t.Fatalf("disabled agent got %v, want disabled error", err)
+	}
+	if err := checkLaunchdRestartAllowed(t.Context(), loc, Server, func(context.Context, ...string) (string, error) {
+		return sample, nil
+	}); err != nil {
+		t.Fatalf("enabled server got unexpected error: %v", err)
+	}
+	wantErr := errors.New("print-disabled failed")
+	if err := checkLaunchdRestartAllowed(t.Context(), loc, Agent, func(context.Context, ...string) (string, error) {
+		return "", wantErr
+	}); !errors.Is(err, wantErr) {
+		t.Fatalf("print-disabled error got %v, want %v", err, wantErr)
+	}
+}
+
 func TestParsePrint(t *testing.T) {
 	if s := parsePrint("gui/501/dev.runherd.agent = {\n\tactive count = 1\n\tstate = running\n\tprogram = /x\n}\n"); !s.Running || !s.Installed {
 		t.Errorf("got %+v", s)

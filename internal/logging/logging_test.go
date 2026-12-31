@@ -151,3 +151,119 @@ func TestFileRecoversAfterReopenFailure(t *testing.T) {
 		t.Fatalf("got %q, %v", b, err)
 	}
 }
+
+func TestFileOversizedRecord(t *testing.T) {
+	t.Run("empty file caps single oversized write", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "a.log")
+		f, err := openFile(path, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.close()
+		big := strings.Repeat("x", 250) + "\n"
+		n, err := f.Write([]byte(big))
+		if err != nil || n != len(big) {
+			t.Fatalf("Write = %d, %v; want %d, nil", n, err, len(big))
+		}
+		st, err := os.Stat(path)
+		if err != nil || st.Size() != 100 {
+			t.Fatalf("size = %v, err = %v; want 100", st, err)
+		}
+		b, err := os.ReadFile(path)
+		if err != nil || !strings.HasSuffix(string(b), string(truncatedSuffix)) {
+			t.Fatalf("missing truncation marker: %q, %v", b, err)
+		}
+	})
+
+	t.Run("non-empty file rotates before oversized write and stays capped", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "a.log")
+		f, err := openFile(path, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.close()
+		if _, err := f.Write([]byte("prior\n")); err != nil {
+			t.Fatal(err)
+		}
+		big := strings.Repeat("y", 250)
+		n, err := f.Write([]byte(big))
+		if err != nil || n != len(big) {
+			t.Fatalf("Write = %d, %v; want %d, nil", n, err, len(big))
+		}
+		if b, err := os.ReadFile(path + ".old"); err != nil || string(b) != "prior\n" {
+			t.Fatalf("old log = %q, %v; want prior\\n", b, err)
+		}
+		if st, err := os.Stat(path); err != nil || st.Size() != 100 {
+			t.Fatalf("size = %v, err = %v; want 100", st, err)
+		}
+		if _, err := f.Write([]byte("next\n")); err != nil {
+			t.Fatal(err)
+		}
+		if b, err := os.ReadFile(path); err != nil || string(b) != "next\n" {
+			t.Fatalf("after follow-up rotate = %q, %v; want next\\n", b, err)
+		}
+		if st, err := os.Stat(path + ".old"); err != nil || st.Size() != 100 {
+			t.Fatalf("rotated oversized old size = %v, err = %v; want 100", st, err)
+		}
+	})
+}
+
+func TestOpenCrashFile(t *testing.T) {
+	t.Run("normal crash file preserved and reported", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "a.log.crash")
+		if err := os.WriteFile(path, []byte("panic: boom"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f, crashed, err := openCrashFile(path, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+		if crashed.IsZero() {
+			t.Fatal("expected crash timestamp for non-empty crash file")
+		}
+		if b, err := os.ReadFile(path); err != nil || string(b) != "panic: boom" {
+			t.Fatalf("got %q, %v", b, err)
+		}
+	})
+
+	t.Run("oversized crash file rotates when rename succeeds", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "a.log.crash")
+		if err := os.WriteFile(path, []byte(strings.Repeat("z", 150)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f, _, err := openCrashFile(path, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+		if st, err := os.Stat(path); err != nil || st.Size() != 0 {
+			t.Fatalf("new crash size = %v, err = %v; want 0", st, err)
+		}
+		if st, err := os.Stat(path + ".old"); err != nil || st.Size() != 150 {
+			t.Fatalf("old crash size = %v, err = %v; want 150", st, err)
+		}
+	})
+
+	t.Run("oversized crash file truncates when rename fails", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "a.log.crash")
+		if err := os.WriteFile(path, []byte(strings.Repeat("z", 150)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		oldDir := path + ".old"
+		if err := os.Mkdir(oldDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(oldDir, "keep"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f, _, err := openCrashFile(path, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+		if st, err := os.Stat(path); err != nil || st.Size() != 0 {
+			t.Fatalf("truncated crash size = %v, err = %v; want 0", st, err)
+		}
+	})
+}

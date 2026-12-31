@@ -45,11 +45,17 @@ type Watcher struct {
 	problem string    // last logged blind reason
 }
 
-// Watch observes the machine until ctx ends.
+// Watch observes the machine until ctx ends. It starts blind until the first
+// successful observation so that a shared machine does not take jobs before it
+// knows whether somebody is using it.
 func Watch(ctx context.Context, log *slog.Logger) *Watcher {
-	w := &Watcher{log: log}
+	w := newWatched(log)
 	go w.run(ctx)
 	return w
+}
+
+func newWatched(log *slog.Logger) *Watcher {
+	return &Watcher{log: log, blind: true}
 }
 
 // Idle returns for how long nobody has used the machine. Where nobody was seen

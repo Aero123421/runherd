@@ -237,3 +237,59 @@ func TestKeySDDLAndServiceIdentityUpgrade(t *testing.T) {
 		t.Errorf("elevated parent check rejected legacy OW parent with BA owner: %v", err)
 	}
 }
+
+func TestSplitPathAndDotDot(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		root string
+		len  int
+	}{
+		{`C:\data\master.key`, `C:\`, 2},
+		{`C:\a..b\master.key`, `C:\`, 2},
+		{`C:\dir\foo..\master.key`, `C:\`, 3},
+		{`\\?\C:\a\.\master.key`, `\\?\C:\`, 2},
+		{`\\?\UNC\server\share\a\.\master.key`, `\\?\UNC\server\share\`, 2},
+		{`\data\master.key`, filepath.VolumeName(mustAbs(t, `\data\master.key`)) + `\`, 2},
+	} {
+		root, parts, err := splitPath(tc.in)
+		if err != nil {
+			t.Errorf("splitPath(%q) unexpected error: %v", tc.in, err)
+			continue
+		}
+		if root != tc.root || len(parts) != tc.len {
+			t.Errorf("splitPath(%q) = (%q, %v), want root %q and %d parts", tc.in, root, parts, tc.root, tc.len)
+		}
+	}
+	for _, bad := range []string{
+		`C:\data\sub\..\master.key`,
+		`C:\data\sub\.. \master.key`,
+		`C:\data\sub\.. .\master.key`,
+		`C:\data\sub\...\master.key`,
+		`C:\data\sub\ ..\master.key`,
+		`\\?\C:\data\.. .\master.key`,
+		`\data\sub\..\master.key`,
+		`/data/sub/../master.key`,
+		`\..\master.key`,
+		`\data\.. \master.key`,
+		`\data\...\master.key`,
+		`..\master.key`,
+	} {
+		if _, _, err := splitPath(bad); err == nil || !strings.Contains(err.Error(), "..") {
+			t.Errorf("splitPath(%q) = %v, want '..' refusal", bad, err)
+		}
+	}
+	for _, bad := range []string{`D:master.key`, `D:sub\master.key`, `D:`, `D:..`} {
+		if _, _, err := splitPath(bad); err == nil || !strings.Contains(err.Error(), "drive-relative") {
+			t.Errorf("splitPath(%q) = %v, want drive-relative refusal", bad, err)
+		}
+	}
+}
+
+func mustAbs(t *testing.T, p string) string {
+	t.Helper()
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return abs
+}

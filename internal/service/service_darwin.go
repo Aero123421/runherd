@@ -126,10 +126,51 @@ func launchctl(ctx context.Context, args ...string) error {
 	return err
 }
 
+func launchctlOutput(ctx context.Context, args ...string) (string, error) {
+	return output(ctx, launchctlBin, args...)
+}
+
+func isLaunchdDisabled(out, label string) bool {
+	for line := range strings.Lines(out) {
+		k, v, ok := strings.Cut(line, "=>")
+		if !ok {
+			continue
+		}
+		if strings.Trim(strings.TrimSpace(k), `"`) != label {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "disabled", "true":
+			return true
+		case "enabled", "false":
+			return false
+		}
+	}
+	return false
+}
+
+// checkLaunchdRestartAllowed refuses restarting a service that launchd marks as
+// disabled before rewriting its plist or booting it out.
+func checkLaunchdRestartAllowed(ctx context.Context, p location, r Role, runOut func(context.Context, ...string) (string, error)) error {
+	out, err := runOut(ctx, "print-disabled", p.domain)
+	if err != nil {
+		return err
+	}
+	if isLaunchdDisabled(out, r.name()) {
+		return fmt.Errorf("the service %s is disabled; enable it before restarting, or run `runherd service install %s`", r.name(), r)
+	}
+	return nil
+}
+
 func install(ctx context.Context, d Definition) error {
 	p, err := where(d.Role)
 	if err != nil {
 		return err
+	}
+	if d.keepStart {
+		if err := checkLaunchdRestartAllowed(ctx, p, d.Role, launchctlOutput); err != nil {
+			return err
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(p.plist), 0o755); err != nil {
 		return err
@@ -153,7 +194,7 @@ func install(ctx context.Context, d Definition) error {
 	if err := bootout(ctx, p, d.Role); err != nil { // an older one
 		return err
 	}
-	return loadWith(ctx, p, d.Role, !d.keepStart, launchctl)
+	return settled(ctx, d.Role, loadWith(ctx, p, d.Role, !d.keepStart, launchctl))
 }
 
 // load starts a service now and at every login.

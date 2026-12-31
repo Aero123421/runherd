@@ -21,7 +21,20 @@ const (
 )
 
 func isDotDot(seg string) bool {
-	return seg == ".." || strings.TrimRight(seg, " ") == ".."
+	return seg != "" && strings.Trim(seg, " .") == "" && strings.Count(seg, ".") >= 2
+}
+
+func hasRawDotDot(path string) bool {
+	rest := path
+	if vol := filepath.VolumeName(rest); vol != "" {
+		rest = rest[len(vol):]
+	}
+	for _, seg := range strings.FieldsFunc(rest, func(r rune) bool { return r == '\\' || r == '/' }) {
+		if isDotDot(seg) {
+			return true
+		}
+	}
+	return false
 }
 
 func splitPath(path string) (root string, parts []string, err error) {
@@ -31,7 +44,15 @@ func splitPath(path string) (root string, parts []string, err error) {
 	full := path
 	extended := strings.HasPrefix(full, `\\?\`) || strings.HasPrefix(full, `\\.\`)
 	if !extended && !filepath.IsAbs(full) {
-		if filepath.VolumeName(full) == "" && !strings.HasPrefix(full, `\`) && !strings.HasPrefix(full, `/`) {
+		if filepath.VolumeName(full) != "" {
+			return "", nil, &os.PathError{Op: "open", Path: path, Err: fmt.Errorf("%w: drive-relative path is not allowed", windows.ERROR_INVALID_NAME)}
+		}
+	}
+	if hasRawDotDot(path) {
+		return "", nil, &os.PathError{Op: "open", Path: path, Err: errors.New("parent directory traversal (..) is not allowed")}
+	}
+	if !extended && !filepath.IsAbs(full) {
+		if !strings.HasPrefix(full, `\`) && !strings.HasPrefix(full, `/`) {
 			wd, err := os.Getwd()
 			if err != nil {
 				return "", nil, err
@@ -53,7 +74,7 @@ func splitPath(path string) (root string, parts []string, err error) {
 	if extended {
 		rest = strings.TrimLeft(rest, `\`)
 		for _, seg := range strings.Split(rest, `\`) {
-			if seg != "" {
+			if seg != "" && seg != "." {
 				parts = append(parts, seg)
 			}
 		}
@@ -267,6 +288,78 @@ func inspectSD(sd *windows.SECURITY_DESCRIPTOR, path string, owners, allowedACEs
 	return isProtected, nil
 }
 
+func ntStatusErr(op, path string, err error) error {
+	if st, ok := err.(windows.NTStatus); ok {
+		switch st {
+		case windows.STATUS_OBJECT_NAME_NOT_FOUND:
+			return &os.PathError{Op: op, Path: path, Err: windows.ERROR_FILE_NOT_FOUND}
+		case windows.STATUS_OBJECT_PATH_NOT_FOUND:
+			return &os.PathError{Op: op, Path: path, Err: windows.ERROR_PATH_NOT_FOUND}
+		case windows.STATUS_OBJECT_NAME_COLLISION:
+			return &os.PathError{Op: op, Path: path, Err: windows.ERROR_ALREADY_EXISTS}
+		case windows.STATUS_FILE_IS_A_DIRECTORY:
+			return fmt.Errorf("%s must be a regular file", path)
+		case windows.STATUS_NOT_A_DIRECTORY:
+			return &os.PathError{Op: op, Path: path, Err: errors.New("not a directory")}
+		default:
+			return &os.PathError{Op: op, Path: path, Err: st.Errno()}
+		}
+	}
+	return &os.PathError{Op: op, Path: path, Err: err}
+}
+
+func openChildAtHandle(parentH windows.Handle, leaf, path string, access, share, disposition, options uint32, sd *windows.SECURITY_DESCRIPTOR) (windows.Handle, error) {
+	name, err := windows.NewNTUnicodeString(leaf)
+	if err != nil {
+		return 0, err
+	}
+	oa := windows.OBJECT_ATTRIBUTES{
+		RootDirectory:      parentH,
+		ObjectName:         name,
+		Attributes:         windows.OBJ_CASE_INSENSITIVE,
+		SecurityDescriptor: sd,
+	}
+	oa.Length = uint32(unsafe.Sizeof(oa))
+	var h windows.Handle
+	var iosb windows.IO_STATUS_BLOCK
+	err = windows.NtCreateFile(&h, access, &oa, &iosb, nil, windows.FILE_ATTRIBUTE_NORMAL, share, disposition, options|windows.FILE_OPEN_REPARSE_POINT, 0, 0)
+	if err != nil {
+		return 0, ntStatusErr("open", path, err)
+	}
+	return h, nil
+}
+
+func checkDirHandle(h windows.Handle, path string) error {
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		return &os.PathError{Op: "stat", Path: path, Err: err}
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return &os.PathError{Op: "open", Path: path, Err: errors.New("reparse point is not allowed")}
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		return &os.PathError{Op: "open", Path: path, Err: errors.New("not a directory")}
+	}
+	return nil
+}
+
+func openDirAtHandleNoReparse(parentH windows.Handle, seg, path string, access uint32) (windows.Handle, error) {
+	const share = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
+	const opts = windows.FILE_DIRECTORY_FILE | windows.FILE_OPEN_FOR_BACKUP_INTENT
+	h, err := openChildAtHandle(parentH, seg, path, access|windows.FILE_READ_ATTRIBUTES, share, windows.FILE_OPEN, opts, nil)
+	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		h, err = openChildAtHandle(parentH, seg, path, access, share, windows.FILE_OPEN, opts, nil)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if err := checkDirHandle(h, path); err != nil {
+		windows.CloseHandle(h)
+		return 0, err
+	}
+	return h, nil
+}
+
 func inspectDirNoReparse(path string, access uint32) (windows.Handle, error) {
 	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {
@@ -274,47 +367,43 @@ func inspectDirNoReparse(path string, access uint32) (windows.Handle, error) {
 	}
 	const share = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
 	const flags = windows.FILE_FLAG_BACKUP_SEMANTICS | windows.FILE_FLAG_OPEN_REPARSE_POINT
-	h, err := windows.CreateFile(p, access, share, nil, windows.OPEN_EXISTING, flags, 0)
+	h, err := windows.CreateFile(p, access|windows.FILE_READ_ATTRIBUTES, share, nil, windows.OPEN_EXISTING, flags, 0)
+	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		h, err = windows.CreateFile(p, access, share, nil, windows.OPEN_EXISTING, flags, 0)
+	}
 	if err != nil {
 		return 0, &os.PathError{Op: "open", Path: path, Err: err}
 	}
-	var info windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+	if err := checkDirHandle(h, path); err != nil {
 		windows.CloseHandle(h)
-		return 0, &os.PathError{Op: "stat", Path: path, Err: err}
-	}
-	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		windows.CloseHandle(h)
-		return 0, &os.PathError{Op: "open", Path: path, Err: errors.New("reparse point is not allowed")}
-	}
-	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
-		windows.CloseHandle(h)
-		return 0, &os.PathError{Op: "open", Path: path, Err: errors.New("not a directory")}
+		return 0, err
 	}
 	return h, nil
 }
 
-func walkParentDir(path string) (target, parent string, parentHandle windows.Handle, err error) {
+func walkParentDir(path string, parentAccess uint32) (target, parent, leaf string, parentHandle windows.Handle, err error) {
 	root, parts, err := splitPath(path)
 	if err != nil {
-		return "", "", 0, err
+		return "", "", "", 0, err
 	}
-	h, err := inspectDirNoReparse(root, 0)
+	leaf = parts[len(parts)-1]
+	if len(parts) == 1 {
+		h, err := inspectDirNoReparse(root, parentAccess)
+		if err != nil {
+			if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+				return "", "", "", 0, &os.PathError{Op: "open", Path: root, Err: fs.ErrNotExist}
+			}
+			return "", "", "", 0, err
+		}
+		return root + leaf, root, leaf, h, nil
+	}
+	curH, err := inspectDirNoReparse(root, 0)
 	if err != nil {
 		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
-			return "", "", 0, &os.PathError{Op: "open", Path: root, Err: fs.ErrNotExist}
+			return "", "", "", 0, &os.PathError{Op: "open", Path: root, Err: fs.ErrNotExist}
 		}
-		return "", "", 0, err
+		return "", "", "", 0, err
 	}
-	if len(parts) == 1 {
-		windows.CloseHandle(h)
-		h, err = inspectDirNoReparse(root, windows.READ_CONTROL)
-		if err != nil {
-			return "", "", 0, err
-		}
-		return root + parts[0], root, h, nil
-	}
-	windows.CloseHandle(h)
 	cur := root
 	for i, seg := range parts[:len(parts)-1] {
 		if strings.HasSuffix(cur, `\`) {
@@ -324,21 +413,28 @@ func walkParentDir(path string) (target, parent string, parentHandle windows.Han
 		}
 		access := uint32(0)
 		if i == len(parts)-2 {
-			access = windows.READ_CONTROL
+			access = parentAccess
 		}
-		h, err := inspectDirNoReparse(cur, access)
+		nextH, err := openDirAtHandleNoReparse(curH, seg, cur, access)
+		windows.CloseHandle(curH)
 		if err != nil {
 			if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
-				return "", "", 0, &os.PathError{Op: "open", Path: cur, Err: fs.ErrNotExist}
+				return "", "", "", 0, &os.PathError{Op: "open", Path: cur, Err: fs.ErrNotExist}
 			}
-			return "", "", 0, err
+			return "", "", "", 0, err
 		}
-		if i == len(parts)-2 {
-			return cur + `\` + parts[len(parts)-1], cur, h, nil
-		}
-		windows.CloseHandle(h)
+		curH = nextH
 	}
-	return "", "", 0, &os.PathError{Op: "open", Path: path, Err: windows.ERROR_INVALID_NAME}
+	return cur + `\` + leaf, cur, leaf, curH, nil
+}
+
+type fileDispositionInfo struct {
+	DeleteFile uint8
+}
+
+func deleteHandle(h windows.Handle) error {
+	disp := fileDispositionInfo{DeleteFile: 1}
+	return windows.SetFileInformationByHandle(h, windows.FileDispositionInfo, (*byte)(unsafe.Pointer(&disp)), uint32(unsafe.Sizeof(disp)))
 }
 
 func keySDDL(me *windows.SID) string {
@@ -357,11 +453,11 @@ func keySDDLFor(me *windows.SID, elevated bool) string {
 }
 
 func readKeyFile(path string) ([]byte, error) {
-	target, _, parentH, err := walkParentDir(path)
+	target, _, leaf, parentH, err := walkParentDir(path, 0)
 	if err != nil {
 		return nil, err
 	}
-	windows.CloseHandle(parentH)
+	defer windows.CloseHandle(parentH)
 
 	me, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
@@ -375,21 +471,17 @@ func readKeyFile(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	p, err := windows.UTF16PtrFromString(target)
-	if err != nil {
-		return nil, err
-	}
 	const share = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
-	const flags = windows.FILE_FLAG_OPEN_REPARSE_POINT | windows.FILE_ATTRIBUTE_NORMAL
-	h, err := windows.CreateFile(p, windows.FILE_READ_DATA|windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL, share, nil, windows.OPEN_EXISTING, flags, 0)
+	const opts = windows.FILE_NON_DIRECTORY_FILE | windows.FILE_SYNCHRONOUS_IO_NONALERT
+	h, err := openChildAtHandle(parentH, leaf, target, windows.FILE_READ_DATA|windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL|windows.SYNCHRONIZE, share, windows.FILE_OPEN, opts, nil)
 	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-		h, err = windows.CreateFile(p, windows.FILE_READ_DATA|windows.READ_CONTROL, share, nil, windows.OPEN_EXISTING, flags, 0)
+		h, err = openChildAtHandle(parentH, leaf, target, windows.FILE_READ_DATA|windows.READ_CONTROL|windows.SYNCHRONIZE, share, windows.FILE_OPEN, opts, nil)
 	}
 	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
 		return nil, &os.PathError{Op: "open", Path: target, Err: fs.ErrNotExist}
 	}
 	if err != nil {
-		return nil, &os.PathError{Op: "open", Path: target, Err: err}
+		return nil, err
 	}
 	defer windows.CloseHandle(h)
 
@@ -445,7 +537,7 @@ func parentIsProtectedPrivate(parentH windows.Handle, parent string, owners, all
 }
 
 func writeKeyFile(path string, data []byte) error {
-	target, parent, parentH, err := walkParentDir(path)
+	target, parent, leaf, parentH, err := walkParentDir(path, windows.READ_CONTROL)
 	if err != nil {
 		return err
 	}
@@ -471,42 +563,32 @@ func writeKeyFile(path string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	var sa *windows.SecurityAttributes
+	var sd *windows.SECURITY_DESCRIPTOR
 	// Inherit directly when parent already has a protected private DACL so
 	// service installation can still propagate the server account ACE to
 	// data_dir\master.key created during setup; otherwise protect explicitly.
 	inherit := parentIsProtectedPrivate(parentH, parent, owners, parentAllowedACEs)
 	if !inherit {
-		sd, err := windows.SecurityDescriptorFromString(keySDDLFor(me.User.Sid, elevated))
+		sd, err = windows.SecurityDescriptorFromString(keySDDLFor(me.User.Sid, elevated))
 		if err != nil {
 			return err
 		}
-		sa = &windows.SecurityAttributes{SecurityDescriptor: sd}
-		sa.Length = uint32(unsafe.Sizeof(*sa))
 	}
-	p, err := windows.UTF16PtrFromString(target)
-	if err != nil {
-		return err
-	}
-	const flags = windows.FILE_FLAG_OPEN_REPARSE_POINT | windows.FILE_ATTRIBUTE_NORMAL
 	setAdminOwner := elevated && inherit &&
 		!me.User.Sid.IsWellKnown(windows.WinLocalSystemSid) &&
 		!me.User.Sid.IsWellKnown(windows.WinBuiltinAdministratorsSid)
-	access := uint32(windows.GENERIC_WRITE | windows.FILE_READ_ATTRIBUTES)
+	access := uint32(windows.FILE_WRITE_DATA | windows.FILE_READ_ATTRIBUTES | windows.READ_CONTROL | windows.DELETE | windows.SYNCHRONIZE)
 	if setAdminOwner {
 		access |= windows.WRITE_OWNER
 	}
-	h, err := windows.CreateFile(p, access, 0, sa, windows.CREATE_NEW, flags, 0)
+	const opts = windows.FILE_NON_DIRECTORY_FILE | windows.FILE_SYNCHRONOUS_IO_NONALERT
+	h, err := openChildAtHandle(parentH, leaf, target, access, 0, windows.FILE_CREATE, opts, sd)
 	if err != nil {
-		return &os.PathError{Op: "open", Path: target, Err: err}
+		return err
 	}
-	closed := false
 	cleanup := func() {
-		if !closed {
-			_ = windows.CloseHandle(h)
-			closed = true
-		}
-		_ = os.Remove(target)
+		_ = deleteHandle(h)
+		_ = windows.CloseHandle(h)
 	}
 	var info windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
@@ -528,6 +610,17 @@ func writeKeyFile(path string, data []byte) error {
 			return &os.PathError{Op: "set owner", Path: target, Err: err}
 		}
 	}
+	// Re-verify the created file's security descriptor on the pinned handle
+	// before writing any key material.
+	createdSD, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		cleanup()
+		return &os.PathError{Op: "inspect", Path: target, Err: err}
+	}
+	if _, err := inspectSD(createdSD, target, owners, parentAllowedACEs, !inherit); err != nil {
+		cleanup()
+		return err
+	}
 	for len(data) > 0 {
 		var n uint32
 		if err := windows.WriteFile(h, data, &n, nil); err != nil {
@@ -545,9 +638,7 @@ func writeKeyFile(path string, data []byte) error {
 		return &os.PathError{Op: "sync", Path: target, Err: err}
 	}
 	if err := windows.CloseHandle(h); err != nil {
-		_ = os.Remove(target)
 		return &os.PathError{Op: "close", Path: target, Err: err}
 	}
-	closed = true
 	return nil
 }

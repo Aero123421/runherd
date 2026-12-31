@@ -371,6 +371,9 @@ func openDirNoSymlink(path string, create bool, leafMode uint32, allowRootOwner 
 // and link checks as Dir, without creating missing directories. Dir rechecks
 // the path when it actually creates it.
 func CheckDirCreation(path string) error {
+	if err := checkNotRoot(path); err != nil {
+		return err
+	}
 	fd, err := openDirNoSymlink(path, false, 0, true)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -378,18 +381,31 @@ func CheckDirCreation(path string) error {
 	if err != nil {
 		return err
 	}
-	return unix.Close(fd)
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return &os.PathError{Op: "stat", Path: path, Err: err}
+	}
+	return checkNotRootStat(path, &st)
 }
 
 // Dir makes a directory for the current user only, unless it exists. If those above
 // it are missing as well, everybody may enter them, whatever the umask says: other
 // accounts may get directories of their own there.
 func Dir(path string) error {
+	if err := checkNotRoot(path); err != nil {
+		return err
+	}
 	fd, err := openDirNoSymlink(path, true, 0o700, true)
 	if err != nil {
 		return err
 	}
-	return unix.Close(fd)
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return &os.PathError{Op: "stat", Path: path, Err: err}
+	}
+	return checkNotRootStat(path, &st)
 }
 
 // Own is like Dir, but for a directory that nobody else has anything to do with. One

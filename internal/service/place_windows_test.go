@@ -163,6 +163,99 @@ func TestPlaceWindowsInstallUpgradeAndCleanup(t *testing.T) {
 	assertNoStageDirs(t, dir)
 }
 
+func TestPlaceWindowsManagedRollbackAndCommit(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "bin")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sddls, err := buildPlaceSDDLs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1 := filepath.Join(t.TempDir(), "v1.exe")
+	v2 := filepath.Join(t.TempDir(), "v2.exe")
+	if err := os.WriteFile(v1, []byte("version-1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(v2, []byte("version-2"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(dir, "runherd.exe")
+
+	// Fresh install rollback removes newly created binary.
+	placed, err := placeFileManagedWithSDDLs(v1, dir, "runherd.exe", sddls, false, true)
+	if err != nil {
+		t.Fatalf("fresh managed place: %v", err)
+	}
+	if err := placed.rollback(); err != nil {
+		t.Fatalf("fresh rollback: %v", err)
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatalf("fresh binary survived rollback: %v", err)
+	}
+
+	// Upgrade v1 -> v2, keep backup, rollback restores v1.
+	placed, err = placeFileManagedWithSDDLs(v1, dir, "runherd.exe", sddls, false, true)
+	if err != nil {
+		t.Fatalf("install v1: %v", err)
+	}
+	_ = placed.commit()
+	placed, err = placeFileManagedWithSDDLs(v2, dir, "runherd.exe", sddls, false, true)
+	if err != nil {
+		t.Fatalf("upgrade v2: %v", err)
+	}
+	if placed.backupPath == "" {
+		t.Fatal("expected backupPath to be retained until commit")
+	}
+	if err := placed.rollback(); err != nil {
+		t.Fatalf("upgrade rollback: %v", err)
+	}
+	if got, _ := os.ReadFile(target); string(got) != "version-1" {
+		t.Fatalf("after rollback got %q, want version-1", got)
+	}
+
+	// External replacement must NOT be clobbered by rollback.
+	placed, err = placeFileManagedWithSDDLs(v2, dir, "runherd.exe", sddls, false, true)
+	if err != nil {
+		t.Fatalf("upgrade v2 (2): %v", err)
+	}
+	ext := filepath.Join(dir, "ext.exe")
+	if err := os.WriteFile(ext, []byte("external"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(ext, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := placed.rollback(); err == nil || !strings.Contains(err.Error(), "changed externally") {
+		t.Fatalf("rollback over external file got %v", err)
+	}
+	if got, _ := os.ReadFile(target); string(got) != "external" {
+		t.Fatalf("external binary clobbered: %q", got)
+	}
+
+	// Commit keeps v2 and removes backup.
+	placed, err = placeFileManagedWithSDDLs(v2, dir, "runherd.exe", sddls, false, true)
+	if err != nil {
+		t.Fatalf("upgrade v2 (3): %v", err)
+	}
+	backup := placed.backupPath
+	if err := placed.commit(); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if got, _ := os.ReadFile(target); string(got) != "version-2" {
+		t.Fatalf("after commit got %q, want version-2", got)
+	}
+	if backup != "" {
+		if _, err := os.Stat(backup); !os.IsNotExist(err) {
+			t.Errorf("backup %s still exists after commit: %v", backup, err)
+		}
+	}
+	assertNoStageDirs(t, dir)
+}
+
 func assertNoStageDirs(t *testing.T, dir string) {
 	t.Helper()
 	entries, err := os.ReadDir(dir)

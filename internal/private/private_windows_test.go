@@ -1,6 +1,7 @@
 package private
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -418,6 +419,7 @@ func TestSplitPath(t *testing.T) {
 		{in: `C:\`, root: `C:\`, parts: nil},
 		{in: `\\server\share\dir\data`, root: `\\server\share\`, parts: []string{"dir", "data"}},
 		{in: `\\?\C:\a\b`, root: `\\?\C:\`, parts: []string{"a", "b"}},
+		{in: `\\?\C:\a\.\b`, root: `\\?\C:\`, parts: []string{"a", "b"}},
 		{in: `\\?\UNC\server\share\a\b`, root: `\\?\UNC\server\share\`, parts: []string{"a", "b"}},
 	}
 	for _, tc := range cases {
@@ -432,6 +434,11 @@ func TestSplitPath(t *testing.T) {
 	}
 	if _, _, err := splitPath(""); err == nil {
 		t.Error("splitPath(\"\") succeeded, want error")
+	}
+	for _, bad := range []string{`D:sub`, `D:sub\dir`, `D:`, `c:foo`, `D:a\b\..`, `D:..`} {
+		if _, _, err := splitPath(bad); err == nil || !strings.Contains(err.Error(), "drive-relative") {
+			t.Errorf("splitPath(%q) = %v, want drive-relative refusal", bad, err)
+		}
 	}
 }
 
@@ -524,17 +531,39 @@ func TestCheckDirAndRejectDotDot(t *testing.T) {
 	beforeParent := rights(t, parent)
 	beforeSibling := rights(t, sibling)
 	for _, p := range []string{
+		`D:sub`,
+		`D:sub\dir`,
+		`D:`,
+		`D:a\b\..`,
+		`D:..`,
+	} {
+		if err := CheckDir(p); err == nil || !strings.Contains(err.Error(), "drive-relative") {
+			t.Errorf("CheckDir(%q) = %v, want drive-relative refusal", p, err)
+		}
+		if err := Own(p); err == nil || !strings.Contains(err.Error(), "drive-relative") {
+			t.Errorf("Own(%q) = %v, want drive-relative refusal", p, err)
+		}
+		if err := Ensure(p, "runherd-server"); err == nil || !strings.Contains(err.Error(), "drive-relative") {
+			t.Errorf("Ensure(%q) = %v, want drive-relative refusal", p, err)
+		}
+		if err := Admins(p); err == nil || !strings.Contains(err.Error(), "drive-relative") {
+			t.Errorf("Admins(%q) = %v, want drive-relative refusal", p, err)
+		}
+	}
+	for _, p := range []string{
 		child + `\..`,
 		child + `\..\sibling`,
 		child + `\.. `,
+		child + `\.. .`,
 		`C:\a\b\..`,
 		`C:\a\..\b`,
+		`C:\a\b\.. .`,
+		`C:\a\...\b`,
 		`\a\b\..`,
-		`D:a\b\..`,
-		`D:..`,
 		`..\sibling`,
 		`\\server\share\a\b\..`,
 		`\\?\C:\a\b\..`,
+		`\\?\C:\a\.. .\b`,
 		`\\?\UNC\server\share\a\b\..`,
 	} {
 		if err := CheckDir(p); err == nil || !strings.Contains(err.Error(), "..") {
@@ -830,6 +859,425 @@ func TestEnsureRejectsUntrustedDirectories(t *testing.T) {
 	}
 }
 
+func TestAdminsSDClassification(t *testing.T) {
+	adminSID, err := windows.StringToSid("S-1-5-21-1000-2000-3000-1001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svcSID := virtualServiceSID(adminsServerService)
+	if svcSID == nil {
+		t.Fatal("virtualServiceSID returned nil")
+	}
+	svcOwners := []*windows.SID{svcSID}
+	allowedACEs, err := adminsAllowedACESIDs(svcOwners)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustSD := func(sddl string) *windows.SECURITY_DESCRIPTOR {
+		t.Helper()
+		sd, err := windows.SecurityDescriptorFromString(sddl)
+		if err != nil {
+			t.Fatalf("SecurityDescriptorFromString(%q): %v", sddl, err)
+		}
+		return sd
+	}
+
+	for _, tc := range []struct {
+		name      string
+		sddl      string
+		wantClean bool
+	}{
+		{"admins_only", "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", true},
+		{"restricted_read_only", "O:BAD:P(A;;FR;;;SY)(A;;FR;;;BA)", true},
+		{"service_read_file", "O:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;;FR;;;" + svcSID.String() + ")", true},
+		{"service_protected_dir", "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;" + svcSID.String() + ")", true},
+		{"owner_rights_and_ti", "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)(A;OICI;FA;;;" + trustedInstallerSIDString + ")", true},
+		{"explicit_users", "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FRFX;;;BU)", false},
+		{"explicit_personal_sid", "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FA;;;" + adminSID.String() + ")", false},
+		{"explicit_everyone", "O:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;;FR;;;WD)", false},
+		{"deny_ace", "O:BAD:P(D;;FW;;;BU)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", false},
+		{"empty_dacl", "O:BAD:P", false},
+		{"null_dacl", "O:BAD:NO_ACCESS_CONTROL", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clean, err := isCleanAdminsDACL(mustSD(tc.sddl), allowedACEs)
+			if err != nil {
+				t.Fatalf("isCleanAdminsDACL(%s): %v", tc.name, err)
+			}
+			if clean != tc.wantClean {
+				t.Errorf("isCleanAdminsDACL(%s) = %v, want %v (%s)", tc.name, clean, tc.wantClean, tc.sddl)
+			}
+		})
+	}
+
+	// Owner classification.
+	for _, tc := range []struct {
+		name      string
+		sddl      string
+		wantClaim bool
+		wantErr   bool
+	}{
+		{"system", "O:SYD:P(A;;FA;;;SY)", false, false},
+		{"ba", "O:BAD:P(A;;FA;;;BA)", false, false},
+		{"service", "O:" + svcSID.String() + "D:P(A;;FA;;;BA)", false, false},
+		{"me", "O:" + adminSID.String() + "D:P(A;;FA;;;BA)", true, false},
+		{"local_service_rejected", "O:LSD:P(A;;FA;;;BA)", false, true},
+		{"hyperv_vm_owner_rejected", "O:S-1-5-83-0D:P(A;;FA;;;BA)", false, true},
+		{"other_user_rejected", "O:S-1-5-21-1000-2000-3000-1002D:P(A;;FA;;;BA)", false, true},
+	} {
+		t.Run("owner_"+tc.name, func(t *testing.T) {
+			claim, err := classifyAdminsOwner(mustSD(tc.sddl), `C:\ProgramData\Runherd\item`, adminSID, svcOwners)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("classifyAdminsOwner(%s) err=%v, wantErr=%v", tc.name, err, tc.wantErr)
+			}
+			if claim != tc.wantClaim {
+				t.Errorf("classifyAdminsOwner(%s) claim=%v, want %v", tc.name, claim, tc.wantClaim)
+			}
+		})
+	}
+}
+
+func TestAdminsLeafReparseTagValidation(t *testing.T) {
+	afUnixTag := func() (fileAttributeTagInfo, error) {
+		return fileAttributeTagInfo{
+			FileAttributes: windows.FILE_ATTRIBUTE_REPARSE_POINT,
+			ReparseTag:     ioReparseTagAFUnix,
+		}, nil
+	}
+	reparseInfo := windows.ByHandleFileInformation{FileAttributes: windows.FILE_ATTRIBUTE_REPARSE_POINT}
+	regularInfo := windows.ByHandleFileInformation{FileAttributes: windows.FILE_ATTRIBUTE_NORMAL}
+	dirInfo := windows.ByHandleFileInformation{FileAttributes: windows.FILE_ATTRIBUTE_DIRECTORY | windows.FILE_ATTRIBUTE_REPARSE_POINT}
+
+	// Regular non-reparse file passes without reading a reparse tag.
+	if err := isAllowedLeafReparse("server.yaml", `C:\ProgramData\Runherd\server.yaml`, regularInfo, func() (fileAttributeTagInfo, error) {
+		t.Fatal("getTag called for non-reparse file")
+		return fileAttributeTagInfo{}, nil
+	}); err != nil {
+		t.Fatalf("regular file rejected: %v", err)
+	}
+
+	// Legitimate admin.sock AF_UNIX leaf reparse point (case-insensitive) passes.
+	for _, name := range []string{"admin.sock", "ADMIN.SOCK"} {
+		if err := isAllowedLeafReparse(name, `C:\ProgramData\Runherd\server\`+name, reparseInfo, afUnixTag); err != nil {
+			t.Errorf("AF_UNIX leaf %q rejected: %v", name, err)
+		}
+	}
+
+	// Non-admin.sock leaf, directories, non-AF_UNIX tags, and tag mismatches are rejected.
+	cases := []struct {
+		name   string
+		leaf   string
+		info   windows.ByHandleFileInformation
+		getTag func() (fileAttributeTagInfo, error)
+	}{
+		{"other_name_af_unix", "other.sock", reparseInfo, afUnixTag},
+		{"directory_admin_sock", "admin.sock", dirInfo, afUnixTag},
+		{"symlink_tag", "admin.sock", reparseInfo, func() (fileAttributeTagInfo, error) {
+			return fileAttributeTagInfo{FileAttributes: windows.FILE_ATTRIBUTE_REPARSE_POINT, ReparseTag: 0xA000000C}, nil
+		}},
+		{"mount_point_tag", "admin.sock", reparseInfo, func() (fileAttributeTagInfo, error) {
+			return fileAttributeTagInfo{FileAttributes: windows.FILE_ATTRIBUTE_REPARSE_POINT, ReparseTag: 0xA0000003}, nil
+		}},
+		{"tag_reports_directory", "admin.sock", reparseInfo, func() (fileAttributeTagInfo, error) {
+			return fileAttributeTagInfo{FileAttributes: windows.FILE_ATTRIBUTE_REPARSE_POINT | windows.FILE_ATTRIBUTE_DIRECTORY, ReparseTag: ioReparseTagAFUnix}, nil
+		}},
+		{"tag_missing_reparse", "admin.sock", reparseInfo, func() (fileAttributeTagInfo, error) {
+			return fileAttributeTagInfo{FileAttributes: windows.FILE_ATTRIBUTE_NORMAL, ReparseTag: ioReparseTagAFUnix}, nil
+		}},
+		{"tag_error", "admin.sock", reparseInfo, func() (fileAttributeTagInfo, error) {
+			return fileAttributeTagInfo{}, errors.New("boom")
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := isAllowedLeafReparse(tc.leaf, `C:\ProgramData\Runherd\server\`+tc.leaf, tc.info, tc.getTag); err == nil {
+				t.Errorf("%s unexpectedly accepted", tc.name)
+			}
+		})
+	}
+}
+
+func TestAdminsHyperVDiskPermissionsAndSanitization(t *testing.T) {
+	adminSID, err := windows.StringToSid("S-1-5-21-1000-2000-3000-1001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svcSID := virtualServiceSID(adminsServerService)
+	if svcSID == nil {
+		t.Fatal("virtualServiceSID returned nil")
+	}
+	svcOwners := []*windows.SID{svcSID}
+	allowedACEs, err := adminsAllowedACESIDs(svcOwners)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const vmSID = "S-1-5-83-1-123456-234567-345678-456789"
+	mustSD := func(sddl string) *windows.SECURITY_DESCRIPTOR {
+		t.Helper()
+		sd, err := windows.SecurityDescriptorFromString(sddl)
+		if err != nil {
+			t.Fatalf("SecurityDescriptorFromString(%q): %v", sddl, err)
+		}
+		return sd
+	}
+	ownerOf := func(sd *windows.SECURITY_DESCRIPTOR) *windows.SID {
+		t.Helper()
+		o, _, err := sd.Owner()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return o
+	}
+
+	for _, tc := range []struct {
+		name      string
+		sddl      string
+		isDir     bool
+		leaf      string
+		wantClean bool
+	}{
+		{"all_vms_gr_on_vhdx_sy", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)(A;;GR;;;S-1-5-83-0)", false, "base.vhdx", true},
+		{"all_vms_fgr_on_vhdx_ba", "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x120089;;;S-1-5-83-0)", false, "DISK.VHDX", true},
+		{"per_vm_rw_on_vhdx", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x12019f;;;" + vmSID + ")", false, "disk.vhdx", true},
+		{"per_vm_rw_on_avhdx", "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x12019f;;;" + vmSID + ")", false, "snap.avhdx", true},
+		{"per_vm_read_on_iso", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x120089;;;" + vmSID + ")", false, "medium.iso", true},
+		{"all_vms_gw_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GW;;;S-1-5-83-0)", false, "base.vhdx", false},
+		{"all_vms_fa_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;S-1-5-83-0)", false, "base.vhdx", false},
+		{"per_vm_fa_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + vmSID + ")", false, "disk.vhdx", false},
+		{"per_vm_delete_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;SD;;;" + vmSID + ")", false, "disk.vhdx", false},
+		{"per_vm_write_dac_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;WD;;;" + vmSID + ")", false, "disk.vhdx", false},
+		{"all_vms_oici_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;OICI;GR;;;S-1-5-83-0)", false, "base.vhdx", false},
+		{"all_vms_on_dir_rejected", "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;GR;;;S-1-5-83-0)", true, "vms", false},
+		{"all_vms_on_yaml_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GR;;;S-1-5-83-0)", false, "agent.yaml", false},
+		{"all_vms_on_key_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GR;;;S-1-5-83-0)", false, "master.key", false},
+		{"all_vms_on_service_owned_vhdx_rejected", "O:" + svcSID.String() + "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GR;;;S-1-5-83-0)", false, "base.vhdx", false},
+		{"invalid_vm_sid_prefix_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GR;;;S-1-5-83-2-1-2-3-4)", false, "disk.vhdx", false},
+		{"invalid_vm_sid_length_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GR;;;S-1-5-83-1-1-2-3)", false, "disk.vhdx", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sd := mustSD(tc.sddl)
+			got, err := isCleanAdminsDACLFor(sd, allowedACEs, tc.isDir, tc.leaf, ownerOf(sd), adminSID)
+			if err != nil {
+				t.Fatalf("isCleanAdminsDACLFor: %v", err)
+			}
+			if got != tc.wantClean {
+				t.Errorf("isCleanAdminsDACLFor = %v, want %v (%s)", got, tc.wantClean, tc.sddl)
+			}
+		})
+	}
+
+	// Sanitization of mixed ACLs preserves narrow service and Hyper-V ACEs while dropping untrusted/wide entries.
+	sanitizeCases := []struct {
+		name    string
+		base    string
+		sddl    string
+		isDir   bool
+		leaf    string
+		wantSub []string
+		forbid  []string
+	}{
+		{
+			name:    "mixed_service_file_preserves_read",
+			base:    adminsFile,
+			sddl:    "O:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;0x120089;;;" + svcSID.String() + ")(A;;FR;;;BU)",
+			isDir:   false,
+			leaf:    "server.yaml",
+			wantSub: []string{"(A;;0x120089;;;" + svcSID.String() + ")"},
+			forbid:  []string{";;;BU)", ";ID;", "OICI"},
+		},
+		{
+			name:    "mixed_service_dir_preserves_modify_oici",
+			base:    admins,
+			sddl:    "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;" + svcSID.String() + ")(A;OICI;FRFX;;;BU)",
+			isDir:   true,
+			leaf:    "logs",
+			wantSub: []string{"(A;OICI;0x1301bf;;;" + svcSID.String() + ")"},
+			forbid:  []string{";;;BU)"},
+		},
+		{
+			name:    "mixed_service_owned_file_with_ow",
+			base:    adminsFile,
+			sddl:    "O:" + svcSID.String() + "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x120089;;;OW)(A;;FR;;;WD)",
+			isDir:   false,
+			leaf:    "admin.sock",
+			wantSub: []string{"(A;;0x120089;;;" + svcSID.String() + ")"},
+			forbid:  []string{";;;WD)", ";;;OW)"},
+		},
+		{
+			name:    "mixed_vhdx_preserves_all_vms_read_drops_bu",
+			base:    adminsFile,
+			sddl:    "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x120089;;;S-1-5-83-0)(A;;FR;;;BU)",
+			isDir:   false,
+			leaf:    "base.vhdx",
+			wantSub: []string{"(A;;0x120089;;;S-1-5-83-0)"},
+			forbid:  []string{";;;BU)"},
+		},
+		{
+			name:    "mixed_vhdx_drops_wide_hyperv_and_bu",
+			base:    adminsFile,
+			sddl:    "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;S-1-5-83-0)(A;;FR;;;BU)",
+			isDir:   false,
+			leaf:    "base.vhdx",
+			wantSub: nil,
+			forbid:  []string{";;;S-1-5-83-0)", ";;;BU)"},
+		},
+		{
+			name:    "mixed_yaml_drops_hyperv_keeps_service",
+			base:    adminsFile,
+			sddl:    "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x120089;;;S-1-5-83-0)(A;;0x120089;;;" + svcSID.String() + ")(A;;FR;;;BU)",
+			isDir:   false,
+			leaf:    "server.yaml",
+			wantSub: []string{"(A;;0x120089;;;" + svcSID.String() + ")"},
+			forbid:  []string{";;;S-1-5-83-0)", ";;;BU)"},
+		},
+		{
+			name:    "deny_and_duplicate_service_aces",
+			base:    adminsFile,
+			sddl:    "O:BAD:P(D;;FW;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x120089;;;" + svcSID.String() + ")(A;;0x120089;;;" + svcSID.String() + ")",
+			isDir:   false,
+			leaf:    "ui.key",
+			wantSub: []string{"(A;;0x120089;;;" + svcSID.String() + ")"},
+			forbid:  []string{"(D;", ";;;WD)"},
+		},
+	}
+	for _, tc := range sanitizeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			sd := mustSD(tc.sddl)
+			got, err := buildSanitizedAdminsSDDL(tc.base, sd, ownerOf(sd), tc.isDir, tc.leaf, adminSID, svcOwners)
+			if err != nil {
+				t.Fatalf("buildSanitizedAdminsSDDL: %v", err)
+			}
+			// Must parse cleanly as a valid Windows security descriptor.
+			if _, err := windows.SecurityDescriptorFromString(got); err != nil {
+				t.Fatalf("produced invalid SDDL %q: %v", got, err)
+			}
+			if !strings.HasPrefix(got, tc.base) {
+				t.Errorf("got %q, missing baseline %q", got, tc.base)
+			}
+			for _, sub := range tc.wantSub {
+				if strings.Count(got, sub) != 1 {
+					t.Errorf("got %q, want single occurrence of %q", got, sub)
+				}
+			}
+			for _, bad := range tc.forbid {
+				if strings.Contains(got, bad) {
+					t.Errorf("got %q, unexpectedly contains %q", got, bad)
+				}
+			}
+		})
+	}
+}
+
+func TestProtectPinnedWithFallbackWriteOwner(t *testing.T) {
+	id1 := windows.ByHandleFileInformation{VolumeSerialNumber: 1, FileIndexHigh: 2, FileIndexLow: 3}
+	id2 := windows.ByHandleFileInformation{VolumeSerialNumber: 1, FileIndexHigh: 2, FileIndexLow: 9}
+
+	t.Run("tightens_dacl_then_reopens_and_claims_owner", func(t *testing.T) {
+		var calls []string
+		err := protectPinnedWith(10, `C:\data\item`, true, true, windows.READ_CONTROL|windows.WRITE_DAC, pinnedProtectOps{
+			apply: func(h windows.Handle, setDACL, setOwner bool) error {
+				calls = append(calls, strings.TrimSpace(
+					"apply:"+func() string {
+						if setDACL && setOwner {
+							return "both"
+						}
+						if setDACL {
+							return "dacl"
+						}
+						return "owner"
+					}()+":"+func() string {
+						if h == 10 {
+							return "orig"
+						}
+						return "reopen"
+					}(),
+				))
+				return nil
+			},
+			fileID: func(h windows.Handle) (windows.ByHandleFileInformation, error) {
+				return id1, nil
+			},
+			reopen: func() (windows.Handle, error) {
+				calls = append(calls, "reopen")
+				return 20, nil
+			},
+			close: func(h windows.Handle) {
+				if h == 20 {
+					calls = append(calls, "close")
+				}
+			},
+			checkClaim: func(h windows.Handle) (bool, error) {
+				calls = append(calls, "check")
+				return true, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := []string{"apply:dacl:orig", "reopen", "check", "apply:owner:reopen", "close"}
+		if !reflect.DeepEqual(calls, want) {
+			t.Fatalf("calls = %v, want %v", calls, want)
+		}
+	})
+
+	t.Run("rejects_file_id_change_on_reopen", func(t *testing.T) {
+		ownerSet := false
+		err := protectPinnedWith(10, `C:\data\item`, true, true, windows.READ_CONTROL|windows.WRITE_DAC, pinnedProtectOps{
+			apply: func(h windows.Handle, setDACL, setOwner bool) error {
+				if setOwner {
+					ownerSet = true
+				}
+				return nil
+			},
+			fileID: func(h windows.Handle) (windows.ByHandleFileInformation, error) {
+				if h == 10 {
+					return id1, nil
+				}
+				return id2, nil
+			},
+			reopen:     func() (windows.Handle, error) { return 20, nil },
+			close:      func(windows.Handle) {},
+			checkClaim: func(windows.Handle) (bool, error) { return true, nil },
+		})
+		if err == nil || !strings.Contains(err.Error(), "changed while claiming ownership") {
+			t.Fatalf("err = %v, want file ID change error", err)
+		}
+		if ownerSet {
+			t.Fatal("ownership was claimed despite file ID mismatch")
+		}
+	})
+
+	t.Run("direct_apply_when_write_owner_present", func(t *testing.T) {
+		reopened := false
+		var gotDACL, gotOwner bool
+		err := protectPinnedWith(10, `C:\data\item`, true, true, windows.READ_CONTROL|windows.WRITE_DAC|windows.WRITE_OWNER, pinnedProtectOps{
+			apply: func(h windows.Handle, setDACL, setOwner bool) error {
+				gotDACL, gotOwner = setDACL, setOwner
+				return nil
+			},
+			reopen: func() (windows.Handle, error) {
+				reopened = true
+				return 20, nil
+			},
+		})
+		if err != nil || reopened || !gotDACL || !gotOwner {
+			t.Fatalf("err=%v reopened=%v dacl=%v owner=%v", err, reopened, gotDACL, gotOwner)
+		}
+	})
+
+	t.Run("refuses_dacl_update_without_write_dac", func(t *testing.T) {
+		err := protectPinnedWith(10, `C:\data\item`, true, false, windows.READ_CONTROL, pinnedProtectOps{
+			apply: func(windows.Handle, bool, bool) error {
+				t.Fatal("apply should not be called without WRITE_DAC")
+				return nil
+			},
+		})
+		if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			t.Fatalf("err = %v, want ERROR_ACCESS_DENIED", err)
+		}
+	})
+}
+
 func TestAdmins(t *testing.T) {
 	if !windows.GetCurrentProcessToken().IsElevated() {
 		t.Skip("needs administrator rights")
@@ -839,6 +1287,51 @@ func TestAdmins(t *testing.T) {
 	if err := Dir(inner); err != nil {
 		t.Fatal(err)
 	}
+	// Protected child dir with explicit untrusted ACE and planted grandchild inside it.
+	protChild := filepath.Join(dir, "protected-dirty")
+	if err := os.Mkdir(protChild, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	setProtectedDACL(t, protChild, admins+"(A;OICI;FRFX;;;BU)")
+	planted := filepath.Join(protChild, "planted.yaml")
+	if err := os.WriteFile(planted, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setProtectedDACL(t, planted, adminsFile+"(A;;FRFX;;;BU)")
+
+	// Child file with restricted legitimate read-only DACL must not be widened.
+	readOnly := filepath.Join(dir, "readonly.txt")
+	if err := os.WriteFile(readOnly, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setProtectedDACL(t, readOnly, "D:P(A;;FR;;;SY)(A;;FR;;;BA)")
+	beforeReadOnly := rights(t, readOnly)
+
+	// Child file with legitimate service read ACE must be preserved.
+	svcSID := virtualServiceSID(adminsServerService)
+	if svcSID == nil {
+		t.Fatal("virtualServiceSID returned nil")
+	}
+	svcFile := filepath.Join(dir, "server.yaml")
+	if err := os.WriteFile(svcFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setProtectedDACL(t, svcFile, adminsFile+"(A;;FR;;;"+svcSID.String()+")")
+	beforeSvcFile := rights(t, svcFile)
+
+	// Child file and dir with mixed ACL (service ACE + untrusted BU ACE) must
+	// drop BU while preserving the narrow runherd-server ACE.
+	mixedSvcFile := filepath.Join(dir, "ui.key")
+	if err := os.WriteFile(mixedSvcFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setProtectedDACL(t, mixedSvcFile, adminsFile+"(A;;FR;;;"+svcSID.String()+")(A;;FR;;;BU)")
+	mixedSvcDir := filepath.Join(dir, "logs")
+	if err := os.Mkdir(mixedSvcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	setProtectedDACL(t, mixedSvcDir, admins+"(A;OICI;0x1301bf;;;"+svcSID.String()+")(A;OICI;FRFX;;;BU)")
+
 	fresh := filepath.Join(t.TempDir(), "fresh")
 	for range 2 {
 		for _, d := range []string{fresh, dir} {
@@ -852,6 +1345,43 @@ func TestAdmins(t *testing.T) {
 	}
 	if got := rights(t, file); !strings.HasPrefix(got, "O:BA") || strings.Count(got, "ID;FA;;;") != 2 || strings.Count(got, "(") != 2 {
 		t.Errorf("the file in it: %s", got)
+	}
+	for _, sanitized := range []string{protChild, planted} {
+		if got := rights(t, sanitized); !strings.HasPrefix(got, "O:BAD:P") || strings.Count(got, "(") != 2 || strings.Contains(got, ";;;BU)") {
+			t.Errorf("%s not sanitized: %s", sanitized, got)
+		}
+	}
+	if got := rights(t, planted); strings.Contains(got, "OICI") {
+		t.Errorf("sanitized file %s unexpectedly got inheritance flags: %s", planted, got)
+	}
+	if got := rights(t, readOnly); !strings.HasPrefix(got, "O:BA") || strings.Contains(got, ";FA;;;") || !strings.Contains(got, ";FR;;;SY)") || !strings.Contains(got, ";FR;;;BA)") {
+		t.Errorf("restricted read-only child changed/widened: before=%s after=%s", beforeReadOnly, got)
+	}
+	if got := rights(t, svcFile); !strings.Contains(got, ";;;"+svcSID.String()+")") || strings.Contains(got, ";FA;;;"+svcSID.String()+")") {
+		t.Errorf("service read-only child changed: before=%s after=%s", beforeSvcFile, got)
+	}
+	if got := rights(t, mixedSvcFile); strings.Contains(got, ";;;BU)") || !strings.Contains(got, ";;;"+svcSID.String()+")") || strings.Contains(got, ";FA;;;"+svcSID.String()+")") {
+		t.Errorf("mixed service file did not drop BU and keep narrow service ACE: %s", got)
+	}
+	if got := rights(t, mixedSvcDir); strings.Contains(got, ";;;BU)") || !strings.Contains(got, ";;;"+svcSID.String()+")") || strings.Contains(got, ";FA;;;"+svcSID.String()+")") {
+		t.Errorf("mixed service dir did not drop BU and keep narrow service ACE: %s", got)
+	}
+	// Reparse point child must be rejected without modifying its target.
+	outside, _ := open(t)
+	beforeOutside := rights(t, outside)
+	junction := filepath.Join(dir, "child-junction")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", junction, outside).CombinedOutput(); err != nil {
+		t.Fatalf("mklink /J: %v: %s", err, out)
+	}
+	defer os.Remove(junction)
+	if err := Admins(dir); err == nil || !strings.Contains(err.Error(), "reparse point") {
+		t.Errorf("Admins accepted child junction: %v", err)
+	}
+	if after := rights(t, outside); after != beforeOutside {
+		t.Errorf("junction target mutated: before=%s after=%s", beforeOutside, after)
+	}
+	if err := os.Remove(junction); err != nil {
+		t.Fatal(err)
 	}
 	// Somebody without administrator rights was here first.
 	for _, p := range []string{file, dir} {

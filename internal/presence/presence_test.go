@@ -63,6 +63,17 @@ func TestIdle(t *testing.T) {
 	}
 }
 
+func TestNewWatchedStartsBlind(t *testing.T) {
+	w := newWatched(nil)
+	if got := w.Idle(); got != 0 {
+		t.Fatalf("newly watched idle = %v, want 0 (blind)", got)
+	}
+	w.clearBlind()
+	if got := w.Idle(); got < 1000*time.Hour {
+		t.Fatalf("cleared idle = %v, want forever", got)
+	}
+}
+
 func TestParseDarwinPower(t *testing.T) {
 	for name, tt := range map[string]struct {
 		out  string

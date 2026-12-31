@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -361,48 +362,331 @@ func rootOnlyFor(path string, ownerUID uint32) bool {
 	return false
 }
 
+type linuxInstallDeps struct {
+	unitDir    string
+	checkStart func(ctx context.Context, r Role, name string) error
+	prepServer func(ctx context.Context, d Definition) error
+	place      func() (*placedBinary, error)
+	run        func(ctx context.Context, args ...string) error
+	status     func(ctx context.Context, r Role) (State, error)
+	settle     func(ctx context.Context, r Role) error
+}
+
+func parseIsEnabled(out string) string {
+	for line := range strings.Lines(out) {
+		if s := strings.TrimSpace(line); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+// checkLinuxRestartAllowed refuses masked units before modifying binaries or
+// unit files. Disabled units remain allowed on Linux because `systemctl restart`
+// starts them while keeping boot auto-start disabled (e.g. packaging/postinstall.sh).
+func checkLinuxRestartAllowed(ctx context.Context, r Role, name string, runOut func(context.Context, ...string) (string, error)) error {
+	out, err := runOut(ctx, "is-enabled", name)
+	state := parseIsEnabled(out)
+	if state == "masked" || state == "masked-runtime" {
+		return fmt.Errorf("the service %s is %s; unmask it before restarting", r.name(), state)
+	}
+	if state == "" && err != nil {
+		return err
+	}
+	return nil
+}
+
+func placeForInstall(dir, name string, safe func(path string) bool) (*placedBinary, error) {
+	self, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	if safe != nil && safe(self) {
+		return &placedBinary{path: self}, nil
+	}
+	if err := validatePlaceTarget(dir, name); err != nil {
+		return nil, err
+	}
+	return placeFileManaged(self, dir, name, true, 0, true)
+}
+
+type fileSnapshot struct {
+	path    string
+	existed bool
+	data    []byte
+	perm    fs.FileMode
+	written []byte
+	valid   bool
+}
+
+func snapshotRegularFile(path string) (fileSnapshot, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return fileSnapshot{path: path, valid: true}, nil
+	}
+	if err != nil {
+		return fileSnapshot{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return fileSnapshot{path: path}, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fileSnapshot{}, err
+	}
+	return fileSnapshot{
+		path:    path,
+		existed: true,
+		data:    data,
+		perm:    info.Mode().Perm(),
+		valid:   true,
+	}, nil
+}
+
+func (s fileSnapshot) restore() error {
+	if !s.valid || s.written == nil {
+		return nil
+	}
+	cur, err := os.ReadFile(s.path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) && !s.existed {
+			return nil
+		}
+		return err
+	}
+	if !bytes.Equal(cur, s.written) {
+		return fmt.Errorf("%s changed externally; refusing to roll back", s.path)
+	}
+	if s.existed {
+		return writeAtomic(s.path, s.data, s.perm)
+	}
+	if err := os.Remove(s.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 func install(ctx context.Context, d Definition) error {
+	return installLinuxWith(ctx, d, linuxInstallDeps{
+		unitDir: unitDir,
+		checkStart: func(ctx context.Context, r Role, name string) error {
+			return checkLinuxRestartAllowed(ctx, r, name, func(ctx context.Context, args ...string) (string, error) {
+				return output(ctx, systemctlBin(), args...)
+			})
+		},
+		prepServer: func(ctx context.Context, d Definition) error {
+			as, err := account(ctx)
+			if err != nil {
+				return err
+			}
+			if err := letRead(settingsDir, int(as.Gid), d.Files); err != nil {
+				return err
+			}
+			return letWriteMode(ctx, as, stateDir, d.Writable, !d.keepStart)
+		},
+		place: func() (*placedBinary, error) {
+			return placeForInstall("/usr/local/bin", "runherd", rootOnly)
+		},
+		run:    systemctl,
+		status: Status,
+		settle: func(ctx context.Context, r Role) error {
+			return settled(ctx, r, nil)
+		},
+	})
+}
+
+func removeDanglingWantsLink(wantsPath, unitPath string) error {
+	info, err := os.Lstat(wantsPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		return nil
+	}
+	target, err := os.Readlink(wantsPath)
+	if err != nil {
+		return err
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(filepath.Dir(wantsPath), target)
+	}
+	if filepath.Clean(target) != filepath.Clean(unitPath) {
+		return nil
+	}
+	if err := os.Remove(wantsPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func installLinuxWith(ctx context.Context, d Definition, deps linuxInstallDeps) (retErr error) {
 	if err := validateUnitDef(d); err != nil {
 		return err
 	}
-	program, err := place("/usr/local/bin", "runherd", rootOnly)
+	// Validate unit directives (including Agent Writable dirs) before replacing
+	// the binary or mutating service permissions/files.
+	if _, err := renderUnit("/usr/local/bin/runherd", d); err != nil {
+		return err
+	}
+	name := d.Role.name() + ".service"
+	if d.keepStart && deps.checkStart != nil {
+		if err := deps.checkStart(ctx, d.Role, name); err != nil {
+			return err
+		}
+	}
+	if d.Role == Server && deps.prepServer != nil {
+		if err := deps.prepServer(ctx, d); err != nil {
+			return err
+		}
+	}
+	placed, err := deps.place()
 	if err != nil {
 		return err
 	}
-	text, err := renderUnit(program, d)
+	unitPath := filepath.Join(deps.unitDir, name)
+	wantsPath := filepath.Join(deps.unitDir, "multi-user.target.wants", name)
+	var (
+		sliceSnap          fileSnapshot
+		unitSnap           fileSnapshot
+		reloaded           bool
+		wantsExistedBefore bool
+		enableAttempted    bool
+		startAttempted     bool
+		wasActive          bool
+		settledFailed      bool
+		skipRollback       bool
+	)
+	retainBackupNote := func(base error) error {
+		if placed.bakName != "" {
+			return fmt.Errorf("%w (service left as-is; previous binary backup retained at %s)", base, filepath.Join(placed.dir, placed.bakName))
+		}
+		return fmt.Errorf("%w (service left as-is)", base)
+	}
+	defer func() {
+		if retErr == nil || skipRollback {
+			return
+		}
+		if startAttempted && ctx.Err() != nil {
+			retErr = retainBackupNote(retErr)
+			return
+		}
+		var rbErrs []error
+		if startAttempted && (!unitSnap.existed || settledFailed) {
+			if stopErr := deps.run(ctx, "stop", name); stopErr != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("stop %s during rollback: %w", name, stopErr))
+				retErr = retainBackupNote(retErr)
+				return
+			}
+		}
+		wantsChanged := false
+		if enableAttempted && !wantsExistedBefore {
+			wantsChanged = true
+			if ctx.Err() == nil {
+				_ = deps.run(ctx, "disable", name)
+			}
+			if wErr := removeDanglingWantsLink(wantsPath, unitPath); wErr != nil {
+				rbErrs = append(rbErrs, fmt.Errorf("remove wants link %s: %w", wantsPath, wErr))
+			}
+		}
+		uErr := unitSnap.restore()
+		if uErr != nil {
+			rbErrs = append(rbErrs, fmt.Errorf("rollback %s: %w", unitSnap.path, uErr))
+		}
+		sErr := sliceSnap.restore()
+		if sErr != nil {
+			rbErrs = append(rbErrs, fmt.Errorf("rollback %s: %w", sliceSnap.path, sErr))
+		}
+		if reloaded && (unitSnap.written != nil || sliceSnap.written != nil || wantsChanged) && ctx.Err() == nil {
+			_ = deps.run(ctx, "daemon-reload")
+		}
+		bErr := placed.rollback()
+		if bErr != nil {
+			rbErrs = append(rbErrs, fmt.Errorf("rollback %s: %w", placed.path, bErr))
+		}
+		if settledFailed && unitSnap.existed && wasActive && uErr == nil && sErr == nil && bErr == nil && ctx.Err() == nil {
+			if rErr := deps.run(ctx, "restart", name); rErr != nil {
+				rbErrs = append(rbErrs, fmt.Errorf("restart previous %s: %w", name, rErr))
+			}
+		}
+		if len(rbErrs) > 0 {
+			retErr = errors.Join(append([]error{retErr}, rbErrs...)...)
+		}
+	}()
+
+	text, err := renderUnit(placed.path, d)
 	if err != nil {
 		return err
 	}
-	if d.Role == Server {
-		as, err := account(ctx)
+	if d.Role == Agent {
+		slicePath := filepath.Join(deps.unitDir, sliceName)
+		snap, err := snapshotRegularFile(slicePath)
 		if err != nil {
 			return err
 		}
-		if err := letRead(settingsDir, int(as.Gid), d.Files); err != nil {
-			return err
-		}
-		if err := letWriteMode(ctx, as, stateDir, d.Writable, !d.keepStart); err != nil {
-			return err
-		}
-	}
-	if d.Role == Agent {
-		if err := writeAtomic(unitDir+sliceName, []byte(slice), 0o644); err != nil {
-			return err
+		sliceBytes := []byte(slice)
+		if !snap.existed || !bytes.Equal(snap.data, sliceBytes) || snap.perm != 0o644 {
+			if err := writeAtomic(slicePath, sliceBytes, 0o644); err != nil {
+				return err
+			}
+			snap.written = sliceBytes
+			sliceSnap = snap
 		}
 	}
-	name := d.Role.name() + ".service"
-	if err := writeAtomic(unitDir+name, []byte(text), 0o644); err != nil {
+	snap, err := snapshotRegularFile(unitPath)
+	if err != nil {
 		return err
 	}
-	if err := systemctl(ctx, "daemon-reload"); err != nil {
+	if snap.existed && deps.status != nil && deps.settle != nil {
+		if st, stErr := deps.status(ctx, d.Role); stErr == nil {
+			wasActive = st.Running
+		}
+	}
+	unitBytes := []byte(text)
+	if !snap.existed || !bytes.Equal(snap.data, unitBytes) || snap.perm != 0o644 {
+		if err := writeAtomic(unitPath, unitBytes, 0o644); err != nil {
+			return err
+		}
+		snap.written = unitBytes
+		unitSnap = snap
+	} else {
+		unitSnap = snap
+	}
+	if err := deps.run(ctx, "daemon-reload"); err != nil {
 		return err
 	}
+	reloaded = true
 	if !d.keepStart {
-		if err := systemctl(ctx, "enable", name); err != nil {
+		if _, lErr := os.Lstat(wantsPath); !errors.Is(lErr, fs.ErrNotExist) {
+			wantsExistedBefore = true
+		}
+		enableAttempted = true
+		if err := deps.run(ctx, "enable", name); err != nil {
 			return err
 		}
 	}
-	return systemctl(ctx, "restart", name)
+	startAttempted = true
+	if err := deps.run(ctx, "restart", name); err != nil {
+		if ctx.Err() != nil {
+			skipRollback = true
+			return retainBackupNote(err)
+		}
+		return err
+	}
+	if deps.settle != nil {
+		if err := deps.settle(ctx, d.Role); err != nil {
+			if errors.Is(err, errDidNotStayUp) {
+				settledFailed = true
+				return err
+			}
+			skipRollback = true
+			return retainBackupNote(err)
+		}
+	}
+	_ = placed.commit()
+	return nil
 }
 
 // account makes sure that the server's account exists.

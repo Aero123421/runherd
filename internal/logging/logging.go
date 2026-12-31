@@ -29,12 +29,8 @@ func Open(c config.Log) (*slog.Logger, error) {
 		out = f
 		// A service without a terminal would take the reason of a crash with it. It is
 		// started again at once, and that must not wipe the reason out.
-		if st, err := os.Stat(crashes); err == nil && st.Size() > maxSize {
-			_ = os.Rename(crashes, crashes+".old")
-		} else if err == nil && st.Size() > 0 {
-			crashed = st.ModTime()
-		}
-		if crash, err := os.OpenFile(crashes, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+		if crash, when, err := openCrashFile(crashes, maxSize); err == nil {
+			crashed = when
 			_ = debug.SetCrashOutput(crash, debug.CrashOptions{})
 			crash.Close()
 		}
@@ -55,6 +51,28 @@ func Open(c config.Log) (*slog.Logger, error) {
 }
 
 const maxSize = 20 << 20
+
+var truncatedSuffix = []byte("... [truncated]\n")
+
+func openCrashFile(path string, max int64) (*os.File, time.Time, error) {
+	flags := os.O_CREATE | os.O_APPEND | os.O_WRONLY
+	var crashed time.Time
+	if st, err := os.Stat(path); err == nil {
+		if st.Size() > max {
+			// If renaming fails, truncate when reopening so the crash log stays within max.
+			if err := os.Rename(path, path+".old"); err != nil {
+				flags |= os.O_TRUNC
+			}
+		} else if st.Size() > 0 {
+			crashed = st.ModTime()
+		}
+	}
+	f, err := os.OpenFile(path, flags, 0o600)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	return f, crashed, nil
+}
 
 // file is a log file that never grows beyond max.
 type file struct {
@@ -104,6 +122,9 @@ func (l *file) Write(b []byte) (int, error) {
 			return 0, err
 		}
 	}
+	if l.max <= 0 {
+		return len(b), nil
+	}
 	if l.size+int64(len(b)) > l.max && l.size > 0 {
 		l.close() // Windows cannot rename open files
 		// If renaming fails, truncate when reopening so the file still stays within max.
@@ -112,7 +133,23 @@ func (l *file) Write(b []byte) (int, error) {
 			return 0, err
 		}
 	}
-	n, err := l.f.Write(b)
+	out := b
+	truncated := false
+	if int64(len(out)) > l.max {
+		truncated = true
+		out = append([]byte(nil), b[:l.max]...)
+		if b[len(b)-1] == '\n' {
+			if len(out) >= len(truncatedSuffix) {
+				copy(out[len(out)-len(truncatedSuffix):], truncatedSuffix)
+			} else if len(out) > 0 {
+				out[len(out)-1] = '\n'
+			}
+		}
+	}
+	n, err := l.f.Write(out)
 	l.size += int64(n)
-	return n, err
+	if err != nil || !truncated {
+		return n, err
+	}
+	return len(b), nil
 }
