@@ -1529,112 +1529,143 @@ func TestVerifyPeerAndEvacuatePreserveLastSSDCopy(t *testing.T) {
 				mode = "trim"
 			}
 			t.Run(mode, func(t *testing.T) {
-				fast, slow := t.TempDir(), t.TempDir()
-				want := content(51, 3*mib)
-				s, _ := open(t, nil, ssd(fast, 100*mib), hdd(slow, 100*mib))
-				d := add(t, s, want)
-				s.mu.Lock()
-				ssdPlace := s.blobs[d].ssd
-				s.mu.Unlock()
-				check(t, s.demote(t.Context(), ssdPlace, false))
-
-				// Make peer size stale so verifyPeer hashes peer and repairs peer.size,
-				// giving a deterministic synchronization point before s.drop acquires SSD's mu.
-				s.mu.Lock()
-				peer := s.blobs[d].hdd
-				s.tiers[1].used += 500 - peer.size
-				peer.size = 500
-				since := s.now()
-				s.mu.Unlock()
-
-				s.tiers[0].mu.Lock()
-				done := make(chan struct{})
-				go func() {
-					defer close(done)
-					s.evacuate(t.Context(), []*place{ssdPlace}, since, force)
-				}()
-
-				deadline := time.Now().Add(5 * time.Second)
-				for {
+				synctest.Test(t, func(t *testing.T) {
+					fast, slow := t.TempDir(), t.TempDir()
+					want := content(51, 3*mib)
+					s, _ := open(t, nil, ssd(fast, 100*mib), hdd(slow, 100*mib))
+					d := add(t, s, want)
+					synctest.Wait()
 					s.mu.Lock()
-					repaired := peer.size == int64(len(want))
+					ssdPlace := s.blobs[d].ssd
+					settled := ssdPlace != nil && ssdPlace.synced
 					s.mu.Unlock()
-					if repaired {
-						break
+					if !settled {
+						t.Fatal("SSD copy did not settle before evacuate")
 					}
-					if time.Now().After(deadline) {
-						s.tiers[0].mu.Unlock()
-						t.Fatal("timed out waiting for verifyPeer to repair peer.size")
+					check(t, s.demote(t.Context(), ssdPlace, false))
+
+					s.mu.Lock()
+					peer := s.blobs[d].hdd
+					since := s.now()
+					s.mu.Unlock()
+
+					// Remove the HDD copy at the exact boundary between its successful
+					// verification and the attempt to drop the last SSD copy.
+					verified := false
+					s.evacuateWith(t.Context(), []*place{ssdPlace}, since, force, func(p, src *place) (bool, error) {
+						safe, err := s.verifyPeer(p, src)
+						check(t, err)
+						if !safe || p != peer {
+							t.Fatal("expected a healthy HDD peer")
+						}
+						verified = true
+						s.drop(p, func() bool { return true })
+						return true, nil
+					})
+					if !verified {
+						t.Fatal("evacuate skipped the HDD check")
 					}
-					time.Sleep(time.Millisecond)
-				}
 
-				// Remove peer before s.drop acquires the SSD tier lock.
-				s.tiers[1].mu.Lock()
-				s.mu.Lock()
-				s.take(peer)
-				s.mu.Unlock()
-				s.remove(s.tiers[1], filepath.ToSlash(name(d, true)))
-				s.tiers[1].mu.Unlock()
-				s.tiers[0].mu.Unlock()
-				<-done
-
-				if got, err := os.ReadFile(filepath.Join(fast, name(d, true))); err != nil || !bytes.Equal(got, want) {
-					t.Fatalf("last healthy SSD copy was dropped: %d bytes, %v", len(got), err)
-				}
-				if where(s)[d] != "ssd" {
-					t.Fatalf("blob tier = %q, want ssd", where(s)[d])
-				}
-				consistent(t, s)
+					if got, err := os.ReadFile(filepath.Join(fast, name(d, true))); err != nil || !bytes.Equal(got, want) {
+						t.Fatalf("last healthy SSD copy was dropped: %d bytes, %v", len(got), err)
+					}
+					if where(s)[d] != "ssd" {
+						t.Fatalf("blob tier = %q, want ssd", where(s)[d])
+					}
+					consistent(t, s)
+				})
 			})
 		}
 	})
 
+	t.Run("peer removed before verifyPeer completes redemotes without data loss", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			fast, slow := t.TempDir(), t.TempDir()
+			want := content(53, 3*mib)
+			s, _ := open(t, nil, ssd(fast, 100*mib), hdd(slow, 100*mib))
+			d := add(t, s, want)
+			synctest.Wait()
+			s.mu.Lock()
+			ssdPlace := s.blobs[d].ssd
+			s.mu.Unlock()
+			check(t, s.demote(t.Context(), ssdPlace, false))
+			s.mu.Lock()
+			peer := s.blobs[d].hdd
+			since := s.now()
+			s.mu.Unlock()
+
+			s.evacuateWith(t.Context(), []*place{ssdPlace}, since, false, func(p, src *place) (bool, error) {
+				s.drop(p, func() bool { return true })
+				safe, err := s.verifyPeer(p, src)
+				if safe || err != nil {
+					t.Fatalf("verifyPeer = (%v, %v), want (false, nil)", safe, err)
+				}
+				return safe, err
+			})
+			if got, err := os.ReadFile(filepath.Join(slow, name(d, true))); err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("HDD copy missing after re-demote: %d bytes, %v", len(got), err)
+			}
+			if where(s)[d] != "hdd" {
+				t.Fatalf("blob tier = %q, want hdd", where(s)[d])
+			}
+			s.mu.Lock()
+			alivePeer := s.blobs[d].hdd
+			s.mu.Unlock()
+			if alivePeer == nil || alivePeer == peer || !alivePeer.synced || !alivePeer.verified {
+				t.Fatalf("expected fresh synced verified HDD copy, got %+v", alivePeer)
+			}
+			consistent(t, s)
+		})
+	})
+
 	t.Run("verifyPeer returns false when peer is already gone or failed", func(t *testing.T) {
-		fast, slow := t.TempDir(), t.TempDir()
-		want := content(52, 3*mib)
-		var log bytes.Buffer
-		s, _ := open(t, logTo(&log), ssd(fast, 100*mib), hdd(slow, 100*mib))
-		d := add(t, s, want)
-		s.mu.Lock()
-		ssdPlace := s.blobs[d].ssd
-		s.mu.Unlock()
-		check(t, s.demote(t.Context(), ssdPlace, false))
-		s.mu.Lock()
-		peer := s.blobs[d].hdd
-		s.mu.Unlock()
+		synctest.Test(t, func(t *testing.T) {
+			fast, slow := t.TempDir(), t.TempDir()
+			want := content(52, 3*mib)
+			var log bytes.Buffer
+			s, _ := open(t, logTo(&log), ssd(fast, 100*mib), hdd(slow, 100*mib))
+			d := add(t, s, want)
+			synctest.Wait()
+			s.mu.Lock()
+			ssdPlace := s.blobs[d].ssd
+			s.mu.Unlock()
+			check(t, s.demote(t.Context(), ssdPlace, false))
+			s.mu.Lock()
+			peer := s.blobs[d].hdd
+			s.mu.Unlock()
 
-		// Missing file on disk clears peer and returns false.
-		check(t, os.Remove(filepath.Join(slow, name(d, true))))
-		safe, err := s.verifyPeer(peer, ssdPlace)
-		if safe || err != nil {
-			t.Fatalf("verifyPeer(missing) = (%v, %v), want (false, nil)", safe, err)
-		}
-		// Calling again once peer was taken still returns false.
-		safe, err = s.verifyPeer(peer, ssdPlace)
-		if safe || err != nil {
-			t.Fatalf("verifyPeer(taken) = (%v, %v), want (false, nil)", safe, err)
-		}
+			// Missing file on disk clears peer and returns false.
+			check(t, os.Remove(filepath.Join(slow, name(d, true))))
+			safe, err := s.verifyPeer(peer, ssdPlace)
+			if safe || err != nil {
+				t.Fatalf("verifyPeer(missing) = (%v, %v), want (false, nil)", safe, err)
+			}
+			// Calling again once peer was taken still returns false.
+			safe, err = s.verifyPeer(peer, ssdPlace)
+			if safe || err != nil {
+				t.Fatalf("verifyPeer(taken) = (%v, %v), want (false, nil)", safe, err)
+			}
 
-		// Re-demote, then fail the HDD tier: verifyPeer must return false and
-		// evacuate (force=false) must preserve the SSD copy.
-		check(t, s.demote(t.Context(), ssdPlace, false))
-		s.mu.Lock()
-		peer = s.blobs[d].hdd
-		since := s.now()
-		s.mu.Unlock()
-		s.fail(s.tiers[1], diskBroken[0])
-		safe, err = s.verifyPeer(peer, ssdPlace)
-		if safe || err != nil {
-			t.Fatalf("verifyPeer(failed) = (%v, %v), want (false, nil)", safe, err)
-		}
-		s.evacuate(t.Context(), []*place{ssdPlace}, since, false)
-		if got, err := os.ReadFile(filepath.Join(fast, name(d, true))); err != nil || !bytes.Equal(got, want) {
-			t.Fatalf("last healthy SSD copy was dropped: %d bytes, %v", len(got), err)
-		}
-		if where(s)[d] != "ssd" {
-			t.Fatalf("blob tier = %q, want ssd", where(s)[d])
-		}
+			// Re-demote, then fail the HDD tier: verifyPeer must return false and
+			// evacuate (force=false) must preserve the SSD copy.
+			check(t, s.demote(t.Context(), ssdPlace, false))
+			s.mu.Lock()
+			peer = s.blobs[d].hdd
+			since := s.now()
+			s.mu.Unlock()
+			s.fail(s.tiers[1], diskBroken[0])
+			safe, err = s.verifyPeer(peer, ssdPlace)
+			if safe || err != nil {
+				t.Fatalf("verifyPeer(failed) = (%v, %v), want (false, nil)", safe, err)
+			}
+			s.evacuate(t.Context(), []*place{ssdPlace}, since, false)
+			if got, err := os.ReadFile(filepath.Join(fast, name(d, true))); err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("last healthy SSD copy was dropped: %d bytes, %v", len(got), err)
+			}
+			if where(s)[d] != "ssd" {
+				t.Fatalf("blob tier = %q, want ssd", where(s)[d])
+			}
+		})
 	})
 }
 

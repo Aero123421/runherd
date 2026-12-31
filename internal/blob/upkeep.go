@@ -184,6 +184,10 @@ func (s *Store) trim(ctx context.Context, t *tier) {
 // has used since. From an SSD they go to an HDD. Where that is not possible, force
 // decides whether a blob is dropped or stays.
 func (s *Store) evacuate(ctx context.Context, blobs []*place, since time.Time, force bool) {
+	s.evacuateWith(ctx, blobs, since, force, s.verifyPeer)
+}
+
+func (s *Store) evacuateWith(ctx context.Context, blobs []*place, since time.Time, force bool, verify func(*place, *place) (bool, error)) {
 	var failed error
 	for _, p := range blobs {
 		b := p.b
@@ -197,7 +201,7 @@ func (s *Store) evacuate(ctx context.Context, blobs []*place, since time.Time, f
 		s.mu.Unlock()
 		var checkPeer *place
 		if goes && peer != nil {
-			ok, err := s.verifyPeer(peer, p)
+			ok, err := verify(peer, p)
 			if err != nil {
 				goes, safe = false, false
 				if !isOneOf(err, diskBroken) {
