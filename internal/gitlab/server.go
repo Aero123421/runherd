@@ -168,16 +168,24 @@ func (s *server) dialAt(ctx context.Context, base, id string) (net.Conn, error) 
 	if err == nil {
 		resp, err = http.ReadResponse(r, req)
 	}
+	var decoded bool
 	if err == nil && resp.StatusCode != http.StatusSwitchingProtocols {
 		e := &api.Error{}
-		if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(e) != nil || e.Code == "" {
-			e = &api.Error{Code: api.CodeInternal, Message: "unexpected answer " + resp.Status}
+		decoded = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(e) == nil && e.Code != ""
+		if decoded {
+			err = e
+		} else {
+			err = &api.Error{Code: api.CodeInternal, Message: "unexpected answer " + resp.Status}
 		}
-		err = e
 	}
 	if err != nil {
 		stop()
 		c.Close()
+		// A TLS close can wake the handler and produce an empty response
+		// just as this attempt expires. Keep a real API error authoritative.
+		if !decoded && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
 	if !stop() {

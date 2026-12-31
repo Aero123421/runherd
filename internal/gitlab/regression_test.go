@@ -183,6 +183,8 @@ func TestSSHDialFailoverFairDeadline(t *testing.T) {
 			case <-r.Context().Done():
 			case <-hangDone:
 			}
+			// Abort without writing an implicit 200 OK when canceled or torn down.
+			panic(http.ErrAbortHandler)
 		}))
 		srv.TLS = baseTLS.Clone()
 		srv.Config.ErrorLog = hclog.NewNullLogger().StandardLogger(nil)
@@ -228,6 +230,63 @@ func TestSSHDialFailoverFairDeadline(t *testing.T) {
 	if string(got) != "vm1\nok" {
 		t.Fatalf("got %q, want %q", got, "vm1\nok")
 	}
+}
+
+func TestSSHDialCancellationBeatsUnexpected200(t *testing.T) {
+	t.Parallel()
+	baseFake := newFake(t, 1)
+	baseTLS := baseFake.servers[0].TLS
+
+	t.Run("canceled returns context error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			cancel()
+			w.WriteHeader(http.StatusOK)
+		}))
+		srv.TLS = baseTLS.Clone()
+		srv.Config.ErrorLog = hclog.NewNullLogger().StandardLogger(nil)
+		srv.StartTLS()
+		t.Cleanup(srv.Close)
+
+		s := newServer(pki.Access{
+			Servers:     []string{srv.URL},
+			Fingerprint: baseFake.access.Fingerprint,
+			Token:       baseFake.access.Token,
+		})
+		c, err := s.dialAt(ctx, srv.URL, "vm1")
+		if c != nil {
+			c.Close()
+			t.Fatal("expected nil conn on canceled dial")
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("dialAt err = %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("uncanceled preserves unexpected answer error", func(t *testing.T) {
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		srv.TLS = baseTLS.Clone()
+		srv.Config.ErrorLog = hclog.NewNullLogger().StandardLogger(nil)
+		srv.StartTLS()
+		t.Cleanup(srv.Close)
+
+		s := newServer(pki.Access{
+			Servers:     []string{srv.URL},
+			Fingerprint: baseFake.access.Fingerprint,
+			Token:       baseFake.access.Token,
+		})
+		c, err := s.dialAt(t.Context(), srv.URL, "vm1")
+		if c != nil {
+			c.Close()
+			t.Fatal("expected nil conn on unexpected 200")
+		}
+		if !httpjson.IsCode(err, api.CodeInternal) || !strings.Contains(err.Error(), "200 OK") {
+			t.Fatalf("dialAt err = %v, want internal unexpected answer 200 OK", err)
+		}
+	})
 }
 
 func TestShutdownAttemptsAllVMsAfterDeleteFailure(t *testing.T) {

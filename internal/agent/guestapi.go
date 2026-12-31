@@ -94,6 +94,7 @@ func (g *guestConns) track(id string, done <-chan struct{}, conn net.Conn) {
 	}
 	select {
 	case <-done:
+		_ = conn.Close()
 		return
 	default:
 	}
@@ -307,6 +308,7 @@ func (a *Agent) serveGuests(ctx context.Context, l net.Listener) error {
 				return
 			}
 			conn, _ := r.Context().Value(connKey{}).(net.Conn)
+			var trackedDone <-chan struct{}
 			if trackConn {
 				a.mu.Lock()
 				done, ending := i.done, i.doneClosed
@@ -315,6 +317,7 @@ func (a *Agent) serveGuests(ctx context.Context, l net.Listener) error {
 				if ending {
 					w.Header().Set("Connection", "close")
 				} else {
+					trackedDone = done
 					tracker.track(id, done, conn)
 				}
 			} else {
@@ -322,7 +325,15 @@ func (a *Agent) serveGuests(ctx context.Context, l net.Listener) error {
 				w.Header().Set("Connection", "close")
 			}
 			http.MaxBytesHandler(httpjson.Handle(a.Log, func(r *http.Request) (any, error) {
-				return fn(r, i)
+				v, err := fn(r, i)
+				// An ending VM wakes both the long poll and the connection
+				// watcher. Never send the poll response ahead of the close.
+				select {
+				case <-trackedDone:
+					panic(http.ErrAbortHandler)
+				default:
+					return v, err
+				}
 			}), guestMessage).ServeHTTP(w, r)
 		}))
 	}
