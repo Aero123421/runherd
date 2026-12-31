@@ -33,8 +33,8 @@ async function save() {
           done.add(p)
         } else {
           core.info(`${p} was not saved: ${answer.message}`)
-          // Only skip the normal cache fallback when the key already exists.
-          if (/already exists|with this key already/i.test(answer.message || '')) {
+          // Older guest helpers only reported the conflict in their message.
+          if (answer.already_exists || /already exists|exists already|entry exists|with this key already|saved already|is saving this key/i.test(answer.message || '')) {
             done.add(p)
           }
         }

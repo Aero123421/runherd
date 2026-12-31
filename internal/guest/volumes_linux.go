@@ -707,7 +707,7 @@ func (v *volumes) save(ctx context.Context, token api.Secret, q VolumeRequest) (
 		return SaveResponse{}, err
 	}
 	if !a.OK {
-		return SaveResponse{Message: cmp.Or(a.Message, "there is a volume with this key already")}, nil
+		return SaveResponse{AlreadyExists: a.conflict, Message: cmp.Or(a.Message, "there is a volume with this key already")}, nil
 	}
 
 	if err := os.MkdirAll(v.dir, 0o700); err != nil {
@@ -799,6 +799,7 @@ type cacheCall struct {
 // cacheAnswer has the fields of all answers. Protobuf allows two spellings of
 // every name in JSON.
 type cacheAnswer struct {
+	conflict    bool    // CreateCacheEntry returned HTTP 409.
 	OK          bool    `json:"ok"`
 	Message     string  `json:"message"`
 	UploadURL   string  `json:"signed_upload_url"`
@@ -848,7 +849,7 @@ func (v *volumes) callWithHeader(ctx context.Context, method string, token api.S
 				Msg string `json:"msg"`
 			}
 			_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&tw)
-			return cacheAnswer{OK: false, Message: cmp.Or(tw.Msg, "there is a volume with this key already")}, nil
+			return cacheAnswer{conflict: true, Message: cmp.Or(tw.Msg, "there is a volume with this key already")}, nil
 		}
 	}
 	return a, unexpected(resp)

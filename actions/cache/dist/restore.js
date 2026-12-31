@@ -479,7 +479,7 @@ var end = () => process.stdout.write("", () => process.exit());
 
 // src/volumes.js
 import { createHash } from "node:crypto";
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync, opendirSync, realpathSync } from "node:fs";
 import http from "node:http";
 import os5 from "node:os";
 import path2 from "node:path";
@@ -573,7 +573,7 @@ function volumeWorkspaceProblem(p) {
   }
   return null;
 }
-function classifyVolumePaths(paths) {
+function classifyVolumePaths(paths, { restoring = false } = {}) {
   if (!process.env.RUNHERD_URL || paths.some((p) => p.startsWith("!"))) {
     return { volumes: [], skipped: [] };
   }
@@ -604,6 +604,13 @@ function classifyVolumePaths(paths) {
       skipped.push({ path: p, reason: problem });
       continue;
     }
+    if (restoring) {
+      const reason = restoreTargetProblem(abs);
+      if (reason) {
+        skipped.push({ path: p, reason });
+        continue;
+      }
+    }
     if (volumes.length >= MAX_VOLUMES) {
       skipped.push({ path: p, reason: `at most ${MAX_VOLUMES} volumes are supported per job` });
       continue;
@@ -611,6 +618,21 @@ function classifyVolumePaths(paths) {
     volumes.push(p);
   }
   return { volumes, skipped };
+}
+function restoreTargetProblem(abs) {
+  try {
+    const st = lstatSync(abs, { throwIfNoEntry: false });
+    if (!st) return;
+    if (!st.isDirectory()) return `${abs} is not a directory`;
+    const dir = opendirSync(abs);
+    try {
+      if (dir.readSync()) return `${abs} exists and is not empty`;
+    } finally {
+      dir.closeSync();
+    }
+  } catch {
+    return "it could not be inspected safely";
+  }
 }
 var restoreVolume = (p, key, restoreKeys, lookupOnly, timeoutMs) => call("restore", p, { key, restore_keys: restoreKeys, lookup_only: lookupOnly }, timeoutMs ?? (lookupOnly ? LOOKUP_TIMEOUT_MS : VOLUME_TIMEOUT_MS));
 function call(what, p, fields, timeoutMs) {
@@ -668,6 +690,9 @@ function normalBeatsVolumePrefix(volumeScope, normalScope) {
   const currentRef = process.env.GITHUB_REF || "";
   if (currentRef && normalScope === currentRef) return true;
   if (currentRef && volumeScope === currentRef) return false;
+  const base = process.env.GITHUB_BASE_REF;
+  if (base && normalScope === `refs/heads/${base}`) return true;
+  if (base && volumeScope === `refs/heads/${base}`) return false;
   if (normalScope.startsWith("refs/pull/") && !volumeScope.startsWith("refs/pull/")) return true;
   if (volumeScope.startsWith("refs/pull/") && !normalScope.startsWith("refs/pull/")) return false;
   return false;
@@ -681,7 +706,7 @@ async function restore() {
   let reusedRestKey;
   let reusedRestLen;
   if (isAllowed("read")) {
-    const { volumes: candidates, skipped } = classifyVolumePaths(paths);
+    const { volumes: candidates, skipped } = classifyVolumePaths(paths, { restoring: !lookupOnly });
     for (const s of skipped) {
       unfit.push(s.path);
       info(`${s.path}: using the normal cache, because ${s.reason}`);
@@ -727,7 +752,7 @@ async function restore() {
         chosen.map(async (p) => {
           const start = Date.now();
           try {
-            const found2 = await restoreVolume(p, volumeMeta[p].key, [], false);
+            const found2 = await restoreVolume(p, volumeMeta[p].key, restoreKeys, false);
             if (!found2.hit) return;
             volumes[p] = found2.matched_key;
             info(`${p}: mounted ${size(found2.size)} in ${Date.now() - start} ms`);

@@ -429,7 +429,7 @@ var end = () => process.stdout.write("", () => process.exit());
 
 // src/volumes.js
 import { createHash } from "node:crypto";
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync, opendirSync, realpathSync } from "node:fs";
 import http from "node:http";
 import os4 from "node:os";
 import path2 from "node:path";
@@ -522,7 +522,7 @@ function volumeWorkspaceProblem(p) {
   }
   return null;
 }
-function classifyVolumePaths(paths) {
+function classifyVolumePaths(paths, { restoring = false } = {}) {
   if (!process.env.RUNHERD_URL || paths.some((p) => p.startsWith("!"))) {
     return { volumes: [], skipped: [] };
   }
@@ -553,6 +553,13 @@ function classifyVolumePaths(paths) {
       skipped.push({ path: p, reason: problem });
       continue;
     }
+    if (restoring) {
+      const reason = restoreTargetProblem(abs);
+      if (reason) {
+        skipped.push({ path: p, reason });
+        continue;
+      }
+    }
     if (volumes.length >= MAX_VOLUMES) {
       skipped.push({ path: p, reason: `at most ${MAX_VOLUMES} volumes are supported per job` });
       continue;
@@ -560,6 +567,21 @@ function classifyVolumePaths(paths) {
     volumes.push(p);
   }
   return { volumes, skipped };
+}
+function restoreTargetProblem(abs) {
+  try {
+    const st = lstatSync(abs, { throwIfNoEntry: false });
+    if (!st) return;
+    if (!st.isDirectory()) return `${abs} is not a directory`;
+    const dir = opendirSync(abs);
+    try {
+      if (dir.readSync()) return `${abs} exists and is not empty`;
+    } finally {
+      dir.closeSync();
+    }
+  } catch {
+    return "it could not be inspected safely";
+  }
 }
 function volumePaths(paths) {
   return classifyVolumePaths(paths).volumes;
@@ -634,7 +656,7 @@ async function save() {
           done.add(p);
         } else {
           info(`${p} was not saved: ${answer.message}`);
-          if (/already exists|with this key already/i.test(answer.message || "")) {
+          if (answer.already_exists || /already exists|exists already|entry exists|with this key already|saved already|is saving this key/i.test(answer.message || "")) {
             done.add(p);
           }
         }

@@ -17,6 +17,9 @@ export function normalBeatsVolumePrefix(volumeScope, normalScope) {
   const currentRef = process.env.GITHUB_REF || ''
   if (currentRef && normalScope === currentRef) return true
   if (currentRef && volumeScope === currentRef) return false
+  const base = process.env.GITHUB_BASE_REF
+  if (base && normalScope === `refs/heads/${base}`) return true
+  if (base && volumeScope === `refs/heads/${base}`) return false
   if (normalScope.startsWith('refs/pull/') && !volumeScope.startsWith('refs/pull/')) return true
   if (volumeScope.startsWith('refs/pull/') && !normalScope.startsWith('refs/pull/')) return false
   return false
@@ -34,7 +37,7 @@ async function restore() {
   let reusedRestKey
   let reusedRestLen
   if (isAllowed('read')) {
-    const {volumes: candidates, skipped} = classifyVolumePaths(paths)
+    const {volumes: candidates, skipped} = classifyVolumePaths(paths, {restoring: !lookupOnly})
     for (const s of skipped) {
       unfit.push(s.path)
       core.info(`${s.path}: using the normal cache, because ${s.reason}`)
@@ -89,7 +92,7 @@ async function restore() {
         chosen.map(async p => {
           const start = Date.now()
           try {
-            const found = await restoreVolume(p, volumeMeta[p].key, [], false)
+            const found = await restoreVolume(p, volumeMeta[p].key, restoreKeys, false)
             if (!found.hit) return
             volumes[p] = found.matched_key
             core.info(`${p}: mounted ${size(found.size)} in ${Date.now() - start} ms`)

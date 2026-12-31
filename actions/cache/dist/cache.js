@@ -69142,6 +69142,9 @@ function parsePaxRecords(buf) {
 function ancestorKeys(rootIndex, rel) {
   const keys = [];
   const parts = rel.split(path10.sep).filter(Boolean);
+  if (parts.length > 0) {
+    keys.push(`${rootIndex}\0`);
+  }
   for (let i = 1; i < parts.length; i++) {
     keys.push(`${rootIndex}\0${parts.slice(0, i).join(path10.sep)}`);
   }
@@ -69250,6 +69253,15 @@ function ensureDirNoSymlink(targetDir, safeBase) {
     }
   }
 }
+function canBeRootFile(root, rootSet) {
+  return root.kind === "subtree" && !root.pattern && root.real !== rootSet.realWs && root.logical !== rootSet.ws;
+}
+function safeBaseForRootFile(root, rootSet) {
+  if (!root.external && isInsideOrEqual(root.real, rootSet.realWs)) {
+    return rootSet.realWs;
+  }
+  return path10.dirname(root.real);
+}
 function safeBaseForRoot(root, rootSet) {
   if (!root.external && isInsideOrEqual(root.real, rootSet.realWs)) {
     return rootSet.realWs;
@@ -69300,8 +69312,17 @@ function commitStaged(stageDir, entries, rootSet) {
   }
   for (const rootIndex of touchedRoots) {
     const root = rootSet.roots[rootIndex];
-    const safeBase = safeBaseForRoot(root, rootSet);
-    ensureDirNoSymlink(root.kind === "file" ? path10.dirname(root.real) : root.real, safeBase);
+    const rootEntry = entries.get(`${rootIndex}\0`);
+    if (rootEntry && rootEntry.type === "file") {
+      const existing = fs7.lstatSync(root.real, { throwIfNoEntry: false });
+      if (existing && existing.isDirectory()) {
+        throw new Error(`Refusing regular file replacing cache root directory: ${root.real}`);
+      }
+      ensureDirNoSymlink(path10.dirname(root.real), safeBaseForRootFile(root, rootSet));
+    } else {
+      const safeBase = safeBaseForRoot(root, rootSet);
+      ensureDirNoSymlink(root.kind === "file" ? path10.dirname(root.real) : root.real, safeBase);
+    }
   }
   const dirs = [];
   const files = [];
@@ -69328,8 +69349,9 @@ function commitStaged(stageDir, entries, rootSet) {
   }
   for (const f of files) {
     const root = rootSet.roots[f.rootIndex];
-    const dest = root.kind === "file" ? root.real : path10.join(root.real, f.rel);
-    const safeBase = root.kind === "file" ? path10.dirname(root.real) : root.real;
+    const isRootFile = root.kind === "file" || f.rel === "";
+    const dest = isRootFile ? root.real : path10.join(root.real, f.rel);
+    const safeBase = isRootFile ? safeBaseForRootFile(root, rootSet) : root.real;
     ensureDirNoSymlink(path10.dirname(dest), safeBase);
     const src = stagePathFor(stageDir, f.rootIndex, f.rel);
     copyFileNoFollow(src, dest, f.mode, f.mtime);
@@ -69513,7 +69535,12 @@ async function unpackAndValidateTarStream(stream2, stageDir, rootSet) {
         }
         if (typeChar === "0") {
           if (mapped.isRootSelf && mapped.root.kind === "subtree") {
-            throw new Error(`Refusing regular file replacing cache root directory: ${fullName}`);
+            if (!canBeRootFile(mapped.root, rootSet)) {
+              throw new Error(`Refusing regular file replacing cache root directory: ${fullName}`);
+            }
+            if (fs7.lstatSync(mapped.root.real, { throwIfNoEntry: false })?.isDirectory()) {
+              throw new Error(`Refusing regular file replacing cache root directory: ${fullName}`);
+            }
           }
           ensureNoParentConflict(entries, mapped.rootIndex, mapped.rel);
           if (hasDescendantEntry(dirSet, mapped.rootIndex, mapped.rel)) {

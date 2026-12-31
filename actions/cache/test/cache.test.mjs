@@ -385,6 +385,158 @@ describe('S-H6 safe tar extraction (via dist/cache.js)', () => {
     assert.equal(mode & 0o6000, 0)
     assert.equal(mode, 0o755)
   })
+
+  it('restores ordinary declared files (including mixed with missing and marker) and nested files', async () => {
+    const root = makeTemp()
+    const ws = path.join(root, 'ws')
+    const tmp = path.join(root, 'tmp')
+    const markerFile = path.join(tmp, 'runherd-cache')
+    fs.mkdirSync(ws)
+    fs.mkdirSync(tmp)
+    const bin = noZstdPath(tmp)
+
+    // Mixed file + missing + marker (matches TestVolumes normal cache restore).
+    const mixedArchive = buildTarGzBytes([
+      {name: 'package.json', content: '{"name":"app"}\n', mode: 0o644},
+      {name: markerFile, content: '', mode: 0o644},
+    ])
+    const hit1 = await runV1Restore(mixedArchive, ['package.json', 'missing', markerFile], {
+      GITHUB_WORKSPACE: ws,
+      RUNNER_TEMP: tmp,
+      PATH: bin,
+    })
+    assert.equal(hit1, 'k-1')
+    assert.equal(fs.readFileSync(path.join(ws, 'package.json'), 'utf8'), '{"name":"app"}\n')
+    assert.equal(fs.existsSync(path.join(ws, 'missing')), false)
+    assert.equal(fs.existsSync(markerFile), true)
+
+    // Replacing an existing ordinary file and creating missing parent for a nested file.
+    const nestedArchive = buildTarGzBytes([
+      {name: 'package.json', content: '{"name":"updated"}\n', mode: 0o644},
+      {name: 'sub/nested.lock', content: 'lock-v1\n', mode: 0o640},
+      {name: 'package.json', content: '{"name":"dup-winner"}\n', mode: 0o644},
+    ])
+    const hit2 = await runV1Restore(nestedArchive, ['package.json', 'sub/nested.lock'], {
+      GITHUB_WORKSPACE: ws,
+      RUNNER_TEMP: tmp,
+      PATH: bin,
+    })
+    assert.equal(hit2, 'k-1')
+    assert.equal(fs.readFileSync(path.join(ws, 'package.json'), 'utf8'), '{"name":"dup-winner"}\n')
+    assert.equal(fs.readFileSync(path.join(ws, 'sub/nested.lock'), 'utf8'), 'lock-v1\n')
+    assert.equal(fs.statSync(path.join(ws, 'sub/nested.lock')).mode & 0o777, 0o640)
+  })
+
+  it('keeps directory, scope, collision, and link guards when restoring declared root files', async () => {
+    const root = makeTemp()
+    const ws = path.join(root, 'ws')
+    const tmp = path.join(root, 'tmp')
+    const outside = path.join(root, 'outside')
+    fs.mkdirSync(path.join(ws, 'existing-dir'), {recursive: true})
+    fs.mkdirSync(path.join(ws, 'inside-dir'), {recursive: true})
+    fs.mkdirSync(outside, {recursive: true})
+    fs.symlinkSync(outside, path.join(ws, 'out-link'))
+    fs.symlinkSync(path.join(ws, 'inside-dir'), path.join(ws, 'dir-link'))
+    fs.mkdirSync(tmp)
+    const bin = noZstdPath(tmp)
+
+    const cases = [
+      {
+        label: 'regular file replacing existing directory',
+        declared: ['existing-dir', 'ok.txt'],
+        entries: [
+          {name: 'ok.txt', content: 'should-not-commit'},
+          {name: 'existing-dir', content: 'file-not-dir'},
+        ],
+      },
+      {
+        label: 'regular file replacing symlink to inside directory',
+        declared: ['dir-link'],
+        entries: [{name: 'dir-link', content: 'file-not-dir'}],
+      },
+      {
+        label: 'regular file replacing glob prefix root',
+        declared: ['dist/*.js'],
+        entries: [{name: 'dist', content: 'file-not-dir'}],
+      },
+      {
+        label: 'regular file replacing workspace root',
+        declared: ['.'],
+        entries: [{name: '.', content: 'file-not-dir'}],
+      },
+      {
+        label: 'out-of-scope sibling alongside declared file',
+        declared: ['package.json'],
+        entries: [
+          {name: 'package.json', content: 'should-not-commit'},
+          {name: 'package.json.bak', content: 'pwn'},
+        ],
+      },
+      {
+        label: 'file after dir entry at declared root',
+        declared: ['item'],
+        entries: [
+          {name: 'item/', type: '5'},
+          {name: 'item', content: 'bad'},
+        ],
+      },
+      {
+        label: 'file after descendant entry at declared root',
+        declared: ['item'],
+        entries: [
+          {name: 'item/child', content: 'a'},
+          {name: 'item', content: 'bad'},
+        ],
+      },
+      {
+        label: 'dir after file entry at declared root',
+        declared: ['item'],
+        entries: [
+          {name: 'item', content: 'a'},
+          {name: 'item/', type: '5'},
+        ],
+      },
+      {
+        label: 'descendant after file entry at declared root',
+        declared: ['item'],
+        entries: [
+          {name: 'item', content: 'a'},
+          {name: 'item/child', content: 'bad'},
+        ],
+      },
+      {
+        label: 'symlink at declared root',
+        declared: ['sym'],
+        entries: [{name: 'sym', type: '2', linkname: 'other'}],
+      },
+      {
+        label: 'hardlink at declared root',
+        declared: ['hl'],
+        entries: [{name: 'hl', type: '1', linkname: 'package.json'}],
+      },
+      {
+        label: 'declared file beneath symlink escaping workspace',
+        declared: ['out-link/package.json'],
+        entries: [{name: 'out-link/package.json', content: 'pwn'}],
+      },
+    ]
+
+    for (const c of cases) {
+      const archive = buildTarGzBytes(c.entries)
+      const hit = await runV1Restore(archive, c.declared, {
+        GITHUB_WORKSPACE: ws,
+        RUNNER_TEMP: tmp,
+        PATH: bin,
+      })
+      assert.equal(hit, undefined, `${c.label} should be rejected`)
+    }
+    assert.equal(fs.statSync(path.join(ws, 'existing-dir')).isDirectory(), true)
+    assert.equal(fs.statSync(path.join(ws, 'inside-dir')).isDirectory(), true)
+    assert.equal(fs.existsSync(path.join(ws, 'ok.txt')), false)
+    assert.equal(fs.existsSync(path.join(ws, 'package.json')), false)
+    assert.equal(fs.existsSync(path.join(ws, 'item')), false)
+    assert.equal(fs.existsSync(path.join(outside, 'package.json')), false)
+  })
 })
 
 describe('B-M39 whitespace in workspace and runner temp (via dist/cache.js)', () => {
@@ -645,6 +797,76 @@ describe('Low fixes and restore/save integration', () => {
     } finally {
       server.closeAllConnections?.()
       await new Promise(resolve => server.close(resolve))
+    }
+  })
+
+  it('save.js skips normal cache fallback when volume save reports the entry already exists', async () => {
+    for (const message of [
+      'the entry exists',
+      'entry exists already',
+      'this key exists already',
+      'another step of this job is saving this key',
+      'this key is saved already, or another job is saving it right now',
+      'reserved',
+      'there is a volume with this key already',
+    ]) {
+      const savedVolumeCalls = []
+      const cacheUploads = []
+      const server = http.createServer((req, res) => {
+        const chunks = []
+        req.on('data', c => chunks.push(c))
+        req.on('end', () => {
+          const body = Buffer.concat(chunks)
+          if (req.url === '/_runherd/volumes/save') {
+            savedVolumeCalls.push(JSON.parse(body.toString()))
+            res.writeHead(200, {'Content-Type': 'application/json'})
+            res.end(JSON.stringify({saved: false, message, already_exists: message === 'reserved'}))
+            return
+          }
+          if (req.url.endsWith('/_apis/artifactcache/caches') && req.method === 'POST') {
+            cacheUploads.push(JSON.parse(body.toString()))
+            res.writeHead(200, {'Content-Type': 'application/json'})
+            res.end(JSON.stringify({cacheId: 1}))
+            return
+          }
+          res.writeHead(404)
+          res.end('{}')
+        })
+      })
+      await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+      try {
+        const {port} = server.address()
+        const root = makeTemp()
+        const ws = path.join(root, 'ws')
+        const tmp = path.join(root, 'tmp')
+        fs.mkdirSync(path.join(ws, 'node_modules'), {recursive: true})
+        fs.writeFileSync(path.join(ws, 'node_modules/1'), '1')
+        fs.mkdirSync(tmp)
+        const res = await runAction('dist/save.js', {
+          RUNHERD_URL: `http://127.0.0.1:${port}`,
+          ACTIONS_CACHE_URL: `http://127.0.0.1:${port}/`,
+          ACTIONS_RUNTIME_TOKEN: 'tok',
+          GITHUB_SERVER_URL: 'https://ghes.example',
+          GITHUB_WORKSPACE: ws,
+          RUNNER_TEMP: tmp,
+          STATE_found: JSON.stringify({
+            key: 'dup-k',
+            paths: ['node_modules'],
+            volumes: {},
+            unfit: [],
+            rest: ['node_modules'],
+            restKey: undefined,
+          }),
+        }, ws)
+        assert.equal(res.status, 0, `${message}: ${res.stderr}${res.stdout}`)
+        assert.equal(savedVolumeCalls.length, 1, message)
+        assert.equal(cacheUploads.length, 0, `${message}: must not repeat save to normal cache`)
+        assert.match(res.stdout, new RegExp(`node_modules was not saved: ${message.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))
+        assert.doesNotMatch(res.stdout, /Cache saved with key:/, message)
+      } finally {
+        server.closeAllConnections?.()
+        await new Promise(resolve => server.close(resolve))
+      }
     }
   })
 
@@ -911,8 +1133,45 @@ describe('B-M42 lookup-only metadata header & B-M28 scope-aware priority', () =>
     }
   })
 
+  it('keeps a populated directory on the normal cache path after the first miss', async () => {
+    const requests = []
+    const {state, ws} = await runRestore({
+      wsSetup: ws => {
+        fs.mkdirSync(path.join(ws, 'populated'))
+        fs.writeFileSync(path.join(ws, 'populated', 'before'), 'preserve')
+      },
+      env: port => ({
+        RUNHERD_URL: `http://127.0.0.1:${port}`,
+        ACTIONS_CACHE_SERVICE_V2: 'true',
+        ACTIONS_RESULTS_URL: `http://127.0.0.1:${port}/`,
+        INPUT_KEY: 'first',
+        INPUT_PATH: 'populated',
+      }),
+      handler: async (req, res) => {
+        await readJSON(req)
+        requests.push(req.url)
+        res.writeHead(200, {'Content-Type': 'application/json'})
+        res.end('{"ok":false}')
+      },
+    })
+    assert.deepEqual(state.unfit, ['populated'])
+    assert.deepEqual(state.rest, ['populated'])
+    assert.equal(requests.length, 1)
+    assert.match(requests[0], /\/GetCacheEntryDownloadURL$/)
+    assert.equal(fs.readFileSync(path.join(ws, 'populated', 'before'), 'utf8'), 'preserve')
+  })
+
   it('B-M28: normal exact beats volume prefix respecting branch scope (lookupOnly & restore)', async () => {
     const cases = [
+      {
+        name: 'pull request base branch has priority over the default branch',
+        ref: 'refs/pull/5/merge',
+        base: 'release',
+        vol: {hit: true, matched_key: 'deps-v1', scope: 'refs/heads/main'},
+        norm: {ok: true, matched_key: 'deps-v2', scope: 'refs/heads/release'},
+        wantVolume: false,
+        wantHit: 'true',
+      },
       {
         name: 'same branch: exact normal beats prefix volume',
         ref: 'refs/heads/main',
@@ -985,6 +1244,7 @@ describe('B-M42 lookup-only metadata header & B-M28 scope-aware priority', () =>
               ACTIONS_CACHE_SERVICE_V2: 'true',
               ACTIONS_RESULTS_URL: `http://127.0.0.1:${p}/`,
               GITHUB_REF: tc.ref,
+              GITHUB_BASE_REF: tc.base || '',
               INPUT_KEY: 'deps-v2',
               'INPUT_RESTORE-KEYS': 'deps-',
               INPUT_PATH: 'node_modules',
@@ -1035,6 +1295,7 @@ describe('B-M42 lookup-only metadata header & B-M28 scope-aware priority', () =>
           assert.equal(volCalls.length, 2, `${tc.name}: expected mount call`)
           assert.equal(volCalls[1].lookup_only, false)
           assert.equal(volCalls[1].key, tc.vol.matched_key)
+          assert.deepEqual(volCalls[1].restore_keys, ['deps-'])
           assert.equal(normCalls.length, 1)
         } else {
           assert.equal(volCalls.length, 1, `${tc.name}: beaten volume prefix must not mount`)

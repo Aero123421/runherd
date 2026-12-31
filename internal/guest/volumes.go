@@ -39,9 +39,10 @@ type RestoreResponse struct {
 
 // SaveResponse says whether there is a new volume, and if not, why.
 type SaveResponse struct {
-	Saved   bool   `json:"saved"`
-	Message string `json:"message,omitempty"`
-	Size    int64  `json:"size"`
+	AlreadyExists bool   `json:"already_exists,omitempty"`
+	Saved         bool   `json:"saved"`
+	Message       string `json:"message,omitempty"`
+	Size          int64  `json:"size"`
 }
 
 func (f *forwarder) restore(r *http.Request) (any, error) {

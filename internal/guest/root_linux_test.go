@@ -517,7 +517,7 @@ func TestVolumesInContainer(t *testing.T) {
 
 	// Directories that only the container has cannot be volumes, but still be cached.
 	in = map[string]string{"path": "/only-inside", "key": "c-2"}
-	if log := v.cacheAction("restore", in); !strings.Contains(log, "using the normal cache, because /only-inside only exists inside the job container") {
+	if log := v.cacheAction("restore", in); !strings.Contains(log, "/only-inside: using the normal cache, because it is outside the workspace") {
 		t.Error("no word about the container's own directory")
 	}
 	if err := os.Mkdir(fmt.Sprintf("/proc/%d/root/only-inside", v.container), 0o755); err != nil {

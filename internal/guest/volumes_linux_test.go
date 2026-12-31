@@ -492,7 +492,7 @@ func TestVolumesCallHandlesCreateConflict(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateCacheEntry 409 returned error: %v", err)
 	}
-	if ans.OK || ans.Message != "entry exists already" {
+	if ans.OK || !ans.conflict || ans.Message != "entry exists already" {
 		t.Fatalf("got %+v, want OK=false Message=entry exists already", ans)
 	}
 	if _, err := v.call(context.Background(), "FinalizeCacheEntryUpload", "tok", cacheCall{Key: "k", Version: "v"}); err == nil {

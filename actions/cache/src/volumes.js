@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto'
-import {lstatSync, realpathSync} from 'node:fs'
+import {lstatSync, opendirSync, realpathSync} from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
@@ -115,7 +115,7 @@ export function volumeWorkspaceProblem(p) {
 
 // Classifies workflow paths into eligible volume paths (bounded deterministically
 // to MAX_VOLUMES) and plain paths skipped with an explanation.
-export function classifyVolumePaths(paths) {
+export function classifyVolumePaths(paths, {restoring = false} = {}) {
   if (!process.env.RUNHERD_URL || paths.some(p => p.startsWith('!'))) {
     return {volumes: [], skipped: []}
   }
@@ -147,6 +147,15 @@ export function classifyVolumePaths(paths) {
       skipped.push({path: p, reason: problem})
       continue
     }
+    // A metadata miss won't reach the guest's mount checks. Remember paths
+    // needing a merge now so that the post step saves a normal archive too.
+    if (restoring) {
+      const reason = restoreTargetProblem(abs)
+      if (reason) {
+        skipped.push({path: p, reason})
+        continue
+      }
+    }
     if (volumes.length >= MAX_VOLUMES) {
       skipped.push({path: p, reason: `at most ${MAX_VOLUMES} volumes are supported per job`})
       continue
@@ -154,6 +163,22 @@ export function classifyVolumePaths(paths) {
     volumes.push(p)
   }
   return {volumes, skipped}
+}
+
+function restoreTargetProblem(abs) {
+  try {
+    const st = lstatSync(abs, {throwIfNoEntry: false})
+    if (!st) return
+    if (!st.isDirectory()) return `${abs} is not a directory`
+    const dir = opendirSync(abs)
+    try {
+      if (dir.readSync()) return `${abs} exists and is not empty`
+    } finally {
+      dir.closeSync()
+    }
+  } catch {
+    return 'it could not be inspected safely'
+  }
 }
 
 // Returns those of the paths that could be volumes: plain ones under the actual
