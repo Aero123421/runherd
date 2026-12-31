@@ -3,7 +3,7 @@
 #
 #   docker run -d --name runherd -p 7443:7443 -v runherd:/var/lib/runherd \
 #     -v ./server.yaml:/etc/runherd/server.yaml:ro ghcr.io/aero123421/runherd
-FROM --platform=$BUILDPLATFORM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS files
+FROM --platform=$BUILDPLATFORM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS files
 RUN mkdir -p /var/lib/runherd/server && chown 65532:65532 /var/lib/runherd/server
 
 FROM scratch
