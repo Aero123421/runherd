@@ -7,6 +7,7 @@ package guest
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -130,6 +131,7 @@ func (h *Helper) Run(ctx context.Context) error {
 		}
 	}
 	<-prepared
+	existingNoProxy := h.existingGuestNoProxy()
 	if a.Proxy != nil {
 		cleanup, err := h.applyProxy(ctx, *a.Proxy, forwarder, a.Assignment.GitLab != nil)
 		if cleanup != nil {
@@ -142,7 +144,7 @@ func (h *Helper) Run(ctx context.Context) error {
 	switch {
 	case a.Assignment.GitHub != nil:
 		if forwarder != nil {
-			if err := forwarder.setAssignment(a.Assignment.GitHub.ServerURL, a.Proxy); err != nil {
+			if err := h.applyGitHubAssignment(forwarder, a.Assignment.GitHub, a.Proxy, existingNoProxy); err != nil {
 				h.problem("set the cache forwarder's upstream", err)
 			}
 		}
@@ -159,6 +161,17 @@ func (h *Helper) Run(ctx context.Context) error {
 		return h.runGitLab(ctx, a.Assignment.GitLab)
 	}
 	return errors.New("the assignment is of an unknown kind, this image is too old")
+}
+
+// applyGitHubAssignment configures the forwarder from a trusted GitHub
+// assignment, defaulting an empty ServerURL to github.com and merging any
+// pre-existing guest NO_PROXY entries into the forwarder's proxy config.
+func (h *Helper) applyGitHubAssignment(f *forwarder, gh *api.GitHubAssignment, proxy *api.Proxy, existingNoProxy []string) error {
+	if proxy != nil {
+		merged := h.guestProxy(*proxy, f, existingNoProxy...)
+		proxy = &merged
+	}
+	return f.setAssignment(cmp.Or(gh.ServerURL, "https://github.com"), proxy)
 }
 
 // prepare does what has to be finished before a job starts, all at the same time.
@@ -185,8 +198,7 @@ func (h *Helper) prepare(ctx context.Context, f *forwarder) {
 		step("redirect the cache", func() error {
 			// Hooks must keep running from the helper's own immutable path, never
 			// from runner/externals (/__e), which jobs and containers can write to.
-			_, err := h.installLauncher(f.forwarding)
-			return err
+			return h.installLauncher(f.forwarding)
 		})
 	}
 	steps.Wait()
@@ -268,21 +280,17 @@ func (h *Helper) statePath() string { return filepath.Join(h.StateDir, "bootstra
 func (h *Helper) hookProgram() string {
 	prog := h.program
 	externals := filepath.Join(h.RunnerDir, "externals")
-	if h.account == nil {
+	if h.account == nil || h.StateDir == "" {
 		return prog
 	}
 	if !pathWithin(prog, externals) && worldExecutable(prog) {
 		return prog
 	}
-	binDir := filepath.Join(h.StateDir, "bin")
-	dst := filepath.Join(binDir, exe("runherd-guest"))
-	if err := os.MkdirAll(binDir, 0o755); err != nil {
-		h.Log.Warn("could not create hook binary directory", "error", err)
-		return prog
-	}
-	_ = os.Chmod(binDir, 0o755)
-	if err := copyProgram(prog, dst); err != nil {
-		h.Log.Warn("could not copy hook binary outside runner externals", "error", err)
+	dst, err := h.installHookProgram(prog)
+	if err != nil {
+		if h.Log != nil {
+			h.Log.Warn("could not copy hook binary outside runner externals", "error", err)
+		}
 		return prog
 	}
 	return dst

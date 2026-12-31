@@ -412,6 +412,10 @@ func (w *Writer) publish(digest string, size int64, copied bool) (api.BlobState,
 	if b != nil && !copied {
 		b.used = used
 		b.doomed = false
+		if !keep || err == nil {
+			s.saveGen++
+			b.saveGen = s.saveGen
+		}
 	}
 	if p != nil {
 		rest = ""

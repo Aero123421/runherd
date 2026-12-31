@@ -255,6 +255,7 @@ func newVMWithVolumes(t *testing.T) *vm {
 	if vols.unusable != nil {
 		t.Fatal(vols.unusable)
 	}
+	vols.setWorkDir(filepath.Join(v.RunnerDir, "_work"))
 	disks := t.TempDir()
 	vols.dir, vols.sysBlock, vols.dev = filepath.Join(disks, "written"), filepath.Join(disks, "sys"), filepath.Join(disks, "dev")
 	v.forwarder.volumes = vols

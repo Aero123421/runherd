@@ -381,8 +381,12 @@ func TestServerRestarts(t *testing.T) {
 // TestRestart restarts the agent in the middle of uploads.
 func TestRestart(t *testing.T) {
 	t.Parallel()
+	sharedKey := randomBytes(32)
 	before := newMachine(t, newServer(), nil)
+	copy(before.key, sharedKey)
 	m := newMachine(t, before.server, nil)
+	copy(m.key, sharedKey)
+	otherKey := newMachine(t, before.server, nil)
 	reserve := func(m *machine, key, agent string) (address string) {
 		resp, b := m.do(http.MethodPost, m.url+"/_apis/artifactcache/caches",
 			strings.NewReader(fmt.Sprintf(`{"key":%q,"version":"v1"}`, key)), "User-Agent", agent)
@@ -402,6 +406,11 @@ func TestRestart(t *testing.T) {
 		if ok := resp.StatusCode == http.StatusCreated && resp.Header.Get("X-Ms-Request-Id") != ""; ok != saves {
 			t.Errorf("the upload of %s: %s %s", agent, resp.Status, b)
 		}
+		// Without the signing key, Strict in an unverified token must never be trusted.
+		resp, b = otherKey.do(http.MethodPut, strings.Replace(address, before.url, otherKey.url, 1), strings.NewReader("content"))
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("unverified upload of %s with different key: %s %s", agent, resp.Status, b)
+		}
 		if a := m.finalize(agent, 7, "User-Agent", agent); a.OK != saves || a.EntryID != 0 {
 			t.Errorf("%s is told %+v", agent, a)
 		}
@@ -420,7 +429,9 @@ func TestRestart(t *testing.T) {
 	if len(m.server.entries) != 0 {
 		t.Errorf("%d entries were saved", len(m.server.entries))
 	}
-	if lines := m.Lines(guestVM); len(lines) != 2 || !strings.Contains(lines[0], `"buildkit/v0.26" was not saved`) || !strings.Contains(lines[1], "was not saved") {
+	if lines := m.Lines(guestVM); len(lines) != 3 ||
+		!slices.ContainsFunc(lines, func(l string) bool { return strings.Contains(l, `"buildkit/v0.26" was not saved`) }) ||
+		slices.ContainsFunc(lines, func(l string) bool { return !strings.Contains(l, "was not saved") }) {
 		t.Errorf("the job's log says %q", lines)
 	}
 }

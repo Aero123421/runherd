@@ -802,3 +802,371 @@ describe('Low fixes and restore/save integration', () => {
     }
   })
 })
+
+describe('B-M42 lookup-only metadata header & B-M28 scope-aware priority', () => {
+  const readJSON = req =>
+    new Promise(resolve => {
+      const chunks = []
+      req.on('data', c => chunks.push(c))
+      req.on('end', () => resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {}))
+    })
+
+  const runRestore = async ({env, handler, wsSetup}) => {
+    const server = http.createServer(handler)
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const {port} = server.address()
+      const root = makeTemp()
+      const ws = path.join(root, 'ws')
+      const tmp = path.join(root, 'tmp')
+      fs.mkdirSync(ws)
+      fs.mkdirSync(tmp)
+      wsSetup?.(ws)
+      const outFile = path.join(tmp, 'out')
+      const stateFile = path.join(tmp, 'state')
+      fs.writeFileSync(outFile, '')
+      fs.writeFileSync(stateFile, '')
+      const baseEnv = {
+        ACTIONS_RUNTIME_TOKEN: 'tok',
+        GITHUB_WORKSPACE: ws,
+        RUNNER_TEMP: tmp,
+        GITHUB_OUTPUT: outFile,
+        GITHUB_STATE: stateFile,
+      }
+      const res = await runAction('dist/restore.js', {...baseEnv, ...env(port)}, ws)
+      assert.equal(res.status, 0, res.stderr + res.stdout)
+      return {
+        res,
+        outputs: parseOutputFile(outFile),
+        state: JSON.parse(parseOutputFile(stateFile).found),
+        ws,
+      }
+    } finally {
+      server.closeAllConnections?.()
+      await new Promise(resolve => server.close(resolve))
+    }
+  }
+
+  it('B-M42: sends X-Runherd-Lookup-Only on Runherd v2/v1 lookup-only without download URLs', async () => {
+    for (const proto of ['v2', 'v1']) {
+      const seen = []
+      const {outputs, state} = await runRestore({
+        env: port => ({
+          RUNHERD_URL: `http://127.0.0.1:${port}`,
+          ACTIONS_RUNTIME_TOKEN: 'tok',
+          ...(proto === 'v2'
+            ? {ACTIONS_CACHE_SERVICE_V2: 'true', ACTIONS_RESULTS_URL: `http://127.0.0.1:${port}/`}
+            : {ACTIONS_CACHE_URL: `http://127.0.0.1:${port}/`, GITHUB_SERVER_URL: 'https://ghes.example'}),
+          INPUT_KEY: 'exact-k',
+          INPUT_PATH: 'dist/*.js',
+          'INPUT_LOOKUP-ONLY': 'true',
+        }),
+        handler: async (req, res) => {
+          const body = await readJSON(req)
+          seen.push({method: req.method, url: req.url, lookup: req.headers['x-runherd-lookup-only'], body})
+          res.writeHead(200, {'Content-Type': 'application/json'})
+          if (proto === 'v2') {
+            res.end(JSON.stringify({ok: true, matched_key: 'exact-k', scope: 'refs/heads/main'}))
+          } else {
+            res.end(JSON.stringify({cacheKey: 'exact-k', scope: 'refs/heads/main'}))
+          }
+        },
+      })
+      assert.equal(seen.length, 1, proto)
+      assert.equal(seen[0].lookup, '1', proto)
+      assert.equal(outputs['cache-hit'], 'true', proto)
+      assert.equal(state.restKey, 'exact-k', proto)
+    }
+  })
+
+  it('B-M42: omits X-Runherd-Lookup-Only when RUNHERD_URL is absent (external servers)', async () => {
+    for (const proto of ['v2', 'v1']) {
+      const seen = []
+      const {outputs} = await runRestore({
+        env: port => ({
+          ...(proto === 'v2'
+            ? {ACTIONS_CACHE_SERVICE_V2: 'true', ACTIONS_RESULTS_URL: `http://127.0.0.1:${port}/`}
+            : {ACTIONS_CACHE_URL: `http://127.0.0.1:${port}/`, GITHUB_SERVER_URL: 'https://ghes.example'}),
+          INPUT_KEY: 'ext-k',
+          INPUT_PATH: 'dist/*.js',
+          'INPUT_LOOKUP-ONLY': 'true',
+        }),
+        handler: async (req, res) => {
+          req.resume()
+          req.on('end', () => {
+            seen.push({url: req.url, lookup: req.headers['x-runherd-lookup-only']})
+            res.writeHead(200, {'Content-Type': 'application/json'})
+            if (proto === 'v2') {
+              res.end(JSON.stringify({ok: true, matched_key: 'ext-k', signed_download_url: 'http://127.0.0.1/unused'}))
+            } else {
+              // Without RUNHERD_URL, v1 keeps upstream behavior requiring archiveLocation.
+              res.end(JSON.stringify({cacheKey: 'ext-k'}))
+            }
+          })
+        },
+      })
+      assert.equal(seen.length, 1, proto)
+      assert.equal(seen[0].lookup, undefined, proto)
+      assert.equal(outputs['cache-hit'], proto === 'v2' ? 'true' : undefined, proto)
+    }
+  })
+
+  it('B-M28: normal exact beats volume prefix respecting branch scope (lookupOnly & restore)', async () => {
+    const cases = [
+      {
+        name: 'same branch: exact normal beats prefix volume',
+        ref: 'refs/heads/main',
+        vol: {hit: true, matched_key: 'deps-v1', scope: 'refs/heads/main'},
+        norm: {ok: true, matched_key: 'deps-v2', scope: 'refs/heads/main'},
+        wantVolume: false,
+        wantHit: 'true',
+      },
+      {
+        name: 'feature branch volume prefix beats main exact normal',
+        ref: 'refs/heads/feature',
+        vol: {hit: true, matched_key: 'deps-v1', scope: 'refs/heads/feature'},
+        norm: {ok: true, matched_key: 'deps-v2', scope: 'refs/heads/main'},
+        wantVolume: true,
+        wantHit: 'false',
+      },
+      {
+        name: 'feature branch exact normal beats main volume prefix',
+        ref: 'refs/heads/feature',
+        vol: {hit: true, matched_key: 'deps-v1', scope: 'refs/heads/main'},
+        norm: {ok: true, matched_key: 'deps-v2', scope: 'refs/heads/feature'},
+        wantVolume: false,
+        wantHit: 'true',
+      },
+      {
+        name: 'own repo volume prefix beats shared repo exact normal',
+        ref: 'refs/heads/main',
+        vol: {hit: true, matched_key: 'deps-v1', scope: 'refs/heads/main'},
+        norm: {ok: true, matched_key: 'deps-v2', scope: ''},
+        wantVolume: true,
+        wantHit: 'false',
+      },
+      {
+        name: 'shared repo exact normal beats shared repo volume prefix',
+        ref: 'refs/heads/main',
+        vol: {hit: true, matched_key: 'deps-v1', scope: ''},
+        norm: {ok: true, matched_key: 'deps-v2', scope: ''},
+        wantVolume: false,
+        wantHit: 'true',
+      },
+      {
+        name: 'legacy volume without scope is not overridden',
+        ref: 'refs/heads/feature',
+        vol: {hit: true, matched_key: 'deps-v1'},
+        norm: {ok: true, matched_key: 'deps-v2', scope: 'refs/heads/main'},
+        wantVolume: true,
+        wantHit: 'false',
+      },
+      {
+        name: 'prefix-only normal match does not beat volume prefix',
+        ref: 'refs/heads/main',
+        vol: {hit: true, matched_key: 'deps-v1', scope: 'refs/heads/main'},
+        norm: {ok: true, matched_key: 'deps-v1b', scope: 'refs/heads/main'},
+        wantVolume: true,
+        wantHit: 'false',
+      },
+    ]
+
+    for (const tc of cases) {
+      for (const lookupOnly of [true, false]) {
+        const volCalls = []
+        const normCalls = []
+        const archive = buildTarGzBytes([{name: 'node_modules/from-normal.txt', content: 'ok'}])
+        let port = 0
+        const {outputs, state, ws} = await runRestore({
+          env: p => {
+            port = p
+            return {
+              RUNHERD_URL: `http://127.0.0.1:${p}`,
+              ACTIONS_CACHE_SERVICE_V2: 'true',
+              ACTIONS_RESULTS_URL: `http://127.0.0.1:${p}/`,
+              GITHUB_REF: tc.ref,
+              INPUT_KEY: 'deps-v2',
+              'INPUT_RESTORE-KEYS': 'deps-',
+              INPUT_PATH: 'node_modules',
+              'INPUT_LOOKUP-ONLY': String(lookupOnly),
+            }
+          },
+          handler: async (req, res) => {
+            if (req.url === '/blob/normal') {
+              res.writeHead(200, {'Content-Type': 'application/octet-stream', 'Content-Length': archive.length})
+              res.end(archive)
+              return
+            }
+            const body = await readJSON(req)
+            if (req.url === '/_runherd/volumes/restore') {
+              volCalls.push(body)
+              res.writeHead(200, {'Content-Type': 'application/json'})
+              if (body.lookup_only) {
+                res.end(JSON.stringify(tc.vol))
+              } else {
+                res.end(JSON.stringify({hit: true, matched_key: body.key, scope: tc.vol.scope, size: 1234}))
+              }
+              return
+            }
+            if (req.url.endsWith('/GetCacheEntryDownloadURL')) {
+              const isLookup = req.headers['x-runherd-lookup-only'] === '1'
+              normCalls.push({isLookup, body})
+              res.writeHead(200, {'Content-Type': 'application/json'})
+              if (isLookup) {
+                res.end(JSON.stringify(tc.norm))
+              } else {
+                res.end(JSON.stringify({...tc.norm, signed_download_url: `http://127.0.0.1:${port}/blob/normal`}))
+              }
+              return
+            }
+            res.writeHead(404)
+            res.end('{}')
+          },
+        })
+        assert.equal(volCalls[0].lookup_only, true, `${tc.name} (lookupOnly=${lookupOnly})`)
+        assert.equal(normCalls[0].isLookup, true, `${tc.name} (lookupOnly=${lookupOnly})`)
+        assert.deepEqual(normCalls[0].body.restore_keys || [], [], `${tc.name}: normal check must be exact-only`)
+        assert.equal(Object.hasOwn(state.volumes, 'node_modules'), tc.wantVolume, `${tc.name} (lookupOnly=${lookupOnly})`)
+        assert.equal(outputs['cache-hit'], tc.wantHit, `${tc.name} (lookupOnly=${lookupOnly})`)
+        if (lookupOnly) {
+          assert.equal(volCalls.length, 1, `${tc.name}: lookupOnly must never mount`)
+          assert.equal(normCalls.length, 1, `${tc.name}: lookupOnly should reuse normal lookup`)
+        } else if (tc.wantVolume) {
+          assert.equal(volCalls.length, 2, `${tc.name}: expected mount call`)
+          assert.equal(volCalls[1].lookup_only, false)
+          assert.equal(volCalls[1].key, tc.vol.matched_key)
+          assert.equal(normCalls.length, 1)
+        } else {
+          assert.equal(volCalls.length, 1, `${tc.name}: beaten volume prefix must not mount`)
+          assert.equal(normCalls.length, 2)
+          assert.equal(fs.readFileSync(path.join(ws, 'node_modules/from-normal.txt'), 'utf8'), 'ok')
+        }
+      }
+    }
+  })
+
+  it('B-M28: exact volume hit mounts directly without querying normal cache', async () => {
+    const volCalls = []
+    let normCalls = 0
+    const {outputs, state} = await runRestore({
+      env: port => ({
+        RUNHERD_URL: `http://127.0.0.1:${port}`,
+        ACTIONS_CACHE_SERVICE_V2: 'true',
+        ACTIONS_RESULTS_URL: `http://127.0.0.1:${port}/`,
+        GITHUB_REF: 'refs/heads/main',
+        INPUT_KEY: 'deps-v2',
+        'INPUT_RESTORE-KEYS': 'deps-',
+        INPUT_PATH: 'node_modules',
+      }),
+      handler: async (req, res) => {
+        const body = await readJSON(req)
+        if (req.url === '/_runherd/volumes/restore') {
+          volCalls.push(body)
+          res.writeHead(200, {'Content-Type': 'application/json'})
+          res.end(JSON.stringify({hit: true, matched_key: 'deps-v2', scope: 'refs/heads/main', size: 512}))
+          return
+        }
+        normCalls++
+        res.writeHead(404)
+        res.end('{}')
+      },
+    })
+    assert.equal(normCalls, 0)
+    assert.equal(volCalls.length, 2)
+    assert.equal(volCalls[0].lookup_only, true)
+    assert.equal(volCalls[1].lookup_only, false)
+    assert.equal(state.volumes.node_modules, 'deps-v2')
+    assert.equal(outputs['cache-hit'], 'true')
+  })
+
+  it('B-M28: mixed paths respect besideVolumes and PR branch scope', async () => {
+    // Case A: a is exact volume hit, b is prefix volume hit on main, normal has exact b+marker on main.
+    const volCalls = []
+    const normCalls = []
+    const {outputs, state} = await runRestore({
+      env: port => ({
+        RUNHERD_URL: `http://127.0.0.1:${port}`,
+        ACTIONS_CACHE_SERVICE_V2: 'true',
+        ACTIONS_RESULTS_URL: `http://127.0.0.1:${port}/`,
+        GITHUB_REF: 'refs/heads/main',
+        INPUT_KEY: 'k-2',
+        'INPUT_RESTORE-KEYS': 'k-',
+        INPUT_PATH: 'a\nb',
+        'INPUT_LOOKUP-ONLY': 'true',
+      }),
+      handler: async (req, res) => {
+        const body = await readJSON(req)
+        if (req.url === '/_runherd/volumes/restore') {
+          volCalls.push(body)
+          res.writeHead(200, {'Content-Type': 'application/json'})
+          const isA = body.path.endsWith('/a')
+          res.end(JSON.stringify({hit: true, matched_key: isA ? 'k-2' : 'k-1', scope: 'refs/heads/main'}))
+          return
+        }
+        normCalls.push({lookup: req.headers['x-runherd-lookup-only'], body})
+        res.writeHead(200, {'Content-Type': 'application/json'})
+        res.end(JSON.stringify({ok: true, matched_key: 'k-2', scope: 'refs/heads/main'}))
+      },
+    })
+    assert.equal(volCalls.length, 2)
+    assert.ok(volCalls.every(c => c.lookup_only === true))
+    assert.equal(normCalls.length, 1)
+    assert.equal(normCalls[0].lookup, '1')
+    assert.deepEqual(state.volumes, {a: 'k-2'})
+    assert.deepEqual(state.rest, ['b'])
+    assert.equal(state.restKey, 'k-2')
+    assert.equal(outputs['cache-hit'], 'true')
+
+    // Case B: PR scope volume prefix beats main exact normal; v1 normal exact also works.
+    const pr = await runRestore({
+      env: port => ({
+        RUNHERD_URL: `http://127.0.0.1:${port}`,
+        ACTIONS_CACHE_URL: `http://127.0.0.1:${port}/`,
+        GITHUB_SERVER_URL: 'https://ghes.example',
+        GITHUB_REF: 'refs/pull/42/merge',
+        INPUT_KEY: 'k-2',
+        'INPUT_RESTORE-KEYS': 'k-',
+        INPUT_PATH: 'node_modules',
+        'INPUT_LOOKUP-ONLY': 'true',
+      }),
+      handler: async (req, res) => {
+        await readJSON(req)
+        res.writeHead(200, {'Content-Type': 'application/json'})
+        if (req.url === '/_runherd/volumes/restore') {
+          res.end(JSON.stringify({hit: true, matched_key: 'k-1', scope: 'refs/pull/42/merge'}))
+          return
+        }
+        res.end(JSON.stringify({cacheKey: 'k-2', scope: 'refs/heads/main'}))
+      },
+    })
+    assert.deepEqual(pr.state.volumes, {node_modules: 'k-1'})
+    assert.equal(pr.outputs['cache-hit'], 'false')
+
+    // Case C: v1 same-branch exact normal without archiveLocation beats volume prefix.
+    const v1Same = await runRestore({
+      env: port => ({
+        RUNHERD_URL: `http://127.0.0.1:${port}`,
+        ACTIONS_CACHE_URL: `http://127.0.0.1:${port}/`,
+        GITHUB_SERVER_URL: 'https://ghes.example',
+        GITHUB_REF: 'refs/pull/42/merge',
+        INPUT_KEY: 'k-2',
+        'INPUT_RESTORE-KEYS': 'k-',
+        INPUT_PATH: 'node_modules',
+        'INPUT_LOOKUP-ONLY': 'true',
+      }),
+      handler: async (req, res) => {
+        await readJSON(req)
+        res.writeHead(200, {'Content-Type': 'application/json'})
+        if (req.url === '/_runherd/volumes/restore') {
+          res.end(JSON.stringify({hit: true, matched_key: 'k-1', scope: 'refs/pull/42/merge'}))
+          return
+        }
+        assert.equal(req.headers['x-runherd-lookup-only'], '1')
+        res.end(JSON.stringify({cacheKey: 'k-2', scope: 'refs/pull/42/merge'}))
+      },
+    })
+    assert.deepEqual(v1Same.state.volumes, {})
+    assert.equal(v1Same.state.restKey, 'k-2')
+    assert.equal(v1Same.outputs['cache-hit'], 'true')
+  })
+})

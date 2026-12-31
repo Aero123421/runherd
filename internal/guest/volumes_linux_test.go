@@ -502,10 +502,14 @@ func TestVolumesCallHandlesCreateConflict(t *testing.T) {
 
 func TestLookupOnlySkipsFSAndWaitForDiskValidatesSerial(t *testing.T) {
 	var hits atomic.Int32
+	var gotHeader atomic.Value
+	var nextBody atomic.Value
+	nextBody.Store(`{"ok":true,"matched_key":"k-1","scope":"refs/heads/main"}`)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
+		gotHeader.Store(r.Header.Get(lookupOnlyHeader))
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"ok":true,"matched_key":"k-1"}`)
+		_, _ = io.WriteString(w, nextBody.Load().(string))
 	}))
 	defer srv.Close()
 
@@ -515,11 +519,30 @@ func TestLookupOnlySkipsFSAndWaitForDiskValidatesSerial(t *testing.T) {
 	resp, err := v.restore(context.Background(), "valid-token", VolumeRequest{
 		Workspace: workDir + "/repo/repo", Path: "node_modules", Key: "k", Version: "v", LookupOnly: true,
 	})
-	if err != nil || !resp.Hit || resp.MatchedKey != "k-1" {
+	if err != nil || !resp.Hit || resp.MatchedKey != "k-1" || resp.Scope == nil || *resp.Scope != "refs/heads/main" {
 		t.Fatalf("got resp=%+v err=%v", resp, err)
+	}
+	if gotHeader.Load() != "1" {
+		t.Fatalf("%s header = %q, want 1", lookupOnlyHeader, gotHeader.Load())
 	}
 	if hits.Load() != 1 {
 		t.Fatalf("hits=%d, want 1", hits.Load())
+	}
+
+	// Empty shared scope is preserved distinctly from omitted legacy scope.
+	nextBody.Store(`{"ok":true,"matched_key":"k-shared","scope":""}`)
+	resp, err = v.restore(context.Background(), "valid-token", VolumeRequest{
+		Workspace: workDir + "/repo/repo", Path: "node_modules", Key: "k", Version: "v", LookupOnly: true,
+	})
+	if err != nil || resp.Scope == nil || *resp.Scope != "" {
+		t.Fatalf("shared scope: got resp=%+v err=%v", resp, err)
+	}
+	nextBody.Store(`{"ok":true,"matched_key":"k-legacy"}`)
+	resp, err = v.restore(context.Background(), "valid-token", VolumeRequest{
+		Workspace: workDir + "/repo/repo", Path: "node_modules", Key: "k", Version: "v", LookupOnly: true,
+	})
+	if err != nil || resp.Scope != nil {
+		t.Fatalf("legacy scope: got resp=%+v err=%v", resp, err)
 	}
 
 	// Out-of-workspace LookupOnly returns unsupported without calling the agent.
@@ -528,7 +551,7 @@ func TestLookupOnlySkipsFSAndWaitForDiskValidatesSerial(t *testing.T) {
 	}); !httpjson.IsCode(err, api.CodeUnsupported) {
 		t.Fatalf("got err=%v, want %s", err, api.CodeUnsupported)
 	}
-	if hits.Load() != 1 {
+	if hits.Load() != 3 {
 		t.Fatalf("out-of-workspace lookup hit agent: hits=%d", hits.Load())
 	}
 

@@ -37,6 +37,8 @@ const (
 	// containerWorkDir is where GitHub's runner mounts _work inside job containers.
 	containerWorkDir = "/__w"
 
+	lookupOnlyHeader = "X-Runherd-Lookup-Only"
+
 	resolveBeneathNoSymlinks = unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS
 )
 
@@ -326,8 +328,8 @@ func (v *volumes) restore(ctx context.Context, token api.Secret, q VolumeRequest
 		return RestoreResponse{}, err
 	}
 	if q.LookupOnly {
-		a, err := v.call(ctx, "GetCacheEntryDownloadURL", token, cacheCall{Key: q.Key, RestoreKeys: q.RestoreKeys, Version: q.Version})
-		return RestoreResponse{Hit: a.OK, MatchedKey: cmp.Or(a.MatchedKey, a.MatchedKey2)}, err
+		a, err := v.callWithHeader(ctx, "GetCacheEntryDownloadURL", token, cacheCall{Key: q.Key, RestoreKeys: q.RestoreKeys, Version: q.Version}, lookupOnlyHeader, "1")
+		return RestoreResponse{Hit: a.OK, MatchedKey: cmp.Or(a.MatchedKey, a.MatchedKey2), Scope: a.Scope}, err
 	}
 	workFD, realWorkDir, err := v.verifyTarget(target, q.Path)
 	if err != nil {
@@ -797,17 +799,22 @@ type cacheCall struct {
 // cacheAnswer has the fields of all answers. Protobuf allows two spellings of
 // every name in JSON.
 type cacheAnswer struct {
-	OK          bool   `json:"ok"`
-	Message     string `json:"message"`
-	UploadURL   string `json:"signed_upload_url"`
-	UploadURL2  string `json:"signedUploadUrl"`
-	MatchedKey  string `json:"matched_key"`
-	MatchedKey2 string `json:"matchedKey"`
+	OK          bool    `json:"ok"`
+	Message     string  `json:"message"`
+	UploadURL   string  `json:"signed_upload_url"`
+	UploadURL2  string  `json:"signedUploadUrl"`
+	MatchedKey  string  `json:"matched_key"`
+	MatchedKey2 string  `json:"matchedKey"`
+	Scope       *string `json:"scope,omitempty"`
 }
 
 // call makes a call to the cache service for volumes, which is GitHub's under
 // another address.
 func (v *volumes) call(ctx context.Context, method string, token api.Secret, in cacheCall) (cacheAnswer, error) {
+	return v.callWithHeader(ctx, method, token, in, "", "")
+}
+
+func (v *volumes) callWithHeader(ctx context.Context, method string, token api.Secret, in cacheCall, header, value string) (cacheAnswer, error) {
 	var a cacheAnswer
 	body, err := json.Marshal(in)
 	if err != nil {
@@ -821,6 +828,9 @@ func (v *volumes) call(ctx context.Context, method string, token api.Secret, in 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+token.Reveal())
 	req.Header.Set("X-Runherd-Token", v.agent.Token.Reveal())
+	if header != "" {
+		req.Header.Set(header, value)
+	}
 	resp, err := v.agent.HTTP.Do(req)
 	if err != nil {
 		return a, err

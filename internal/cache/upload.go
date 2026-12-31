@@ -57,6 +57,7 @@ type upload struct {
 	closed      bool              // no more blocks, please
 	end         int64             // of everything that has a place
 	lost        bool              // it will not be saved
+	replaced    bool              // superseded an earlier unfinalized upload of the same entry
 	digest      string            // of the entry, once the server has it
 	entry       int64             // the server's number for it
 
@@ -71,10 +72,14 @@ type upload struct {
 // block is a part of an upload and its place in the file.
 type block struct {
 	off, size int64
+	digest    string // non-empty when replaced by a complete duplicate block blob
+	release   func() // pins digest in blobs until replaced or upload closes
 
-	mu  sync.Mutex // held while bytes arrive
-	got int64      // bytes that are in the file
+	mu  sync.Mutex // held while first-attempt bytes arrive into u.w
+	got int64      // bytes that are in u.w
 }
+
+func (b *block) complete() bool { return b.digest != "" || b.got >= b.size }
 
 func (j client) newUpload(key, version string, size int64) *upload {
 	return &upload{vm: j.vm, kind: j.kind, key: key, version: version, strict: j.strict, size: size,
@@ -128,9 +133,11 @@ func (v *vm) add(u *upload) error {
 		return v.ctx.Err()
 	}
 	now := time.Now()
-	if last := v.latest(u); last != nil && !last.over.Load() && now.Sub(*last.heard.Load()) < silence {
+	last := v.latest(u)
+	if last != nil && !last.over.Load() && now.Sub(*last.heard.Load()) < silence {
 		return httpjson.Errorf(api.CodeConflict, "another step of this job is saving this key")
 	}
+	u.replaced = last != nil && last.digest == ""
 	v.made++
 	u.number = v.made
 	u.heard.Store(&now)
@@ -243,6 +250,12 @@ func (c *Cache) abort(ctx context.Context, u *upload) {
 // holds the lock.
 func (u *upload) close() {
 	u.closed = true
+	for _, b := range u.blocks {
+		if b.release != nil {
+			b.release()
+			b.release = nil
+		}
+	}
 	u.vm.claim(-len(u.blocks))
 	u.blocks, u.order, u.taken = nil, nil, nil
 	if u.busy > 0 {
@@ -258,6 +271,60 @@ func (u *upload) close() {
 		delete(u.vm.room, u.from)
 	}
 	u.room = 0
+}
+
+// expire marks an idle, unfinished upload closed so no concurrent request can
+// start writing to it.
+func (u *upload) expire(now time.Time, idle time.Duration) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.closed || u.busy > 0 || u.digest != "" || u.over.Load() {
+		return false
+	}
+	h := u.heard.Load()
+	if h == nil || now.Sub(*h) < idle {
+		return false
+	}
+	u.closed = true
+	return true
+}
+
+// reapStaleUploads closes and aborts uploads that have been idle for uploadIdle.
+func (c *Cache) reapStaleUploads(ctx context.Context, now time.Time) {
+	c.mu.Lock()
+	if len(c.vms) == 0 {
+		c.mu.Unlock()
+		return
+	}
+	vms := make([]*vm, 0, len(c.vms))
+	for _, v := range c.vms {
+		vms = append(vms, v)
+	}
+	c.mu.Unlock()
+
+	var stale []*upload
+	for _, v := range vms {
+		v.mu.Lock()
+		for _, u := range v.uploads {
+			if !u.over.Load() {
+				stale = append(stale, u)
+			}
+		}
+		v.mu.Unlock()
+	}
+	if len(stale) == 0 {
+		return
+	}
+	idleErr := httpjson.Errorf(api.CodeBadRequest, "the upload was idle for too long")
+	for _, u := range stale {
+		if !u.expire(now, c.uploadIdle) {
+			continue
+		}
+		rctx, cancel := context.WithTimeout(ctx, serverTimeout)
+		c.lose(rctx, u, idleErr)
+		cancel()
+		u.over.Store(true)
+	}
 }
 
 // take runs receive, which stores a part of an upload. A refusal would fail the job of
@@ -291,12 +358,16 @@ func (u *upload) whole(ctx context.Context, blobs *blob.Store, size int64, body 
 }
 
 // put takes a block and writes it to its place: off, or what place makes of the ID
-// if that is negative. Clients repeat a block when a connection broke. Every byte
-// is written only once, so what arrived before is skipped.
+// if that is negative. Duplicate blocks with the same ID and size are received in
+// full into a separate blob and replace the block only once complete, matching
+// Azure's "last Put Block wins" semantics without mixing partial bytes.
 func (u *upload) put(ctx context.Context, blobs *blob.Store, id string, off, size int64, body io.Reader) error {
-	b, err := u.place(ctx, blobs, id, off, size)
+	b, dup, err := u.place(ctx, blobs, id, off, size)
 	if err != nil {
 		return err
+	}
+	if dup {
+		return u.putDuplicate(ctx, blobs, id, b, size, body)
 	}
 	defer func() {
 		u.mu.Lock()
@@ -307,9 +378,6 @@ func (u *upload) put(ctx context.Context, blobs *blob.Store, id string, off, siz
 	}()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if _, err := io.CopyN(io.Discard, body, b.got); err != nil {
-		return err
-	}
 	buf := buffers.Get().(*[]byte)
 	defer buffers.Put(buf)
 	n, err := io.CopyBuffer(io.NewOffsetWriter(u.w, b.off+b.got), io.LimitReader(body, b.size-b.got), *buf)
@@ -320,12 +388,80 @@ func (u *upload) put(ctx context.Context, blobs *blob.Store, id string, off, siz
 	return err
 }
 
+func (u *upload) putDuplicate(ctx context.Context, blobs *blob.Store, id string, existing *block, size int64, body io.Reader) error {
+	repW, err := blobs.Create(size)
+	if err != nil {
+		u.mu.Lock()
+		u.releaseExtra(size)
+		if u.busy--; u.closed {
+			u.close()
+		}
+		u.mu.Unlock()
+		return err
+	}
+	defer repW.Abort()
+	buf := buffers.Get().(*[]byte)
+	n, readErr := io.CopyBuffer(repW, io.LimitReader(body, size), *buf)
+	buffers.Put(buf)
+	if readErr == nil && n < size {
+		readErr = io.ErrUnexpectedEOF
+	}
+	var (
+		st   api.BlobState
+		rel  func()
+		err2 error
+	)
+	if readErr == nil {
+		u.mu.Lock()
+		closed := u.closed
+		u.mu.Unlock()
+		if closed {
+			readErr = httpjson.Errorf(api.CodeBadRequest, "this upload is over")
+		}
+	}
+	if readErr == nil {
+		st, err2 = repW.Commit(size)
+		if err2 == nil {
+			rel, err2 = blobs.PinLocal(context.WithoutCancel(ctx), st.Digest)
+		}
+	} else {
+		err2 = readErr
+	}
+	var oldRel func()
+	u.mu.Lock()
+	u.releaseExtra(size)
+	u.busy--
+	switch {
+	case err2 != nil:
+		if u.closed {
+			u.close()
+		}
+	case u.closed || u.blocks[id] != existing:
+		if u.closed {
+			u.close()
+		}
+		oldRel = rel
+		err2 = httpjson.Errorf(api.CodeBadRequest, "this upload is over")
+	default:
+		oldRel = existing.release
+		existing.digest = st.Digest
+		existing.release = rel
+	}
+	u.mu.Unlock()
+	if oldRel != nil {
+		oldRel()
+	}
+	return err2
+}
+
 // place says where in the file a block goes. Blocks arrive in parallel, but nearly
 // all clients number them and give all but the last the same size, so that the
 // place follows from the number. Any other block goes behind what is there
 // already, which is right for clients that send one after the other. store puts the
 // rest in order.
-func (u *upload) place(ctx context.Context, blobs *blob.Store, id string, off, size int64) (*block, error) {
+func (u *upload) place(ctx context.Context, blobs *blob.Store, id string, off, size int64) (*block, bool, error) {
+	now := time.Now()
+	u.heard.Store(&now)
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	number, numbered := blockNumber(id)
@@ -333,14 +469,17 @@ func (u *upload) place(ctx context.Context, blobs *blob.Store, id string, off, s
 		u.measure(ctx, number, size)
 	}
 	if u.closed {
-		return nil, httpjson.Errorf(api.CodeBadRequest, "this upload is over")
+		return nil, false, httpjson.Errorf(api.CodeBadRequest, "this upload is over")
 	}
 	if b := u.blocks[id]; b != nil {
 		if b.size != size {
-			return nil, httpjson.Errorf(api.CodeBadRequest, "a block was repeated with another size")
+			return nil, false, httpjson.Errorf(api.CodeBadRequest, "a block was repeated with another size")
+		}
+		if err := u.occupyExtra(blobs, size); err != nil {
+			return nil, false, err
 		}
 		u.busy++
-		return b, nil
+		return b, true, nil
 	}
 	if off < 0 {
 		u.loose = u.loose || !numbered || u.taken[number] || size > u.unit
@@ -351,23 +490,26 @@ func (u *upload) place(ctx context.Context, blobs *blob.Store, id string, off, s
 			u.taken[number] = true
 		}
 	}
+	if off >= 0 && u.size > 0 && off+size > u.size {
+		return nil, false, httpjson.Errorf(api.CodeBadRequest, "a chunk goes beyond the reserved %d bytes", u.size)
+	}
 	if err := u.fits(off + size); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if err := u.occupy(blobs, max(u.size, off+size)); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if err := u.begin(blobs); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if len(u.blocks) >= maxBlocks || !u.vm.claim(1) {
-		return nil, httpjson.Errorf(api.CodeBadRequest, "it has more than %d blocks", maxBlocks)
+		return nil, false, httpjson.Errorf(api.CodeBadRequest, "it has more than %d blocks", maxBlocks)
 	}
 	b := &block{off: off, size: size}
 	u.blocks[id] = b
 	u.end = max(u.end, off+size)
 	u.busy++
-	return b, nil
+	return b, false, nil
 }
 
 func (u *upload) fits(size int64) error {
@@ -382,10 +524,7 @@ func (u *upload) fits(size int64) error {
 // end of a large entry. So together they get no more than the largest entry may have,
 // or a quarter of the largest disk of those that new entries go to first. The caller
 // holds the lock.
-func (u *upload) occupy(blobs *blob.Store, room int64) error {
-	if room <= u.room {
-		return nil
-	}
+func (u *upload) roomLimit(blobs *blob.Store) int64 {
 	most, tiers := u.max, blobs.Tiers()
 	ssd := slices.ContainsFunc(tiers, func(t api.TierState) bool { return t.Kind == "ssd" })
 	for _, t := range tiers {
@@ -393,6 +532,14 @@ func (u *upload) occupy(blobs *blob.Store, room int64) error {
 			most = max(most, t.Capacity/4)
 		}
 	}
+	return most
+}
+
+func (u *upload) occupy(blobs *blob.Store, room int64) error {
+	if room <= u.room {
+		return nil
+	}
+	most := u.roomLimit(blobs)
 	u.vm.mu.Lock()
 	defer u.vm.mu.Unlock()
 	if u.vm.room[u.from]+room-u.room > most {
@@ -401,6 +548,29 @@ func (u *upload) occupy(blobs *blob.Store, room int64) error {
 	u.vm.room[u.from] += room - u.room
 	u.room = room
 	return nil
+}
+
+func (u *upload) occupyExtra(blobs *blob.Store, size int64) error {
+	most := u.roomLimit(blobs)
+	u.vm.mu.Lock()
+	defer u.vm.mu.Unlock()
+	if u.vm.extra[u.from]+size > most {
+		return httpjson.Errorf(api.CodeForbidden, "this job saves too much at the same time")
+	}
+	u.vm.extra[u.from] += size
+	u.vm.room[u.from] += size
+	return nil
+}
+
+func (u *upload) releaseExtra(size int64) {
+	u.vm.mu.Lock()
+	defer u.vm.mu.Unlock()
+	if u.vm.extra[u.from] -= size; u.vm.extra[u.from] == 0 {
+		delete(u.vm.extra, u.from)
+	}
+	if u.vm.room[u.from] -= size; u.vm.room[u.from] == 0 {
+		delete(u.vm.room, u.from)
+	}
 }
 
 // begin makes sure that there is a file. The caller holds the lock.
@@ -462,9 +632,22 @@ func (u *upload) inSequence() {
 // finish makes an entry of an upload, for all jobs that may see it. It can be
 // repeated.
 func (c *Cache) finish(ctx context.Context, u *upload, size int64) (entryID int64, err error) {
-	defer u.over.Store(true)
-	entryID, err = c.commit(ctx, u, size)
-	if err != nil {
+	return c.finishUpload(ctx, u, size, false)
+}
+
+// finishByKey is like finish for v2 FinalizeCacheEntryUpload, which carries no
+// upload ID. When a re-reserved upload replaced an earlier unfinalized upload,
+// an incompatible Finalize leaves the newer upload open so it can still complete.
+func (c *Cache) finishByKey(ctx context.Context, u *upload, size int64) (entryID int64, err error) {
+	return c.finishUpload(ctx, u, size, true)
+}
+
+func (c *Cache) finishUpload(ctx context.Context, u *upload, size int64, byKey bool) (entryID int64, err error) {
+	entryID, keep, err := c.commit(ctx, u, size, byKey)
+	if !keep {
+		u.over.Store(true)
+	}
+	if err != nil && !keep {
 		c.lose(ctx, u, err)
 	}
 	if u.strict {
@@ -473,15 +656,15 @@ func (c *Cache) finish(ctx context.Context, u *upload, size int64) (entryID int6
 	return entryID, err
 }
 
-func (c *Cache) commit(ctx context.Context, u *upload, size int64) (entryID int64, err error) {
+func (c *Cache) commit(ctx context.Context, u *upload, size int64, byKey bool) (entryID int64, keep bool, err error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if u.digest != "" {
-		return u.entry, nil
+		return u.entry, false, nil
 	}
-	b, err := u.store(c.o.Blobs, size)
+	b, keep, err := u.store(c.o.Blobs, size, byKey)
 	if err != nil {
-		return 0, err
+		return 0, keep, err
 	}
 	in := api.CacheCommitRequest{Instance: u.vm.id, Upload: u.reservation, Digest: b.Digest, Size: b.Size}
 	var out api.CacheCommitResponse
@@ -491,19 +674,19 @@ func (c *Cache) commit(ctx context.Context, u *upload, size int64) (entryID int6
 			break
 		}
 		if httpjson.Decided(err) || time.Now().After(end) {
-			return 0, err
+			return 0, false, err
 		}
 		select {
 		case <-time.After(500 * time.Millisecond):
 		case <-ctx.Done():
-			return 0, err
+			return 0, false, err
 		}
 	}
 	u.digest, u.entry, u.reservation = b.Digest, out.EntryID, ""
 	u.vm.mu.Lock()
 	defer u.vm.mu.Unlock()
 	u.vm.tell(entry{key: u.key, size: b.Size, took: time.Since(u.begun)})
-	return u.entry, nil
+	return u.entry, false, nil
 }
 
 // reason is what a job may know about a failure.
@@ -523,36 +706,51 @@ func reason(err error) string {
 }
 
 // store makes a blob of the blocks. The caller holds the lock.
-func (u *upload) store(blobs *blob.Store, size int64) (api.BlobState, error) {
-	defer u.close()
-	if u.closed || u.order == nil || u.busy > 0 {
-		return api.BlobState{}, httpjson.Errorf(api.CodeBadRequest, "it was not uploaded completely")
+func (u *upload) store(blobs *blob.Store, size int64, byKey bool) (api.BlobState, bool, error) {
+	keepIfReplaced := byKey && u.replaced
+	fail := func(keep bool, err error) (api.BlobState, bool, error) {
+		if !keep {
+			u.close()
+		}
+		return api.BlobState{}, keep, err
+	}
+	if u.closed {
+		return fail(false, httpjson.Errorf(api.CodeBadRequest, "it was not uploaded completely"))
+	}
+	if u.order == nil || u.busy > 0 {
+		return fail(keepIfReplaced, httpjson.Errorf(api.CodeBadRequest, "it was not uploaded completely"))
 	}
 	if err := u.begin(blobs); err != nil {
-		return api.BlobState{}, err
+		return fail(false, err)
 	}
 	var total int64
 	inPlace := len(u.order) == len(u.blocks)
 	for _, b := range u.order {
-		if b.got < b.size {
-			return api.BlobState{}, httpjson.Errorf(api.CodeBadRequest, "it was not uploaded completely")
+		if !b.complete() {
+			return fail(keepIfReplaced, httpjson.Errorf(api.CodeBadRequest, "it was not uploaded completely"))
 		}
-		inPlace = inPlace && b.off == total
+		inPlace = inPlace && b.digest == "" && b.off == total
 		total += b.size
 	}
 	if err := u.fits(total); err != nil {
-		return api.BlobState{}, err // a list can name a block many times
+		return fail(false, err) // a list can name a block many times
+	}
+	if u.size > 0 && size != u.size {
+		return fail(keepIfReplaced, httpjson.Errorf(api.CodeBadRequest, "%d bytes were reserved but %d finalized", u.size, size))
 	}
 	if total != size {
-		return api.BlobState{}, httpjson.Errorf(api.CodeBadRequest, "%d bytes were announced but %d uploaded", size, total)
+		return fail(keepIfReplaced, httpjson.Errorf(api.CodeBadRequest, "%d bytes were announced but %d uploaded", size, total))
 	}
+	defer u.close()
 	if inPlace {
-		return u.w.Commit(total)
+		st, err := u.w.Commit(total)
+		return st, false, err
 	}
 	if err := u.occupy(blobs, total); err != nil {
-		return api.BlobState{}, err // a list that names a small block often makes a large entry
+		return api.BlobState{}, false, err // a list that names a small block often makes a large entry
 	}
-	return u.assemble(blobs, total)
+	st, err := u.assemble(blobs, total)
+	return st, false, err
 }
 
 // assemble copies the blocks into the right order. What has been written can only
@@ -560,22 +758,31 @@ func (u *upload) store(blobs *blob.Store, size int64) (api.BlobState, error) {
 // deleted later, because no entry refers to it; doing so here could hit another
 // entry with the same content.
 func (u *upload) assemble(blobs *blob.Store, total int64) (api.BlobState, error) {
-	var end int64
-	for _, b := range u.sorted() {
-		if err := errors.Join(u.zero(end, b.off), u.zero(b.off+b.got, b.off+b.size)); err != nil {
+	var first *blob.File
+	if slices.ContainsFunc(u.order, func(b *block) bool { return b.digest == "" }) {
+		var end int64
+		for _, b := range u.sorted() {
+			if err := errors.Join(u.zero(end, b.off), u.zero(b.off+b.got, b.off+b.size)); err != nil {
+				return api.BlobState{}, err
+			}
+			end = b.off + b.size
+		}
+		st, err := u.w.Commit(end)
+		if err != nil {
 			return api.BlobState{}, err
 		}
-		end = b.off + b.size
+		first, err = blobs.Open(st.Digest)
+		if err != nil {
+			return api.BlobState{}, err
+		}
+		defer first.Close()
 	}
-	first, err := u.w.Commit(end)
-	if err != nil {
-		return api.BlobState{}, err
-	}
-	f, err := blobs.Open(first.Digest)
-	if err != nil {
-		return api.BlobState{}, err
-	}
-	defer f.Close()
+	var opened map[string]*blob.File
+	defer func() {
+		for _, f := range opened {
+			_ = f.Close()
+		}
+	}()
 	w, err := blobs.Create(total)
 	if err != nil {
 		return api.BlobState{}, err
@@ -584,7 +791,22 @@ func (u *upload) assemble(blobs *blob.Store, total int64) (api.BlobState, error)
 	buf := buffers.Get().(*[]byte)
 	defer buffers.Put(buf)
 	for _, b := range u.order {
-		if _, err := io.CopyBuffer(w, io.NewSectionReader(f, b.off, b.size), *buf); err != nil {
+		src, off := first, b.off
+		if b.digest != "" {
+			if opened == nil {
+				opened = map[string]*blob.File{}
+			}
+			f := opened[b.digest]
+			if f == nil {
+				f, err = blobs.OpenDirect(b.digest)
+				if err != nil {
+					return api.BlobState{}, err
+				}
+				opened[b.digest] = f
+			}
+			src, off = f, 0
+		}
+		if _, err := io.CopyBuffer(w, io.NewSectionReader(src, off, b.size), *buf); err != nil {
 			return api.BlobState{}, err
 		}
 	}

@@ -115,47 +115,43 @@ func redirect(file string) error {
 }
 
 // installLauncher puts this program in the place of every node that GitHub's
-// runner brings along, and returns a separate path outside externals/ for
-// runner hooks (or "" to keep the helper's own executable path). It may be
-// repeated, and whenever it is interrupted, node works.
-func (h *Helper) installLauncher(f forwarding) (string, error) {
+// runner brings along. It may be repeated, and whenever it is interrupted,
+// node works.
+func (h *Helper) installLauncher(f forwarding) error {
 	externals := filepath.Join(h.RunnerDir, "externals")
 	nodes, err := filepath.Glob(filepath.Join(externals, "node*", "bin", exe("node")))
 	if err != nil || len(nodes) == 0 {
-		return "", err
+		return err
 	}
 	self, err := os.Executable()
 	if err != nil {
-		return "", err
+		return err
 	}
 	b, err := json.Marshal(f)
 	if err != nil {
-		return "", err
+		return err
 	}
 	if err := replaceFile(filepath.Join(externals, forwardingFile), b, 0o644); err != nil {
-		return "", err
+		return err
 	}
 	// Every launcher is a link to this one copy inside externals/, which is all
 	// job containers mount. Never use this copy for hooks.
 	program := filepath.Join(externals, exe("runherd-guest"))
 	if err := copyProgram(self, program); err != nil {
-		return "", err
+		return err
 	}
 	for _, node := range nodes {
 		original := filepath.Join(filepath.Dir(node), exe(nodeName))
 		if _, err := os.Lstat(original); errors.Is(err, fs.ErrNotExist) {
 			if err := os.Link(node, original); err != nil {
-				return "", err
+				return err
 			}
 		}
 		if err := replaceLink(program, node); err != nil {
-			return "", err
+			return err
 		}
 	}
-	if h.account == nil || h.StateDir == "" {
-		return "", nil
-	}
-	return h.installHookProgram(self)
+	return nil
 }
 
 // installHookProgram copies self into a dedicated directory under StateDir so

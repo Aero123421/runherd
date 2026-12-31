@@ -79,11 +79,14 @@ func (s *Store) tidy(ctx context.Context) {
 	}
 	defer s.work.Done()
 	s.saveUses()
-	for _, t := range s.disks(true) {
+	hdds := s.disks(true)
+	for _, t := range hdds {
 		s.trim(ctx, t)
 	}
 	for _, t := range s.disks(false) {
-		s.demoteOld(ctx, t)
+		if len(hdds) > 0 {
+			s.demoteOld(ctx, t)
+		}
 		s.trim(ctx, t)
 	}
 }
@@ -111,18 +114,40 @@ func (s *Store) saveUses() {
 // demoteOld moves what nobody used for a while from an SSD to the HDDs, as long as
 // they have room. The largest blobs go first.
 func (s *Store) demoteOld(ctx context.Context, t *tier) {
-	var old []*place
+	hdds := s.disks(true)
+	if len(hdds) == 0 {
+		return
+	}
+	type candidate struct {
+		p      *place
+		size   int64
+		digest string
+	}
+	var cands []candidate
 	now := s.now()
 	s.mu.Lock()
-	for _, b := range s.blobs {
-		if p := b.on(t); p != nil && b.pins == 0 && b.size >= demoteMin && now.Sub(b.used) >= s.o.DemoteAfter {
-			old = append(old, p)
+	var maxRoom int64
+	for _, h := range hdds {
+		if r := h.limit/10*9 - (h.used + h.held); r > maxRoom {
+			maxRoom = r
 		}
 	}
-	slices.SortFunc(old, func(a, b *place) int {
-		return cmp.Or(cmp.Compare(b.b.size, a.b.size), cmp.Compare(a.b.digest, b.b.digest))
-	})
+	for _, b := range s.blobs {
+		if p := b.on(t); p != nil && b.pins == 0 && b.size >= demoteMin && now.Sub(b.used) >= s.o.DemoteAfter && (b.hdd != nil || b.size <= maxRoom) {
+			cands = append(cands, candidate{p: p, size: b.size, digest: b.digest})
+		}
+	}
 	s.mu.Unlock()
+	if len(cands) == 0 {
+		return
+	}
+	slices.SortFunc(cands, func(a, b candidate) int {
+		return cmp.Or(cmp.Compare(b.size, a.size), cmp.Compare(a.digest, b.digest))
+	})
+	old := make([]*place, len(cands))
+	for i, c := range cands {
+		old[i] = c.p
+	}
 	s.evacuate(ctx, old, now, false)
 }
 
@@ -221,6 +246,21 @@ func (s *Store) verifyPeer(peer, _ *place) (safe bool, err error) {
 // demote copies a blob from an SSD to an HDD. Only with force other blobs may have
 // to go for it. A blob that is gone or broken by now is no error.
 func (s *Store) demote(ctx context.Context, p *place, force bool) error {
+	if len(s.disks(true)) == 0 {
+		return ErrFull
+	}
+	s.mu.Lock()
+	if p.b.on(p.t) != p {
+		s.mu.Unlock()
+		return nil
+	}
+	size := p.size
+	s.mu.Unlock()
+	w, err := s.demoted(size, force)
+	if err != nil {
+		return err
+	}
+	defer w.Abort()
 	r, err := s.openPlace(p)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -229,11 +269,6 @@ func (s *Store) demote(ctx context.Context, p *place, force bool) error {
 		return err
 	}
 	defer r.Close()
-	w, err := s.demoted(r.Size(), force)
-	if err != nil {
-		return err
-	}
-	defer w.Abort()
 	buf := buffers.Get().(*[]byte)
 	defer buffers.Put(buf)
 	for more := true; more; {

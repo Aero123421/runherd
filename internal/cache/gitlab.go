@@ -14,22 +14,25 @@ import (
 // object answers the presigned S3 requests of GitLab's runner. The server has the
 // key to check them with.
 func (c *Cache) object(w http.ResponseWriter, r *http.Request) {
-	if !r.URL.Query().Has("X-Amz-Signature") {
-		refuse(w, r, http.StatusForbidden, "AccessDenied", "only presigned requests are answered")
-		return
+	address, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		address = r.RemoteAddr
 	}
-	address, _, _ := net.SplitHostPort(r.RemoteAddr)
 	if !c.enter(address) {
 		refuse(w, r, http.StatusServiceUnavailable, "SlowDown", "this VM sends too many requests at a time")
 		return
 	}
 	defer c.leave(address)
+	if !r.URL.Query().Has("X-Amz-Signature") {
+		refuse(w, r, http.StatusForbidden, "AccessDenied", "only presigned requests are answered")
+		return
+	}
 	in := api.ObjectRequest{Method: r.Method, Host: r.Host, Path: r.URL.EscapedPath(), RawQuery: r.URL.RawQuery, Header: map[string]string{}}
 	for name, values := range r.Header {
 		in.Header[strings.ToLower(name)] = strings.Join(values, ",")
 	}
 	var out api.ObjectResponse
-	err := c.ask(r.Context(), "object", in, &out)
+	err = c.ask(r.Context(), "object", in, &out)
 	if err != nil {
 		c.trouble(c.vm(""), "a GitLab cache request failed", err)
 	}
@@ -90,8 +93,8 @@ func (c *Cache) getObject(w http.ResponseWriter, r *http.Request, o api.ObjectRe
 	for name, value := range e.Meta {
 		w.Header().Set("X-Amz-Meta-"+strings.TrimPrefix(strings.ToLower(name), "x-amz-meta-"), value)
 	}
-	n, err := serve(w, r, e.Digest, e.CreatedAt, f)
-	c.sent(v, h, n, err)
+	span, ok, err := serveRange(w, r, e.Digest, e.CreatedAt, f)
+	c.sent(v, h, span, ok, err)
 	return true
 }
 
@@ -111,7 +114,7 @@ func (c *Cache) putObject(w http.ResponseWriter, r *http.Request, address string
 	}
 	if err != nil {
 		c.abort(context.WithoutCancel(r.Context()), u)
-		refuse(w, r, http.StatusBadRequest, "UploadFailed", reason(err))
+		refuseUpload(w, r, http.StatusBadRequest, "UploadFailed", reason(err))
 		return
 	}
 	w.Header().Set("ETag", `"`+strings.TrimPrefix(u.digest, "sha256:")+`"`)

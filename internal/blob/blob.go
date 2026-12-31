@@ -71,6 +71,7 @@ type Store struct {
 	transfers   map[string]*transfer
 	pendingPins map[string]map[*pendingPin]struct{} // holds on blobs still being verified
 	seq         uint64                              // number of the latest change
+	saveGen     uint64                              // incremented on each blob creation or re-save
 	changes     []string                            // digests of the latest changes
 	diskID      func(dir string) (string, bool)
 	conflicted  map[string]bool  // only during start
@@ -87,6 +88,7 @@ type blob struct {
 	digest   string
 	size     int64
 	used     time.Time
+	saveGen  uint64
 	pins     int
 	doomed   bool // to be deleted as soon as nobody pins it
 	ssd, hdd *place
@@ -309,7 +311,8 @@ func (s *Store) put(t *tier, digest string, size int64, used time.Time, synced b
 	}
 	s.clearQuarantinedLocked(t, digest, synced)
 	if b == nil {
-		b = &blob{digest: digest, size: size}
+		s.saveGen++
+		b = &blob{digest: digest, size: size, saveGen: s.saveGen}
 		s.blobs[digest] = b
 	}
 	if pps := s.pendingPins[digest]; len(pps) > 0 {
@@ -712,13 +715,35 @@ func (s *Store) Fetch(ctx context.Context, digest string, size int64, get func(c
 	}
 }
 
+// SaveGen returns the current save generation counter. Any blob created or
+// re-saved after a call to SaveGen has a generation strictly greater than the
+// returned value.
+func (s *Store) SaveGen() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saveGen
+}
+
 // Delete drops blobs. Pinned ones go once they are released.
 func (s *Store) Delete(digests ...string) {
+	s.deleteMatching(digests, func(*blob) bool { return true })
+}
+
+// DeleteIfUnchanged drops blobs that have not been created or re-saved after
+// gen. Pinned ones that qualify go once they are released unless re-saved
+// before then.
+func (s *Store) DeleteIfUnchanged(gen uint64, digests ...string) {
+	s.deleteMatching(digests, func(b *blob) bool { return b.saveGen <= gen })
+}
+
+func (s *Store) deleteMatching(digests []string, ok func(*blob) bool) {
 	for _, d := range digests {
 		s.mu.Lock()
 		b := s.blobs[d]
-		if b != nil {
+		if b != nil && ok(b) {
 			b.doomed = true
+		} else {
+			b = nil
 		}
 		s.mu.Unlock()
 		if b != nil {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"slices"
 	"strconv"
@@ -37,7 +38,10 @@ func (c *Cache) ServeGuest(w http.ResponseWriter, r *http.Request, instance stri
 	})
 }
 
-const protobuf = "application/protobuf"
+const (
+	protobuf         = "application/protobuf"
+	lookupOnlyHeader = "X-Runherd-Lookup-Only"
+)
 
 // question has the fields of all requests of version 2.
 type question struct {
@@ -51,12 +55,13 @@ func (q question) keys() []string { return slices.Compact(append([]string{q.key}
 
 // answer has the fields of all answers of version 2.
 type answer struct {
-	OK          bool   `json:"ok"`
-	UploadURL   string `json:"signed_upload_url,omitempty"`
-	DownloadURL string `json:"signed_download_url,omitempty"`
-	MatchedKey  string `json:"matched_key,omitempty"`
-	EntryID     int64  `json:"entry_id,omitempty,string"`
-	Message     string `json:"message,omitempty"`
+	OK          bool    `json:"ok"`
+	UploadURL   string  `json:"signed_upload_url,omitempty"`
+	DownloadURL string  `json:"signed_download_url,omitempty"`
+	MatchedKey  string  `json:"matched_key,omitempty"`
+	Scope       *string `json:"scope,omitempty"`
+	EntryID     int64   `json:"entry_id,omitempty,string"`
+	Message     string  `json:"message,omitempty"`
 }
 
 // version2 answers GitHub's current protocol: Twirp, with JSON from GitHub's
@@ -80,7 +85,12 @@ func (c *Cache) version2(w http.ResponseWriter, r *http.Request, j client, metho
 	var a answer
 	switch method {
 	case "GetCacheEntryDownloadURL":
-		if h := c.lookup(r.Context(), j, q.keys(), q.version); h != nil {
+		if r.Header.Get(lookupOnlyHeader) == "1" {
+			if e := c.lookupOnly(r.Context(), j, q.keys(), q.version); e != nil {
+				scope := e.Scope
+				a = answer{OK: true, MatchedKey: e.Key, Scope: &scope}
+			}
+		} else if h := c.lookup(r.Context(), j, q.keys(), q.version); h != nil {
 			a = answer{OK: true, MatchedKey: h.entry.Key, DownloadURL: c.address(r.Host, grant{VM: j.vm.id, Digest: h.entry.Digest})}
 		}
 	case "CreateCacheEntry":
@@ -99,7 +109,7 @@ func (c *Cache) version2(w http.ResponseWriter, r *http.Request, j client, metho
 			a.Message = reason(err)
 		}
 	case "FinalizeCacheEntryUpload":
-		if a.EntryID, err = c.finish(r.Context(), j.find(q.key, q.version), q.size); err != nil {
+		if a.EntryID, err = c.finishByKey(r.Context(), j.find(q.key, q.version), q.size); err != nil {
 			a.Message = reason(err)
 		}
 		a.OK = err == nil
@@ -139,6 +149,9 @@ func parseJSON(b []byte) (question, error) {
 		return question{}, err
 	}
 	size, err := strconv.ParseInt(cmp.Or(string(in.Size), string(in.Size2), "0"), 10, 64)
+	if err == nil && size < 0 {
+		return question{}, fmt.Errorf("size_bytes must not be negative")
+	}
 	return question{key: in.Key, version: in.Version, restoreKeys: append(in.RestoreKeys, in.RestoreKeys2...), size: size}, err
 }
 
@@ -156,6 +169,9 @@ func parseProtobuf(method string, b []byte) (q question, err error) {
 		switch {
 		case kind == protowire.VarintType && field == 3:
 			size, _ := protowire.ConsumeVarint(b)
+			if size > math.MaxInt64 {
+				return q, fmt.Errorf("size_bytes overflows int64")
+			}
 			q.size = int64(size)
 		case kind == protowire.BytesType:
 			text, _ := protowire.ConsumeString(b)
@@ -195,6 +211,20 @@ func (c *Cache) version1(w http.ResponseWriter, r *http.Request, j client, path 
 	switch {
 	case r.Method == http.MethodGet && path == "cache":
 		query := r.URL.Query()
+		if r.Header.Get(lookupOnlyHeader) == "1" {
+			e := c.lookupOnly(r.Context(), j, strings.Split(query.Get("keys"), ","), query.Get("version"))
+			if e == nil {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]string{
+				"cacheKey":     e.Key,
+				"cacheVersion": e.Version,
+				"scope":        e.Scope,
+				"creationTime": e.CreatedAt.UTC().Format(time.RFC3339),
+			})
+			return
+		}
 		h := c.lookup(r.Context(), j, strings.Split(query.Get("keys"), ","), query.Get("version"))
 		if h == nil {
 			w.WriteHeader(http.StatusNoContent)
@@ -219,6 +249,9 @@ func (c *Cache) version1(w http.ResponseWriter, r *http.Request, j client, path 
 		r.Body = http.MaxBytesReader(w, r.Body, maxMessage)
 		err := httpjson.Read(r, &in)
 		var u *upload
+		if err == nil && in.Size < 0 {
+			err = httpjson.Errorf(api.CodeBadRequest, "cacheSize must not be negative")
+		}
 		if err == nil {
 			u, err = c.reserve(r.Context(), j, in.Key, in.Version, in.Size)
 		}

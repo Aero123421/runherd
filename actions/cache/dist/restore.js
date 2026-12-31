@@ -660,11 +660,26 @@ var isUnsupported = (error2) => error2.code === "unsupported";
 
 // src/restore.js
 restore().catch((error2) => setFailed(error2.message)).finally(end);
+function normalBeatsVolumePrefix(volumeScope, normalScope) {
+  if (typeof volumeScope !== "string" || typeof normalScope !== "string") return false;
+  if (volumeScope === normalScope) return true;
+  if (normalScope === "") return false;
+  if (volumeScope === "") return true;
+  const currentRef = process.env.GITHUB_REF || "";
+  if (currentRef && normalScope === currentRef) return true;
+  if (currentRef && volumeScope === currentRef) return false;
+  if (normalScope.startsWith("refs/pull/") && !volumeScope.startsWith("refs/pull/")) return true;
+  if (volumeScope.startsWith("refs/pull/") && !normalScope.startsWith("refs/pull/")) return false;
+  return false;
+}
 async function restore() {
   const { key, restoreKeys, paths } = readInputs();
   const lookupOnly = isTrue("lookup-only");
   const volumes = /* @__PURE__ */ Object.create(null);
+  const volumeMeta = /* @__PURE__ */ Object.create(null);
   const unfit = [];
+  let reusedRestKey;
+  let reusedRestLen;
   if (isAllowed("read")) {
     const { volumes: candidates, skipped } = classifyVolumePaths(paths);
     for (const s of skipped) {
@@ -673,12 +688,10 @@ async function restore() {
     }
     await Promise.all(
       candidates.map(async (p) => {
-        const start = Date.now();
         try {
-          const found2 = await restoreVolume(p, key, restoreKeys, lookupOnly);
+          const found2 = await restoreVolume(p, key, restoreKeys, true);
           if (!found2.hit) return;
-          volumes[p] = found2.matched_key;
-          if (!lookupOnly) info(`${p}: mounted ${size(found2.size)} in ${Date.now() - start} ms`);
+          volumeMeta[p] = { key: found2.matched_key, scope: found2.scope };
         } catch (error2) {
           if (isUnsupported(error2)) {
             unfit.push(p);
@@ -687,11 +700,55 @@ async function restore() {
         }
       })
     );
+    const foundVolumePaths = Object.keys(volumeMeta);
+    const exactVolumes = new Set(foundVolumePaths.filter((p) => isSameKey(volumeMeta[p].key, key)));
+    const prefixVolumes = foundVolumePaths.filter((p) => !exactVolumes.has(p));
+    if (prefixVolumes.length > 0) {
+      const nonExact = paths.filter((p) => !exactVolumes.has(p));
+      const checkPaths = nonExact.length < paths.length ? besideVolumes(nonExact) : nonExact;
+      const normalExact = await lookupNormal(checkPaths, key, []);
+      if (normalExact && isSameKey(normalExact.matchedKey, key) && prefixVolumes.every((p) => normalBeatsVolumePrefix(volumeMeta[p].scope, normalExact.scope))) {
+        for (const p of prefixVolumes) {
+          delete volumeMeta[p];
+        }
+        if (lookupOnly) {
+          reusedRestKey = normalExact.matchedKey;
+          reusedRestLen = nonExact.length;
+        }
+      }
+    }
+    const chosen = Object.keys(volumeMeta);
+    if (lookupOnly) {
+      for (const p of chosen) {
+        volumes[p] = volumeMeta[p].key;
+      }
+    } else {
+      await Promise.all(
+        chosen.map(async (p) => {
+          const start = Date.now();
+          try {
+            const found2 = await restoreVolume(p, volumeMeta[p].key, [], false);
+            if (!found2.hit) return;
+            volumes[p] = found2.matched_key;
+            info(`${p}: mounted ${size(found2.size)} in ${Date.now() - start} ms`);
+          } catch (error2) {
+            if (isUnsupported(error2)) {
+              unfit.push(p);
+              info(`${p}: using the normal cache, because ${error2.message}`);
+            } else warning(`${p} was not restored: ${error2.message}`);
+          }
+        })
+      );
+    }
   }
   const rest = paths.filter((p) => !Object.hasOwn(volumes, p));
   let restKey;
   if (rest.length > 0) {
-    restKey = await restoreNormal(rest.length < paths.length ? besideVolumes(rest) : rest, key, restoreKeys, lookupOnly);
+    if (reusedRestKey !== void 0 && rest.length === reusedRestLen) {
+      restKey = reusedRestKey;
+    } else {
+      restKey = await restoreNormal(rest.length < paths.length ? besideVolumes(rest) : rest, key, restoreKeys, lookupOnly);
+    }
   }
   saveState("found", { key, paths, volumes, unfit, rest, restKey });
   const found = Object.values(volumes).concat(restKey ?? []);
@@ -707,6 +764,13 @@ async function restore() {
   const keys = [...new Set(found)].join(", ");
   info(lookupOnly ? `Cache found and can be restored from key: ${keys}` : `Cache restored from key: ${keys}`);
 }
+async function lookupNormal(paths, key, restoreKeys) {
+  const cache = await import("./cache.js");
+  if (!cache.isFeatureAvailable()) {
+    return void 0;
+  }
+  return cache.lookupCache(paths, key, restoreKeys);
+}
 async function restoreNormal(paths, key, restoreKeys, lookupOnly) {
   const cache = await import("./cache.js");
   if (!cache.isFeatureAvailable()) {
@@ -715,3 +779,6 @@ async function restoreNormal(paths, key, restoreKeys, lookupOnly) {
   }
   return cache.restoreCache(paths, key, restoreKeys, { lookupOnly });
 }
+export {
+  normalBeatsVolumePrefix
+};

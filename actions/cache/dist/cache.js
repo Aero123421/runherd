@@ -28871,6 +28871,23 @@ function info(message) {
   process.stdout.write(message + os4.EOL);
 }
 
+// src/lookup.js
+import { AsyncLocalStorage } from "node:async_hooks";
+var LOOKUP_ONLY_HEADER = "X-Runherd-Lookup-Only";
+var lookupStore = new AsyncLocalStorage();
+function withLookup(meta, fn) {
+  return lookupStore.run(meta, fn);
+}
+function isRunherdLookupOnly() {
+  return lookupStore.getStore() != null;
+}
+function recordLookupScope(scope) {
+  const meta = lookupStore.getStore();
+  if (meta && typeof scope === "string") {
+    meta.scope = scope;
+  }
+}
+
 // node_modules/@actions/cache/lib/cache.js
 import * as path11 from "path";
 
@@ -67728,8 +67745,9 @@ function getCacheEntry(keys, paths, options) {
     const httpClient = createHttpClient();
     const version3 = getCacheVersion(paths, options === null || options === void 0 ? void 0 : options.compressionMethod, options === null || options === void 0 ? void 0 : options.enableCrossOsArchive);
     const resource = `cache?keys=${encodeURIComponent(keys.join(","))}&version=${version3}`;
+    const lookupOnly = isRunherdLookupOnly();
     const response = yield retryTypedResponse("getCacheEntry", () => __awaiter14(this, void 0, void 0, function* () {
-      return httpClient.getJson(getCacheApiUrl(resource));
+      return httpClient.getJson(getCacheApiUrl(resource), lookupOnly ? { [LOOKUP_ONLY_HEADER]: "1" } : {});
     }));
     if (response.statusCode === 204) {
       if (isDebug()) {
@@ -67746,6 +67764,18 @@ function getCacheEntry(keys, paths, options) {
     }
     const cacheResult = response.result;
     const cacheDownloadUrl = cacheResult === null || cacheResult === void 0 ? void 0 : cacheResult.archiveLocation;
+    if (lookupOnly) {
+      recordLookupScope(cacheResult === null || cacheResult === void 0 ? void 0 : cacheResult.scope);
+      if (!(cacheResult === null || cacheResult === void 0 ? void 0 : cacheResult.cacheKey)) {
+        return null;
+      }
+      if (cacheDownloadUrl) {
+        setSecret(cacheDownloadUrl);
+      }
+      debug(`Cache Result:`);
+      debug(JSON.stringify(cacheResult));
+      return cacheResult;
+    }
     if (!cacheDownloadUrl) {
       throw new Error("Cache not found.");
     }
@@ -68623,17 +68653,21 @@ var CacheServiceClient = class {
       const headers = {
         "Content-Type": contentType2
       };
+      const isLookup = method === "GetCacheEntryDownloadURL" && isRunherdLookupOnly();
+      if (isLookup) {
+        headers[LOOKUP_ONLY_HEADER] = "1";
+      }
       try {
         const { body: body2 } = yield this.retryableRequest(() => __awaiter15(this, void 0, void 0, function* () {
           return this.httpClient.post(url2, JSON.stringify(data), headers);
-        }));
+        }), isLookup);
         return body2;
       } catch (error2) {
         throw new Error(`Failed to ${method}: ${error2.message}`);
       }
     });
   }
-  retryableRequest(operation) {
+  retryableRequest(operation, captureScope = false) {
     return __awaiter15(this, void 0, void 0, function* () {
       let attempt = 0;
       let errorMessage = "";
@@ -68650,6 +68684,9 @@ var CacheServiceClient = class {
           maskSecretUrls(body2);
           debug(`Body: ${JSON.stringify(body2, null, 2)}`);
           if (this.isSuccessStatusCode(statusCode)) {
+            if (captureScope && (body2 === null || body2 === void 0 ? void 0 : body2.ok)) {
+              recordLookupScope(body2.scope);
+            }
             return { response, body: body2 };
           }
           isRetryable = this.isRetryableHttpStatusCode(statusCode);
@@ -68739,7 +68776,7 @@ function internalCacheTwirpClient(options) {
 }
 
 // src/safe-tar.js
-import { AsyncLocalStorage } from "node:async_hooks";
+import { AsyncLocalStorage as AsyncLocalStorage2 } from "node:async_hooks";
 import { spawn as spawn2 } from "node:child_process";
 import fs7 from "node:fs";
 import os7 from "node:os";
@@ -68758,7 +68795,7 @@ var MAX_META_BYTES = 16 * 1024 * 1024;
 var MAX_SYMLINK_DEPTH = 40;
 var O_NOFOLLOW = fs7.constants.O_NOFOLLOW ?? 0;
 var IS_WINDOWS8 = process.platform === "win32";
-var restorePathsStore = new AsyncLocalStorage();
+var restorePathsStore = new AsyncLocalStorage2();
 function withRestorePaths(paths, fn) {
   return restorePathsStore.run(Array.isArray(paths) ? paths.slice() : [], fn);
 }
@@ -69889,12 +69926,18 @@ function restoreCacheV1(paths_1, primaryKey_1, restoreKeys_1, options_1) {
         }
         throw error2;
       }
-      if (!(cacheEntry === null || cacheEntry === void 0 ? void 0 : cacheEntry.archiveLocation)) {
-        return void 0;
-      }
       if (options === null || options === void 0 ? void 0 : options.lookupOnly) {
+        if (!(cacheEntry === null || cacheEntry === void 0 ? void 0 : cacheEntry.cacheKey)) {
+          return void 0;
+        }
+        if (!(cacheEntry === null || cacheEntry === void 0 ? void 0 : cacheEntry.archiveLocation) && !isRunherdLookupOnly()) {
+          return void 0;
+        }
         info("Lookup only - skipping download");
         return cacheEntry.cacheKey;
+      }
+      if (!(cacheEntry === null || cacheEntry === void 0 ? void 0 : cacheEntry.archiveLocation)) {
+        return void 0;
       }
       archivePath = path11.join(yield createTempDirectory(), getCacheFileName(compressionMethod));
       debug(`Archive Path: ${archivePath}`);
@@ -70191,13 +70234,30 @@ function saveCacheV2(paths_1, key_1, options_1) {
 
 // src/cache.js
 function restoreCache2(paths, primaryKey, restoreKeys, options, enableCrossOsArchive) {
+  const lookup = options?.lookupOnly && process.env.RUNHERD_URL ? { scope: void 0 } : null;
   return withRestorePaths(
     paths,
-    () => restoreCache(paths, primaryKey, restoreKeys, options, enableCrossOsArchive)
+    () => withLookup(
+      lookup,
+      () => restoreCache(paths, primaryKey, restoreKeys, options, enableCrossOsArchive)
+    )
   );
+}
+async function lookupCache(paths, primaryKey, restoreKeys, enableCrossOsArchive) {
+  const lookup = process.env.RUNHERD_URL ? { scope: void 0 } : null;
+  const matchedKey = await withRestorePaths(
+    paths,
+    () => withLookup(
+      lookup,
+      () => restoreCache(paths, primaryKey, restoreKeys, { lookupOnly: true }, enableCrossOsArchive)
+    )
+  );
+  if (matchedKey === void 0) return void 0;
+  return { matchedKey, scope: lookup?.scope };
 }
 export {
   isFeatureAvailable,
+  lookupCache,
   restoreCache2 as restoreCache,
   saveCache2 as saveCache
 };

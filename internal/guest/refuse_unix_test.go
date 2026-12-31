@@ -108,6 +108,61 @@ func TestRunGitHubCancelsProcessGroup(t *testing.T) {
 	t.Fatalf("grandchild pid %d survived runner cancellation", childPID)
 }
 
+func TestRunGitHubKillsDescendantWhenLeaderExitsOnSIGTERM(t *testing.T) {
+	v := newVM(t)
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	script := "#!/bin/sh\n" +
+		"sh -c 'trap \"\" TERM; echo $$ > \"" + pidFile + "\"; exec sleep 30' </dev/null >/dev/null 2>&1 &\n" +
+		"trap 'exit 0' TERM\n" +
+		"sleep 30\n"
+	if err := os.WriteFile(filepath.Join(v.RunnerDir, "run.sh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.saveState(); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan int, 1)
+	go func() {
+		done <- v.runGitHub(ctx, "jit", new(runnerOutput))
+	}()
+
+	var childPID int
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		b, err := os.ReadFile(pidFile)
+		if err == nil {
+			if p, convErr := strconv.Atoi(strings.TrimSpace(string(b))); convErr == nil && p > 0 {
+				childPID = p
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if childPID == 0 {
+		cancel()
+		t.Fatal("descendant did not write its PID")
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("runGitHub did not exit after cancel")
+	}
+
+	deadline = time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(childPID, 0); err != nil {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	_ = syscall.Kill(childPID, syscall.SIGKILL)
+	t.Fatalf("SIGTERM-ignoring descendant pid %d survived leader exit", childPID)
+}
+
 func TestHelperReportsExitedAfterContextCancel(t *testing.T) {
 	exited := make(chan api.RunnerExitedRequest, 1)
 	dir := t.TempDir()

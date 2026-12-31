@@ -3,10 +3,15 @@
 package guest
 
 import (
+	"errors"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
+
+	"github.com/Aero123421/runherd/internal/api"
 )
 
 func TestWriteBoundEnvironmentFile(t *testing.T) {
@@ -60,4 +65,37 @@ func TestWriteBoundEnvironmentFile(t *testing.T) {
 	if err := writeBoundEnvironmentFile(subDir, []byte("X=1\n"), 0o644); err == nil {
 		t.Error("expected directory refusal")
 	}
+}
+
+func TestStartForwarderSetsWorkDir(t *testing.T) {
+	runnerDir := t.TempDir()
+	h := &Helper{
+		Boot:      api.Bootstrap{Version: 1, Instance: "i", AgentURL: "http://127.0.0.1:1", Token: vmToken},
+		RunnerDir: runnerDir,
+		StateDir:  t.TempDir(),
+		Log:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	f, err := h.startForwarder(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := f.volumes.trustedWorkDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(runnerDir, "_work")
+	if got != want {
+		t.Fatalf("trustedWorkDir() = %q, want %q", got, want)
+	}
+}
+
+func TestListenForwarderFreebind(t *testing.T) {
+	l, err := listenForwarder(t.Context(), "192.0.2.1:0")
+	if errors.Is(err, syscall.EPERM) {
+		t.Skip("IP_FREEBIND not permitted in this environment")
+	}
+	if err != nil {
+		t.Fatalf("listenForwarder non-local bind failed: %v", err)
+	}
+	_ = l.Close()
 }

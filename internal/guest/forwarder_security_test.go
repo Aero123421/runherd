@@ -62,6 +62,12 @@ func TestUpstreamAllowlistAndTrust(t *testing.T) {
 	if got := postUpstream(t, srv.URL, "test-key", `{"results_url":"https://results-receiver.actions.githubusercontent.com/"}`); got != http.StatusForbidden {
 		t.Fatalf("before setAssignment: status = %d, want 403", got)
 	}
+	if err := f.setAssignment("", nil); err == nil {
+		t.Fatal("empty server_url: expected error")
+	}
+	if got := postUpstream(t, srv.URL, "test-key", `{"results_url":"https://results-receiver.actions.githubusercontent.com/"}`); got != http.StatusForbidden {
+		t.Fatalf("after failed empty setAssignment: status = %d, want 403", got)
+	}
 	// Empty results_url ping still succeeds for cache-only redirection.
 	if got := postUpstream(t, srv.URL, "test-key", `{}`); got != http.StatusNoContent {
 		t.Fatalf("empty results_url: status = %d, want 204", got)
@@ -129,7 +135,18 @@ func TestUpstreamAllowlistAndTrust(t *testing.T) {
 		allowPrivate bool
 	}{
 		{`{"results_url":"https://ghes.corp.internal:8443/_services/pipelines/abc/"}`, http.StatusNoContent, true},
+		{`{"results_url":"https://results-receiver.actions.ghes.corp.internal:8443/"}`, http.StatusNoContent, true},
+		{`{"results_url":"https://results.actions.ghes.corp.internal:8443/"}`, http.StatusNoContent, true},
+		{`{"results_url":"https://results-west1.actions.ghes.corp.internal:8443/"}`, http.StatusNoContent, true},
+		{`{"results_url":"https://results-receiver.ghes.corp.internal:8443/"}`, http.StatusNoContent, true},
+		{`{"results_url":"https://results.ghes.corp.internal:8443/"}`, http.StatusNoContent, true},
+		{`{"results_url":"https://results-receiver.actions.ghes.corp.internal/"}`, http.StatusBadRequest, false},
 		{`{"results_url":"https://ghes.corp.internal/"}`, http.StatusBadRequest, false},
+		{`{"results_url":"https://evil.ghes.corp.internal:8443/"}`, http.StatusBadRequest, false},
+		{`{"results_url":"https://evil.actions.ghes.corp.internal:8443/"}`, http.StatusBadRequest, false},
+		{`{"results_url":"https://token.actions.ghes.corp.internal:8443/"}`, http.StatusBadRequest, false},
+		{`{"results_url":"https://a.results-receiver.actions.ghes.corp.internal:8443/"}`, http.StatusBadRequest, false},
+		{`{"results_url":"https://results-receiver.other.corp.internal:8443/"}`, http.StatusBadRequest, false},
 		{`{"results_url":"https://other.corp.internal:8443/"}`, http.StatusBadRequest, false},
 		{`{"results_url":"https://results-receiver.actions.githubusercontent.com/"}`, http.StatusBadRequest, false},
 	} {
@@ -139,6 +156,23 @@ func TestUpstreamAllowlistAndTrust(t *testing.T) {
 		if tc.want == http.StatusNoContent && f.github.Load().allowPrivate != tc.allowPrivate {
 			t.Errorf("ghes %s: allowPrivate = %v, want %v", tc.body, f.github.Load().allowPrivate, tc.allowPrivate)
 		}
+	}
+
+	// IP-literal and localhost GHES ServerURL must not match results subdomains.
+	if err := f.setAssignment("https://10.0.0.5:8443", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := postUpstream(t, srv.URL, "test-key", `{"results_url":"https://10.0.0.5:8443/"}`); got != http.StatusNoContent {
+		t.Errorf("ip ghes exact: status = %d, want 204", got)
+	}
+	if got := postUpstream(t, srv.URL, "test-key", `{"results_url":"https://results.10.0.0.5:8443/"}`); got != http.StatusBadRequest {
+		t.Errorf("ip ghes subdomain: status = %d, want 400", got)
+	}
+	if err := f.setAssignment("https://localhost:8443", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := postUpstream(t, srv.URL, "test-key", `{"results_url":"https://results.localhost:8443/"}`); got != http.StatusBadRequest {
+		t.Errorf("localhost subdomain: status = %d, want 400", got)
 	}
 }
 
@@ -533,7 +567,7 @@ func TestLauncherHTTPSProxyOnlySetsNoProxy(t *testing.T) {
 	}
 }
 
-func TestInstallLauncherSeparatesHookBinary(t *testing.T) {
+func TestInstallLauncherDoesNotDuplicateHookBinary(t *testing.T) {
 	dir := t.TempDir()
 	nodeDir := filepath.Join(dir, "externals", "node24", "bin")
 	if err := os.MkdirAll(nodeDir, 0o755); err != nil {
@@ -549,40 +583,101 @@ func TestInstallLauncherSeparatesHookBinary(t *testing.T) {
 		StateDir:  stateDir,
 		account:   &account{}, // simulate dedicated job user
 	}
-	hookPath, err := h.installLauncher(forwarding{URL: "http://127.0.0.1:7471", Key: "k"})
-	if err != nil {
+	if err := h.installLauncher(forwarding{URL: "http://127.0.0.1:7471", Key: "k"}); err != nil {
 		t.Fatal(err)
 	}
 	extCopy := filepath.Join(dir, "externals", exe("runherd-guest"))
-	if hookPath == "" || hookPath == extCopy {
-		t.Fatalf("hookPath = %q, must be separate from %q", hookPath, extCopy)
-	}
-	wantHook := filepath.Join(stateDir, "bin", exe("runherd-guest"))
-	if hookPath != wantHook {
-		t.Errorf("hookPath = %q, want %q", hookPath, wantHook)
-	}
-	extInfo, err := os.Stat(extCopy)
-	if err != nil {
+	if _, err := os.Stat(extCopy); err != nil {
 		t.Fatal(err)
 	}
-	hookInfo, err := os.Stat(hookPath)
-	if err != nil {
+	hookCopy := filepath.Join(stateDir, "bin", exe("runherd-guest"))
+	if _, err := os.Stat(hookCopy); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("installLauncher should not copy hook binary to %s (err=%v)", hookCopy, err)
+	}
+}
+
+type deadlineRecorder struct {
+	httptest.ResponseRecorder
+	reads  []time.Time
+	writes []time.Time
+}
+
+func (d *deadlineRecorder) SetReadDeadline(t time.Time) error {
+	d.reads = append(d.reads, t)
+	return nil
+}
+
+func (d *deadlineRecorder) SetWriteDeadline(t time.Time) error {
+	d.writes = append(d.writes, t)
+	return nil
+}
+
+func TestUpstreamAndThrowAwayClearDeadlines(t *testing.T) {
+	f := testForwarder(t, "http://10.213.0.1:7470")
+	if err := f.setAssignment("https://github.com", nil); err != nil {
 		t.Fatal(err)
-	}
-	if os.SameFile(extInfo, hookInfo) {
-		t.Error("hook binary shares inode with externals copy")
-	}
-	if hookInfo.Mode().Perm() != 0o755 {
-		t.Errorf("hook mode = %o, want 0755", hookInfo.Mode().Perm())
 	}
 
-	// Without a separate job user, installLauncher returns "" so h.program stays os.Executable().
-	h.account = nil
-	hookPath2, err := h.installLauncher(forwarding{URL: "http://127.0.0.1:7471", Key: "k"})
-	if err != nil {
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7471/_runherd/upstream", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", "Bearer test-key")
+	rec := &deadlineRecorder{ResponseRecorder: *httptest.NewRecorder()}
+	f.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("upstream status = %d, want 204", rec.Code)
+	}
+	if len(rec.reads) < 2 || rec.reads[0].IsZero() || !rec.reads[len(rec.reads)-1].IsZero() {
+		t.Errorf("upstream read deadlines = %v, want set then cleared", rec.reads)
+	}
+	if len(rec.writes) < 2 || rec.writes[0].IsZero() || !rec.writes[len(rec.writes)-1].IsZero() {
+		t.Errorf("upstream write deadlines = %v, want set then cleared", rec.writes)
+	}
+
+	putReq := httptest.NewRequest(http.MethodPut, "http://127.0.0.1:7471"+nowhere, strings.NewReader("abc"))
+	putRec := &deadlineRecorder{ResponseRecorder: *httptest.NewRecorder()}
+	f.throwAway(putRec, putReq)
+	if putRec.Code != http.StatusCreated {
+		t.Fatalf("throwAway status = %d, want 201", putRec.Code)
+	}
+	if len(putRec.reads) < 2 || putRec.reads[0].IsZero() || !putRec.reads[len(putRec.reads)-1].IsZero() {
+		t.Errorf("throwAway read deadlines = %v, want set then cleared", putRec.reads)
+	}
+}
+
+func TestApplyGitHubAssignmentEmptyServerURLAndNoProxy(t *testing.T) {
+	t.Setenv("NO_PROXY", "ghes.corp.internal")
+	t.Setenv("no_proxy", "")
+	t.Setenv("HTTP_PROXY", "")
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("http_proxy", "")
+	t.Setenv("https_proxy", "")
+
+	f := testForwarder(t, "http://10.213.0.1:7470")
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	h := &Helper{
+		Boot: api.Bootstrap{Version: 1, Instance: "i", AgentURL: "http://10.213.0.1:7470", Token: vmToken},
+		Log:  slog.New(slog.DiscardHandler),
+	}
+	existing := h.existingGuestNoProxy()
+
+	// Empty ServerURL from older servers defaults to https://github.com.
+	if err := h.applyGitHubAssignment(f, &api.GitHubAssignment{ServerURL: ""}, nil, existing); err != nil {
 		t.Fatal(err)
 	}
-	if hookPath2 != "" {
-		t.Errorf("hookPath with nil account = %q, want empty", hookPath2)
+	if got := postUpstream(t, srv.URL, "test-key", `{"results_url":"https://results-receiver.actions.githubusercontent.com/"}`); got != http.StatusNoContent {
+		t.Fatalf("empty ServerURL default: status = %d, want 204", got)
+	}
+
+	// Pre-existing NO_PROXY entries are merged into the forwarder's proxy config.
+	if err := h.applyGitHubAssignment(f, &api.GitHubAssignment{ServerURL: "https://ghes.corp.internal"}, &api.Proxy{URL: "http://proxy.corp.lan:3128"}, existing); err != nil {
+		t.Fatal(err)
+	}
+	u, _ := url.Parse("https://ghes.corp.internal/")
+	if got, err := f.trust.Load().proxyFunc(u); err != nil || got != nil {
+		t.Fatalf("proxyFunc(%s) = %v, %v; want direct (nil)", u, got, err)
+	}
+	other, _ := url.Parse("https://other.example/")
+	if got, err := f.trust.Load().proxyFunc(other); err != nil || got == nil {
+		t.Fatalf("proxyFunc(%s) = %v, %v; want proxy", other, got, err)
 	}
 }

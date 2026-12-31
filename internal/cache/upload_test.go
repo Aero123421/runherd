@@ -370,7 +370,7 @@ func TestLimits(t *testing.T) {
 	u := client{vm: v}.newUpload("many", "v", 0)
 	for v.claim(1) {
 	}
-	if _, err := u.place(t.Context(), m.blobs, jsBlockID(0), -1, 10); err == nil || len(u.blocks) != 0 {
+	if _, _, err := u.place(t.Context(), m.blobs, jsBlockID(0), -1, 10); err == nil || len(u.blocks) != 0 {
 		t.Errorf("one block too many: %v", err)
 	}
 	u.close()

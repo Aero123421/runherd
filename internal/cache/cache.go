@@ -57,7 +57,10 @@ type Options struct {
 		Do(ctx context.Context, method, path string, in, out any) (bool, error)
 	}
 	Peer *tls.Config // Link.PeerTLS(); nil means no other agents
-	Log  *slog.Logger
+	// Key signs guest blob URLs. When empty or shorter than 32 bytes, a random
+	// ephemeral key is generated.
+	Key []byte
+	Log *slog.Logger
 }
 
 // Cache implements agent.Cache. It is safe for concurrent use.
@@ -70,6 +73,8 @@ type Cache struct {
 	// How long an upload that is complete waits for the server. A restart is over by
 	// then.
 	commitFor time.Duration
+	// How long an idle unfinished upload is kept before being reclaimed.
+	uploadIdle time.Duration
 
 	mu   sync.Mutex
 	vms  map[string]*vm
@@ -78,8 +83,12 @@ type Cache struct {
 
 // New returns a cache without any VMs.
 func New(o Options) *Cache {
-	c := &Cache{o: o, key: make([]byte, 32), start: time.Now(), commitFor: 15 * time.Second, vms: map[string]*vm{}, busy: map[string]int{}}
-	_, _ = rand.Read(c.key) // never fails since Go 1.24
+	c := &Cache{o: o, key: make([]byte, 32), start: time.Now(), commitFor: 15 * time.Second, uploadIdle: silence, vms: map[string]*vm{}, busy: map[string]int{}}
+	if len(o.Key) >= 32 {
+		copy(c.key, o.Key[:32])
+	} else {
+		_, _ = rand.Read(c.key) // never fails since Go 1.24
+	}
 	if o.Peer != nil {
 		c.peers = peerClient(o.Peer)
 	}
@@ -103,6 +112,7 @@ type vm struct {
 	made    int                   // the last upload's number
 	blocks  int                   // of all unfinished uploads
 	room    map[string]int64      // that they take on the disk, by what upload.from says
+	extra   map[string]int64      // temporary disk room for duplicate-block replacements
 	pins    map[string]*volumePin // by digest, volumes pinned for the VM
 	entries []entry               // for the job's log, at most maxLines
 	count   int                   // of all entries
@@ -140,7 +150,7 @@ func (c *Cache) vm(id string) *vm {
 	v := c.vms[id]
 	if v == nil {
 		v = &vm{id: id, slots: make(chan struct{}, maxRequests), looks: make(chan struct{}, maxLookups), held: map[string]*held{},
-			uploads: map[string]*upload{}, room: map[string]int64{}, pins: map[string]*volumePin{}, logged: map[string]time.Time{},
+			uploads: map[string]*upload{}, room: map[string]int64{}, extra: map[string]int64{}, pins: map[string]*volumePin{}, logged: map[string]time.Time{},
 			// A number that was given out before the agent restarted must not mean a new upload.
 			made: mathrand.IntN(1 << 30)}
 		v.ctx, v.end = context.WithCancel(context.Background())

@@ -361,6 +361,56 @@ func TestHookProgramCopiesWhenSeparateUserCannotTraverse(t *testing.T) {
 	if info.Mode().Perm() != 0o755 {
 		t.Fatalf("copied hook binary mode = %o, want 0755", info.Mode().Perm())
 	}
+
+	// Reject a symlinked StateDir/bin directory and tolerate nil Log.
+	symState := filepath.Join(dir, "symstate")
+	targetDir := filepath.Join(dir, "target")
+	if err := os.MkdirAll(symState, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(targetDir, filepath.Join(symState, "bin")); err != nil {
+		t.Fatal(err)
+	}
+	hSym := &Helper{
+		RunnerDir: runnerDir,
+		StateDir:  symState,
+		program:   privBin,
+		account:   &account{},
+	}
+	if got := hSym.hookProgram(); got != privBin {
+		t.Fatalf("hookProgram() with symlinked bin = %q, want %q", got, privBin)
+	}
+	if _, err := os.Stat(filepath.Join(targetDir, exe("runherd-guest"))); err == nil {
+		t.Fatal("hookProgram() followed symlinked StateDir/bin")
+	}
+
+	// Do not copy when program is already world-executable outside externals.
+	pubDir := filepath.Join(dir, "pub")
+	if err := os.MkdirAll(pubDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pubBin := filepath.Join(pubDir, exe("runherd-guest"))
+	if err := os.WriteFile(pubBin, []byte("fake-bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pubState := filepath.Join(dir, "pubstate")
+	hPub := &Helper{
+		RunnerDir: runnerDir,
+		StateDir:  pubState,
+		program:   pubBin,
+		account:   &account{},
+	}
+	if worldExecutable(pubBin) {
+		if got := hPub.hookProgram(); got != pubBin {
+			t.Fatalf("hookProgram() for world-exec = %q, want %q", got, pubBin)
+		}
+		if _, err := os.Stat(filepath.Join(pubState, "bin", exe("runherd-guest"))); err == nil {
+			t.Fatal("hookProgram() unnecessarily copied world-executable binary")
+		}
+	}
 }
 
 type blockingWriter struct {

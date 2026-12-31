@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -129,7 +130,9 @@ func prepareRunnerCmd(cmd *exec.Cmd) (cleanup func(), attach func(*os.Process)) 
 	cmd.SysProcAttr.Setpgid = true
 	done := make(chan struct{})
 	var stopOnce sync.Once
+	var canceled atomic.Bool
 	cmd.Cancel = func() error {
+		canceled.Store(true)
 		if cmd.Process == nil || cmd.Process.Pid <= 0 {
 			return os.ErrProcessDone
 		}
@@ -150,6 +153,12 @@ func prepareRunnerCmd(cmd *exec.Cmd) (cleanup func(), attach func(*os.Process)) 
 		return err
 	}
 	return func() {
+		if canceled.Load() && cmd.Process != nil && cmd.Process.Pid > 0 {
+			pgid := cmd.Process.Pid
+			if syscall.Kill(-pgid, 0) == nil {
+				_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			}
+		}
 		stopOnce.Do(func() { close(done) })
 	}, func(*os.Process) {}
 }

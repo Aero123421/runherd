@@ -115,7 +115,7 @@ func newVM(t *testing.T) *vm {
 		t.Fatal(err)
 	}
 	redirectForwarderToTestServer(v.forwarder, testResultsURL, v.github)
-	if _, err := v.installLauncher(v.forwarder.forwarding); err != nil {
+	if err := v.installLauncher(v.forwarder.forwarding); err != nil {
 		t.Fatal(err)
 	}
 	// This may be somebody's machine. Only tests that made provisions may mount anything.
@@ -253,7 +253,7 @@ func TestLauncherLeavesTheRestAlone(t *testing.T) {
 func TestLauncherIsTransparent(t *testing.T) {
 	v := newVM(t)
 	// Installing it again, as after a restart of the helper, must not lose the real node.
-	if _, err := v.installLauncher(v.forwarder.forwarding); err != nil {
+	if err := v.installLauncher(v.forwarder.forwarding); err != nil {
 		t.Fatal(err)
 	}
 	cmd := v.action("-e", `

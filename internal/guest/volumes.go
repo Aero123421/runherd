@@ -31,9 +31,10 @@ type VolumeRequest struct {
 
 // RestoreResponse says what was found.
 type RestoreResponse struct {
-	Hit        bool   `json:"hit"`
-	MatchedKey string `json:"matched_key,omitempty"`
-	Size       int64  `json:"size"` // of the image
+	Hit        bool    `json:"hit"`
+	MatchedKey string  `json:"matched_key,omitempty"`
+	Scope      *string `json:"scope,omitempty"`
+	Size       int64   `json:"size"` // of the image
 }
 
 // SaveResponse says whether there is a new volume, and if not, why.

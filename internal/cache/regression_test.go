@@ -1,0 +1,650 @@
+package cache
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"google.golang.org/protobuf/encoding/protowire"
+
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
+)
+
+// TestAzureDuplicateBlockOverwrite verifies B-H20: duplicate Put Block requests
+// with the same ID and size must apply last-complete-write-wins without keeping
+// stale bytes or mixing partial bytes.
+func TestAzureDuplicateBlockOverwrite(t *testing.T) {
+	t.Parallel()
+	const size = 100 << 10
+	aData := bytes.Repeat([]byte("A"), size)
+	bData := bytes.Repeat([]byte("B"), size)
+	cData := bytes.Repeat([]byte("C"), size)
+
+	t.Run("overwrite completed block", func(t *testing.T) {
+		t.Parallel()
+		m := newMachine(t, newServer(), nil)
+		addr := m.create("k")
+		if st := m.putBlock(addr, jsBlockID(0), aData); st != http.StatusCreated {
+			t.Fatal(st)
+		}
+		if st := m.putBlock(addr, jsBlockID(0), bData); st != http.StatusCreated {
+			t.Fatal(st)
+		}
+		if st, body := m.putList(addr, jsBlockID(0)); st != http.StatusCreated {
+			t.Fatalf("%d %s", st, body)
+		}
+		if a := m.finalize("k", size); !a.OK {
+			t.Fatal(a.Message)
+		}
+		equal(t, "restored", m.restore("k"), bData)
+		v := m.vm(guestVM)
+		v.mu.Lock()
+		defer v.mu.Unlock()
+		if len(v.room) != 0 || len(v.extra) != 0 || v.blocks != 0 {
+			t.Errorf("leaked room=%v extra=%v blocks=%d", v.room, v.extra, v.blocks)
+		}
+	})
+
+	t.Run("overwrite partial block without mixing bytes", func(t *testing.T) {
+		t.Parallel()
+		m := newMachine(t, newServer(), nil)
+		addr := m.create("k")
+		m.putPart(addr, jsBlockID(0), aData[:30_000], size)
+		eventually(t, "partial block finished", func() bool {
+			u := client{vm: m.vm(guestVM), kind: api.CacheActions}.find("k", "v")
+			u.mu.Lock()
+			defer u.mu.Unlock()
+			return len(u.blocks) == 1 && u.busy == 0
+		})
+		if st := m.putBlock(addr, jsBlockID(0), bData); st != http.StatusCreated {
+			t.Fatal(st)
+		}
+		if st, body := m.putList(addr, jsBlockID(0)); st != http.StatusCreated {
+			t.Fatalf("%d %s", st, body)
+		}
+		if a := m.finalize("k", size); !a.OK {
+			t.Fatal(a.Message)
+		}
+		equal(t, "restored", m.restore("k"), bData)
+	})
+
+	t.Run("failed duplicate does not corrupt existing block", func(t *testing.T) {
+		t.Parallel()
+		m := newMachine(t, newServer(), nil)
+		addr := m.create("k")
+		if st := m.putBlock(addr, jsBlockID(0), aData); st != http.StatusCreated {
+			t.Fatal(st)
+		}
+		conn := m.begin(addr, jsBlockID(0), cData[:40_000], size)
+		eventually(t, "failed duplicate started", func() bool {
+			u := client{vm: m.vm(guestVM), kind: api.CacheActions}.find("k", "v")
+			u.mu.Lock()
+			defer u.mu.Unlock()
+			return u.busy == 1
+		})
+		conn.Close()
+		eventually(t, "failed duplicate ended", func() bool {
+			u := client{vm: m.vm(guestVM), kind: api.CacheActions}.find("k", "v")
+			u.mu.Lock()
+			defer u.mu.Unlock()
+			return u.busy == 0
+		})
+		if st, body := m.putList(addr, jsBlockID(0)); st != http.StatusCreated {
+			t.Fatalf("%d %s", st, body)
+		}
+		if a := m.finalize("k", size); !a.OK {
+			t.Fatal(a.Message)
+		}
+		equal(t, "restored", m.restore("k"), aData)
+	})
+
+	t.Run("multiple overwrites and repeated block list", func(t *testing.T) {
+		t.Parallel()
+		m := newMachine(t, newServer(), nil)
+		addr := m.create("k")
+		for _, payload := range [][]byte{aData, bData, cData} {
+			if st := m.putBlock(addr, jsBlockID(0), payload); st != http.StatusCreated {
+				t.Fatal(st)
+			}
+		}
+		if st, body := m.putList(addr, jsBlockID(0), jsBlockID(0)); st != http.StatusCreated {
+			t.Fatalf("%d %s", st, body)
+		}
+		if a := m.finalize("k", 2*size); !a.OK {
+			t.Fatal(a.Message)
+		}
+		equal(t, "restored", m.restore("k"), append(bytes.Clone(cData), cData...))
+	})
+
+	t.Run("concurrent overwrite has no torn bytes", func(t *testing.T) {
+		t.Parallel()
+		m := newMachine(t, newServer(), nil)
+		addr := m.create("k")
+		var wg sync.WaitGroup
+		for _, payload := range [][]byte{aData, bData, cData} {
+			wg.Go(func() {
+				if st := m.putBlock(addr, jsBlockID(0), payload); st != http.StatusCreated {
+					t.Errorf("putBlock: %d", st)
+				}
+			})
+		}
+		wg.Wait()
+		if st, body := m.putList(addr, jsBlockID(0)); st != http.StatusCreated {
+			t.Fatalf("%d %s", st, body)
+		}
+		if a := m.finalize("k", size); !a.OK {
+			t.Fatal(a.Message)
+		}
+		got := m.restore("k")
+		if !bytes.Equal(got, aData) && !bytes.Equal(got, bData) && !bytes.Equal(got, cData) {
+			t.Fatalf("concurrent duplicate produced mixed content (%d bytes)", len(got))
+		}
+	})
+
+	t.Run("duplicate single block allowed at max entry size", func(t *testing.T) {
+		t.Parallel()
+		const mib = 1 << 20
+		s := newServer()
+		s.max = 20 * mib
+		m := newMachineWith(t, s, nil, config.Tier{Kind: "ssd", Max: 100 * mib})
+		addr := m.create("big")
+		first := bytes.Repeat([]byte("X"), 20*mib)
+		second := bytes.Repeat([]byte("Y"), 20*mib)
+		if st := m.putBlock(addr, jsBlockID(0), first); st != http.StatusCreated {
+			t.Fatal(st)
+		}
+		if st := m.putBlock(addr, jsBlockID(0), second); st != http.StatusCreated {
+			t.Fatal(st)
+		}
+		if st, body := m.putList(addr, jsBlockID(0)); st != http.StatusCreated {
+			t.Fatalf("%d %s", st, body)
+		}
+		if a := m.finalize("big", len(second)); !a.OK {
+			t.Fatal(a.Message)
+		}
+		equal(t, "restored", m.restore("big"), second)
+		v := m.vm(guestVM)
+		v.mu.Lock()
+		defer v.mu.Unlock()
+		if len(v.room) != 0 || len(v.extra) != 0 {
+			t.Errorf("leaked room=%v extra=%v", v.room, v.extra)
+		}
+	})
+}
+
+// TestVersion1ReservedSize verifies B-H21: when GitHub Cache v1 reserves a
+// positive cacheSize, reserved size, uploaded total, and finalized size must all match.
+func TestVersion1ReservedSize(t *testing.T) {
+	t.Parallel()
+	s := newServer()
+	m := newMachine(t, s, nil)
+	base := m.url + "/_apis/artifactcache/"
+	reserve := func(key string, cacheSize int) (int, int) {
+		t.Helper()
+		resp, b := m.do(http.MethodPost, base+"caches", strings.NewReader(fmt.Sprintf(`{"key":%q,"version":"v","cacheSize":%d}`, key, cacheSize)))
+		if resp.StatusCode != http.StatusCreated {
+			return resp.StatusCode, 0
+		}
+		var out struct{ CacheID int }
+		if err := json.Unmarshal(b, &out); err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, out.CacheID
+	}
+	patch := func(id, from, to int, data []byte) int {
+		t.Helper()
+		body := struct{ *bytes.Reader }{bytes.NewReader(data)}
+		resp, _ := m.do(http.MethodPatch, fmt.Sprintf("%scaches/%d", base, id), body, "Content-Range", fmt.Sprintf("bytes %d-%d/*", from, to-1))
+		return resp.StatusCode
+	}
+	commit := func(id, size int) (int, string) {
+		t.Helper()
+		resp, b := m.do(http.MethodPost, fmt.Sprintf("%scaches/%d", base, id), strings.NewReader(fmt.Sprintf(`{"size":%d}`, size)))
+		return resp.StatusCode, string(b)
+	}
+
+	if st, _ := reserve("neg", -1); st != http.StatusBadRequest {
+		t.Errorf("negative cacheSize: got %d, want 400", st)
+	}
+
+	// Short upload finalized with the shorter size must be rejected and reservation freed.
+	st, id := reserve("short", 1000)
+	if st != http.StatusCreated {
+		t.Fatal(st)
+	}
+	if st := patch(id, 0, 500, bytes.Repeat([]byte("a"), 500)); st != http.StatusNoContent {
+		t.Fatal(st)
+	}
+	if st, body := commit(id, 500); st != http.StatusBadRequest || !strings.Contains(body, "reserved") {
+		t.Errorf("short finalize: %d %s", st, body)
+	}
+	if len(s.uploads) != 0 || m.restore("short") != nil {
+		t.Errorf("short finalize leaked upload=%v or saved entry", s.uploads)
+	}
+
+	// Full upload finalized with wrong/zero size must be rejected.
+	for _, finSize := range []int{500, 0, -5} {
+		st, id = reserve("mismatch", 1000)
+		if st != http.StatusCreated {
+			t.Fatal(st)
+		}
+		if st := patch(id, 0, 1000, bytes.Repeat([]byte("b"), 1000)); st != http.StatusNoContent {
+			t.Fatal(st)
+		}
+		if st, body := commit(id, finSize); st != http.StatusBadRequest {
+			t.Errorf("finalize %d for reserved 1000: %d %s", finSize, st, body)
+		}
+		if len(s.uploads) != 0 {
+			t.Errorf("finalize %d leaked reservation %v", finSize, s.uploads)
+		}
+	}
+
+	// Chunk exceeding reserved cacheSize must be rejected.
+	st, id = reserve("over", 1000)
+	if st != http.StatusCreated {
+		t.Fatal(st)
+	}
+	if st := patch(id, 500, 1001, bytes.Repeat([]byte("c"), 501)); st != http.StatusBadRequest {
+		t.Errorf("oversized chunk: got %d, want 400", st)
+	}
+
+	// Three-way match succeeds, and unknown cacheSize (0) still works.
+	for _, tc := range []struct {
+		key      string
+		reserved int
+		actual   int
+	}{{"exact", 1000, 1000}, {"unknown", 0, 500}} {
+		st, id = reserve(tc.key, tc.reserved)
+		if st != http.StatusCreated {
+			t.Fatalf("%s: reserve %d", tc.key, st)
+		}
+		data := randomBytes(tc.actual)
+		if st := patch(id, 0, tc.actual, data); st != http.StatusNoContent {
+			t.Fatalf("%s: patch %d", tc.key, st)
+		}
+		if st, body := commit(id, tc.actual); st != http.StatusNoContent {
+			t.Fatalf("%s: commit %d %s", tc.key, st, body)
+		}
+		equal(t, tc.key, m.restore(tc.key), data)
+	}
+
+	// Negative v2 JSON size_bytes and overflowing protobuf varint are malformed.
+	if st, _, body := m.call("FinalizeCacheEntryUpload", `{"key":"k","version":"v","size_bytes":-1}`); st != http.StatusBadRequest {
+		t.Errorf("negative v2 JSON size: %d %s", st, body)
+	}
+	pb := protowire.AppendVarint(protowire.AppendTag(nil, 3, protowire.VarintType), 1<<63)
+	resp, b := m.do(http.MethodPost, m.url+"/twirp/github.actions.results.api.v1.CacheService/FinalizeCacheEntryUpload", bytes.NewReader(pb), "Content-Type", protobuf)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("overflow protobuf size: %s %s", resp.Status, b)
+	}
+}
+
+// TestUnauthenticatedRejections verifies S-M8: forged tokens never trust Strict
+// and rejected/unauthenticated PUTs never drain up to 256 MiB.
+func TestUnauthenticatedRejections(t *testing.T) {
+	t.Parallel()
+	s := newServer()
+	m := newMachine(t, s, nil)
+	m.vm(guestVM)
+
+	// Forged token claiming Strict=true.
+	rawGrant, _ := json.Marshal(grant{VM: guestVM, Upload: "1", Strict: true, Until: int64(addressLife.Seconds())})
+	forged := addressPath + base64.RawURLEncoding.EncodeToString(rawGrant) + "?sig=forged"
+
+	u, _ := url.Parse(m.url + forged)
+	conn, err := net.Dial("tcp", u.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	// Send headers claiming 10 MiB but only write 1 KiB. If the server tried to
+	// drain the body, this would hang until deadline.
+	fmt.Fprintf(conn, "PUT %s HTTP/1.1\r\nHost: %s\r\nContent-Length: %d\r\n\r\n", u.RequestURI(), u.Host, 10<<20)
+	_, _ = conn.Write(bytes.Repeat([]byte("x"), 1024))
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("forged PUT did not fail fast: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden || !resp.Close {
+		t.Fatalf("forged Strict PUT: status=%d close=%v body=%s", resp.StatusCode, resp.Close, body)
+	}
+
+	// Validly signed Strict URL for an ended VM still returns 201 without draining a large body.
+	signedStrict := m.create("strict-end", "User-Agent", "buildkit/v0.26")
+	m.Ended(guestVM)
+	su, _ := url.Parse(signedStrict)
+	conn2, err := net.Dial("tcp", su.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn2.Close()
+	_ = conn2.SetDeadline(time.Now().Add(5 * time.Second))
+	fmt.Fprintf(conn2, "PUT %s HTTP/1.1\r\nHost: %s\r\nContent-Length: %d\r\n\r\n", su.RequestURI(), su.Host, 10<<20)
+	_, _ = conn2.Write(bytes.Repeat([]byte("x"), 1024))
+	resp2, err := http.ReadResponse(bufio.NewReader(conn2), nil)
+	if err != nil {
+		t.Fatalf("ended-VM signed Strict PUT hung: %v", err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusCreated || !resp2.Close {
+		t.Fatalf("ended-VM signed Strict PUT: status=%d close=%v", resp2.StatusCode, resp2.Close)
+	}
+
+	// Unauthenticated S3 path is rate-limited by enter() before checking signature.
+	m.mu.Lock()
+	m.busy["127.0.0.1"] = maxRequests
+	m.mu.Unlock()
+	req := httptest.NewRequest(http.MethodGet, "/cache/unsigned", nil)
+	req.RemoteAddr = "127.0.0.1:12345"
+	rw := httptest.NewRecorder()
+	m.ServeHTTP(rw, req)
+	if rw.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unsigned S3 request above rate limit: got %d, want 503", rw.Code)
+	}
+	m.mu.Lock()
+	delete(m.busy, "127.0.0.1")
+	m.mu.Unlock()
+}
+
+// TestReapStaleUploads verifies B-M33: abandoned uploads are reclaimed after
+// uploadIdle without waiting for the VM to end.
+func TestReapStaleUploads(t *testing.T) {
+	t.Parallel()
+	s := newServer()
+	m := newMachine(t, s, nil)
+	m.uploadIdle = 100 * time.Millisecond
+
+	// 1. Reservation with no blocks written.
+	emptyAddr := m.create("empty")
+	// 2. Partial block upload leaving temp writer and room allocated.
+	partAddr := m.create("partial")
+	m.putPart(partAddr, jsBlockID(0), randomBytes(4096), 65536)
+	eventually(t, "partial block exited", func() bool {
+		u := client{vm: m.vm(guestVM), kind: api.CacheActions}.find("partial", "v")
+		u.mu.Lock()
+		defer u.mu.Unlock()
+		return len(u.blocks) == 1 && u.busy == 0
+	})
+
+	// Fresh uploads must not be reaped yet.
+	m.reapStaleUploads(t.Context(), time.Now())
+	if len(s.uploads) != 2 {
+		t.Fatalf("fresh uploads reaped early: %v", s.uploads)
+	}
+
+	// Mark both idle past uploadIdle and reap.
+	old := time.Now().Add(-time.Second)
+	for _, key := range []string{"empty", "partial"} {
+		u := client{vm: m.vm(guestVM), kind: api.CacheActions}.find(key, "v")
+		u.heard.Store(&old)
+	}
+	m.reapStaleUploads(t.Context(), time.Now())
+	if len(s.uploads) != 0 {
+		t.Fatalf("stale reservations leaked: %v", s.uploads)
+	}
+	v := m.vm(guestVM)
+	v.mu.Lock()
+	roomLen, blocks := len(v.room), v.blocks
+	v.mu.Unlock()
+	if roomLen != 0 || blocks != 0 {
+		t.Fatalf("stale resources leaked: room=%d blocks=%d", roomLen, blocks)
+	}
+	m.nothingLeft()
+
+	if st := m.putBlock(emptyAddr, jsBlockID(0), []byte("x")); st != http.StatusBadRequest {
+		t.Errorf("put to reaped upload: got %d, want 400", st)
+	}
+
+	// An upload with an in-flight block must not be reaped.
+	activeAddr := m.create("active")
+	conn := m.begin(activeAddr, jsBlockID(0), []byte("ab"), 100)
+	defer conn.Close()
+	eventually(t, "active block started", func() bool {
+		u := client{vm: m.vm(guestVM), kind: api.CacheActions}.find("active", "v")
+		u.mu.Lock()
+		defer u.mu.Unlock()
+		return u.busy == 1
+	})
+	active := client{vm: m.vm(guestVM), kind: api.CacheActions}.find("active", "v")
+	active.heard.Store(&old)
+	m.reapStaleUploads(t.Context(), time.Now())
+	if len(s.uploads) != 1 {
+		t.Fatalf("active upload was reaped: %v", s.uploads)
+	}
+}
+
+// TestDelayedFinalizeProtectsRereservedUpload verifies B-M34: a delayed v2
+// Finalize from an earlier attempt does not tear down a newer re-reserved upload
+// that is still uploading or has a different byte total.
+func TestDelayedFinalizeProtectsRereservedUpload(t *testing.T) {
+	t.Parallel()
+	for _, agent := range []string{"actions/cache-6.3.0", "buildkit/v0.26"} {
+		t.Run(agent, func(t *testing.T) {
+			t.Parallel()
+			m := newMachine(t, newServer(), nil)
+			content := randomBytes(120_000)
+
+			// First attempt stalls and becomes eligible for replacement.
+			_ = m.create("k", "User-Agent", agent)
+			u1 := client{vm: m.vm(guestVM), kind: api.CacheActions}.find("k", "v")
+			before := time.Now().Add(-silence - time.Second)
+			u1.heard.Store(&before)
+
+			// Second attempt supersedes the first.
+			addr2 := m.create("k", "User-Agent", agent)
+			if st := m.putBlock(addr2, goBlockID(0), content[:60_000]); st != http.StatusCreated {
+				t.Fatal(st)
+			}
+
+			// Delayed finalize from attempt 1 arrives before block list.
+			a := m.finalize("k", 999, "User-Agent", agent)
+			if agent == "actions/cache-6.3.0" && a.OK {
+				t.Fatalf("expected delayed finalize to fail while u2 has no block list: %+v", a)
+			}
+
+			// Delayed finalize arrives while a block of u2 is actively in flight.
+			conn := m.begin(addr2, goBlockID(1), content[60_000:80_000], 60_000)
+			eventually(t, "u2 block 1 in flight", func() bool {
+				u2 := client{vm: m.vm(guestVM), kind: api.CacheActions}.find("k", "v")
+				u2.mu.Lock()
+				defer u2.mu.Unlock()
+				return u2.busy == 1
+			})
+			_ = m.finalize("k", 999, "User-Agent", agent)
+			conn.Close()
+			eventually(t, "u2 block 1 stopped", func() bool {
+				u2 := client{vm: m.vm(guestVM), kind: api.CacheActions}.find("k", "v")
+				u2.mu.Lock()
+				defer u2.mu.Unlock()
+				return u2.busy == 0
+			})
+
+			// Complete u2, send another delayed finalize with wrong size, then u2's real finalize.
+			if st := m.putBlock(addr2, goBlockID(1), content[60_000:]); st != http.StatusCreated {
+				t.Fatal(st)
+			}
+			if st, body := m.putList(addr2, goBlockID(0), goBlockID(1)); st != http.StatusCreated {
+				t.Fatalf("%d %s", st, body)
+			}
+			_ = m.finalize("k", 999, "User-Agent", agent)
+			if a := m.finalize("k", len(content), "User-Agent", agent); !a.OK || a.EntryID == 0 {
+				t.Fatalf("u2 finalize failed after delayed finalize: %+v", a)
+			}
+			equal(t, "restored", m.restore("k"), content)
+			if agent == "buildkit/v0.26" {
+				for _, line := range m.Lines(guestVM) {
+					if strings.Contains(line, "was not saved") {
+						t.Errorf("unexpected lost log line for protected u2: %s", line)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestLookupOnlySkipsTransferAndHold verifies B-M42 agent support: requests
+// carrying X-Runherd-Lookup-Only: 1 return metadata without starting a peer
+// transfer or holding the blob in v.held.
+func TestLookupOnlySkipsTransferAndHold(t *testing.T) {
+	t.Parallel()
+	conf := newAgents(t)
+	s := newServer()
+	m := newMachine(t, s, conf())
+	payload := randomBytes(64 << 10)
+	digest := digestOf(payload)
+
+	var peerHits atomic.Int32
+	peerURL := badPeer(t, conf(), func(w http.ResponseWriter, r *http.Request) {
+		peerHits.Add(1)
+		w.Header().Set("Content-Length", fmt.Sprint(len(payload)))
+		_, _ = w.Write(payload)
+	})
+	s.set(func() {
+		s.entries = append(s.entries, &api.CacheEntry{
+			ID: 1, Kind: api.CacheActions, Scope: "refs/heads/main", Key: "remote-1", Version: "v", Digest: digest, Size: int64(len(payload)), CreatedAt: time.Now(),
+		})
+		s.entries = append(s.entries, &api.CacheEntry{
+			ID: 2, Kind: api.CacheVolume, Scope: "", Key: "vol-shared", Version: "v", Digest: digest, Size: int64(len(payload)), CreatedAt: time.Now(),
+		})
+		s.sources = []api.BlobSource{{Agent: "peer", Tier: "ssd", URL: peerURL}}
+	})
+
+	// v2 lookup-only (actions cache, own-repo scope).
+	st, a, raw := m.call("GetCacheEntryDownloadURL", `{"key":"remote-1","version":"v"}`, lookupOnlyHeader, "1")
+	if st != http.StatusOK || !a.OK || a.MatchedKey != "remote-1" || a.DownloadURL != "" || a.Scope == nil || *a.Scope != "refs/heads/main" {
+		t.Fatalf("v2 lookup-only: %d %s", st, raw)
+	}
+	// v1 lookup-only (actions cache, own-repo scope).
+	resp, b := m.do(http.MethodGet, m.url+"/_apis/artifactcache/cache?keys=remote-1&version=v", nil, lookupOnlyHeader, "1")
+	var v1 map[string]string
+	if err := json.Unmarshal(b, &v1); err != nil || resp.StatusCode != http.StatusOK || v1["cacheKey"] != "remote-1" || v1["archiveLocation"] != "" || v1["scope"] != "refs/heads/main" {
+		t.Fatalf("v1 lookup-only: %s %s", resp.Status, b)
+	}
+	// v2 lookup-only (volume cache, shared empty scope must be explicitly present in JSON).
+	resp, b = m.do(http.MethodPost, m.url+"/guest/v1/cache/volume/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL",
+		strings.NewReader(`{"key":"vol-shared","version":"v"}`), lookupOnlyHeader, "1")
+	var volAns map[string]any
+	if err := json.Unmarshal(b, &volAns); err != nil || resp.StatusCode != http.StatusOK || volAns["ok"] != true || volAns["matched_key"] != "vol-shared" {
+		t.Fatalf("v2 volume lookup-only: %s %s", resp.Status, b)
+	}
+	if scopeVal, hasScope := volAns["scope"]; !hasScope || scopeVal != "" {
+		t.Fatalf("v2 volume lookup-only scope = %#v (present=%v), want explicit empty string", scopeVal, hasScope)
+	}
+	if _, hasURL := volAns["signed_download_url"]; hasURL {
+		t.Fatalf("v2 volume lookup-only unexpectedly returned download URL: %s", b)
+	}
+	if peerHits.Load() != 0 {
+		t.Fatalf("lookup-only triggered %d peer requests, want 0", peerHits.Load())
+	}
+	v := m.vm(guestVM)
+	v.mu.Lock()
+	held := len(v.held)
+	v.mu.Unlock()
+	if held != 0 {
+		t.Fatalf("lookup-only held %d blobs, want 0", held)
+	}
+
+	// Normal lookup (external toolkit clients) still fetches, holds the blob, and omits scope.
+	st, a, raw = m.call("GetCacheEntryDownloadURL", `{"key":"remote-1","version":"v"}`)
+	if st != http.StatusOK || !a.OK || a.DownloadURL == "" || a.Scope != nil {
+		t.Fatalf("normal lookup failed: %d %s", st, raw)
+	}
+	if peerHits.Load() == 0 {
+		t.Fatal("normal lookup did not contact peer")
+	}
+}
+
+// TestRangeRetryDoesNotCompleteEarly verifies the Low download.go:233 fix:
+// resending the same byte range must not sum to entry.Size and prematurely
+// release the held blob or emit the restored log line.
+func TestRangeRetryDoesNotCompleteEarly(t *testing.T) {
+	t.Parallel()
+	m := newMachine(t, newServer(), nil)
+	content := randomBytes(2 << 20)
+	m.save("r", content)
+	a := m.lookup2("r")
+	if !a.OK {
+		t.Fatal("miss")
+	}
+	digest := digestOf(content)
+
+	// Send the first 1 MiB twice (2 MiB total transferred, but second MiB never sent).
+	for range 2 {
+		resp, b := m.do(http.MethodGet, a.DownloadURL, nil, "Range", "bytes=0-1048575")
+		if resp.StatusCode != http.StatusPartialContent || len(b) != 1<<20 {
+			t.Fatalf("range 1: %s (%d bytes)", resp.Status, len(b))
+		}
+	}
+	// HEAD must not complete it either.
+	resp, _ := m.do(http.MethodHead, a.DownloadURL, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("HEAD: %s", resp.Status)
+	}
+	v := m.vm(guestVM)
+	v.mu.Lock()
+	h := v.held[digest]
+	told, fileNil := h.told, h.file == nil
+	v.mu.Unlock()
+	if told || fileNil {
+		t.Fatalf("retried range prematurely completed entry: told=%v fileNil=%v", told, fileNil)
+	}
+	if got := restoredLines(m.Lines(guestVM)); len(got) != 0 {
+		t.Fatalf("premature restored log: %q", got)
+	}
+
+	// Send the second 1 MiB; now the entry is genuinely complete.
+	resp, b := m.do(http.MethodGet, a.DownloadURL, nil, "Range", "bytes=1048576-2097151")
+	if resp.StatusCode != http.StatusPartialContent || len(b) != 1<<20 {
+		t.Fatalf("range 2: %s (%d bytes)", resp.Status, len(b))
+	}
+	eventually(t, "entry released and logged after full coverage", func() bool {
+		v.mu.Lock()
+		defer v.mu.Unlock()
+		return h.told && h.file == nil
+	})
+	if got := restoredLines(m.Lines(guestVM)); len(got) != 1 {
+		t.Fatalf("expected 1 restored log line, got %q", got)
+	}
+}
+
+// Sanity-check byteSpan interval merging with overlaps and cap.
+func TestByteSpanMerge(t *testing.T) {
+	h := &held{entry: &api.CacheEntry{Size: 100}}
+	if h.addRange(byteSpan{50, 100}) {
+		t.Fatal("partial tail completed")
+	}
+	if h.addRange(byteSpan{20, 60}) {
+		t.Fatal("partial middle+tail completed")
+	}
+	if h.addRange(byteSpan{20, 100}) {
+		t.Fatal("duplicate range completed")
+	}
+	if !h.addRange(byteSpan{0, 20}) {
+		t.Fatal("full coverage did not complete")
+	}
+
+	// Disjoint spans are bounded by maxRanges.
+	capped := &held{entry: &api.CacheEntry{Size: 10000}}
+	for i := int64(0); i < maxRanges+50; i++ {
+		capped.addRange(byteSpan{i * 2, i*2 + 1})
+	}
+	if len(capped.ranges) != maxRanges {
+		t.Fatalf("ranges len = %d, want capped at %d", len(capped.ranges), maxRanges)
+	}
+}

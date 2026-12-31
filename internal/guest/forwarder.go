@@ -264,11 +264,11 @@ func (h *Helper) startForwarder(ctx context.Context) (*forwarder, error) {
 			return nil, err
 		}
 	}
-	raw, err := net.Listen("tcp", net.JoinHostPort(bind, strconv.Itoa(api.ForwarderPort)))
+	raw, err := listenForwarder(ctx, net.JoinHostPort(bind, strconv.Itoa(api.ForwarderPort)))
 	if err != nil {
 		// Whoever needs the address reads it from a file, so any other port will do.
 		h.Log.Warn("the usual port of the cache forwarder is taken, using another one", "error", err)
-		if raw, err = net.Listen("tcp", net.JoinHostPort(bind, "0")); err != nil {
+		if raw, err = listenForwarder(ctx, net.JoinHostPort(bind, "0")); err != nil {
 			return nil, err
 		}
 	}
@@ -283,6 +283,13 @@ func (h *Helper) startForwarder(ctx context.Context) (*forwarder, error) {
 		Key:    api.Secret(rand.Text()),
 		Direct: direct,
 	}, filepath.Join(h.StateDir, lostFile), h.Log)
+	if h.RunnerDir != "" {
+		workDir := filepath.Join(h.RunnerDir, "_work")
+		if abs, err := filepath.Abs(workDir); err == nil {
+			workDir = abs
+		}
+		f.volumes.setWorkDir(workDir)
+	}
 	f.addBlockedIP(vmIP)
 	f.addBlockedIP(host)
 	f.addBlockedIP(agent.Hostname())
@@ -324,14 +331,16 @@ func (f *forwarder) addBlockedIP(host string) {
 // setAssignment configures the trusted GitHub server URL and optional proxy
 // from the agent's GuestAssignment. Call this before the runner starts.
 func (f *forwarder) setAssignment(serverURL string, proxy *api.Proxy) error {
-	var t assignmentTrust
-	if serverURL != "" {
-		u, err := validateServerURL(serverURL)
-		if err != nil {
-			return err
-		}
-		t.server = u
-		t.allowPrivate = !isPublicGitHubHost(canonicalHost(u.Hostname()))
+	if serverURL == "" {
+		return errors.New("server_url is empty")
+	}
+	u, err := validateServerURL(serverURL)
+	if err != nil {
+		return err
+	}
+	t := assignmentTrust{
+		server:       u,
+		allowPrivate: !isPublicGitHubHost(canonicalHost(u.Hostname())),
 	}
 	if proxy != nil && proxy.URL != "" {
 		pu, err := validateProxyURL(proxy.URL)
@@ -589,6 +598,10 @@ func (f *forwarder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			rc := http.NewResponseController(w)
 			_ = rc.SetReadDeadline(time.Now().Add(upstreamIOTimeout))
 			_ = rc.SetWriteDeadline(time.Now().Add(upstreamIOTimeout))
+			defer func() {
+				_ = rc.SetReadDeadline(time.Time{})
+				_ = rc.SetWriteDeadline(time.Time{})
+			}()
 		}
 		f.own.ServeHTTP(w, r)
 	case strings.HasPrefix(path, cacheV1), strings.HasPrefix(path, cacheV2):
@@ -721,7 +734,17 @@ func validateResultsURL(raw string, server *url.URL, selfURL string) (*url.URL, 
 			}
 		}
 	}
+	if !isPublicGitHubHost(sHost) && rPort == sPort && !isIPHost(sHost) && sHost != "localhost" && !strings.HasSuffix(sHost, ".localhost") {
+		if isGitHubResultsHost(rHost, "actions."+sHost) || isGitHubResultsHost(rHost, sHost) {
+			return u, true, nil
+		}
+	}
 	return nil, false, errors.New("results_url does not match the allowed GitHub host")
+}
+
+func isIPHost(host string) bool {
+	_, err := netip.ParseAddr(host)
+	return err == nil
 }
 
 func canonicalHost(host string) string {
@@ -859,7 +882,9 @@ func (f *forwarder) throwAway(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "cache upload exceeds discard limit", http.StatusRequestEntityTooLarge)
 			return
 		}
-		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(throwAwayIOTimeout))
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(throwAwayIOTimeout))
+		defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
 		n, err := io.Copy(io.Discard, io.LimitReader(r.Body, maxThrowAwayBytes+1))
 		if n > maxThrowAwayBytes {
 			w.Header().Set("Connection", "close")

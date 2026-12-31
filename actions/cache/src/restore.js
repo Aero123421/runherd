@@ -6,6 +6,22 @@ restore()
   .catch(error => core.setFailed(error.message))
   .finally(end)
 
+// Reports whether an exact normal cache hit in normalScope should beat a
+// prefix volume hit in volumeScope, respecting Runherd's scope priority
+// (current ref > other own-repo ref > shared other-repo "").
+export function normalBeatsVolumePrefix(volumeScope, normalScope) {
+  if (typeof volumeScope !== 'string' || typeof normalScope !== 'string') return false
+  if (volumeScope === normalScope) return true
+  if (normalScope === '') return false
+  if (volumeScope === '') return true
+  const currentRef = process.env.GITHUB_REF || ''
+  if (currentRef && normalScope === currentRef) return true
+  if (currentRef && volumeScope === currentRef) return false
+  if (normalScope.startsWith('refs/pull/') && !volumeScope.startsWith('refs/pull/')) return true
+  if (volumeScope.startsWith('refs/pull/') && !normalScope.startsWith('refs/pull/')) return false
+  return false
+}
+
 async function restore() {
   const {key, restoreKeys, paths} = readInputs()
   const lookupOnly = isTrue('lookup-only')
@@ -13,21 +29,25 @@ async function restore() {
   // Under which key each volume was found, and which paths cannot be volumes. The step
   // at the end of the job needs both.
   const volumes = Object.create(null)
+  const volumeMeta = Object.create(null)
   const unfit = []
+  let reusedRestKey
+  let reusedRestLen
   if (isAllowed('read')) {
     const {volumes: candidates, skipped} = classifyVolumePaths(paths)
     for (const s of skipped) {
       unfit.push(s.path)
       core.info(`${s.path}: using the normal cache, because ${s.reason}`)
     }
+    // Look up volume candidates without transferring or mounting first so a
+    // stale volume prefix cannot shadow an exact normal cache hit in the same
+    // or a closer branch scope.
     await Promise.all(
       candidates.map(async p => {
-        const start = Date.now()
         try {
-          const found = await restoreVolume(p, key, restoreKeys, lookupOnly)
+          const found = await restoreVolume(p, key, restoreKeys, true)
           if (!found.hit) return
-          volumes[p] = found.matched_key
-          if (!lookupOnly) core.info(`${p}: mounted ${size(found.size)} in ${Date.now() - start} ms`)
+          volumeMeta[p] = {key: found.matched_key, scope: found.scope}
         } catch (error) {
           if (isUnsupported(error)) {
             unfit.push(p)
@@ -36,6 +56,52 @@ async function restore() {
         }
       }),
     )
+
+    const foundVolumePaths = Object.keys(volumeMeta)
+    const exactVolumes = new Set(foundVolumePaths.filter(p => isSameKey(volumeMeta[p].key, key)))
+    const prefixVolumes = foundVolumePaths.filter(p => !exactVolumes.has(p))
+    if (prefixVolumes.length > 0) {
+      const nonExact = paths.filter(p => !exactVolumes.has(p))
+      const checkPaths = nonExact.length < paths.length ? besideVolumes(nonExact) : nonExact
+      const normalExact = await lookupNormal(checkPaths, key, [])
+      if (
+        normalExact &&
+        isSameKey(normalExact.matchedKey, key) &&
+        prefixVolumes.every(p => normalBeatsVolumePrefix(volumeMeta[p].scope, normalExact.scope))
+      ) {
+        for (const p of prefixVolumes) {
+          delete volumeMeta[p]
+        }
+        if (lookupOnly) {
+          reusedRestKey = normalExact.matchedKey
+          reusedRestLen = nonExact.length
+        }
+      }
+    }
+
+    const chosen = Object.keys(volumeMeta)
+    if (lookupOnly) {
+      for (const p of chosen) {
+        volumes[p] = volumeMeta[p].key
+      }
+    } else {
+      await Promise.all(
+        chosen.map(async p => {
+          const start = Date.now()
+          try {
+            const found = await restoreVolume(p, volumeMeta[p].key, [], false)
+            if (!found.hit) return
+            volumes[p] = found.matched_key
+            core.info(`${p}: mounted ${size(found.size)} in ${Date.now() - start} ms`)
+          } catch (error) {
+            if (isUnsupported(error)) {
+              unfit.push(p)
+              core.info(`${p}: using the normal cache, because ${error.message}`)
+            } else core.warning(`${p} was not restored: ${error.message}`)
+          }
+        }),
+      )
+    }
   }
 
   // What is no volume may still be in the normal cache: files, patterns, and what a
@@ -43,7 +109,11 @@ async function restore() {
   const rest = paths.filter(p => !Object.hasOwn(volumes, p))
   let restKey
   if (rest.length > 0) {
-    restKey = await restoreNormal(rest.length < paths.length ? besideVolumes(rest) : rest, key, restoreKeys, lookupOnly)
+    if (reusedRestKey !== undefined && rest.length === reusedRestLen) {
+      restKey = reusedRestKey
+    } else {
+      restKey = await restoreNormal(rest.length < paths.length ? besideVolumes(rest) : rest, key, restoreKeys, lookupOnly)
+    }
   }
   core.saveState('found', {key, paths, volumes, unfit, rest, restKey})
 
@@ -60,6 +130,14 @@ async function restore() {
   core.setOutput('cache-hit', String(complete && found.every(k => isSameKey(k, key))))
   const keys = [...new Set(found)].join(', ')
   core.info(lookupOnly ? `Cache found and can be restored from key: ${keys}` : `Cache restored from key: ${keys}`)
+}
+
+async function lookupNormal(paths, key, restoreKeys) {
+  const cache = await import('./cache.js')
+  if (!cache.isFeatureAvailable()) {
+    return undefined
+  }
+  return cache.lookupCache(paths, key, restoreKeys)
 }
 
 async function restoreNormal(paths, key, restoreKeys, lookupOnly) {

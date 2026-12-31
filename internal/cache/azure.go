@@ -45,7 +45,7 @@ func (c *Cache) receive(w http.ResponseWriter, r *http.Request, u *upload) {
 	})
 	if err != nil {
 		// Never one of the codes that make clients try again for minutes.
-		refuse(w, r, http.StatusBadRequest, "UploadFailed", reason(err))
+		refuseUpload(w, r, http.StatusBadRequest, "UploadFailed", reason(err))
 		return
 	}
 	created(w, r)
