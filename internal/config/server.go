@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/Aero123421/runherd/internal/api"
@@ -33,6 +34,11 @@ type Server struct {
 	// MasterKey encrypts the secrets in the database. Default: a file in
 	// DataDir, made on first start.
 	MasterKey KeySource `yaml:"master_key,omitempty"`
+	// RevokedAgents lists exact enrollment IDs (agt-...) from prior
+	// machine.remove audit records. On normal leadership startup, matching
+	// machines are removed before serving or scheduling, so restoring an older
+	// database snapshot does not reinstate them.
+	RevokedAgents []string `yaml:"revoked_agents,omitempty"`
 
 	UI      UI               `yaml:"ui,omitempty"`
 	GitHub  []GitHub         `yaml:"github,omitempty"`
@@ -105,6 +111,10 @@ type Policy struct {
 	// RunnerGroup restricts which repositories of an organization may use these
 	// runners, on GitHub's side.
 	RunnerGroup string `yaml:"runner_group,omitempty"`
+	// MinJobs gives the App's queued jobs priority while it has fewer placed
+	// VMs than this floor across its scale sets. It neither reserves
+	// unavailable capacity nor preempts running jobs.
+	MinJobs int `yaml:"min_jobs,omitempty"`
 	// MaxJobs bounds how many jobs run at once.
 	MaxJobs int `yaml:"max_jobs,omitempty"`
 	// Machines keeps the jobs on machines that have all these labels.
@@ -115,6 +125,10 @@ type Policy struct {
 
 // GitLab bounds what gitlab-runner may use.
 type GitLab struct {
+	// MinVMs gives queued GitLab VMs priority while GitLab has fewer placed VMs
+	// than this floor across its groups. It neither reserves unavailable
+	// capacity nor preempts running jobs.
+	MinVMs   int               `yaml:"min_vms,omitempty"`
 	MaxVMs   int               `yaml:"max_vms,omitempty"`
 	Machines map[string]string `yaml:"machines,omitempty"`
 }
@@ -139,8 +153,16 @@ func (s Size) Resources() api.Resources {
 
 // Warm keeps booted VMs waiting, so that jobs start at once.
 type Warm struct {
-	Count int   `yaml:"count"`
-	Hours Hours `yaml:"hours,omitempty"`
+	Count       int               `yaml:"count"`
+	Max         int               `yaml:"max,omitempty"`
+	IdleTimeout Duration          `yaml:"idle_timeout,omitempty"`
+	Hours       Hours             `yaml:"hours,omitempty"`
+	Machines    map[string]string `yaml:"machines,omitempty"`
+}
+
+// Adaptive reports whether w scales between Count and Max using recent demand.
+func (w Warm) Adaptive() bool {
+	return w.Max > w.Count && w.IdleTimeout > 0
 }
 
 // Image is what a VM boots.
@@ -176,6 +198,63 @@ type ServerNetwork struct {
 	// it. NoProxy lists names that they reach without it.
 	Proxy   string   `yaml:"proxy,omitempty"`
 	NoProxy []string `yaml:"no_proxy,omitempty"`
+	// AllowProxy permits guests to reach only the TCP port of an IPv4 literal
+	// Proxy without adding its host to allow_private.
+	AllowProxy bool `yaml:"allow_proxy,omitempty"`
+}
+
+func parseProxyURL(raw string) (*url.URL, error) {
+	if raw != strings.TrimSpace(raw) {
+		return nil, errors.New("must look like http://proxy.example.com:3128")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Opaque != "" || u.Hostname() == "" || u.Host == "" || (strings.HasPrefix(u.Host, "[") && !strings.Contains(u.Hostname(), ":")) {
+		return nil, errors.New("must look like http://proxy.example.com:3128")
+	}
+	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return nil, errors.New("must look like http://proxy.example.com:3128")
+	}
+	if _, err := proxyPort(u); err != nil {
+		return nil, err
+	}
+	return u, nil
+}
+
+func proxyPort(u *url.URL) (uint16, error) {
+	if strings.HasSuffix(u.Host, ":") {
+		return 0, errors.New("has an empty port")
+	}
+	portStr := u.Port()
+	if portStr == "" {
+		if u.Scheme == "https" {
+			return 443, nil
+		}
+		return 80, nil
+	}
+	p, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || p == 0 || strconv.FormatUint(p, 10) != portStr {
+		return 0, errors.New("must use a TCP port between 1 and 65535")
+	}
+	return uint16(p), nil
+}
+
+func parseProxyEndpoint(raw string) (netip.AddrPort, error) {
+	u, err := parseProxyURL(raw)
+	if err != nil {
+		return netip.AddrPort{}, err
+	}
+	port, err := proxyPort(u)
+	if err != nil {
+		return netip.AddrPort{}, err
+	}
+	addr, err := netip.ParseAddr(u.Hostname())
+	if err != nil {
+		return netip.AddrPort{}, errors.New("must use an IPv4 address, not a hostname")
+	}
+	if !vm.ProxyAddress(addr) {
+		return netip.AddrPort{}, fmt.Errorf("%s cannot be allowed with network.allow_proxy", addr)
+	}
+	return netip.AddrPortFrom(addr, port), nil
 }
 
 // GuestProxy returns what guests have to know about the proxy, or nil.
@@ -201,7 +280,16 @@ func (n ServerNetwork) Reach() api.Reach {
 		slices.SortFunc(out, netip.Prefix.Compare)
 		return slices.Compact(out)
 	}
-	return api.Reach{Allow: ipv4(n.AllowPrivate), Block: ipv4(n.Block)}
+	reach := api.Reach{Allow: ipv4(n.AllowPrivate), Block: ipv4(n.Block)}
+	if n.AllowProxy && n.Proxy != "" {
+		if ap, err := parseProxyEndpoint(n.Proxy); err == nil {
+			alone := netip.PrefixFrom(ap.Addr(), ap.Addr().BitLen())
+			if !vm.Within(alone, reach.Block) {
+				reach.AllowProxy = &ap
+			}
+		}
+	}
+	return reach
 }
 
 // Cache is the policy for cached data. Repositories cannot change it.
@@ -317,6 +405,9 @@ func (c *Server) Finish() error {
 	if c.DataDir == "" {
 		c.DataDir = DefaultDir("server")
 	}
+	// Backup, permissions and the server must use the same directory that
+	// filepath.Join uses for the database and the default master key.
+	c.DataDir = filepath.Clean(c.DataDir)
 	if c.Listen == "" {
 		c.Listen = ":7443"
 	}
@@ -462,6 +553,19 @@ var labelPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9._-]{0,38}[a-z0-9])?$`)
 // reservedLabels would capture jobs meant for GitHub's own runners.
 var reservedLabels = regexp.MustCompile(`^(ubuntu|windows|macos)-|^(self-hosted|linux|windows|macos|x64|arm64)$`)
 
+// agentIDPattern matches exact enrollment IDs produced by id.New("agt").
+var agentIDPattern = regexp.MustCompile(`^agt-[0-9abcdefghjkmnpqrstvwxyz]{16}$`)
+
+// ValidateRevokedAgents checks all IDs before startup replays any removals.
+func (c *Server) ValidateRevokedAgents() error {
+	for i, agentID := range c.RevokedAgents {
+		if !agentIDPattern.MatchString(agentID) {
+			return fmt.Errorf("revoked_agents[%d]: %q must be an exact enrollment ID (agt- followed by 16 Crockford base32 characters)", i, agentID)
+		}
+	}
+	return nil
+}
+
 func (c *Server) validate() error {
 	var errs []error
 	bad := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
@@ -472,6 +576,7 @@ func (c *Server) validate() error {
 			bad("urls[%d]: %q must look like https://runherd.example.com:7443", i, u)
 		}
 	}
+	errs = append(errs, c.ValidateRevokedAgents())
 	if c.Database != "" && !strings.HasPrefix(c.Database, "postgres://") && !strings.HasPrefix(c.Database, "postgresql://") {
 		bad("database: must be empty or start with postgres://")
 	}
@@ -510,15 +615,32 @@ func (c *Server) validate() error {
 		case g.ClientID == "" && (hasKey || hasCommand):
 			bad("%s.client_id: missing", where)
 		}
+		if g.MinJobs < 0 {
+			bad("%s.min_jobs: must not be negative", where)
+		}
 		if g.MaxJobs < 0 {
 			bad("%s.max_jobs: must not be negative", where)
+		}
+		if g.MaxJobs > 0 && g.MinJobs > g.MaxJobs {
+			bad("%s.min_jobs: must not exceed max_jobs (%d)", where, g.MaxJobs)
 		}
 		for _, l := range g.Labels {
 			if _, ok := c.Sizes[l]; !ok {
 				bad("%s.labels: there is no size %q", where, l)
 			}
 		}
+		validateMachineLabels(where+".machines", g.Machines, bad)
 	}
+	if c.GitLab.MinVMs < 0 {
+		bad("gitlab.min_vms: must not be negative")
+	}
+	if c.GitLab.MaxVMs < 0 {
+		bad("gitlab.max_vms: must not be negative")
+	}
+	if c.GitLab.MaxVMs > 0 && c.GitLab.MinVMs > c.GitLab.MaxVMs {
+		bad("gitlab.min_vms: must not exceed max_vms (%d)", c.GitLab.MaxVMs)
+	}
+	validateMachineLabels("gitlab.machines", c.GitLab.Machines, bad)
 	for name, img := range c.Images {
 		if !labelPattern.MatchString(name) {
 			bad("images.%s: an image name may have up to 40 lower case letters, digits, dots, dashes and underscores", name)
@@ -526,6 +648,7 @@ func (c *Server) validate() error {
 		if img.OS == api.Linux && !strings.HasPrefix(img.Source, "https://") {
 			bad("images.%s.source: must start with https://", name)
 		}
+		validateMachineLabels("images."+name+".builders", img.Builders, bad)
 	}
 	for name, s := range c.Sizes {
 		errs = append(errs, c.validateSize(name, s))
@@ -537,21 +660,45 @@ func (c *Server) validate() error {
 		if w.Count < 0 || w.Count > 100 {
 			bad("warm.%s.count: must be between 0 and 100", name)
 		}
+		if w.Max < 0 || w.Max > 100 {
+			bad("warm.%s.max: must be between 0 and 100", name)
+		} else if w.Max > 0 && w.Max < w.Count {
+			bad("warm.%s.max: must be at least count (%d)", name, w.Count)
+		}
+		if w.IdleTimeout < 0 {
+			bad("warm.%s.idle_timeout: must not be negative", name)
+		} else if w.IdleTimeout > 0 && w.Max == 0 {
+			bad("warm.%s.idle_timeout: requires max to be set", name)
+		} else if w.Max > w.Count && w.IdleTimeout == 0 {
+			bad("warm.%s.idle_timeout: must be set when max exceeds count", name)
+		}
+		validateMachineLabels("warm."+name+".machines", w.Machines, bad)
+	}
+	if c.Network.AllowProxy && c.Network.Proxy == "" {
+		bad("network.allow_proxy: requires network.proxy to be set to an IPv4 address")
 	}
 	if c.Network.Proxy != "" {
 		// The address may hold a password, so it is not repeated.
-		u, err := url.Parse(c.Network.Proxy)
-		if err != nil || u.Scheme != "http" && u.Scheme != "https" || u.Hostname() == "" || strings.Trim(u.Path, "/")+u.RawQuery+u.Fragment != "" {
-			bad("network.proxy: must look like http://proxy.example.com:3128")
+		u, err := parseProxyURL(c.Network.Proxy)
+		if err != nil {
+			bad("network.proxy: %v", err)
 		} else if isLoopbackName(u.Hostname()) {
 			bad("network.proxy: jobs cannot reach a proxy on the machine itself")
 		} else if addr, err := netip.ParseAddr(u.Hostname()); err == nil {
 			alone, reach := netip.PrefixFrom(addr, addr.BitLen()), c.Network.Reach()
-			if addr.Is6() {
+			if !addr.Is4() {
 				bad("network.proxy: jobs only have IPv4, so give the proxy's IPv4 address or its name")
+			} else if c.Network.AllowProxy {
+				if !vm.ProxyAddress(addr) {
+					bad("network.proxy: %s cannot be allowed with network.allow_proxy", addr)
+				} else if vm.Within(alone, reach.Block) {
+					bad("network.proxy: %s is blocked by network.block", addr)
+				}
 			} else if vm.Within(alone, slices.Concat(vm.Reserved, reach.Block)) && !vm.Within(alone, reach.Allow) {
 				bad("network.proxy: jobs cannot reach %s, so name it in network.allow_private as well", addr)
 			}
+		} else if c.Network.AllowProxy {
+			bad("network.allow_proxy: requires network.proxy to use an IPv4 address, not a hostname")
 		}
 	}
 	for i, name := range c.Network.NoProxy {
@@ -627,6 +774,16 @@ func (c *Server) validateSize(name string, s Size) error {
 		bad(".image: %s is for %s/%s", s.Image, img.OS, img.Arch)
 	}
 	return errors.Join(errs...)
+}
+
+func validateMachineLabels(field string, labels map[string]string, bad func(string, ...any)) {
+	for k, v := range labels {
+		if k == "" {
+			bad("%s: label key must not be empty", field)
+		} else if v == "" {
+			bad("%s.%s: label value must not be empty", field, k)
+		}
+	}
 }
 
 func isLoopbackName(host string) bool {

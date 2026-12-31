@@ -16,11 +16,244 @@ Remove-TypeData -TypeName System.Array -ErrorAction Ignore
 
 $hyperv = 'root\virtualization\v2'
 
-# Returns our VMs. This takes a few milliseconds, Get-VM that long for every VM.
-function Get-OurVM {
-    $query = "SELECT Name, ElementName, EnabledState, ProcessID FROM Msvm_ComputerSystem WHERE ElementName LIKE 'runherd-%'"
-    # This machine is in the list as well. Its name is no GUID.
-    Get-CimInstance -Namespace $hyperv -Query $query | Where-Object { $_.Name -as [guid] }
+function Convert-Guid([string]$value) {
+    $g = [guid]::Empty
+    if ($value -and [guid]::TryParse($value.Trim(), [ref]$g) -and $g -ne [guid]::Empty) {
+        return $g.ToString('D')
+    }
+    return ''
+}
+
+function Format-NormPath([string]$p) {
+    if (-not $p) { return '' }
+    $p = $p.Trim()
+    if ($p.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) {
+        $p = '\\' + $p.Substring(8)
+    } elseif ($p.StartsWith('\\?\', [StringComparison]::OrdinalIgnoreCase)) {
+        $p = $p.Substring(4)
+    }
+    try { $p = [IO.Path]::GetFullPath($p) } catch { }
+    return ($p -replace '/', '\').TrimEnd('\').ToLowerInvariant()
+}
+
+function Test-OwnedPath([string]$vmPath, [string]$dir, [string]$name) {
+    $p = Format-NormPath $vmPath
+    $d = Format-NormPath $dir
+    if (-not $p -or -not $d) { return $false }
+    if ($p -eq $d) { return $true }
+    if ($name) { return $p -eq ($d + '\' + $name.ToLowerInvariant()) }
+    return $false
+}
+
+function Test-PathWithinDir([string]$path, [string]$dir) {
+    $p = Format-NormPath $path
+    $d = Format-NormPath $dir
+    if (-not $p -or -not $d) { return $false }
+    return ($p -eq $d) -or $p.StartsWith($d + '\', [StringComparison]::Ordinal)
+}
+
+function Test-OwnedDisk($disks, [string]$diskPath) {
+    $want = Format-NormPath $diskPath
+    if (-not $want -or -not $disks) { return $false }
+    foreach ($d in @($disks)) {
+        if ((Format-NormPath ([string]$d)) -eq $want) { return $true }
+    }
+    return $false
+}
+
+function Test-AnyDiskWithinDir($disks, [string]$dir, [string]$diskPath) {
+    if (Test-OwnedDisk $disks $diskPath) { return $true }
+    if (-not $disks) { return $false }
+    foreach ($d in @($disks)) {
+        if (Test-PathWithinDir ([string]$d) $dir) { return $true }
+    }
+    return $false
+}
+
+function Test-NoteLine([string]$notes, [string]$expected) {
+    if (-not $notes -or -not $expected) { return $false }
+    foreach ($line in ($notes -split "`r?`n")) {
+        if ($line -eq $expected) { return $true }
+    }
+    return $false
+}
+
+function Test-HasRunherdNote([string]$notes) {
+    if (-not $notes) { return $false }
+    foreach ($line in ($notes -split "`r?`n")) {
+        if ($line.StartsWith('runherd:v1:')) { return $true }
+    }
+    return $false
+}
+
+function Test-NotePrefix([string]$notes, [string]$prefix) {
+    if (-not $notes -or -not $prefix) { return $false }
+    foreach ($line in ($notes -split "`r?`n")) {
+        if ($line.StartsWith($prefix, [StringComparison]::Ordinal)) { return $true }
+    }
+    return $false
+}
+
+function Get-TargetVMId($a) {
+    if ($a -and $a.name -and ([string]$a.name).StartsWith('runherd-', [StringComparison]::Ordinal)) {
+        return ([string]$a.name).Substring(8)
+    }
+    return ''
+}
+
+function Get-VMById([string]$id) {
+    $guid = Convert-Guid $id
+    if (-not $guid) { throw "invalid VM id '$id'" }
+    Get-CimInstance -Namespace $hyperv -ClassName Msvm_ComputerSystem -Filter "Name = '$guid'" -ErrorAction Stop |
+        Where-Object { (Convert-Guid ([string]$_.Name)) -eq $guid }
+}
+
+function Get-VMByName([string]$name) {
+    if (-not $name) { return @() }
+    $escaped = ($name -replace '\\', '\\') -replace "'", "\'"
+    Get-CimInstance -Namespace $hyperv -ClassName Msvm_ComputerSystem -Filter "ElementName = '$escaped'" -ErrorAction Stop |
+        Where-Object { (Convert-Guid ([string]$_.Name)) -ne '' }
+}
+
+function Get-AllVMs {
+    Get-CimInstance -Namespace $hyperv -ClassName Msvm_ComputerSystem -ErrorAction Stop |
+        Where-Object { (Convert-Guid ([string]$_.Name)) -ne '' }
+}
+
+# Collects authoritative identity and ownership metadata for one VM without calling Get-VM.
+# CIM failures propagate instead of silently dropping ownership metadata.
+function Get-VMInfo($cs) {
+    $id = Convert-Guid ([string]$cs.Name)
+    $path = ''
+    $notes = ''
+    $disks = @()
+    try {
+        $settings = Get-CimAssociatedInstance -InputObject $cs -Association Msvm_SettingsDefineState -ResultClassName Msvm_VirtualSystemSettingData -ErrorAction Stop | Select-Object -First 1
+    } catch {
+        throw "cannot read settings for VM '$($cs.ElementName)' ($id): $($_.Exception.Message)"
+    }
+    if (-not $settings) {
+        throw "VM '$($cs.ElementName)' ($id) returned no settings"
+    }
+    if ($settings.ConfigurationDataRoot) { $path = [string]$settings.ConfigurationDataRoot }
+    if ($settings.Notes) { $notes = (@($settings.Notes) -join "`n") }
+    try {
+        $disks = @(Get-CimAssociatedInstance -InputObject $settings -Association Msvm_VirtualSystemSettingDataComponent -ResultClassName Msvm_StorageAllocationSettingData -ErrorAction Stop |
+            Where-Object { $_.ResourceType -eq 31 -and $_.ResourceSubType -eq 'Microsoft:Hyper-V:Virtual Hard Disk' -and $_.HostResource } |
+            ForEach-Object { @($_.HostResource) })
+    } catch {
+        throw "cannot read disks for VM '$($cs.ElementName)' ($id): $($_.Exception.Message)"
+    }
+    @{
+        id = $id
+        name = [string]$cs.ElementName
+        state = [int]$cs.EnabledState
+        processId = [int]$cs.ProcessID
+        path = $path
+        notes = $notes
+        disks = @($disks)
+    }
+}
+
+# Returns VM metadata, skipping only when an authoritative Get-VMById confirms
+# the VM vanished between enumeration and metadata lookup.
+function Get-VMInfoIfPresent($cs) {
+    $id = Convert-Guid ([string]$cs.Name)
+    if (-not $id) { return $null }
+    try {
+        return Get-VMInfo $cs
+    } catch {
+        $origErr = $_
+        $stillThere = $true
+        try {
+            $stillThere = (@(Get-VMById $id).Count -gt 0)
+        } catch {
+            throw $origErr
+        }
+        if ($stillThere) { throw $origErr }
+        return $null
+    }
+}
+
+# Throws unless Hyper-V affirmatively confirms that no registered VM references
+# the target directory, disk, or ownership note (and no VM has incomplete path metadata).
+function Assert-NoReferencingVM($a) {
+    $targetId = Get-TargetVMId $a
+    foreach ($cs in @(Get-AllVMs)) {
+        $info = Get-VMInfoIfPresent $cs
+        if (-not $info) { continue }
+        if (-not $info.path) {
+            throw "refusing to remove '$($a.name)': VM $($info.id) ('$($info.name)') has incomplete ownership metadata"
+        }
+        if (Test-PathWithinDir $info.path $a.directory) {
+            throw "refusing to remove '$($a.name)': unverified VM $($info.id) ('$($info.name)') references directory '$($a.directory)'"
+        }
+        if (Test-AnyDiskWithinDir $info.disks $a.directory $a.disk) {
+            throw "refusing to remove '$($a.name)': unverified VM $($info.id) ('$($info.name)') references disk in '$($a.directory)'"
+        }
+        if ($a.notes -and (Test-NoteLine $info.notes $a.notes)) {
+            throw "refusing to remove '$($a.name)': unverified VM $($info.id) ('$($info.name)') carries ownership note"
+        }
+        if ($targetId -and (Test-NotePrefix $info.notes "runherd:v1:id=$($targetId):")) {
+            throw "refusing to remove '$($a.name)': unverified VM $($info.id) ('$($info.name)') carries ownership note for '$targetId'"
+        }
+    }
+}
+
+function Test-VMOwnership($info, $a) {
+    if (-not $info -or -not $info.id) { return $false }
+    if (-not (Test-OwnedPath $info.path $a.directory $a.name)) { return $false }
+    if ($a.notes) {
+        if (Test-NoteLine $info.notes $a.notes) { return $true }
+        # Narrow fallback if the worker exited between New-VM and Set-VM -Notes.
+        return (-not $info.notes) -and (Test-OwnedDisk $info.disks $a.disk)
+    }
+    # Legacy record or leftover directory without notes: require exact disk path and no Runherd v1 note.
+    return (Test-OwnedDisk $info.disks $a.disk) -and (-not (Test-HasRunherdNote $info.notes))
+}
+
+# Resolves at most one Hyper-V VM verified to belong to the caller's target record.
+# Never deletes or modifies an unrelated VM based on name prefix alone.
+function Select-OwnedVM($a) {
+    if ($a.id) {
+        $guid = Convert-Guid ([string]$a.id)
+        if (-not $guid) { throw "invalid VM id '$($a.id)'" }
+        $found = @(Get-VMById $guid)
+        if ($found.Count -eq 0) { return $null }
+        $info = Get-VMInfo $found[0]
+        if (-not (Test-VMOwnership $info $a)) {
+            throw "refusing to modify VM $($info.id) ('$($info.name)'): ownership verification failed"
+        }
+        return $info
+    }
+    $candidates = @(Get-VMByName ([string]$a.name) | ForEach-Object {
+        $info = Get-VMInfoIfPresent $_
+        if ($info) { $info }
+    })
+    if ($candidates.Count -eq 0) { return $null }
+    $verified = @($candidates | Where-Object { Test-VMOwnership $_ $a })
+    if ($verified.Count -gt 1) {
+        $ids = ($verified | ForEach-Object { $_.id }) -join ', '
+        throw "refusing to modify '$($a.name)': multiple VMs match ownership ($ids)"
+    }
+    if ($verified.Count -eq 1) { return $verified[0] }
+    if ($a.legacy) {
+        $ids = ($candidates | ForEach-Object { $_.id }) -join ', '
+        throw "refusing to modify unverified legacy VM '$($a.name)' ($ids): ownership verification failed"
+    }
+    $targetId = Get-TargetVMId $a
+    $ambiguous = @($candidates | Where-Object {
+        (-not $_.path) -or
+        (Test-PathWithinDir $_.path $a.directory) -or
+        (Test-AnyDiskWithinDir $_.disks $a.directory $a.disk) -or
+        ($a.notes -and (Test-NoteLine $_.notes $a.notes)) -or
+        ($targetId -and (Test-NotePrefix $_.notes "runherd:v1:id=$($targetId):"))
+    })
+    if ($ambiguous.Count -gt 0) {
+        $ids = ($ambiguous | ForEach-Object { $_.id }) -join ', '
+        throw "refusing to modify unverified VM '$($a.name)' ($ids): ownership verification failed or metadata is incomplete"
+    }
+    return $null
 }
 
 function Get-Nat {
@@ -48,8 +281,11 @@ function Get-PortRule($port) {
 # Replaces all rules on the port of a VM. Add-VMNetworkAdapterExtendedAcl takes one rule
 # per call and some time for each. This is the interface below it, which takes all at once.
 function Set-PortRule($id, $rules) {
+    $guid = Convert-Guid ([string]$id)
+    if (-not $guid) { throw "invalid VM id '$id'" }
     $service = Get-WmiObject -Namespace $hyperv -Class Msvm_VirtualSystemManagementService
-    $computer = Get-WmiObject -Namespace $hyperv -Class Msvm_ComputerSystem -Filter "Name = '$id'"
+    $computer = Get-WmiObject -Namespace $hyperv -Class Msvm_ComputerSystem -Filter "Name = '$guid'"
+    if (-not $computer) { throw "VM $guid was not found" }
     $port = $null
     foreach ($settings in $computer.GetRelated('Msvm_VirtualSystemSettingData', 'Msvm_SettingsDefineState', $null, $null, $null, $null, $false, $null)) {
         foreach ($p in $settings.GetRelated('Msvm_EthernetPortAllocationSettingData', 'Msvm_VirtualSystemSettingDataComponent', $null, $null, $null, $null, $false, $null)) { $port = $p }
@@ -59,38 +295,78 @@ function Set-PortRule($id, $rules) {
     # The rule with the largest weight decides, so the first of the list needs the largest.
     # New rules get a thousand weights that no old one uses. They all exist before the old
     # ones go, so that the port is never without a complete set.
-    $old = @(Get-PortRule $port)
-    $used = @($old | ForEach-Object { [int][Math]::Floor($_.Weight / 1000) })
-    $weight = 1000 * (1..64 | Where-Object { $used -notcontains $_ } | Select-Object -First 1) + 999
+    $ruleList = @($rules | Where-Object { $null -ne $_ })
+    if ($ruleList.Count -gt 1000) {
+        throw "Hyper-V supports at most 1000 port rules per batch (got $($ruleList.Count))"
+    }
+    $old = @(Get-PortRule $port | Where-Object { $null -ne $_ })
+    $used = @($old | ForEach-Object { [int][Math]::Floor([double]$_.Weight / 1000) })
+    $slot = 1..64 | Where-Object { $used -notcontains $_ } | Select-Object -First 1
+    if (-not $slot) {
+        throw 'no unused Hyper-V port rule weight slot is available'
+    }
+    $slotBase = 1000 * [int]$slot
+    $weight = $slotBase + 999
+    if ($weight -gt 65535 -or ($ruleList.Count -gt 0 -and ($weight - $ruleList.Count + 1) -lt $slotBase)) {
+        throw "Hyper-V port rule weight range out of bounds (start=$weight, count=$($ruleList.Count))"
+    }
     $class = [wmiclass]"\\.\${hyperv}:Msvm_EthernetSwitchPortExtendedAclSettingData"
-    $new = foreach ($rule in $rules) {
+    $new = @(foreach ($rule in $ruleList) {
         $setting = $class.CreateInstance()
         foreach ($p in $rule.PSObject.Properties) { $setting.($p.Name) = $p.Value }
         $setting.Weight = $weight--
         $setting.GetText([Management.TextFormat]::WmiDtd20)
-    }
+    })
     $add = $service.GetMethodParameters('AddFeatureSettings')
     $add.AffectedConfiguration = $port.__PATH
     $add.FeatureSettings = [string[]]$new
     Wait-Result ($service.InvokeMethod('AddFeatureSettings', $add, $null))
-    if ($old) {
+    if ($old.Count -gt 0) {
         $remove = $service.GetMethodParameters('RemoveFeatureSettings')
         $remove.FeatureSettings = [string[]]@($old | ForEach-Object { $_.__PATH })
         Wait-Result ($service.InvokeMethod('RemoveFeatureSettings', $remove, $null))
     }
-    $count = @(Get-PortRule $port).Count
-    if ($count -ne @($rules).Count) { throw "Hyper-V has $count rules for the network instead of $(@($rules).Count)" }
+    $count = @(Get-PortRule $port | Where-Object { $null -ne $_ }).Count
+    if ($count -ne $ruleList.Count) { throw "Hyper-V has $count rules for the network instead of $($ruleList.Count)" }
 }
 
 # Lets VMs run only while nothing else needs the processors, or like everything else again.
 # Windows 11 does not go by the weight of a VM. There, the processors of a VM are threads of a
 # process called vmmem, which belongs to the account of the VM.
 function Set-Priority($ids, $weight) {
+    $idList = @($ids | Where-Object { $_ })
+    if ($idList.Count -eq 0) { return }
     $priority = if ($weight -lt 100) { 'Idle' } else { 'Normal' }
     foreach ($p in Get-Process -Name vmmem* -IncludeUserName) {
-        if (($p.UserName -split '\\')[-1] -notin $ids) { continue }
+        if (($p.UserName -split '\\')[-1] -notin $idList) { continue }
         try { $p.PriorityClass = $priority } catch { if (-not $p.HasExited) { throw } }
     }
+}
+
+# Terminates a Hyper-V worker process only after verifying its executable name,
+# command line VM GUID, and process identity against the PID currently reported by CIM.
+function Stop-VMWorkerProcess([string]$vmId, [int]$workerPid) {
+    if ($workerPid -le 0) { return $false }
+    $guid = Convert-Guid $vmId
+    if (-not $guid) { return $false }
+    $wmiProc = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $workerPid" -ErrorAction Stop
+    if (-not $wmiProc) { return $false }
+    if ($wmiProc.Name -ine 'vmwp.exe') {
+        throw "refusing to terminate PID $workerPid for VM ${guid}: process is '$($wmiProc.Name)', not vmwp.exe"
+    }
+    $cmdLine = [string]$wmiProc.CommandLine
+    $guidPattern = '(?i)(^|[^0-9a-f])' + [regex]::Escape($guid) + '([^0-9a-f]|$)'
+    if (-not $cmdLine -or $cmdLine -notmatch $guidPattern) {
+        throw "refusing to terminate PID $workerPid for VM ${guid}: process does not belong to VM"
+    }
+    $proc = Get-Process -Id $workerPid -ErrorAction Stop
+    if ($wmiProc.CreationDate -and $proc.StartTime) {
+        if ([Math]::Abs(($proc.StartTime.ToUniversalTime() - $wmiProc.CreationDate.ToUniversalTime()).TotalSeconds) -gt 1) {
+            throw "refusing to terminate PID $workerPid for VM ${guid}: process identity changed"
+        }
+    }
+    Stop-Process -InputObject $proc -Force -ErrorAction Stop
+    return $true
 }
 
 $functions = @{
@@ -119,8 +395,112 @@ $functions = @{
         $facts
     }
 
+    # Returns candidate VMs with GUID, path, notes, and attached VHDX paths.
+    # The agent verifies ownership before adopting any VM.
     list = {
-        @{ vms = @(Get-OurVM | ForEach-Object { @{ name = $_.ElementName; state = $_.EnabledState } }) }
+        param($a)
+        $seen = @{}
+        $found = @()
+        $query = "SELECT * FROM Msvm_ComputerSystem WHERE ElementName LIKE 'runherd-%'"
+        foreach ($cs in @(Get-CimInstance -Namespace $hyperv -Query $query -ErrorAction Stop)) {
+            $id = Convert-Guid ([string]$cs.Name)
+            if ($id -and -not $seen.ContainsKey($id)) {
+                $seen[$id] = $true
+                $found += $cs
+            }
+        }
+        if ($a -and $a.ids) {
+            foreach ($wantId in @($a.ids)) {
+                $guid = Convert-Guid ([string]$wantId)
+                if (-not $guid -or $seen.ContainsKey($guid)) { continue }
+                foreach ($cs in @(Get-VMById $guid)) {
+                    $id = Convert-Guid ([string]$cs.Name)
+                    if ($id -and -not $seen.ContainsKey($id)) {
+                        $seen[$id] = $true
+                        $found += $cs
+                    }
+                }
+            }
+        }
+        if ($a -and $a.names) {
+            foreach ($wantName in @($a.names)) {
+                if (-not $wantName) { continue }
+                foreach ($cs in @(Get-VMByName ([string]$wantName))) {
+                    $id = Convert-Guid ([string]$cs.Name)
+                    if ($id -and -not $seen.ContainsKey($id)) {
+                        $seen[$id] = $true
+                        $found += $cs
+                    }
+                }
+            }
+        }
+        $infos = @($found | ForEach-Object {
+            $info = Get-VMInfoIfPresent $_
+            if ($info) { $info }
+        })
+        if ($a -and ($a.dirs -or $a.notes -or $a.notePrefixes)) {
+            $unmatchedDirs = @()
+            if ($a.dirs) {
+                $unmatchedDirs = @($a.dirs | Where-Object { $_ } | Where-Object {
+                    $dir = [string]$_
+                    -not ($infos | Where-Object { (Test-PathWithinDir $_.path $dir) -or (Test-AnyDiskWithinDir $_.disks $dir '') })
+                })
+            }
+            $unmatchedNotes = @()
+            if ($a.notes) {
+                $unmatchedNotes = @($a.notes | Where-Object { $_ } | Where-Object {
+                    $note = [string]$_
+                    -not ($infos | Where-Object { Test-NoteLine $_.notes $note })
+                })
+            }
+            $unmatchedNotePrefixes = @()
+            if ($a.notePrefixes) {
+                $unmatchedNotePrefixes = @($a.notePrefixes | Where-Object { $_ } | Where-Object {
+                    $pfx = [string]$_
+                    -not ($infos | Where-Object { Test-NotePrefix $_.notes $pfx })
+                })
+            }
+            if ($unmatchedDirs.Count -gt 0 -or $unmatchedNotes.Count -gt 0 -or $unmatchedNotePrefixes.Count -gt 0) {
+                foreach ($cs in @(Get-AllVMs)) {
+                    $id = Convert-Guid ([string]$cs.Name)
+                    if (-not $id -or $seen.ContainsKey($id)) { continue }
+                    $info = Get-VMInfoIfPresent $cs
+                    if (-not $info) { continue }
+                    $match = (-not $info.path)
+                    if (-not $match) {
+                        foreach ($dir in $unmatchedDirs) {
+                            if ((Test-PathWithinDir $info.path $dir) -or (Test-AnyDiskWithinDir $info.disks $dir '')) {
+                                $match = $true
+                                break
+                            }
+                        }
+                    }
+                    if (-not $match) {
+                        foreach ($note in $unmatchedNotes) {
+                            if (Test-NoteLine $info.notes $note) {
+                                $match = $true
+                                break
+                            }
+                        }
+                    }
+                    if (-not $match) {
+                        foreach ($pfx in $unmatchedNotePrefixes) {
+                            if (Test-NotePrefix $info.notes $pfx) {
+                                $match = $true
+                                break
+                            }
+                        }
+                    }
+                    if ($match) {
+                        $seen[$id] = $true
+                        $infos += $info
+                    }
+                }
+            }
+        }
+        @{
+            vms = @($infos)
+        }
     }
 
     # Creates what is missing of the switch, our address on it and the openings in the
@@ -151,19 +531,27 @@ $functions = @{
         }
 
         # A rule is only as good as what it was made for, so that is its description.
-        $about = "For $($a.subnet), port $($a.port), adapter $($adapter.InterfaceGuid)"
+        $about = "For $($a.subnet), port $($a.port), adapter $($adapter.InterfaceGuid) ($($adapter.Name))"
         $guests = @{
             Name = "$($a.name)-guests"; DisplayName = 'Runherd: guests may reach the agent'
-            Protocol = 'TCP'; LocalAddress = $a.address; LocalPort = $a.port; RemoteAddress = $a.subnet
+            Protocol = 'TCP'; LocalAddress = $a.address; LocalPort = $a.port; RemoteAddress = $a.subnet; InterfaceAlias = $adapter.Name
         }
         $builds = @{
             Name = "$($a.name)-builds"; DisplayName = 'Runherd: image builds may ask for an address'
             Protocol = 'UDP'; LocalPort = 67; RemotePort = 68; InterfaceAlias = $adapter.Name
         }
-        foreach ($rule in $guests, $builds) {
+        $dnsUDP = @{
+            Name = "$($a.name)-dns-udp"; DisplayName = 'Runherd: guests may resolve DNS (UDP)'
+            Protocol = 'UDP'; LocalAddress = $a.address; LocalPort = 53; RemoteAddress = $a.subnet; InterfaceAlias = $adapter.Name
+        }
+        $dnsTCP = @{
+            Name = "$($a.name)-dns-tcp"; DisplayName = 'Runherd: guests may resolve DNS (TCP)'
+            Protocol = 'TCP'; LocalAddress = $a.address; LocalPort = 53; RemoteAddress = $a.subnet; InterfaceAlias = $adapter.Name
+        }
+        foreach ($rule in $guests, $builds, $dnsUDP, $dnsTCP) {
             $old = Get-NetFirewallRule -Name $rule.Name -ErrorAction SilentlyContinue
             if ($old -and $old.Description -eq $about -and $old.Enabled -eq 'True' -and $old.Action -eq 'Allow') { continue }
-            if ($old) { Remove-NetFirewallRule -Name $rule.Name -Confirm:$false }
+            if ($old.Count -gt 0) { Remove-NetFirewallRule -Name $rule.Name -Confirm:$false }
             $null = New-NetFirewallRule @rule -Description $about -Direction Inbound -Action Allow -Profile Any
         }
         @{ nats = @(Get-Nat) }
@@ -181,81 +569,245 @@ $functions = @{
     leave = {
         param($a)
         Get-NetNat | Where-Object { $_.Name -eq $a.name } | Remove-NetNat -Confirm:$false
-        Get-NetFirewallRule -Name "$($a.name)-guests", "$($a.name)-builds" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -Confirm:$false
+        Get-NetFirewallRule -Name "$($a.name)-guests", "$($a.name)-builds", "$($a.name)-dns-udp", "$($a.name)-dns-tcp" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -Confirm:$false
         Get-VMSwitch | Where-Object { $_.Name -eq $a.name } | Remove-VMSwitch -Force
         @{}
     }
 
-    # Creates a VM and starts it, see machine in hyperv.go.
+    # Creates a VM and starts it, see machine in hyperv.go. Returns its GUID.
     start = {
         param($a)
-        if ($a.parent) { $null = New-VHD -Differencing -Path $a.disk -ParentPath $a.parent -SizeBytes $a.diskBytes }
-        $vm = New-VM -Name $a.name -Path $a.directory -Generation 2 -MemoryStartupBytes $a.memory -VHDPath $a.disk -BootDevice VHD -SwitchName $a.switch
-        Set-VM -VM $vm -ProcessorCount $a.processors -StaticMemory -CheckpointType Disabled -AutomaticCheckpointsEnabled $false -AutomaticStartAction Nothing -AutomaticStopAction TurnOff
-        Set-VMProcessor -VM $vm -RelativeWeight $a.weight -ExposeVirtualizationExtensions $a.nested
-        Set-VMFirmware -VM $vm -EnableSecureBoot On -SecureBootTemplate $a.template
-        Add-VMDvdDrive -VM $vm -Path $a.medium
-        if ($a.console) { Set-VMComPort -VM $vm -Number 1 -Path $a.console }
-
-        # With an entry of ours, no other guest can claim this address.
-        Get-NetNeighbor -InterfaceIndex $a.interface -IPAddress $a.address -ErrorAction SilentlyContinue | Remove-NetNeighbor -Confirm:$false
-        $null = New-NetNeighbor -InterfaceIndex $a.interface -IPAddress $a.address -LinkLayerAddress $a.mac -State Permanent -PolicyStore ActiveStore
-        Set-VMNetworkAdapter -VM $vm -StaticMacAddress ($a.mac -replace '-')
-        if (-not $a.unprotected) {
-            Set-VMNetworkAdapter -VM $vm -MacAddressSpoofing Off -DhcpGuard On -RouterGuard On
-            # A guest exchanges frames with this machine only. The most exact address decides.
-            Add-VMNetworkAdapterAcl -VM $vm -RemoteMacAddress ANY -Direction Both -Action Deny
-            Add-VMNetworkAdapterAcl -VM $vm -RemoteMacAddress $a.hostMac -Direction Both -Action Allow
-            Add-VMNetworkAdapterAcl -VM $vm -RemoteMacAddress FF-FF-FF-FF-FF-FF -Direction Outbound -Action Allow
-            Set-PortRule $vm.Id $a.rules
-        }
-        Start-VM -VM $vm
-        if ($a.weight -lt 100) {
-            try { Set-Priority "$($vm.Id)" $a.weight } catch { } # no reason to end the VM, and yield reports it
-        }
-        @{}
-    }
-
-    # Replaces the rules of a VM, if it exists.
-    protect = {
-        param($a)
-        Get-OurVM | Where-Object { $_.ElementName -eq $a.name } | ForEach-Object { Set-PortRule $_.Name $a.rules }
-        @{}
-    }
-
-    # Removes a VM, if it exists. Its files stay, apart from those that Hyper-V made.
-    destroy = {
-        param($a)
-        foreach ($found in @(Get-OurVM | Where-Object { $_.ElementName -eq $a.name })) {
-            $vm = Get-VM -Id $found.Name
-            if ($vm.State -notin 'Off', 'Saved') {
-                try {
-                    Stop-VM -VM $vm -TurnOff -Force
-                } catch {
-                    # It hangs or is about to start. Without its process it is off.
-                    if (-not $found.ProcessID) { throw }
-                    Stop-Process -Id $found.ProcessID -Force
-                    for ($n = 0; $n -lt 100 -and (Get-VM -Id $found.Name).State -ne 'Off'; $n++) { Start-Sleep -Milliseconds 100 }
+        $createdDisk = $false
+        $createdNeighbor = $false
+        $newVMAttempted = $false
+        $vm = $null
+        try {
+            if ($a.parent) {
+                # New-VHD -Differencing does not accept -SizeBytes on Windows PowerShell Hyper-V;
+                # create the differencing disk first, then grow it only when larger than the parent.
+                $vhd = New-VHD -Differencing -Path $a.disk -ParentPath $a.parent
+                $createdDisk = $true
+                if ($a.diskBytes) {
+                    $currentSize = if ($null -ne $vhd -and $null -ne $vhd.Size) { [uint64]$vhd.Size } else { [uint64](Get-VHD -Path $a.disk).Size }
+                    $targetSize = [uint64]$a.diskBytes
+                    if ($targetSize -gt $currentSize) {
+                        $null = Resize-VHD -Path $a.disk -SizeBytes $targetSize
+                    }
                 }
             }
-            Remove-VM -VM $vm -Force
+            $newVMAttempted = $true
+            $vm = New-VM -Name $a.name -Path $a.directory -Generation 2 -MemoryStartupBytes $a.memory -VHDPath $a.disk -BootDevice VHD -SwitchName $a.switch
+            $vmId = Convert-Guid ([string]$vm.Id)
+            if (-not $vmId) { throw 'New-VM did not return a valid VM ID' }
+            $setArgs = @{
+                VM = $vm
+                ProcessorCount = $a.processors
+                StaticMemory = $true
+                CheckpointType = 'Disabled'
+                AutomaticCheckpointsEnabled = $false
+                AutomaticStartAction = 'Nothing'
+                AutomaticStopAction = 'TurnOff'
+            }
+            if ($a.notes) { $setArgs.Notes = $a.notes }
+            Set-VM @setArgs
+            Set-VMProcessor -VM $vm -RelativeWeight $a.weight -ExposeVirtualizationExtensions $a.nested
+            Set-VMFirmware -VM $vm -EnableSecureBoot On -SecureBootTemplate $a.template
+            Add-VMDvdDrive -VM $vm -Path $a.medium
+            if ($a.console) { Set-VMComPort -VM $vm -Number 1 -Path $a.console }
+
+            # With an entry of ours, no other guest can claim this address.
+            Get-NetNeighbor -InterfaceIndex $a.interface -IPAddress $a.address -ErrorAction SilentlyContinue | Remove-NetNeighbor -Confirm:$false
+            $null = New-NetNeighbor -InterfaceIndex $a.interface -IPAddress $a.address -LinkLayerAddress $a.mac -State Permanent -PolicyStore ActiveStore
+            $createdNeighbor = $true
+            Set-VMNetworkAdapter -VM $vm -StaticMacAddress ($a.mac -replace '-')
+            if (-not $a.unprotected) {
+                Set-VMNetworkAdapter -VM $vm -MacAddressSpoofing Off -DhcpGuard On -RouterGuard On
+                # A guest exchanges frames with this machine only. The most exact address decides.
+                Add-VMNetworkAdapterAcl -VM $vm -RemoteMacAddress ANY -Direction Both -Action Deny
+                Add-VMNetworkAdapterAcl -VM $vm -RemoteMacAddress $a.hostMac -Direction Both -Action Allow
+                Add-VMNetworkAdapterAcl -VM $vm -RemoteMacAddress FF-FF-FF-FF-FF-FF -Direction Outbound -Action Allow
+                Set-PortRule $vmId $a.rules
+            }
+            Start-VM -VM $vm
+            if ($a.weight -lt 100) {
+                try { Set-Priority @($vmId) $a.weight } catch { } # no reason to end the VM, and yield reports it
+            }
+            @{ id = $vmId }
+        } catch {
+            $origErr = $_
+            $vmRemoved = $false
+            if ($vm) {
+                $vmId = Convert-Guid ([string]$vm.Id)
+                try {
+                    if (-not $vmId) { throw 'New-VM did not return a valid VM ID' }
+                    $cur = Get-VM -Id $vmId -ErrorAction Stop
+                    if ($cur.State -notin 'Off', 'Saved') {
+                        Stop-VM -VM $cur -TurnOff -Force -ErrorAction Stop
+                    }
+                    Remove-VM -VM $cur -Force -ErrorAction Stop
+                    if (@(Get-VMById $vmId).Count -eq 0) {
+                        Assert-NoReferencingVM $a
+                        $vmRemoved = $true
+                    }
+                } catch {
+                    # Only confirm absence when authoritative CIM queries succeed with no matching
+                    # VM and no VM referencing the target directory, disk, or ownership note.
+                    try {
+                        if ((-not $vmId) -or @(Get-VMById $vmId).Count -eq 0) {
+                            Assert-NoReferencingVM $a
+                            $vmRemoved = $true
+                        }
+                    } catch { }
+                }
+            } elseif ($newVMAttempted) {
+                # New-VM may have registered a VM before throwing. Confirm absence before deleting disk/neighbor.
+                try {
+                    Assert-NoReferencingVM $a
+                    $vmRemoved = $true
+                } catch { }
+            } else {
+                # New-VM was never called, so nothing from this call was registered.
+                $vmRemoved = $true
+            }
+            if ($createdNeighbor -and $vmRemoved) {
+                $wantMac = ($a.mac -replace '-').ToUpperInvariant()
+                Get-NetNeighbor -InterfaceIndex $a.interface -IPAddress $a.address -State Permanent -ErrorAction SilentlyContinue |
+                    Where-Object { ($_.LinkLayerAddress -replace '-').ToUpperInvariant() -eq $wantMac } |
+                    Remove-NetNeighbor -Confirm:$false -ErrorAction SilentlyContinue
+            }
+            if ($createdDisk -and $vmRemoved) {
+                Remove-Item -LiteralPath $a.disk -Force -ErrorAction SilentlyContinue
+            }
+            throw $origErr
         }
-        if ($a.address) { Get-NetNeighbor -IPAddress $a.address -State Permanent -ErrorAction SilentlyContinue | Remove-NetNeighbor -Confirm:$false }
+    }
+
+    # Replaces the rules of a verified VM, if it exists.
+    protect = {
+        param($a)
+        $found = Select-OwnedVM $a
+        if ($found) { Set-PortRule $found.id $a.rules }
         @{}
     }
 
-    # Sets what all VMs get when there are not enough processors for everybody.
-    yield = {
+    # Removes a verified VM, if it exists. Its files stay, apart from those that Hyper-V made.
+    # Returns status='removed' when removed, or status='absent' only after Hyper-V
+    # affirmatively confirms no VM references the target directory, disk, or ownership note.
+    destroy = {
         param($a)
-        $vms = @(Get-OurVM)
-        foreach ($vm in $vms) {
+        $found = Select-OwnedVM $a
+        $status = 'absent'
+        if ($found) {
+            $vm = $null
             try {
-                Set-VMProcessor -VMName $vm.ElementName -RelativeWeight $a.weight
+                $vm = Get-VM -Id $found.id -ErrorAction Stop
             } catch {
-                if (Get-OurVM | Where-Object { $_.Name -eq $vm.Name }) { throw } # else it was just removed
+                $origErr = $_
+                if (@(Get-VMById $found.id).Count -gt 0) { throw $origErr }
+            }
+            if ($vm -and $vm.State -notin 'Off', 'Saved') {
+                try {
+                    Stop-VM -VM $vm -TurnOff -Force -ErrorAction Stop
+                } catch {
+                    $stopErr = $_
+                    $cur = @(Get-VMById $found.id)
+                    if ($cur.Count -eq 0 -or [int]$cur[0].EnabledState -in 3, 6) {
+                        # Already stopped or removed while Stop-VM ran.
+                    } else {
+                        # It hangs or is about to start. Re-read and verify the current worker PID before terminating.
+                        $workerPid = [int]$cur[0].ProcessID
+                        if ($workerPid -le 0) { throw $stopErr }
+                        $off = $false
+                        try {
+                            $killed = Stop-VMWorkerProcess $found.id $workerPid
+                            if (-not $killed) { throw $stopErr }
+                        } catch {
+                            $check = @(Get-VMById $found.id)
+                            if ($check.Count -gt 0 -and [int]$check[0].EnabledState -notin 3, 6) { throw }
+                            $off = $true
+                        }
+                        if (-not $off) {
+                            $lastErr = $null
+                            for ($n = 0; $n -lt 100; $n++) {
+                                try {
+                                    $cur = @(Get-VMById $found.id)
+                                    if ($cur.Count -eq 0 -or [int]$cur[0].EnabledState -in 3, 6) {
+                                        $off = $true
+                                        break
+                                    }
+                                    $lastErr = $null
+                                } catch {
+                                    $lastErr = $_
+                                }
+                                Start-Sleep -Milliseconds 100
+                            }
+                            if (-not $off) {
+                                if ($lastErr) { throw $lastErr }
+                                throw "VM $($found.id) did not stop within 10s after terminating worker process"
+                            }
+                        }
+                    }
+                }
+            }
+            $vm = $null
+            try {
+                $vm = Get-VM -Id $found.id -ErrorAction Stop
+            } catch {
+                $origErr = $_
+                if (@(Get-VMById $found.id).Count -gt 0) { throw $origErr }
+            }
+            if ($vm) {
+                Remove-VM -VM $vm -Force -ErrorAction Stop
+                if (@(Get-VMById $found.id).Count -gt 0) {
+                    throw "VM $($found.id) is still registered after Remove-VM"
+                }
+                $status = 'removed'
             }
         }
-        Set-Priority $vms.Name $a.weight
+        Assert-NoReferencingVM $a
+        if ($a.address) {
+            $ifIndex = 0
+            if ($a.interface) {
+                $ifIndex = [int]$a.interface
+            } elseif ($a.switch) {
+                $nic = Get-VMNetworkAdapter -ManagementOS -SwitchName $a.switch -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($nic) {
+                    $adapter = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { ($_.MacAddress -replace '-') -eq $nic.MacAddress } | Select-Object -First 1
+                    if ($adapter) { $ifIndex = [int]$adapter.ifIndex }
+                }
+            }
+            if ($ifIndex -gt 0) {
+                $wantMac = if ($a.mac) { ($a.mac -replace '-').ToUpperInvariant() } else { '' }
+                Get-NetNeighbor -InterfaceIndex $ifIndex -IPAddress $a.address -State Permanent -ErrorAction SilentlyContinue |
+                    Where-Object { -not $wantMac -or (($_.LinkLayerAddress -replace '-').ToUpperInvariant() -eq $wantMac) } |
+                    Remove-NetNeighbor -Confirm:$false -ErrorAction SilentlyContinue
+            }
+        }
+        @{ status = $status }
+    }
+
+    # Sets what verified VMs get when there are not enough processors for everybody.
+    yield = {
+        param($a)
+        $vmIds = @()
+        $errs = @()
+        foreach ($target in @($a.targets)) {
+            if (-not $target) { continue }
+            try {
+                $found = Select-OwnedVM $target
+                if (-not $found) { continue }
+                try {
+                    Get-VM -Id $found.id | Set-VMProcessor -RelativeWeight $a.weight
+                    $vmIds += $found.id
+                } catch {
+                    if (Get-VMById $found.id) { throw } # else it was just removed
+                }
+            } catch {
+                $errs += $_.Exception.Message
+            }
+        }
+        Set-Priority $vmIds $a.weight
+        if ($errs.Count -gt 0) { throw ($errs -join '; ') }
         @{}
     }
 }

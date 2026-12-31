@@ -763,6 +763,17 @@ func TestClose(t *testing.T) {
 	if _, err := other.ask("tcp4", website+":80"); err != nil {
 		t.Error(err)
 	}
+	// A reply to a guest whose link has gone must never follow the default
+	// route, even when the socket is still bound to the agent address.
+	replies, err := net.ListenPacket("udp4", hostIP+":0")
+	must(t, err)
+	defer replies.Close()
+	_, err = replies.WriteTo([]byte("late reply"), &net.UDPAddr{IP: net.ParseIP("10.213.0.6"), Port: 12345})
+	if err != nil && !errors.Is(err, unix.EPERM) && !errors.Is(err, unix.EHOSTUNREACH) {
+		t.Fatal(err)
+	}
+	l.settle(other)
+	l.onlyPublic()
 	// A link that another process of the agent has left behind.
 	l.stop()
 	again := l.start(config.AgentNetwork{})

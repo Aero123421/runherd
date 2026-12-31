@@ -66,11 +66,16 @@ func (h *Helper) startForwarder(ctx context.Context) (*forwarder, error) {
 	// one of this VM. Only Linux runs such containers. Elsewhere, listening on
 	// more than the loopback address would only bring the firewall into play.
 	host, bind := "127.0.0.1", "127.0.0.1"
-	if runtime.GOOS == "linux" && !isLoopback(agent.Hostname()) {
-		if host, err = h.ownAddress(agent.Host); err != nil {
+	var vmIP string
+	if !isLoopback(agent.Hostname()) {
+		if addr, err := h.ownAddress(agentAddr(agent)); err == nil {
+			vmIP = addr
+			if runtime.GOOS == "linux" {
+				host, bind = vmIP, ""
+			}
+		} else if runtime.GOOS == "linux" {
 			return nil, err
 		}
-		bind = ""
 	}
 	l, err := net.Listen("tcp", net.JoinHostPort(bind, strconv.Itoa(api.ForwarderPort)))
 	if err != nil {
@@ -81,10 +86,14 @@ func (h *Helper) startForwarder(ctx context.Context) (*forwarder, error) {
 		}
 	}
 	port := strconv.Itoa(l.Addr().(*net.TCPAddr).Port)
+	direct := []string{host, agent.Hostname(), api.CacheHost}
+	if vmIP != "" && vmIP != host {
+		direct = append(direct, vmIP)
+	}
 	f := newForwarder(agent, h.Boot.Token, forwarding{
 		URL:    "http://" + net.JoinHostPort(host, port),
 		Key:    api.Secret(rand.Text()),
-		Direct: []string{host, agent.Hostname(), api.CacheHost},
+		Direct: direct,
 	}, filepath.Join(h.StateDir, lostFile), h.Log)
 	srv := &http.Server{
 		Handler: f, ReadHeaderTimeout: 10 * time.Second,
@@ -278,6 +287,17 @@ func bearer(r *http.Request) api.Secret {
 func isLoopback(host string) bool {
 	ip := net.ParseIP(host)
 	return host == "localhost" || ip != nil && ip.IsLoopback()
+}
+
+func agentAddr(u *url.URL) string {
+	if u.Port() != "" {
+		return u.Host
+	}
+	port := "80"
+	if strings.EqualFold(u.Scheme, "https") {
+		port = "443"
+	}
+	return net.JoinHostPort(u.Hostname(), port)
 }
 
 // ownAddress returns the address under which this VM talks to the agent.

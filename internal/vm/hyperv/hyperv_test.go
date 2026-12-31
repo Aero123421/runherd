@@ -31,11 +31,16 @@ type machineForTest struct {
 
 	mu      sync.Mutex
 	list    []adapter
+	uplink  int
 	shared  []string
 	console string
 }
 
-const testSubnet = "127.77.0.0/16"
+const (
+	testSubnet = "127.77.0.0/16"
+	testGUID1  = "11111111-2222-3333-4444-555555555555"
+	testGUID2  = "22222222-3333-4444-5555-666666666666"
+)
 
 var (
 	lan   = adapter{Index: 7, Name: "Ethernet", MTU: 1400, Addresses: []netip.Prefix{netip.MustParsePrefix("192.168.1.20/24")}, DNS: []netip.Addr{netip.MustParseAddr("192.168.1.1")}}
@@ -44,12 +49,12 @@ var (
 
 func (m *machineForTest) powershell() *exec.Cmd { return standInCommand(m.dir) }
 
-func (m *machineForTest) bind(*os.Process) error { return nil }
+func (m *machineForTest) bind(*os.Process) (func() error, error) { return nil, nil }
 
 func (m *machineForTest) adapters() ([]adapter, int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return slices.Clone(m.list), 7, nil
+	return slices.Clone(m.list), m.uplink, nil
 }
 
 func (m *machineForTest) share(path string) error {
@@ -71,6 +76,12 @@ func (m *machineForTest) setAdapters(list ...adapter) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.list = list
+}
+
+func (m *machineForTest) setUplink(index int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.uplink = index
 }
 
 // answer sets what a function of the script returns from now on.
@@ -140,7 +151,10 @@ func (f *files) set(states ...api.ImageState) {
 
 func testBackend(t *testing.T, change ...func(*Options)) (*Backend, *machineForTest) {
 	t.Helper()
-	m := &machineForTest{dir: t.TempDir(), list: []adapter{lan, inner}}
+	m := &machineForTest{dir: t.TempDir(), list: []adapter{lan, inner}, uplink: 7}
+	m.answer(t, "list", `{"vms":[]}`)
+	m.answer(t, "start", `{"id":"`+testGUID1+`"}`)
+	m.answer(t, "destroy", `{"status":"absent"}`)
 	o := Options{Dir: t.TempDir(), Images: &files{dir: t.TempDir()}, Network: config.AgentNetwork{Subnet: testSubnet}, Log: slog.New(slog.DiscardHandler)}
 	for _, c := range change {
 		c(&o)
@@ -219,8 +233,12 @@ func TestStart(t *testing.T) {
 	want.Parent, want.DiskBytes = b.path("images", "linux-x64@aa.vhdx"), 20<<30
 	want.Memory, want.Processors, want.Weight = 4096<<20, 4, 100
 	want.Nested, want.Unprotected, want.Template = false, false, "MicrosoftUEFICertificateAuthority"
+	want.Notes = ownerNote("vm-1", r.Owner)
 	want.Address, want.HostMAC = r.Address.String(), "00-15-5D-01-02-03"
 	want.MAC = windowsMAC(hardware(r.Address))
+	if r.Owner == "" || !sameGUID(r.VMID, testGUID1) {
+		t.Errorf("record missing authoritative ownership: %+v", r)
+	}
 	if a, b := asJSON(t, got), asJSON(t, want); a != b {
 		t.Errorf("start got\n%s\ninstead of\n%s", a, b)
 	}
@@ -269,6 +287,7 @@ func asJSON(t *testing.T, v any) string {
 func TestStartFails(t *testing.T) {
 	b, m := testBackend(t)
 	withBase(t, b)
+	m.answer(t, "destroy", `{"status":"absent"}`)
 	m.answer(t, "start", "!New-VM: there is not enough memory")
 	if err := b.Start(t.Context(), testSpec(t, "vm-1")); err == nil || err.Error() != "New-VM: there is not enough memory" {
 		t.Errorf("error is %v", err)
@@ -295,6 +314,51 @@ func TestStartFails(t *testing.T) {
 	if err := b.Start(t.Context(), s); err == nil {
 		t.Error("an ARM guest started")
 	}
+
+	// Missing or invalid GUID from start must fail and clean up safely using owner note/path.
+	m.answer(t, "start", `{"id":"not-a-guid"}`)
+	before := len(m.requests(t, "destroy"))
+	if err := b.Start(t.Context(), testSpec(t, "vm-4")); err == nil || !strings.Contains(err.Error(), "valid VM GUID") {
+		t.Errorf("error for invalid GUID: %v", err)
+	}
+	reqs := m.requests(t, "destroy")
+	if len(reqs) != before+1 {
+		t.Fatalf("destroy called %d times instead of %d", len(reqs), before+1)
+	}
+	var dr destroyRequest
+	if err := json.Unmarshal(reqs[len(reqs)-1], &dr); err != nil {
+		t.Fatal(err)
+	}
+	if dr.ID != "" || dr.Notes == "" || dr.Directory != b.path("vms", "vm-4") || dr.Disk != b.path("vms", "vm-4", "disk.vhdx") {
+		t.Errorf("unexpected cleanup destroy request: %+v", dr)
+	}
+}
+
+func TestStartDiskSizeValidation(t *testing.T) {
+	b, m := testBackend(t)
+	withBase(t, b)
+	for _, gib := range []int64{-1, maxVHDXBytes>>30 + 1} {
+		s := testSpec(t, "bad-size")
+		s.Resources.DiskGiB = gib
+		if err := b.Start(t.Context(), s); err == nil || !strings.Contains(err.Error(), "out of range") {
+			t.Errorf("DiskGiB=%d: got %v", gib, err)
+		}
+	}
+	if n := len(m.requests(t, "start")); n != 0 {
+		t.Errorf("start was called %d times for invalid disk sizes", n)
+	}
+	s := testSpec(t, "base-size")
+	s.Resources.DiskGiB = 0
+	if err := b.Start(t.Context(), s); err != nil {
+		t.Fatal(err)
+	}
+	var got machine
+	if err := json.Unmarshal(m.requests(t, "start")[0], &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.DiskBytes != 1<<30 {
+		t.Errorf("DiskBytes=%d, want parent size %d", got.DiskBytes, 1<<30)
+	}
 }
 
 func TestUnprotected(t *testing.T) {
@@ -315,26 +379,197 @@ func TestUnprotected(t *testing.T) {
 	}
 }
 
+func writeRecord(t *testing.T, b *Backend, id string, r record) {
+	t.Helper()
+	dir := b.path("vms", id)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "vm.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b.mu.Lock()
+	b.vms[id] = r
+	b.mu.Unlock()
+}
+
 func TestList(t *testing.T) {
 	b, m := testBackend(t)
-	m.answer(t, "list", `{"vms":[{"name":"runherd-a","state":2},{"name":"runherd-b","state":3},{"name":"runherd-c","state":32768},{"name":"runherd-Mine","state":2}]}`)
-	for _, id := range []string{"b", "half"} { // half was interrupted
-		if err := os.Mkdir(b.path("vms", id), 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
+	// Owned VM with GUID + owner note (even if ElementName was renamed in Hyper-V).
+	writeRecord(t, b, "a", record{Address: netip.MustParseAddr("127.77.0.10"), VMID: testGUID1, Owner: "tok-a"})
+	// Legacy VM (no VMID, no Owner) matched by exact path + disk and no Runherd v1 note.
+	writeRecord(t, b, "legacy", record{Address: netip.MustParseAddr("127.77.0.11")})
+	// Local VM record whose same-named Hyper-V VM belongs to someone else (wrong path/disk).
+	writeRecord(t, b, "b", record{Address: netip.MustParseAddr("127.77.0.12")})
 	if err := os.WriteFile(b.path("vms", "b", "disk.vhdx"), make([]byte, 5000), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// Interrupted local directory without vm.json.
+	if err := os.Mkdir(b.path("vms", "half"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Stray non-directory file inside vms should be ignored.
+	if err := os.WriteFile(b.path("vms", "stray"), []byte("ignore"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	legacyGUID := "33333333-4444-5555-6666-777777777777"
+	m.answer(t, "list", asJSON(t, map[string]any{
+		"vms": []listedVM{
+			{
+				ID: testGUID1, Name: "renamed-in-hyperv", State: 2,
+				Path:  filepath.Join(b.path("vms", "a"), "runherd-a"),
+				Notes: ownerNote("a", "tok-a"),
+			},
+			{
+				ID: legacyGUID, Name: "runherd-legacy", State: 32768,
+				Path:  filepath.Join(b.path("vms", "legacy"), "runherd-legacy"),
+				Disks: []string{b.path("vms", "legacy", "disk.vhdx")},
+			},
+			{
+				// Unrelated VM sharing name runherd-b, stored elsewhere.
+				ID: "44444444-5555-6666-7777-888888888888", Name: "runherd-b", State: 2,
+				Path:  `/other/hyperv/runherd-b`,
+				Disks: []string{`/other/hyperv/runherd-b/disk.vhdx`},
+			},
+			{
+				// Unrelated VM merely sharing the runherd- prefix.
+				ID: "55555555-6666-7777-8888-999999999999", Name: "runherd-unrelated", State: 2,
+				Path: `/other/hyperv/runherd-unrelated`,
+			},
+			{
+				ID: "66666666-7777-8888-9999-000000000000", Name: "runherd-Mine", State: 2,
+			},
+		},
+	}))
+
 	got, err := b.List(t.Context())
-	if want := []vm.State{{ID: "a", Running: true}, {ID: "b", Written: 5000}, {ID: "c", Running: true}, {ID: "half"}}; err != nil || !slices.Equal(got, want) {
-		t.Errorf("%v, %v", got, err)
+	want := []vm.State{
+		{ID: "a", Running: true},
+		{ID: "b", Running: false, Written: 5000},
+		{ID: "half", Running: false},
+		{ID: "legacy", Running: true},
+	}
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("got %v (err=%v), want %v", got, err, want)
+	}
+	// Legacy VM verified by path + disk gets its authoritative GUID pinned.
+	if rec, ok := b.record("legacy"); !ok || rec.VMID != legacyGUID {
+		t.Errorf("legacy record VMID was not backfilled: %+v", rec)
 	}
 	// Nobody may take a VM for gone because Hyper-V does not answer.
 	m.answer(t, "list", "!Get-CimInstance: the service does not run")
 	m.answer(t, "probe", `{"administrator":true,"service":"Stopped","module":true,"hypervisor":true}`)
 	if got, err := b.List(t.Context()); err == nil || !strings.Contains(err.Error(), "Start-Service vmms") {
 		t.Errorf("%v, %v", got, err)
+	}
+}
+
+func TestOwnershipChecksAndDestroySafety(t *testing.T) {
+	b, m := testBackend(t)
+	// No record and no local directory: must never call destroy (cannot delete unrelated runherd-* VMs).
+	if err := b.Destroy(t.Context(), "foreign"); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.requests(t, "destroy")) != 0 {
+		t.Fatalf("destroy was called for unknown VM: %s", m.requests(t, "destroy"))
+	}
+
+	// Corrupt recorded GUID must refuse to call destroy and preserve vm.json.
+	writeRecord(t, b, "corrupt", record{Address: netip.MustParseAddr("127.77.0.20"), VMID: "not-a-guid", Owner: "tok"})
+	if err := b.Destroy(t.Context(), "corrupt"); err == nil || !strings.Contains(err.Error(), "invalid") {
+		t.Errorf("expected invalid GUID error, got %v", err)
+	}
+	if len(m.requests(t, "destroy")) != 0 {
+		t.Fatalf("destroy was called with invalid GUID: %s", m.requests(t, "destroy"))
+	}
+	if _, err := os.Stat(b.path("vms", "corrupt", "vm.json")); err != nil {
+		t.Errorf("vm.json was removed despite invalid GUID: %v", err)
+	}
+
+	// Legacy record sends legacy=true with exact path and disk (no GUID/notes).
+	m.answer(t, "destroy", `{"status":"removed"}`)
+	writeRecord(t, b, "old", record{Address: netip.MustParseAddr("127.77.0.21")})
+	if err := b.Destroy(t.Context(), "old"); err != nil {
+		t.Fatal(err)
+	}
+	var dr destroyRequest
+	if err := json.Unmarshal(m.requests(t, "destroy")[0], &dr); err != nil {
+		t.Fatal(err)
+	}
+	if !dr.Legacy || dr.ID != "" || dr.Notes != "" || dr.Name != "runherd-old" ||
+		dr.Directory != b.path("vms", "old") || dr.Disk != b.path("vms", "old", "disk.vhdx") ||
+		dr.Address != "127.77.0.21" || dr.Interface != 12 || dr.Switch != network {
+		t.Errorf("unexpected legacy destroy request: %+v", dr)
+	}
+
+	// Verify ownership helper edge cases (Windows path normalization, sibling prefix, notes).
+	if !isOwnedPath(`\\?\C:\Data\hyperv\vms\vm-1\runherd-vm-1\`, `c:/data/hyperv/vms/vm-1`, `runherd-vm-1`) {
+		t.Error("expected Windows extended path to match")
+	}
+	if !isOwnedPath(`\\?\UNC\server\share\vms\vm-1\runherd-vm-1`, `\\server\share\vms\vm-1`, `runherd-vm-1`) {
+		t.Error("expected UNC extended path to match")
+	}
+	if isOwnedPath(`C:\Data\hyperv\vms\vm-10\runherd-vm-10`, `C:\Data\hyperv\vms\vm-1`, `runherd-vm-1`) {
+		t.Error("sibling directory prefix matched erroneously")
+	}
+	target := vmTarget{Name: "runherd-vm-1", Directory: `/data/vms/vm-1`, Disk: `/data/vms/vm-1/disk.vhdx`, Notes: ownerNote("vm-1", "tok-1")}
+	if !verifyListedOwnership(listedVM{ID: testGUID1, Path: `/data/vms/vm-1/runherd-vm-1`, Notes: "extra\n" + target.Notes}, target) {
+		t.Error("expected matching multi-line owner note to verify")
+	}
+	if verifyListedOwnership(listedVM{ID: testGUID1, Path: `/data/vms/vm-1/runherd-vm-1`, Notes: target.Notes + "0"}, target) {
+		t.Error("prefix substring of owner note matched erroneously")
+	}
+	if !verifyListedOwnership(listedVM{ID: testGUID1, Path: `/data/vms/vm-1/runherd-vm-1`, Disks: []string{target.Disk}}, target) {
+		t.Error("expected empty-notes crash window with matching path and disk to verify")
+	}
+	if verifyListedOwnership(listedVM{ID: testGUID1, Path: `/data/vms/vm-1/runherd-vm-1`, Notes: "user note", Disks: []string{target.Disk}}, target) {
+		t.Error("non-empty foreign note verified erroneously")
+	}
+	legacyTarget := vmTarget{Name: "runherd-old", Directory: `/data/vms/old`, Disk: `/data/vms/old/disk.vhdx`, Legacy: true}
+	if !verifyListedOwnership(listedVM{ID: testGUID2, Path: `/data/vms/old/runherd-old`, Disks: []string{legacyTarget.Disk}}, legacyTarget) {
+		t.Error("expected legacy path+disk VM to verify")
+	}
+	if verifyListedOwnership(listedVM{ID: testGUID2, Path: `/data/vms/old/runherd-old`, Disks: []string{`/other/disk.vhdx`}}, legacyTarget) {
+		t.Error("legacy VM with wrong disk verified erroneously")
+	}
+	if verifyListedOwnership(listedVM{ID: testGUID2, Path: `/data/vms/old/runherd-old`, Notes: ownerNote("old", "other"), Disks: []string{legacyTarget.Disk}}, legacyTarget) {
+		t.Error("legacy target matched VM carrying a Runherd v1 owner note")
+	}
+}
+
+func TestScriptSafetyContracts(t *testing.T) {
+	// P0-HV-1: New-VHD -Differencing must not pass -SizeBytes; Resize-VHD grows only when larger.
+	if strings.Contains(script, "New-VHD -Differencing -Path $a.disk -ParentPath $a.parent -SizeBytes") {
+		t.Error("script.ps1 still passes unsupported -SizeBytes to New-VHD -Differencing")
+	}
+	for _, want := range []string{
+		"$vhd = New-VHD -Differencing -Path $a.disk -ParentPath $a.parent",
+		"Resize-VHD -Path $a.disk -SizeBytes $targetSize",
+		"Remove-Item -LiteralPath $a.disk -Force",
+		// P0-HV-2: mutations go through Select-OwnedVM, never Get-OurVM, and yield never uses -VMName.
+		"$found = Select-OwnedVM $a",
+		"Get-VM -Id $found.id | Set-VMProcessor -RelativeWeight $a.weight",
+		"Get-NetNeighbor -InterfaceIndex $ifIndex -IPAddress $a.address -State Permanent",
+		// NET-3: narrow inbound Windows Firewall rules scoped to switch IP, port 53, guest subnet, and adapter.
+		`Name = "$($a.name)-dns-udp"`,
+		`Name = "$($a.name)-dns-tcp"`,
+		"LocalAddress = $a.address; LocalPort = 53; RemoteAddress = $a.subnet; InterfaceAlias = $adapter.Name",
+		`"$($a.name)-dns-udp", "$($a.name)-dns-tcp"`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("script.ps1 missing expected safeguard: %s", want)
+		}
+	}
+	if strings.Contains(script, "Get-OurVM") {
+		t.Error("script.ps1 still contains prefix-based Get-OurVM helper")
+	}
+	if strings.Contains(script, "-VMName $vm.ElementName") {
+		t.Error("script.ps1 still targets VMs by ElementName instead of GUID")
 	}
 }
 
@@ -352,7 +587,7 @@ func TestDestroy(t *testing.T) {
 	if got, err := b.List(t.Context()); err != nil || !slices.Equal(got, []vm.State{{ID: "vm-1"}}) {
 		t.Errorf("a VM that could not be destroyed is not listed: %v, %v", got, err)
 	}
-	m.answer(t, "destroy", "{}")
+	m.answer(t, "destroy", `{"status":"removed"}`)
 	for range 2 {
 		if err := b.Destroy(t.Context(), "vm-1"); err != nil {
 			t.Fatal(err)
@@ -361,8 +596,18 @@ func TestDestroy(t *testing.T) {
 	if got, err := b.List(t.Context()); err != nil || len(got) != 0 {
 		t.Errorf("%v, %v", got, err)
 	}
-	if first := string(m.requests(t, "destroy")[0]); first != `{"address":"`+r.Address.String()+`","name":"runherd-vm-1"}` {
-		t.Error(first)
+	var first destroyRequest
+	if err := json.Unmarshal(m.requests(t, "destroy")[0], &first); err != nil {
+		t.Fatal(err)
+	}
+	if first.ID != testGUID1 || first.Name != "runherd-vm-1" || first.Address != r.Address.String() ||
+		first.Directory != b.path("vms", "vm-1") || first.Disk != b.path("vms", "vm-1", "disk.vhdx") ||
+		first.Notes != ownerNote("vm-1", r.Owner) || first.MAC != windowsMAC(hardware(r.Address)) ||
+		first.Interface != 12 || first.Switch != network || first.Legacy {
+		t.Errorf("unexpected destroy request: %+v", first)
+	}
+	if len(m.requests(t, "destroy")) != 2 {
+		t.Errorf("Destroy called PowerShell %d times instead of 2 (1 failed + 1 succeeded, repeated skipped)", len(m.requests(t, "destroy")))
 	}
 	if err := b.Start(t.Context(), testSpec(t, "vm-2")); err != nil {
 		t.Fatal(err)
@@ -484,11 +729,26 @@ func TestTooManyNetworks(t *testing.T) {
 func TestYield(t *testing.T) {
 	b, m := testBackend(t)
 	withBase(t, b)
-	if err := errors.Join(b.Yield(t.Context(), true), b.Start(t.Context(), testSpec(t, "vm-1")), b.Yield(t.Context(), false)); err != nil {
+	// With no owned VMs, Yield must not call PowerShell (never affects unrelated runherd-* VMs).
+	if err := b.Yield(t.Context(), true); err != nil {
 		t.Fatal(err)
 	}
-	if got := m.requests(t, "yield"); string(got[0]) != `{"weight":1}` || string(got[1]) != `{"weight":100}` {
-		t.Errorf("%s", got)
+	if got := m.requests(t, "yield"); len(got) != 0 {
+		t.Fatalf("yield called with no owned VMs: %s", got)
+	}
+	if err := errors.Join(b.Start(t.Context(), testSpec(t, "vm-1")), b.Yield(t.Context(), false)); err != nil {
+		t.Fatal(err)
+	}
+	r, _ := b.record("vm-1")
+	var yr struct {
+		Weight  int        `json:"weight"`
+		Targets []vmTarget `json:"targets"`
+	}
+	if err := json.Unmarshal(m.requests(t, "yield")[0], &yr); err != nil {
+		t.Fatal(err)
+	}
+	if yr.Weight != 100 || len(yr.Targets) != 1 || yr.Targets[0].ID != testGUID1 || yr.Targets[0].Notes != ownerNote("vm-1", r.Owner) {
+		t.Errorf("unexpected yield request: %+v", yr)
 	}
 	var started machine
 	if err := json.Unmarshal(m.requests(t, "start")[0], &started); err != nil || started.Weight != 1 {

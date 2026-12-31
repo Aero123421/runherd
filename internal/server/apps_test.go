@@ -15,6 +15,7 @@ import (
 	"github.com/Aero123421/runherd/internal/github"
 	"github.com/Aero123421/runherd/internal/github/githubtest"
 	"github.com/Aero123421/runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/store"
 )
 
 // appsStart starts a server that trusts the fake GitHub.
@@ -192,5 +193,102 @@ func TestAppsName(t *testing.T) {
 	s.apps.mu.Unlock()
 	if app := connect("c0de"); app.Name != "late" || app.ClientID != "Iv1.late" {
 		t.Errorf("%+v", app)
+	}
+}
+
+func TestResolvePendingScaleSetAPI(t *testing.T) {
+	s, g := appsStart(t)
+	ctx := t.Context()
+	admin := s.person(api.RoleAdmin)
+	operator := s.person(api.RoleOperator)
+
+	org := &store.Target{ID: "tgt_org", Kind: "github", App: "ours", Name: "acme", URL: g.URL + "/acme", InstallationID: 1}
+	repo := &store.Target{ID: "tgt_repo", Kind: "github", App: "ours", Name: "me/site", URL: g.URL + "/me/site", InstallationID: 2}
+	for _, tgt := range []*store.Target{org, repo} {
+		if err := s.db.PutTarget(ctx, tgt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.db.PutScaleSet(ctx, &store.ScaleSet{ID: "set_org", TargetID: org.ID, Label: "linux", RemoteID: -1, Group: ""}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.PutScaleSet(ctx, &store.ScaleSet{ID: "set_ok", TargetID: org.ID, Label: "healthy", RemoteID: 99, Group: "Default"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.PutScaleSet(ctx, &store.ScaleSet{ID: "set_repo", TargetID: repo.ID, Label: "linux", RemoteID: -1, Group: ""}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-admin rejected.
+	if _, err := operator.Do(ctx, http.MethodPost, "/api/v1/github/pending/resolve", api.ResolvePendingScaleSetRequest{
+		Target: org.Name, Label: "linux", Group: "group-a", Confirmed: true,
+	}, nil); !httpjson.IsCode(err, api.CodeForbidden) {
+		t.Fatalf("operator resolve = %v, want forbidden", err)
+	}
+	// Missing confirmation rejected.
+	if _, err := admin.Do(ctx, http.MethodPost, "/api/v1/github/pending/resolve", api.ResolvePendingScaleSetRequest{
+		Target: org.Name, Label: "linux", Group: "group-a", Confirmed: false,
+	}, nil); !httpjson.IsCode(err, api.CodeBadRequest) {
+		t.Fatalf("unconfirmed resolve = %v, want bad_request", err)
+	}
+	// Healthy/non-pending scale set rejected.
+	if _, err := admin.Do(ctx, http.MethodPost, "/api/v1/github/pending/resolve", api.ResolvePendingScaleSetRequest{
+		Target: org.Name, Label: "healthy", Group: "Default", Confirmed: true,
+	}, nil); !httpjson.IsCode(err, api.CodeConflict) {
+		t.Fatalf("healthy resolve = %v, want conflict", err)
+	}
+	// Blank group for org rejected.
+	if _, err := admin.Do(ctx, http.MethodPost, "/api/v1/github/pending/resolve", api.ResolvePendingScaleSetRequest{
+		Target: org.Name, Label: "linux", Group: "", Confirmed: true,
+	}, nil); !httpjson.IsCode(err, api.CodeBadRequest) {
+		t.Fatalf("blank org group resolve = %v, want bad_request", err)
+	}
+	// Non-default group for repo rejected.
+	if _, err := admin.Do(ctx, http.MethodPost, "/api/v1/github/pending/resolve", api.ResolvePendingScaleSetRequest{
+		Target: repo.Name, Label: "linux", Group: "custom", Confirmed: true,
+	}, nil); !httpjson.IsCode(err, api.CodeBadRequest) {
+		t.Fatalf("custom repo group resolve = %v, want bad_request", err)
+	}
+
+	// Valid org resolution keeps RemoteID == -1 and sets Group.
+	if _, err := admin.Do(ctx, http.MethodPost, "/api/v1/github/pending/resolve", api.ResolvePendingScaleSetRequest{
+		Target: org.Name, Label: "linux", Group: "group-a", Confirmed: true,
+	}, nil); err != nil {
+		t.Fatalf("org resolve failed: %v", err)
+	}
+	gotOrg, err := s.db.ScaleSet(ctx, org.ID, "linux")
+	if err != nil || gotOrg.RemoteID != -1 || gotOrg.Group != "group-a" {
+		t.Fatalf("org scale set = %+v (err=%v), want RemoteID=-1 Group=group-a", gotOrg, err)
+	}
+	// Changing already recorded group rejected.
+	if _, err := admin.Do(ctx, http.MethodPost, "/api/v1/github/pending/resolve", api.ResolvePendingScaleSetRequest{
+		Target: org.Name, Label: "linux", Group: "group-b", Confirmed: true,
+	}, nil); !httpjson.IsCode(err, api.CodeConflict) {
+		t.Fatalf("group replace resolve = %v, want conflict", err)
+	}
+	// Valid repo resolution defaults blank group to DefaultRunnerGroup ("default").
+	if _, err := admin.Do(ctx, http.MethodPost, "/api/v1/github/pending/resolve", api.ResolvePendingScaleSetRequest{
+		Target: repo.Name, Label: "linux", Group: "", Confirmed: true,
+	}, nil); err != nil {
+		t.Fatalf("repo resolve failed: %v", err)
+	}
+	gotRepo, err := s.db.ScaleSet(ctx, repo.ID, "linux")
+	if err != nil || gotRepo.RemoteID != -1 || gotRepo.Group != "default" {
+		t.Fatalf("repo scale set = %+v (err=%v), want RemoteID=-1 Group=default", gotRepo, err)
+	}
+
+	// Audit log contains the recovery events.
+	events, err := s.db.Audit(ctx, 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resolved []string
+	for _, e := range events {
+		if e.Action == "github.resolve_pending" {
+			resolved = append(resolved, e.Object)
+		}
+	}
+	if !slices.Equal(resolved, []string{"acme/linux", "me/site/linux"}) {
+		t.Fatalf("audit resolved = %v, want [acme/linux me/site/linux]", resolved)
 	}
 }

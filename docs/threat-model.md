@@ -19,7 +19,7 @@ that is enforced, and what is *not* protected.
 
 | Attempt | What stops it |
 |---|---|
-| Reach machines in the LAN, the host, or other VMs | Each VM has a point-to-point link to its host. The host's firewall drops private, link-local and CGNAT ranges, the networks that the host is in, IPv6, and forged addresses. Guests reach the internet and three ports of the host: DNS and the agent's guest port. On Windows, all guests are on one internal switch, and rules on each port do the same. Exceptions need `network.allow_private`. Other networks of yours with public addresses have to be named in `network.block`. |
+| Reach machines in the LAN, the host, or other VMs | Each VM has a point-to-point link to its host. The host's firewall drops private, link-local and CGNAT ranges, the networks that the host is in, IPv6, and forged addresses. Guests reach the internet and three ports of the host: DNS and the agent's guest port. On Windows, all guests are on one internal switch, and rules on each port do the same. Use `network.allow_private` for networks or `network.allow_proxy` for TCP to a single configured proxy IPv4 address and port. Other networks of yours with public addresses have to be named in `network.block`. |
 | Leave something for the next job | VMs are destroyed, never reused. |
 | Break out of the VM | Hardware virtualization; QEMU runs unprivileged with few devices. A hypervisor escape is not covered further. |
 | Get a second assignment or another VM's | Assignments are bound to a per-VM token and end with the first job report. |
@@ -34,11 +34,13 @@ that is enforced, and what is *not* protected.
 ## What someone in the LAN could try
 
 - **Pose as the server or an agent.** Everything uses TLS 1.3 with a private CA. The join token carries the CA's
-  fingerprint, lives for an hour and serves one machine by default. Agent certificates live for 48 hours; the server
-  renews them for up to 90 days longer, so that a computer that was switched off finds its way back. Only the latest one
-  is valid, and removing a machine invalidates it at once.
-- **Fetch cached data from an agent.** The peer port only talks to other agents of the same server, and blobs have
-  unguessable names.
+  fingerprint, lives for an hour and serves one machine by default. Agent certificates live for 48 hours. The server
+  renews them for up to 90 days longer, so that a computer that was switched off finds its way back.
+  During rotation the previous serial also works until the machine starts using its new certificate.
+- **Fetch cached data from an agent.** For each new read the serving agent asks the leader to confirm the
+  requesting machine's enrollment and certificate serial. Removal blocks subsequent requests. A transfer that
+  already passed this check can finish. [Recovery](ha.md#recover-with-live-agents) needs an external record of
+  machines removed since the backup.
 - **Attack the web interface.** It listens on localhost unless told otherwise, is separate from the machines' port, uses
   no passwords (single sign-on, or a one-time link from the command line), and has no function that shows a secret or
   opens a shell. State-changing requests need a same-origin check, and pages load no scripts from elsewhere.
@@ -65,7 +67,9 @@ Against both, send the entries elsewhere with `audit.file`.
 
 - Secrets that a workflow hands to its own job. Whoever controls the code of the job has them.
 - Data that jobs send to the internet.
-- What a proxy in `network.proxy` can reach. Jobs may ask it for anything, so its own rules decide.
+- What a proxy in `network.proxy` can reach. Jobs can read credentials in the URL. With
+  [`network.allow_proxy`](configuration.md#jobs-and-network), use a literal IPv4 address and restrict destinations
+  at the proxy. A broader `network.allow_private` rule still allows other ports.
 - Your router, at its public address. Many show their settings there to everybody inside, so give yours a good password,
   or name that address in `network.block`.
 - Data in questions to DNS servers. Jobs can ask for any name, even if `network.block` closes everything else.

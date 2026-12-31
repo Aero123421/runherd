@@ -1,8 +1,14 @@
 package server
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"log/slog"
+	"net"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -10,8 +16,12 @@ import (
 
 	"github.com/Aero123421/runherd/internal/agent"
 	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/blob"
+	"github.com/Aero123421/runherd/internal/cache"
 	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/hostinfo"
 	"github.com/Aero123421/runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/image"
 	"github.com/Aero123421/runherd/internal/pki"
 	"github.com/Aero123421/runherd/internal/store"
 )
@@ -213,7 +223,7 @@ func TestImagesBuild(t *testing.T) {
 	}
 	b.has("linux-x64", m.Digest)
 	for _, o := range others {
-		if got := o.spec("linux-x64"); got.Digest != m.Digest || len(got.Sources) != 1 || got.Sources[0].URL != b.facts.PeerURL {
+		if got := o.spec("linux-x64"); got.Digest != m.Digest || len(got.Sources) != 1 || got.Sources[0].URL != b.facts.PeerURL+api.PeerBlobPath+m.Digest {
 			t.Errorf("%s should have %+v", o.name, got)
 		}
 	}
@@ -590,7 +600,7 @@ func TestImagesImport(t *testing.T) {
 	if _, err := admin.Do(t.Context(), http.MethodPost, path, nil, &active); err != nil || !active.Active {
 		t.Fatalf("activate: %+v, %v", active, err)
 	}
-	if got := two.spec("windows-x64"); got.Digest != man.Digest || len(got.Sources) != 1 || got.Sources[0] != (api.BlobSource{Agent: one.id(), URL: one.facts.PeerURL, Tier: "hdd"}) {
+	if got := two.spec("windows-x64"); got.Digest != man.Digest || len(got.Sources) != 1 || got.Sources[0] != (api.BlobSource{Agent: one.id(), URL: one.facts.PeerURL + api.PeerBlobPath + man.Digest, Tier: "hdd"}) {
 		t.Errorf("the other machine should have %+v", got)
 	}
 	events, err := s.db.Audit(t.Context(), 0, 10)
@@ -734,5 +744,139 @@ func TestImagesNearest(t *testing.T) {
 	}
 	if got := imagesNearest(all[:1], "a"); len(got) != 0 {
 		t.Errorf("a machine is sent to itself: %+v", got)
+	}
+}
+
+// TestImagesPeerTransfer exercises the real path from the server's image source
+// selection through image.Manager and cache.Cache.Bring to cache.ServePeers over
+// mTLS.
+func TestImagesPeerTransfer(t *testing.T) {
+	s := startServer(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	log := slog.New(slog.DiscardHandler)
+	start := func(name string, fn func() error) {
+		done := make(chan error, 1)
+		go func() { done <- fn() }()
+		t.Cleanup(func() {
+			cancel()
+			if err := <-done; err != nil {
+				t.Errorf("%s: %v", name, err)
+			}
+		})
+	}
+	openPeer := func(link *agent.Link) (*blob.Store, *cache.Cache) {
+		t.Helper()
+		peerTLS, err := link.PeerTLS()
+		if err != nil {
+			t.Fatal(err)
+		}
+		blobs, err := blob.Open(ctx, blob.Options{Tiers: []config.Tier{{Path: t.TempDir(), Kind: "ssd"}}, Log: log,
+			Space: func(string) (hostinfo.Disk, error) { return hostinfo.Disk{Total: 1 << 40, Free: 1 << 40}, nil }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return blobs, cache.New(cache.Options{Blobs: blobs, Server: link, Peer: peerTLS, Log: log})
+	}
+
+	one := s.imagesAgent("one", "qemu", imagesLinux)
+	oneBlobs, oneCache := openPeer(one.link)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start("serve peers", func() error { return oneCache.ServePeers(ctx, ln) })
+
+	// Trailing slash verifies normalization does not produce a double slash.
+	baseURL := "https://" + ln.Addr().String()
+	one.facts.PeerURL = baseURL + "/"
+	one.settings()
+
+	two := s.imagesAgent("two", "qemu", imagesLinux)
+	twoBlobs, twoCache := openPeer(two.link)
+	mgr := image.New(image.Options{Dir: t.TempDir(), Blobs: twoBlobs, Bring: twoCache.Bring, Server: two.link, Log: log})
+	start("image manager", func() error { return mgr.Run(ctx) })
+
+	payload := []byte("runherd-image-peer-transfer-payload")
+	sum := sha256.Sum256(payload)
+	digest := "sha256:" + hex.EncodeToString(sum[:])
+	w, err := oneBlobs.Create(int64(len(payload)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(payload); err != nil {
+		w.Abort()
+		t.Fatal(err)
+	} else if _, err := w.Commit(int64(len(payload))); err != nil {
+		t.Fatal(err)
+	}
+
+	man := imagesManifest("linux-x64", imagesLinux, "a")
+	man.Digest, man.Size = digest, int64(len(payload))
+	order := one.spec("linux-x64").Build
+	if order == nil {
+		t.Fatal("expected build order on machine one")
+	}
+	if _, err := one.report(api.ImageBuiltRequest{Build: order.ID, Manifest: man}); err != nil {
+		t.Fatal(err)
+	}
+	one.has("linux-x64", digest)
+
+	wantURL := baseURL + api.PeerBlobPath + digest
+	syncResp := two.settings()
+	if i := slices.IndexFunc(syncResp.Settings.Images, func(img api.ImageSpec) bool { return img.Name == "linux-x64" }); i < 0 ||
+		len(syncResp.Settings.Images[i].Sources) != 1 || syncResp.Settings.Images[i].Sources[0].URL != wantURL {
+		t.Fatalf("images = %+v, want source URL %q", syncResp.Settings.Images, wantURL)
+	}
+
+	mgr.Want(syncResp.Settings)
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	for {
+		states := mgr.States()
+		if j := slices.IndexFunc(states, func(st api.ImageState) bool { return st.Name == "linux-x64" }); j >= 0 && states[j].Phase == "ready" && states[j].Digest == digest {
+			break
+		} else if j >= 0 && states[j].Phase == "failed" {
+			t.Fatalf("image transfer failed: %s", states[j].Message)
+		}
+		select {
+		case <-mgr.Changed():
+		case <-timer.C:
+			t.Fatalf("timed out waiting for image; states=%+v", states)
+		}
+	}
+	path, release, err := mgr.File("linux-x64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if got, err := os.ReadFile(path); err != nil || string(got) != string(payload) {
+		t.Fatalf("fetched image = %q, %v; want %q", got, err, payload)
+	}
+
+	// Empty or slash-only PeerURL omits the source URL while keeping the online holder.
+	for _, peerURL := range []string{"", "/"} {
+		one.facts.PeerURL = peerURL
+		one.settings()
+		if got := two.spec("linux-x64"); len(got.Sources) != 0 {
+			t.Errorf("peerURL=%q: sources = %+v, want none", peerURL, got.Sources)
+		}
+		s.images.mu.Lock()
+		lost := s.images.lost["linux-x64"]
+		s.images.mu.Unlock()
+		if !lost.IsZero() {
+			t.Errorf("peerURL=%q: image marked lost at %v despite online holder", peerURL, lost)
+		}
+	}
+}
+
+func TestImagesPeerOrigin(t *testing.T) {
+	for _, s := range []string{"https://peer#", "https://[abc:def]", "https://[::zzz]", "https://[192.0.2.1]", "https://[a:b:c]", "https://::1"} {
+		if imagesHasPeerURL(s) {
+			t.Errorf("accepted %q", s)
+		}
+	}
+	if got := peerBlobURL("https://[2001:db8::1]:7471/", "sha256:abc"); got != "https://[2001:db8::1]:7471"+api.PeerBlobPath+"sha256:abc" {
+		t.Errorf("peer URL = %q", got)
 	}
 }

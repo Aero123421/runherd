@@ -58,7 +58,7 @@ func judge(now time.Time, m *Machine, r Request) (Verdict, bool) {
 		return Verdict{Machine: m.Name, Reason: fmt.Sprintf(format, args...), Never: never}, false
 	}
 	for k, v := range r.Labels {
-		if m.Labels[k] != v {
+		if got, ok := m.Labels[k]; !ok || got != v {
 			return no(true, "label %s is not %q", k, v)
 		}
 	}

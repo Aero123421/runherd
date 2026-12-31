@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"slices"
 	"strconv"
@@ -38,6 +39,7 @@ func (p *appsPart) routes(s *Server, mux *http.ServeMux) {
 	mux.Handle("GET /api/v1/apps", s.allow(api.RoleAdmin, s.appsList))
 	mux.Handle("POST /api/v1/apps", s.allow(api.RoleAdmin, s.appsConnect))
 	mux.Handle("DELETE /api/v1/apps/{id}", s.allow(api.RoleAdmin, s.appsDisconnect))
+	mux.Handle("POST /api/v1/github/pending/resolve", s.allow(api.RoleAdmin, s.appsResolvePending))
 }
 
 func (s *Server) appsList(r *http.Request, _ auth.Identity) (any, error) {
@@ -94,9 +96,14 @@ func (s *Server) appsConnect(r *http.Request, who auth.Identity) (any, error) {
 	p := &s.apps
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	// Once GitHub has answered, the key must not get lost because nobody waits.
-	ctx := context.WithoutCancel(r.Context())
-	stored, err := s.db.Apps(ctx)
+	reqCtx := r.Context()
+	if err := s.db.CheckLead(reqCtx); err != nil {
+		return nil, err
+	}
+	if err := reqCtx.Err(); err != nil {
+		return nil, err
+	}
+	stored, err := s.db.Apps(reqCtx)
 	if err != nil {
 		return nil, err
 	}
@@ -112,16 +119,21 @@ func (s *Server) appsConnect(r *http.Request, who auth.Identity) (any, error) {
 		return nil, err
 	}
 	if !again {
-		made, err := github.Trade(ctx, address, in.Code.Reveal(), s.http)
+		if err := s.db.CheckLead(reqCtx); err != nil {
+			return nil, err
+		}
+		if err := reqCtx.Err(); err != nil {
+			return nil, err
+		}
+		made, err := github.Trade(reqCtx, address, in.Code.Reveal(), s.http)
 		if err != nil {
-			code := api.CodeUnavailable
-			if e, ok := errors.AsType[*github.Error](err); ok && e.Status/100 == 4 && e.RetryAfter == 0 {
-				code = api.CodeBadRequest
-			}
-			return nil, httpjson.Errorf(code, "GitHub did not hand over the key of the App: %v", err)
+			return nil, appsTradeError(err)
 		}
 		p.code, p.made = address+" "+in.Code.Reveal(), made
 	}
+	// Once GitHub has answered, the key must not get lost because nobody waits.
+	ctx := context.WithoutCancel(reqCtx)
+	httpjson.Applied(ctx) // The one-time manifest code has been exchanged.
 	a := &store.App{
 		ID: id.New("app"), Name: name, URL: address, ClientID: p.made.ClientID, AppID: p.made.ID, Slug: p.made.Slug,
 		InstallURL: p.made.HTMLURL + "/installations/new", CreatedBy: who.Name, CreatedAt: time.Now().UTC(),
@@ -143,6 +155,24 @@ func (s *Server) appsConnect(r *http.Request, who auth.Identity) (any, error) {
 	}
 	s.github.Refresh()
 	return appsView(a, 0), nil
+}
+
+// appsTradeError classifies a failed one-time code exchange. Only errors that
+// prove GitHub did not consume the code remain retryable.
+func appsTradeError(err error) error {
+	code := api.CodeInternal
+	var dnsErr *net.DNSError
+	var opErr *net.OpError
+	if e, ok := errors.AsType[*github.Error](err); ok {
+		if e.Status/100 == 4 && e.RetryAfter == 0 {
+			code = api.CodeBadRequest
+		} else if e.RetryAfter > 0 {
+			code = api.CodeUnavailable
+		}
+	} else if errors.As(err, &dnsErr) || (errors.As(err, &opErr) && opErr.Op == "dial") {
+		code = api.CodeUnavailable
+	}
+	return httpjson.Errorf(code, "GitHub did not hand over the key of the App: %v", err)
 }
 
 // appsVacant makes sure that no App has the name already.
@@ -183,4 +213,62 @@ func (s *Server) appsDisconnect(r *http.Request, who auth.Identity) (any, error)
 	}
 	s.github.Refresh()
 	return nil, nil
+}
+
+func (s *Server) appsResolvePending(r *http.Request, who auth.Identity) (any, error) {
+	var in api.ResolvePendingScaleSetRequest
+	if err := httpjson.Read(r, &in); err != nil {
+		return nil, err
+	}
+	in.Target = strings.TrimSpace(in.Target)
+	in.Label = strings.TrimSpace(in.Label)
+	in.Group = strings.TrimSpace(in.Group)
+	if !in.Confirmed {
+		return nil, httpjson.Errorf(api.CodeBadRequest, "pending scale set recovery requires explicit confirmation (confirmed: true)")
+	}
+	if in.Target == "" || in.Label == "" {
+		return nil, httpjson.Errorf(api.CodeBadRequest, "target and label are required")
+	}
+	ctx := r.Context()
+	if err := s.db.CheckLead(ctx); err != nil {
+		return nil, err
+	}
+	targets, err := s.db.Targets(ctx)
+	if err != nil {
+		return nil, err
+	}
+	targets = slices.DeleteFunc(targets, func(t *store.Target) bool { return t.Kind != "github" })
+	target, err := adminFind("target", in.Target, targets, func(t *store.Target) (string, string) { return t.ID, t.Name })
+	if err != nil {
+		return nil, err
+	}
+	opts := github.PendingScaleSetOptions{
+		TargetID: target.ID, Label: in.Label, Group: in.Group, Confirmed: true,
+	}
+	_, group, err := github.CheckPendingScaleSet(ctx, s.db, opts)
+	if err != nil {
+		return nil, pendingResolveError(err)
+	}
+	if err := s.audit(ctx, who, "github.resolve_pending", target.Name+"/"+in.Label, map[string]any{
+		"target_id": target.ID, "label": in.Label, "group": group,
+	}); err != nil {
+		return nil, err
+	}
+	if err := s.github.ResolvePendingScaleSet(ctx, opts); err != nil {
+		return nil, pendingResolveError(err)
+	}
+	return nil, nil
+}
+
+func pendingResolveError(err error) error {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return httpjson.Errorf(api.CodeNotFound, "%v", err)
+	case errors.Is(err, github.ErrScaleSetNotPending), errors.Is(err, github.ErrScaleSetGroupConflict):
+		return httpjson.Errorf(api.CodeConflict, "%v", err)
+	case errors.Is(err, github.ErrScaleSetInvalid):
+		return httpjson.Errorf(api.CodeBadRequest, "%v", err)
+	default:
+		return err
+	}
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,23 +15,69 @@ import (
 	"github.com/Aero123421/runherd/internal/api"
 )
 
+const (
+	// gitlabSetupTimeout bounds local SSH authorization, server start, and greeting
+	// so a stuck setup fails promptly instead of hanging.
+	gitlabSetupTimeout = 90 * time.Second
+	// gitlabFailureReportTimeout bounds reporting a setup failure back to the agent.
+	gitlabFailureReportTimeout = 10 * time.Second
+)
+
 // runGitLab opens this VM for whoever holds the key. GitLab's runner then does the
 // work through SSH, and has the VM destroyed when it is done.
 func (h *Helper) runGitLab(ctx context.Context, a *api.GitLabAssignment) error {
-	if err := h.authorize(a.AuthorizedKey); err != nil {
-		return fmt.Errorf("authorize the key: %w", err)
-	}
-	if err := startSSH(ctx); err != nil {
-		return fmt.Errorf("start the SSH server: %w", err)
-	}
-	if err := waitForSSH(ctx, "127.0.0.1:22"); err != nil {
+	return h.runGitLabWith(ctx, func(ctx context.Context) error {
+		return h.setupGitLabSSH(ctx, a.AuthorizedKey)
+	})
+}
+
+func (h *Helper) runGitLabWith(ctx context.Context, setup func(context.Context) error) error {
+	if err := setup(ctx); err != nil {
+		h.reportGitLabFailure(ctx, err)
 		return err
 	}
+	// SSH is ready and may already be serving a job; retry listening under the
+	// parent context without reporting a setup failure that could kill a live VM.
 	if err := h.listening(ctx); err != nil {
 		return err
 	}
 	<-ctx.Done()
 	return nil
+}
+
+func (h *Helper) setupGitLabSSH(ctx context.Context, authorizedKey string) error {
+	setupCtx, cancel := context.WithTimeout(ctx, gitlabSetupTimeout)
+	defer cancel()
+	if err := h.authorize(authorizedKey); err != nil {
+		return fmt.Errorf("authorize the key: %w", err)
+	}
+	if err := startSSH(setupCtx); err != nil {
+		return fmt.Errorf("start the SSH server: %w", err)
+	}
+	if err := waitForSSH(setupCtx, "127.0.0.1:22"); err != nil {
+		return err
+	}
+	return nil
+}
+
+// reportGitLabFailure tells the agent that SSH setup failed so the VM ends
+// promptly instead of staying in creating until the server readiness timeout.
+func (h *Helper) reportGitLabFailure(ctx context.Context, err error) {
+	if h.agent == nil || ctx.Err() != nil {
+		return
+	}
+	msg := err.Error()
+	if len(msg) > 1000 {
+		msg = strings.ToValidUTF8(msg[:1000], "")
+	}
+	reportCtx, cancel := context.WithTimeout(ctx, gitlabFailureReportTimeout)
+	defer cancel()
+	if reportErr := h.retry(reportCtx, "report GitLab setup failure", func() error {
+		_, err := h.agent.Do(reportCtx, http.MethodPost, "/guest/v1/exited", api.RunnerExitedRequest{ExitCode: 1, Output: msg}, nil)
+		return err
+	}); reportErr != nil && h.Log != nil {
+		h.Log.Warn("could not report GitLab setup failure", "error", reportErr)
+	}
 }
 
 // authorize lets the key log in as the user that runs jobs, and no other key.

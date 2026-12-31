@@ -107,6 +107,18 @@ func Hook(ctx context.Context, event, statePath string, out io.Writer) error {
 	return nil
 }
 
+const unknownRepository = "unknown"
+
+// eventNeedsHeadRepo reports whether the GitHub event can run code from a fork
+// or carries a head repository in its webhook payload.
+func eventNeedsHeadRepo(event, ref string) bool {
+	if strings.HasPrefix(ref, "refs/pull/") {
+		return true
+	}
+	name := strings.ToLower(strings.TrimSpace(event))
+	return strings.HasPrefix(name, "pull_request") || name == "workflow_run"
+}
+
 // jobReport reads what the runner tells hooks about the job.
 func jobReport() api.JobReport {
 	r := api.JobReport{
@@ -115,24 +127,97 @@ func jobReport() api.JobReport {
 		RunAttempt: os.Getenv("GITHUB_RUN_ATTEMPT"), Job: os.Getenv("GITHUB_JOB"), Workflow: os.Getenv("GITHUB_WORKFLOW"),
 		StartedAt: time.Now().UTC(),
 	}
+	applyJobEvent(&r, os.Getenv("GITHUB_EVENT_PATH"))
+	return r
+}
+
+// maxEventBytes bounds how much of GITHUB_EVENT_PATH is read. GitHub webhook
+// payloads are capped at 25 MiB; allow a small margin above that.
+const maxEventBytes = 32 << 20
+
+func readBoundedFile(path string, limit int64) ([]byte, error) {
+	if path == "" {
+		return nil, os.ErrNotExist
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("%s exceeds %d bytes", path, limit)
+	}
+	return data, nil
+}
+
+func applyJobEvent(r *api.JobReport, eventPath string) {
+	applyJobEventLimit(r, eventPath, maxEventBytes)
+}
+
+func applyJobEventLimit(r *api.JobReport, eventPath string, limit int64) {
 	var event struct {
 		Repository struct {
 			DefaultBranch string `json:"default_branch"`
 		} `json:"repository"`
 		PullRequest *struct {
-			Head struct {
-				Repo struct {
+			Head *struct {
+				Repo *struct {
 					FullName string `json:"full_name"`
 				} `json:"repo"`
 			} `json:"head"`
 		} `json:"pull_request"`
+		WorkflowRun *struct {
+			HeadRepository *struct {
+				FullName string `json:"full_name"`
+			} `json:"head_repository"`
+		} `json:"workflow_run"`
 	}
-	if data, err := os.ReadFile(os.Getenv("GITHUB_EVENT_PATH")); err == nil && json.Unmarshal(data, &event) == nil {
-		r.DefaultBranch = event.Repository.DefaultBranch
-		if event.PullRequest != nil {
-			// There is no repository when somebody has deleted their fork since.
-			r.HeadRepository = cmp.Or(event.PullRequest.Head.Repo.FullName, "unknown")
+	name := strings.ToLower(strings.TrimSpace(r.Event))
+	needsHead := eventNeedsHeadRepo(name, r.Ref)
+	data, err := readBoundedFile(eventPath, limit)
+	if err != nil || !strings.HasPrefix(strings.TrimSpace(string(data)), "{") || json.Unmarshal(data, &event) != nil {
+		if needsHead || name == "" {
+			r.HeadRepository = unknownRepository
+		}
+		return
+	}
+	r.DefaultBranch = event.Repository.DefaultBranch
+	var heads []string
+	if event.PullRequest != nil {
+		var head string
+		if event.PullRequest.Head != nil && event.PullRequest.Head.Repo != nil {
+			head = strings.TrimSpace(event.PullRequest.Head.Repo.FullName)
+		}
+		// There is no repository when somebody has deleted their fork since.
+		heads = append(heads, cmp.Or(head, unknownRepository))
+	}
+	if event.WorkflowRun != nil {
+		var head string
+		if event.WorkflowRun.HeadRepository != nil {
+			head = strings.TrimSpace(event.WorkflowRun.HeadRepository.FullName)
+		}
+		heads = append(heads, cmp.Or(head, unknownRepository))
+	}
+	if (strings.HasPrefix(name, "pull_request") || strings.HasPrefix(r.Ref, "refs/pull/")) && event.PullRequest == nil {
+		r.HeadRepository = unknownRepository
+		return
+	}
+	if name == "workflow_run" && event.WorkflowRun == nil {
+		r.HeadRepository = unknownRepository
+		return
+	}
+	if len(heads) == 0 {
+		return
+	}
+	r.HeadRepository = heads[0]
+	for _, h := range heads[1:] {
+		if strings.EqualFold(h, unknownRepository) || !strings.EqualFold(h, strings.TrimSpace(r.Repository)) {
+			r.HeadRepository = h
+			break
 		}
 	}
-	return r
 }

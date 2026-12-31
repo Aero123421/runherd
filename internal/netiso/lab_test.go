@@ -288,6 +288,16 @@ func ask(network, address string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	// Finish the echo exchange before tearing down its guest link. Otherwise
+	// the host can still be retransmitting when the next lab starts.
+	if tcp, ok := c.(*net.TCPConn); ok {
+		if err := tcp.CloseWrite(); err != nil {
+			return "", err
+		}
+		if _, err := io.Copy(io.Discard, tcp); err != nil {
+			return "", err
+		}
+	}
 	line, _, _ := strings.Cut(string(b[:n]), "\n")
 	return line, nil
 }

@@ -124,7 +124,11 @@ func (h *Helper) Run(ctx context.Context) error {
 	}
 	<-prepared
 	if a.Proxy != nil {
-		if err := h.useProxy(ctx, *a.Proxy); err != nil {
+		cleanup, err := h.applyProxy(ctx, *a.Proxy, forwarder, a.Assignment.GitLab != nil)
+		if cleanup != nil {
+			defer cleanup()
+		}
+		if err != nil {
 			h.problem("set the proxy", err)
 		}
 	}
@@ -175,20 +179,7 @@ func (h *Helper) prepare(ctx context.Context, f *forwarder) {
 	steps.Wait()
 }
 
-// useProxy tells jobs how to reach the internet. The helper itself does not need it.
-func (h *Helper) useProxy(ctx context.Context, p api.Proxy) error {
-	env := p.Environment()
-	if h.account != nil {
-		return h.account.setEnvironment(ctx, env)
-	}
-	for _, v := range env {
-		name, value, _ := strings.Cut(v, "=")
-		if err := os.Setenv(name, value); err != nil { // the runner inherits it
-			return err
-		}
-	}
-	return nil
-}
+// applyProxy is implemented in proxy.go and its platform companions.
 
 // problem remembers something that went wrong, for the job's log.
 func (h *Helper) problem(what string, err error) {
@@ -235,7 +226,9 @@ func (h *Helper) retry(ctx context.Context, what string, fn func() error) error 
 		if httpjson.IsCode(err, api.CodeUnauthorized) || httpjson.IsCode(err, api.CodeBadRequest) || httpjson.IsCode(err, api.CodeConflict) {
 			return fmt.Errorf("%s: %w", what, err)
 		}
-		h.Log.Warn("trying again", "what", what, "error", err)
+		if h.Log != nil {
+			h.Log.Warn("trying again", "what", what, "error", err)
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()

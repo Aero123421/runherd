@@ -232,6 +232,16 @@ type UpdateTargetRequest struct {
 	Paused *bool `json:"paused,omitempty"`
 }
 
+// ResolvePendingScaleSetRequest records the administrator-verified runner group
+// for a pending GitHub scale set (RemoteID == -1) so reconciliation can check
+// that group without adopting, updating, or deleting any remote scale set.
+type ResolvePendingScaleSetRequest struct {
+	Target    string `json:"target"` // target ID or name
+	Label     string `json:"label"`
+	Group     string `json:"group,omitempty"`
+	Confirmed bool   `json:"confirmed"`
+}
+
 // Size is a label with its shape and whether it can be used right now.
 type Size struct {
 	Name      string    `json:"name"`

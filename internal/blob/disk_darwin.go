@@ -2,9 +2,11 @@ package blob
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -56,4 +58,26 @@ func rotates(ctx context.Context, dir string) (bool, error) {
 		return false, fmt.Errorf("diskutil info: %w", err)
 	}
 	return diskutilRotates(out)
+}
+
+// diskID returns a stable identity for the volume holding dir (or its nearest
+// existing parent). Returns ok=false when the identity cannot be determined
+// reliably; distinct APFS volumes are kept separate conservatively.
+func diskID(dir string) (string, bool) {
+	var st unix.Stat_t
+	for {
+		err := unix.Stat(dir, &st)
+		if err == nil {
+			break
+		}
+		parent := filepath.Dir(dir)
+		if !errors.Is(err, unix.ENOENT) || parent == dir {
+			return "", false
+		}
+		dir = parent
+	}
+	if st.Dev == 0 {
+		return "", false
+	}
+	return fmt.Sprintf("dev:%d", st.Dev), true
 }

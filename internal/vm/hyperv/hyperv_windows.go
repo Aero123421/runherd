@@ -9,38 +9,79 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-// New returns the backend for this machine.
-func New(o Options) (*Backend, error) {
+func newKillOnCloseJob() (windows.Handle, error) {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
-		return nil, os.NewSyscallError("CreateJobObject", err)
+		return 0, os.NewSyscallError("CreateJobObject", err)
 	}
-	// Windows closes the only handle of the job when the agent ends.
+	// Windows closes the handle when the agent ends (or when the session ends).
 	limits := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{BasicLimitInformation: windows.JOBOBJECT_BASIC_LIMIT_INFORMATION{
 		LimitFlags: windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 	}}
 	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation,
 		uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits))); err != nil {
-		return nil, os.NewSyscallError("SetInformationJobObject", err)
+		_ = windows.CloseHandle(job)
+		return 0, os.NewSyscallError("SetInformationJobObject", err)
 	}
-	return newBackend(o, thisMachine{job})
+	return job, nil
+}
+
+// New returns the backend for this machine.
+func New(o Options) (*Backend, error) {
+	job, err := newKillOnCloseJob()
+	if err != nil {
+		return nil, err
+	}
+	b, err := newBackend(o, thisMachine{job})
+	if err != nil {
+		_ = windows.CloseHandle(job)
+		return nil, err
+	}
+	return b, nil
 }
 
 type thisMachine struct{ job windows.Handle }
 
-func (m thisMachine) bind(p *os.Process) error {
+func (m thisMachine) bind(p *os.Process) (func() error, error) {
 	var err error
 	if e := p.WithHandle(func(h uintptr) { err = windows.AssignProcessToJobObject(m.job, windows.Handle(h)) }); e != nil {
-		return e
+		return nil, e
 	}
-	return os.NewSyscallError("AssignProcessToJobObject", err)
+	if err != nil {
+		return nil, os.NewSyscallError("AssignProcessToJobObject", err)
+	}
+	// Use a nested per-session job so terminating a hung PowerShell worker also
+	// terminates any descendants holding its pipes. Fall back to killing the worker
+	// directly if nested jobs are unavailable on this host.
+	sessionJob, err := newKillOnCloseJob()
+	if err != nil {
+		return nil, nil
+	}
+	var assignErr error
+	if e := p.WithHandle(func(h uintptr) { assignErr = windows.AssignProcessToJobObject(sessionJob, windows.Handle(h)) }); e != nil || assignErr != nil {
+		_ = windows.CloseHandle(sessionJob)
+		return nil, nil
+	}
+	var once sync.Once
+	return func() error {
+		var termErr error
+		once.Do(func() {
+			termErr = errors.Join(
+				os.NewSyscallError("TerminateJobObject", windows.TerminateJobObject(sessionJob, 1)),
+				os.NewSyscallError("CloseHandle", windows.CloseHandle(sessionJob)),
+			)
+		})
+		return termErr
+	}, nil
 }
 
 // bootstrap is the command that the PowerShell processes start with. The script
@@ -61,12 +102,40 @@ func (thisMachine) powershell() *exec.Cmd {
 	return cmd
 }
 
+func dnsAddr(sa windows.SocketAddress, ipv6IfIndex uint32) (netip.Addr, bool) {
+	if sa.Sockaddr == nil {
+		return netip.Addr{}, false
+	}
+	if uintptr(sa.SockaddrLength) >= unsafe.Sizeof(windows.RawSockaddrInet4{}) && sa.Sockaddr.Addr.Family == windows.AF_INET {
+		sa4 := (*windows.RawSockaddrInet4)(unsafe.Pointer(sa.Sockaddr))
+		return netip.AddrFrom4(sa4.Addr), true
+	}
+	if uintptr(sa.SockaddrLength) >= unsafe.Sizeof(windows.RawSockaddrInet6{}) && sa.Sockaddr.Addr.Family == windows.AF_INET6 {
+		sa6 := (*windows.RawSockaddrInet6)(unsafe.Pointer(sa.Sockaddr))
+		ip := netip.AddrFrom16(sa6.Addr).Unmap()
+		if isWindowsAutoDNS(ip) {
+			return netip.Addr{}, false
+		}
+		if ip.Is6() && ip.IsLinkLocalUnicast() {
+			scope := sa6.Scope_id
+			if scope == 0 {
+				scope = ipv6IfIndex
+			}
+			if scope != 0 {
+				ip = ip.WithZone(strconv.FormatUint(uint64(scope), 10))
+			}
+		}
+		return ip, true
+	}
+	return netip.Addr{}, false
+}
+
 func (thisMachine) adapters() (list []adapter, uplink int, err error) {
 	var first *windows.IpAdapterAddresses
 	for size := uint32(16 << 10); ; {
 		buf := make([]byte, size)
 		first = (*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0]))
-		err := windows.GetAdaptersAddresses(windows.AF_INET, windows.GAA_FLAG_SKIP_ANYCAST|windows.GAA_FLAG_SKIP_MULTICAST, 0, first, &size)
+		err := windows.GetAdaptersAddresses(windows.AF_UNSPEC, windows.GAA_FLAG_SKIP_ANYCAST|windows.GAA_FLAG_SKIP_MULTICAST, 0, first, &size)
 		if err == nil {
 			break
 		}
@@ -83,12 +152,15 @@ func (thisMachine) adapters() (list []adapter, uplink int, err error) {
 		out.MAC = net.HardwareAddr(slices.Clone(a.PhysicalAddress[:min(a.PhysicalAddressLength, uint32(len(a.PhysicalAddress)))]))
 		for u := a.FirstUnicastAddress; u != nil; u = u.Next {
 			if ip, ok := netip.AddrFromSlice(u.Address.IP()); ok && u.DadState == windows.IpDadStatePreferred {
-				out.Addresses = append(out.Addresses, netip.PrefixFrom(ip.Unmap(), int(u.OnLinkPrefixLength)))
+				ip = ip.Unmap()
+				if ip.Is4() {
+					out.Addresses = append(out.Addresses, netip.PrefixFrom(ip, int(u.OnLinkPrefixLength)))
+				}
 			}
 		}
 		for d := a.FirstDnsServerAddress; d != nil; d = d.Next {
-			if ip, ok := netip.AddrFromSlice(d.Address.IP()); ok {
-				out.DNS = append(out.DNS, ip.Unmap())
+			if ip, ok := dnsAddr(d.Address, a.Ipv6IfIndex); ok {
+				out.DNS = append(out.DNS, ip)
 			}
 		}
 		list = append(list, out)

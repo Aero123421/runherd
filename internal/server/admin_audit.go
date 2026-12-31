@@ -244,7 +244,9 @@ func (l *adminAudit) tidy(ctx context.Context, s *Server) error {
 		s.log.Error(err.Error())
 		if m.Damage != err.Error() {
 			m.Damage, m.At = err.Error(), time.Now().UTC()
+			return l.set(ctx, s, m)
 		}
+		return nil
 	} else if err != nil {
 		return err
 	}

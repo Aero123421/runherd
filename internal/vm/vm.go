@@ -41,6 +41,17 @@ type Disk struct {
 // ErrUnsupported means the backend or the guest cannot do this.
 var ErrUnsupported = errors.New("not supported here")
 
+// ErrAttached means the disk is confirmed attached to the VM even though the
+// attach call returned an error (for example, context cancellation). Callers
+// must keep the backing file pinned and its volume slot reserved.
+var ErrAttached = errors.New("disk is attached")
+
+// ErrAttachUncertain means the backend could not confirm whether the disk is
+// attached or whether leftover attach state was cleaned up. Callers must keep
+// the backing file pinned and its volume slot reserved, and retry through the
+// backend rather than assuming the disk is attached or absent.
+var ErrAttachUncertain = errors.New("disk attachment is uncertain")
+
 // Backend drives one hypervisor on this machine.
 //
 // VMs outlive the agent: a restarted agent finds them through List and goes on.

@@ -27,6 +27,7 @@ import (
 	"github.com/Aero123421/runherd/internal/host"
 	"github.com/Aero123421/runherd/internal/image"
 	"github.com/Aero123421/runherd/internal/pki"
+	"github.com/Aero123421/runherd/internal/secrets"
 	"github.com/Aero123421/runherd/internal/store"
 )
 
@@ -118,7 +119,22 @@ func (c *cli) githubCommand() *cobra.Command {
 		c.line("then delete the App in its settings at GitHub.")
 		return nil
 	})
-	return group("github", "The connection to GitHub", connect, list, remove)
+	var runnerGroup string
+	var confirm bool
+	resolve := command("resolve-pending TARGET LABEL", "Confirm the runner group of an interrupted legacy scale set creation", cobra.ExactArgs(2), func(ctx context.Context, args []string) error {
+		if !confirm {
+			return errors.New("pass --confirm after checking GitHub and confirming the runner group")
+		}
+		req := api.ResolvePendingScaleSetRequest{Target: args[0], Label: args[1], Group: runnerGroup, Confirmed: true}
+		if err := c.call(ctx, http.MethodPost, "github/pending/resolve", req, nil); err != nil {
+			return err
+		}
+		c.line("Recorded the verified runner group for %s (%s). Reconciliation will check that group without adopting, updating, or deleting any remote scale set.", args[0], args[1])
+		return nil
+	})
+	resolve.Flags().StringVar(&runnerGroup, "group", "", "verified runner group (required for organizations; defaults to \"default\" for repositories)")
+	resolve.Flags().BoolVar(&confirm, "confirm", false, "confirm that you checked GitHub and verified the runner group")
+	return group("github", "The connection to GitHub", connect, list, remove, resolve)
 }
 
 func connectFlags(cmd *cobra.Command, o *github.ConnectOptions) {
@@ -359,6 +375,8 @@ func openBrowser(address string) {
 
 // --- backup
 
+var requiredPKIKeys = []string{"pki.ca", "pki.signing"}
+
 func (c *cli) backupCommand() *cobra.Command {
 	var file string
 	cmd := command("backup FILE", "Copy the database of the server on this machine, also while it runs", cobra.ExactArgs(1), func(ctx context.Context, args []string) error {
@@ -369,7 +387,7 @@ func (c *cli) backupCommand() *cobra.Command {
 		if cfg.Database != "" {
 			return errors.New("this server keeps its data in PostgreSQL, use pg_dump")
 		}
-		if err := store.Copy(ctx, cfg.DataDir, args[0]); err != nil {
+		if err := store.CopyChecked(ctx, cfg.DataDir, args[0], checkRunherdSnapshot); err != nil {
 			return err
 		}
 		c.line("%s is complete.", args[0])
@@ -378,6 +396,57 @@ func (c *cli) backupCommand() *cobra.Command {
 		}
 		return nil
 	})
-	cmd.Flags().StringVar(&file, "config", config.DefaultFile("server"), "the server's configuration")
+	cmd.PersistentFlags().StringVar(&file, "config", config.DefaultFile("server"), "the server's configuration")
+	verify := command("verify FILE", "Check a standalone SQLite backup, its schema, and the configured master key", cobra.ExactArgs(1), func(ctx context.Context, args []string) error {
+		cfg, err := config.LoadServer(file)
+		if err != nil {
+			return err
+		}
+		if cfg.Database != "" {
+			return errors.New("this server keeps its data in PostgreSQL; backup verify only checks SQLite snapshots")
+		}
+		var ca *pki.CA
+		if err := store.VerifySnapshot(ctx, args[0], func(ctx context.Context, s *store.Store) error {
+			box, err := secrets.Open(ctx, cfg.MasterKey, false)
+			if err != nil {
+				return fmt.Errorf("backup verify requires the existing master key: %w", err)
+			}
+			ca, err = pki.OpenExisting(ctx, s, box)
+			return err
+		}); err != nil {
+			return err
+		}
+		res := struct {
+			File          string `json:"file"`
+			Valid         bool   `json:"valid"`
+			CAFingerprint string `json:"ca_fingerprint"`
+		}{args[0], true, ca.Fingerprint()}
+		return c.print(res, func() {
+			c.line("%s is valid (CA %s).", args[0], res.CAFingerprint)
+		})
+	})
+	cmd.AddCommand(verify)
 	return cmd
+}
+
+func checkRunherdSnapshot(ctx context.Context, path string) error {
+	s, err := store.OpenExisting(ctx, "", path)
+	if err != nil {
+		return err
+	}
+	err = checkRequiredPKIRecords(ctx, s)
+	return errors.Join(err, s.Close())
+}
+
+func checkRequiredPKIRecords(ctx context.Context, s *store.Store) error {
+	for _, key := range requiredPKIKeys {
+		val, err := s.Get(ctx, key)
+		if errors.Is(err, store.ErrNotFound) || (err == nil && len(val) == 0) {
+			return fmt.Errorf("backup snapshot is missing %s (uninitialized or incomplete Runherd database)", key)
+		}
+		if err != nil {
+			return fmt.Errorf("check backup snapshot %s: %w", key, err)
+		}
+	}
+	return nil
 }

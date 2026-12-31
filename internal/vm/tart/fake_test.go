@@ -145,6 +145,8 @@ func fakeRun(dir, vm string, args []string, told func(string) (string, bool)) er
 		if err != nil {
 			return err
 		}
+		// The lock stands in for a running VM. Keep the file alive until exit.
+		defer f.Close()
 		if err := unix.FcntlFlock(f.Fd(), unix.F_SETLK, &unix.Flock_t{Type: unix.F_WRLCK}); err != nil {
 			return err
 		}

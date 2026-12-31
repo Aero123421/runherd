@@ -11,13 +11,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/vishvananda/netlink"
@@ -26,6 +29,7 @@ import (
 
 	"github.com/Aero123421/runherd/internal/api"
 	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/vm"
 )
 
 // Network is the guests' side of this machine.
@@ -39,15 +43,20 @@ type Network struct {
 	servers []string   // for DNS, from the configuration
 	saved   string     // file with a copy of reach
 
+	repairMu sync.Mutex // serializes repair with Leave and Listen
+
 	mu     sync.Mutex
+	left   bool         // Leave has been called and Listen has not started again
 	guests map[int]bool // numbers that may send
 	reach  api.Reach
 	kept   bool           // whether reach is in the file as well
 	near   []netip.Prefix // networks that this machine is in
+	local  []netip.Addr   // IPv4 addresses assigned to this machine
 	ports  ports
 	// listing is how nft prints our rules when they are as they should be. It is
 	// empty when they are not in place as far as we know.
-	listing string
+	listing     string
+	loadedProxy netip.AddrPort // proxy endpoint present in the loaded nft rules
 }
 
 // ports of this machine that guests reach. They are 0 before Listen.
@@ -67,6 +76,9 @@ func New(c config.AgentNetwork, file string, log *slog.Logger) (*Network, error)
 	b, err := os.ReadFile(file)
 	if err == nil {
 		err = json.Unmarshal(b, &n.reach)
+		if err == nil {
+			n.kept = true
+		}
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		log.Warn("cannot read which networks guests may reach; until the server says it again, that is the internet only", "error", err)
@@ -96,8 +108,11 @@ func (n *Network) mac(number int) net.HardwareAddr {
 // gateway. Until ctx ends it also answers their DNS queries, and puts back what
 // others remove from this machine's network settings.
 func (n *Network) Listen(ctx context.Context, port int) (net.Listener, error) {
+	n.repairMu.Lock()
+	defer n.repairMu.Unlock()
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	n.left = false
 	if err := n.up(); err != nil {
 		return nil, err
 	}
@@ -122,16 +137,17 @@ func (n *Network) Listen(ctx context.Context, port int) (net.Listener, error) {
 // up puts everything in place that does not belong to one guest, as far as it is
 // missing. The rules come first, so that nothing is open without them.
 func (n *Network) up() error {
-	near, err := neighbours()
+	near, local, err := hostNetworks()
 	if err != nil {
 		return fmt.Errorf("cannot find out which networks this machine is in: %w", err)
 	}
 	moved := !slices.Equal(near, n.near)
-	n.near = near
+	n.near, n.local = near, local
+	proxyChanged := n.allowedProxy() != n.loadedProxy
 	if n.listing == "" {
 		err = n.load()
-	} else if moved {
-		err = n.change(n.sets())
+	} else if moved || proxyChanged {
+		err = n.updateSets()
 	}
 	if err != nil {
 		return err
@@ -147,22 +163,31 @@ func (n *Network) up() error {
 	return nil
 }
 
-// neighbours returns the networks that this machine is in. Universities and older
-// companies have public addresses even for those, so they need not be reserved.
-func neighbours() ([]netip.Prefix, error) {
+// hostNetworks returns the networks and local IPv4 addresses of this machine.
+// Universities and older companies have public addresses even for those, so
+// they need not be reserved.
+func hostNetworks() ([]netip.Prefix, []netip.Addr, error) {
 	addresses, err := netlink.AddrList(nil, netlink.FAMILY_V4)
-	var out []netip.Prefix
+	var near []netip.Prefix
+	var local []netip.Addr
 	for _, a := range addresses {
+		if a.IPNet == nil {
+			continue
+		}
+		if ip, ok := netip.AddrFromSlice(a.IPNet.IP.To4()); ok {
+			local = append(local, ip)
+		}
 		network := a.IPNet
 		if a.Peer != nil { // the other end of a point-to-point link
 			network = a.Peer
 		}
 		ip, _ := netip.AddrFromSlice(network.IP.To4())
 		bits, _ := network.Mask.Size()
-		out = append(out, netip.PrefixFrom(ip, bits).Masked())
+		near = append(near, netip.PrefixFrom(ip, bits).Masked())
 	}
-	slices.SortFunc(out, netip.Prefix.Compare)
-	return slices.Compact(out), err
+	slices.SortFunc(near, netip.Prefix.Compare)
+	slices.SortFunc(local, netip.Addr.Compare)
+	return slices.Compact(near), slices.Compact(local), err
 }
 
 // hostLabel is how ip(8) shows which address is ours.
@@ -206,21 +231,219 @@ func single(a netip.Addr) *net.IPNet {
 	return &net.IPNet{IP: a.AsSlice(), Mask: net.CIDRMask(32, 32)}
 }
 
+func sameAddrPort(a, b *netip.AddrPort) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func cloneReach(r api.Reach) api.Reach {
+	r.Allow = slices.Clone(r.Allow)
+	r.Block = slices.Clone(r.Block)
+	if r.AllowProxy != nil {
+		ap := *r.AllowProxy
+		r.AllowProxy = &ap
+	}
+	return r
+}
+
+func syncDir(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if errors.Is(syncErr, syscall.EINVAL) {
+		syncErr = nil
+	}
+	return errors.Join(syncErr, closeErr)
+}
+
+func writeReachFile(path string, data []byte) (renamed bool, err error) {
+	tmp := path + ".new"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|unix.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return false, err
+	}
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+		return false, err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return false, err
+	}
+	return true, syncDir(filepath.Dir(path))
+}
+
+func mayHaveStaleSaved(kept bool, prev, next api.Reach) bool {
+	if !kept {
+		return true
+	}
+	if prev.AllowProxy != nil && !sameAddrPort(prev.AllowProxy, next.AllowProxy) {
+		return true
+	}
+	if len(prev.Allow) > 0 && !slices.Equal(prev.Allow, next.Allow) {
+		return true
+	}
+	return !slices.Equal(prev.Block, next.Block)
+}
+
+func clearReachFile(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", path)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC|unix.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write([]byte("{}"))
+	if err == nil {
+		err = f.Sync()
+	}
+	return errors.Join(err, f.Close())
+}
+
+func removeStaleReach(path string) error {
+	rmErr := os.Remove(path)
+	if rmErr == nil {
+		if syncErr := syncDir(filepath.Dir(path)); syncErr != nil {
+			return fmt.Errorf("cannot sync directory after removing stale reach file: %w", syncErr)
+		}
+		return nil
+	}
+	if errors.Is(rmErr, os.ErrNotExist) {
+		return nil
+	}
+	wrapped := fmt.Errorf("cannot remove stale reach file: %w", rmErr)
+	if clearErr := clearReachFile(path); clearErr != nil {
+		return errors.Join(wrapped, fmt.Errorf("cannot clear stale reach file: %w", clearErr))
+	}
+	return wrapped
+}
+
+func readRegularFile(path string) ([]byte, os.FileInfo, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+	finfo, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !finfo.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, (16<<20)+1))
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(data) > 16<<20 {
+		return nil, nil, fmt.Errorf("%s is too large", path)
+	}
+	return data, finfo, nil
+}
+
+func writeReachInPlace(path string, expected os.FileInfo, data []byte) (writeErr, syncErr error) {
+	f, err := os.OpenFile(path, os.O_WRONLY|unix.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return err, nil
+	}
+	finfo, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return err, nil
+	}
+	if !finfo.Mode().IsRegular() || !os.SameFile(expected, finfo) {
+		_ = f.Close()
+		return fmt.Errorf("%s changed while sanitizing stale reach file", path), nil
+	}
+	if _, err = f.Write(data); err == nil {
+		err = f.Truncate(int64(len(data)))
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err, nil
+	}
+	return nil, syncDir(filepath.Dir(path))
+}
+
+func sanitizeStaleReach(path string, next api.Reach) error {
+	raw, info, err := readRegularFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	var onDisk api.Reach
+	if err != nil || json.Unmarshal(raw, &onDisk) != nil {
+		return removeStaleReach(path)
+	}
+	staleAllow := len(onDisk.Allow) > 0 && (!slices.Equal(onDisk.Allow, next.Allow) || !slices.Equal(onDisk.Block, next.Block))
+	staleProxy := onDisk.AllowProxy != nil && (!sameAddrPort(onDisk.AllowProxy, next.AllowProxy) || !vm.ProxyEndpoint(onDisk.AllowProxy, next.Block))
+	if !staleAllow && !staleProxy {
+		// No stale Allow or AllowProxy on disk; keep existing Block rules intact.
+		return nil
+	}
+	if len(onDisk.Block) == 0 {
+		return removeStaleReach(path)
+	}
+	safe := api.Reach{Block: onDisk.Block}
+	if !staleAllow {
+		safe.Allow = onDisk.Allow
+	}
+	if !staleProxy {
+		safe.AllowProxy = onDisk.AllowProxy
+	}
+	data, err := json.Marshal(safe)
+	if err != nil {
+		return removeStaleReach(path)
+	}
+	writeErr, syncErr := writeReachInPlace(path, info, data)
+	if writeErr != nil {
+		return errors.Join(fmt.Errorf("cannot sanitize stale reach file: %w", writeErr), removeStaleReach(path))
+	}
+	return syncErr
+}
+
 // Set says what guests may reach, also those that run already. This machine and
 // other guests stay closed even when their addresses are in a network to allow.
 func (n *Network) Set(r api.Reach) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.kept && n.listing != "" && slices.Equal(r.Allow, n.reach.Allow) && slices.Equal(r.Block, n.reach.Block) {
+	if n.kept && n.listing != "" && n.allowedProxy() == n.loadedProxy && slices.Equal(r.Allow, n.reach.Allow) && slices.Equal(r.Block, n.reach.Block) && sameAddrPort(r.AllowProxy, n.reach.AllowProxy) {
 		return nil
 	}
-	n.reach = r
-	b, err := json.Marshal(r)
+	prev, wasKept := n.reach, n.kept
+	n.reach = cloneReach(r)
+	b, err := json.Marshal(n.reach)
+	var renamed bool
 	if err == nil {
-		err = os.WriteFile(n.saved+".new", b, 0o600)
+		renamed, err = writeReachFile(n.saved, b)
 	}
-	if err == nil {
-		err = os.Rename(n.saved+".new", n.saved)
+	if err != nil && !renamed && mayHaveStaleSaved(wasKept, prev, n.reach) {
+		err = errors.Join(err, sanitizeStaleReach(n.saved, n.reach))
 	}
 	if n.kept = err == nil; err != nil { // a full disk must not leave open what is closed now
 		err = fmt.Errorf("cannot write down which networks guests may reach: %w", err)
@@ -228,7 +451,7 @@ func (n *Network) Set(r api.Reach) error {
 	if n.listing == "" {
 		return errors.Join(err, n.up())
 	}
-	return errors.Join(err, n.change(n.sets()))
+	return errors.Join(err, n.updateSets())
 }
 
 // Guest returns what a guest has to know about its network. The host's address is
@@ -380,8 +603,15 @@ func (n *Network) Dial(ctx context.Context, number, port int) (net.Conn, error) 
 // on, since others may rely on it by now.
 func (n *Network) Leave() error {
 	n.mu.Lock()
+	n.left = true
+	n.mu.Unlock()
+	n.repairMu.Lock()
+	defer n.repairMu.Unlock()
+	n.mu.Lock()
 	defer n.mu.Unlock()
+	n.left = true
 	n.listing = ""
+	n.loadedProxy = netip.AddrPort{}
 	_, err := run(noRules, "nft", "-f", "-")
 	return errors.Join(err, removeHost(), leaveOthers())
 }
@@ -418,7 +648,7 @@ func (n *Network) watch(ctx context.Context) {
 		case <-tick.C:
 		case <-changed:
 		}
-		n.repair()
+		n.repairWith(ctx)
 		pause(ctx, time.Second) // somebody who changes rules all the time must not keep us busy
 	}
 }
@@ -434,13 +664,32 @@ func pause(ctx context.Context, d time.Duration) {
 // away all rules, not only its own, and applying network settings may do the same
 // to addresses and routes.
 func (n *Network) repair() {
+	n.repairWith(context.Background())
+}
+
+func (n *Network) repairWith(ctx context.Context) {
+	n.repairMu.Lock()
+	defer n.repairMu.Unlock()
+	n.mu.Lock()
+	left := n.left
+	n.mu.Unlock()
+	if left || ctx.Err() != nil {
+		return
+	}
 	coexist(n.log)
 	n.mu.Lock()
+	left = n.left
 	want := n.listing
 	n.mu.Unlock()
+	if left || ctx.Err() != nil {
+		return
+	}
 	have := list() // it takes a while, and new guests should not have to wait
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.left || ctx.Err() != nil {
+		return
+	}
 	if have != want && want == n.listing {
 		n.log.Warn("somebody has changed the firewall rules for guests, restoring them")
 		n.listing = ""

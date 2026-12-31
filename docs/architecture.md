@@ -24,8 +24,8 @@ crosses a package boundary. [threat-model.md](threat-model.md) covers what is pr
 ## Rules everything follows
 
 1. **States, not events.** Agents report everything they have, the server answers with everything they should have.
-   GitHub's counters say how many VMs are needed. After a crash or a lost message the next exchange repairs things;
-   there is no recovery code.
+   GitHub's counters say how many VMs are needed. After a crash or lost message, the next exchange reconciles state.
+   [Restoring an older database](ha.md#recover-with-live-agents) needs a separate check for missing assignments.
 2. **Persist before acting on it.** A runner's name is stored before GitHub learns it, a message from GitHub before it
    is acknowledged, a VM's record before the VM starts.
 3. **One VM, one job.** VMs are never reused. A job that started is never started again by Runherd.
@@ -41,9 +41,10 @@ crosses a package boundary. [threat-model.md](threat-model.md) covers what is pr
 2. A worker long-polls each scale set and stores every message before it acknowledges it. `reconcile` takes the offered
    jobs, compares GitHub's number of assigned jobs with the VMs there are, and starts or ends VMs. It runs again on
    every change and every ten seconds.
-3. The fleet (`internal/fleet`) places VMs with `internal/scheduler`, taking a warm one if there is one. Everyone
-   waiting gets a turn before anyone gets a second. `max_jobs` and `gitlab.max_vms` only count VMs that have a machine.
-   More of them wait.
+3. The fleet (`internal/fleet`) places VMs with `internal/scheduler`, taking a matching warm VM when available.
+   By default, everyone waiting gets a turn before anyone gets a second. Optional `min_jobs` and `gitlab.min_vms`
+   give priority to pools below their minimum. Only VMs with a machine count toward the minimum and maximum.
+   Among equally loaded machines the scheduler can prefer one with a recent cache hit for the same scale set.
 4. The agent learns about the VM in the answer to its open `POST /agent/v1/sync`, starts it, and reports it ready when
    the guest says hello.
 5. Only now the worker registers a runner (JIT configuration) and hands it to the VM as an assignment. GitHub gives a
@@ -115,6 +116,7 @@ errors are `api.Error`.
 | `GET /agent/v1/tunnels/{id}` | upgrade to raw bytes; joins a guest's port to a server-side caller (`fleet.Dial`) |
 | `POST /agent/v1/cache/lookup`, `reserve`, `commit`, `abort` | cache index |
 | `POST /agent/v1/cache/object` | the same for a presigned S3 request |
+| `POST /agent/v1/cache/peer` | check the enrollment and certificate serial of a machine requesting a blob |
 | `POST /agent/v1/cache/inventory` | which blobs a machine has; the answer lists blobs to delete |
 | `POST /agent/v1/images/built` | result of an image build |
 
@@ -151,7 +153,10 @@ digest and which machines hold it.
 
 A lookup goes guest → agent → server. The server checks the job's own proof and answers with a digest. If the agent does
 not have the bytes, it copies them from another agent (`GET /peer/v1/blobs/{digest}` on port 7444, mTLS) and streams
-them to the guest while they arrive. The peer port is optional: an unreachable peer is a miss.
+them to the guest while they arrive. Before each peer read, the serving agent checks the requesting certificate's
+machine ID and serial with the leader. This applies to images as well as job caches. If the leader cannot confirm
+membership, the peer sends no bytes. Removing a machine blocks subsequent reads and leaves transfers already
+authorized in progress. An unreachable peer can lead to a cache miss.
 
 **Who may read and write.** For GitHub, two things must agree: GitHub's signed runtime token of the job
 (`ACTIONS_RUNTIME_TOKEN`, checked against GitHub's keys), which lists the scopes the job may use, and the repository the

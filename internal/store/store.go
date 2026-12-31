@@ -12,6 +12,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,9 +21,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
 )
 
@@ -32,32 +35,89 @@ var ErrNotFound = errors.New("not found")
 // ErrExists means a unique value is already taken.
 var ErrExists = errors.New("already exists")
 
+// ErrCommitUncertain reports that a transaction reached COMMIT and failed
+// without confirming whether the database committed or rolled back.
+var ErrCommitUncertain = errors.New("transaction commit outcome is unknown")
+
+type commitUncertainError struct {
+	err error
+}
+
+func (e *commitUncertainError) Error() string {
+	return fmt.Sprintf("%s: %v", ErrCommitUncertain, e.err)
+}
+
+func (e *commitUncertainError) Unwrap() []error {
+	return []error{ErrCommitUncertain, e.err}
+}
+
+func (e *commitUncertainError) Uncertain() bool { return true }
+
+func commitError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &commitUncertainError{err: err}
+}
+
 // Store is an open database.
 type Store struct {
 	db       *sql.DB
 	postgres bool
+	wal      bool   // true when SQLite is open in WAL mode
 	path     string // SQLite file
 	dsn      string // PostgreSQL address
 	now      func() time.Time
+	lead     atomic.Pointer[leadState] // set only after PostgreSQL Lead succeeds
 }
 
 // Open connects to a postgres:// address, or to the SQLite file at path when
 // address is empty, and brings the schema up to date.
 func Open(ctx context.Context, address, path string) (*Store, error) {
+	return openStore(ctx, address, path, false)
+}
+
+func openStore(ctx context.Context, address, path string, existing bool) (*Store, error) {
 	s := &Store{now: func() time.Time { return time.Now().UTC() }}
 	var err error
 	if address != "" {
 		s.postgres, s.dsn = true, address
-		s.db, err = sql.Open("pgx", address)
-		if err == nil {
+		var cfg *pgx.ConnConfig
+		if cfg, err = pgx.ParseConfig(address); err == nil {
+			s.db = stdlib.OpenDB(*cfg, stdlib.OptionAfterConnect(func(ctx context.Context, conn *pgx.Conn) error {
+				return setKeepalives(ctx, conn)
+			}))
 			s.db.SetMaxOpenConns(16)
 			s.db.SetConnMaxIdleTime(5 * time.Minute)
 		}
 	} else {
-		if s.path, err = filepath.Abs(path); err != nil {
+		if existing {
+			s.path, err = resolveExistingPath(path)
+			if err != nil {
+				return nil, fmt.Errorf("recovery database %s is missing or unreadable: %w", path, err)
+			}
+		} else if _, err = os.Lstat(path); err == nil {
+			// Derive the leadership lock and the SQLite sidecars from the same
+			// file as OpenExisting, including when the DB itself is a link.
+			if s.path, err = resolveExistingPath(path); err != nil {
+				return nil, err
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		} else if s.path, err = filepath.Abs(path); err != nil {
 			return nil, err
 		}
 		q := url.Values{"_pragma": {"busy_timeout(10000)", "journal_mode(WAL)", "synchronous(FULL)", "foreign_keys(1)"}, "_txlock": {"immediate"}}
+		if existing {
+			info, err := os.Stat(s.path)
+			if err != nil {
+				return nil, fmt.Errorf("recovery database %s is missing or unreadable: %w", s.path, err)
+			}
+			if !info.Mode().IsRegular() || info.Size() == 0 {
+				return nil, fmt.Errorf("recovery database %s is empty or not a regular file", s.path)
+			}
+			q = url.Values{"mode": {"rw"}, "_pragma": {"busy_timeout(10000)", "foreign_keys(1)"}}
+		}
 		s.db, err = sql.Open("sqlite", uri(s.path, q.Encode()))
 		if err == nil {
 			// SQLite has one writer anyway. One connection makes every method
@@ -72,9 +132,20 @@ func Open(ctx context.Context, address, path string) (*Store, error) {
 		s.db.Close()
 		return nil, fmt.Errorf("open database: %w", err)
 	}
-	if err := s.migrate(ctx); err != nil {
+	if existing {
+		err = s.checkRecoverySchema(ctx)
+	} else {
+		err = s.migrate(ctx)
+	}
+	if err != nil {
 		s.db.Close()
 		return nil, err
+	}
+	if !s.postgres && !existing {
+		var mode string
+		if err := s.db.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode); err == nil {
+			s.wal = strings.EqualFold(mode, "wal")
+		}
 	}
 	return s, nil
 }
@@ -101,27 +172,18 @@ func (s *Store) Postgres() bool { return s.postgres }
 const File = "runherd.db"
 
 // Copy writes a consistent copy of the SQLite database in dir to the new file
-// path, also while a server uses it.
+// path, also while a server uses it. It stages the snapshot privately on the
+// destination filesystem, checks it with PRAGMA quick_check, and publishes it
+// atomically without replacing any existing path (including symlinks).
 func Copy(ctx context.Context, dir, path string) error {
-	from := filepath.Join(dir, File)
-	if _, err := os.Stat(from); err != nil {
-		return err
-	}
-	// It holds sealed secrets and everything people did.
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	f.Close()
-	db, err := sql.Open("sqlite", uri(from, "mode=rw&_pragma=busy_timeout(10000)"))
-	if err == nil {
-		_, err = db.ExecContext(ctx, "VACUUM INTO ?", path) // an empty file is fine
-		err = errors.Join(err, db.Close())
-	}
-	if err != nil {
-		os.Remove(path)
-	}
-	return err
+	return CopyChecked(ctx, dir, path, nil)
+}
+
+// CopyChecked behaves like Copy and also runs check on the staged snapshot
+// path before publishing it. If PRAGMA quick_check or check fails, nothing is
+// published.
+func CopyChecked(ctx context.Context, dir, path string, check func(ctx context.Context, snapshotPath string) error) error {
+	return copySnapshot(ctx, dir, path, quickCheck, check)
 }
 
 // querier is a *sql.DB or a *sql.Tx.
@@ -151,17 +213,98 @@ func (s *Store) sql(q string) string {
 	return b.String()
 }
 
-// tx runs fn in a transaction and commits when it returns nil.
+// exec runs a single write statement, wrapped in a fenced transaction while
+// this store holds PostgreSQL leadership.
+func (s *Store) exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	ls := s.lead.Load()
+	if ls == nil {
+		return s.db.ExecContext(ctx, query, args...)
+	}
+	if ls.lost {
+		return nil, ErrNotLeader
+	}
+	var res sql.Result
+	err := s.tx(ctx, func(q querier) error {
+		var err error
+		res, err = q.ExecContext(ctx, query, args...)
+		return err
+	})
+	return res, err
+}
+
+func (s *Store) execOn(ctx context.Context, q querier, query string, args ...any) (sql.Result, error) {
+	if q == s.db {
+		return s.exec(ctx, query, args...)
+	}
+	return q.ExecContext(ctx, query, args...)
+}
+
+// commitTimeout bounds how long COMMIT may wait on a stalled database after
+// caller cancellation has been detached. Exceeding it fails closed (drops
+// PostgreSQL leadership and returns ErrCommitUncertain).
+var commitTimeout = 30 * time.Second
+
+// tx runs fn in a transaction and commits when it returns nil. While this store
+// holds PostgreSQL leadership, it checks the leadership token under a shared row
+// lock before running fn and drops leadership if COMMIT fails.
 func (s *Store) tx(ctx context.Context, fn func(q querier) error) error {
-	t, err := s.db.BeginTx(ctx, nil)
+	return s.txOpts(ctx, nil, fn)
+}
+
+// txOpts is like tx with explicit transaction options. The underlying
+// transaction uses a detached context so caller cancellation can abort work
+// before COMMIT without losing leadership, while a COMMIT that has already
+// begun is allowed to finish instead of being canceled by the caller.
+func (s *Store) txOpts(ctx context.Context, opts *sql.TxOptions, fn func(q querier) error) error {
+	ls := s.lead.Load()
+	if ls != nil && ls.lost {
+		return ErrNotLeader
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	txCtx, cancelTx := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelTx()
+	stop := context.AfterFunc(ctx, cancelTx)
+	defer stop()
+
+	t, err := s.db.BeginTx(txCtx, opts)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return err
 	}
 	defer t.Rollback()
+	if ls != nil {
+		if err := s.checkLead(txCtx, t, ls); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ErrNotLeader) {
+				return ctxErr
+			}
+			return err
+		}
+	}
 	if err := fn(t); err != nil {
+		// Cancellation can roll back the transaction or close its connection
+		// while the callback is still issuing statements. No COMMIT was sent.
+		if ctxErr := ctx.Err(); ctxErr != nil && (errors.Is(err, sql.ErrTxDone) || errors.Is(err, driver.ErrBadConn)) {
+			return ctxErr
+		}
 		return err
 	}
-	return t.Commit()
+	if !stop() || ctx.Err() != nil {
+		return ctx.Err()
+	}
+	commitTimer := time.AfterFunc(commitTimeout, cancelTx)
+	err = t.Commit()
+	commitTimer.Stop()
+	if err != nil {
+		if ls != nil {
+			s.loseLead(ls)
+		}
+		return commitError(err)
+	}
+	return nil
 }
 
 func ms(t time.Time) int64 {
@@ -204,7 +347,7 @@ func (t table[T]) put(ctx context.Context, s *Store, q querier, v *T) error {
 	}
 	query := "INSERT INTO " + t.name + " (" + strings.Join(cols, ", ") + ") VALUES (?" + strings.Repeat(", ?", len(cols)-1) +
 		") ON CONFLICT (id) DO UPDATE SET " + strings.Join(set, ", ")
-	_, err = q.ExecContext(ctx, s.sql(query), args...)
+	_, err = s.execOn(ctx, q, s.sql(query), args...)
 	return s.wrap(err)
 }
 
@@ -240,7 +383,7 @@ func (t table[T]) list(ctx context.Context, s *Store, q querier, rest string, ar
 }
 
 func (t table[T]) delete(ctx context.Context, s *Store, q querier, where string, args ...any) (int64, error) {
-	res, err := q.ExecContext(ctx, s.sql("DELETE FROM "+t.name+" WHERE "+where), args...)
+	res, err := s.execOn(ctx, q, s.sql("DELETE FROM "+t.name+" WHERE "+where), args...)
 	if err != nil {
 		return 0, s.wrap(err)
 	}

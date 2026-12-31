@@ -29,10 +29,11 @@ var script string
 // A request is one line of JSON with the name of a function and its argument, the
 // answer is another one. Values are data all the way and never become code.
 type shell struct {
-	command func() *exec.Cmd
-	bind    func(*os.Process) error // makes a process end with the agent
-	log     *slog.Logger
-	slots   chan struct{} // one per process that may run
+	command  func() *exec.Cmd
+	bind     func(*os.Process) (func() error, error) // makes a process end with the agent; optional per-session terminator
+	log      *slog.Logger
+	slots    chan struct{} // one per process that may run
+	killWait time.Duration // bounded wait when killing a hung worker or closing its pipes
 
 	mu   sync.Mutex
 	idle []*session // the last one was used most recently
@@ -41,13 +42,14 @@ type shell struct {
 const (
 	sessions = 4
 	// PowerShell never gives back all the memory it takes.
-	sessionLife = 6 * time.Hour
-	sessionIdle = 5 * time.Minute
-	maxAnswer   = 4 << 20
+	sessionLife     = 6 * time.Hour
+	sessionIdle     = 5 * time.Minute
+	defaultKillWait = 5 * time.Second
+	maxAnswer       = 4 << 20
 )
 
-func newShell(command func() *exec.Cmd, bind func(*os.Process) error, log *slog.Logger) *shell {
-	return &shell{command: command, bind: bind, log: log, slots: make(chan struct{}, sessions)}
+func newShell(command func() *exec.Cmd, bind func(*os.Process) (func() error, error), log *slog.Logger) *shell {
+	return &shell{command: command, bind: bind, log: log, slots: make(chan struct{}, sessions), killWait: defaultKillWait}
 }
 
 // call runs a function of the script with in as its argument and stores what it
@@ -62,9 +64,26 @@ func (s *shell) call(ctx context.Context, timeout time.Duration, function string
 		return fmt.Errorf("%s: %w", function, context.Cause(ctx))
 	}
 	defer func() { <-s.slots }()
-	p, err := s.take()
+	if ctx.Err() != nil {
+		return fmt.Errorf("%s: %w", function, context.Cause(ctx))
+	}
+	p, err := s.take(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("%s: %w", function, context.Cause(ctx))
+		}
 		return fmt.Errorf("cannot start Windows PowerShell: %w", err)
+	}
+	if ctx.Err() != nil {
+		if !p.gone() {
+			s.mu.Lock()
+			p.used = time.Now()
+			s.idle = append(s.idle, p)
+			s.mu.Unlock()
+		} else {
+			p.kill()
+		}
+		return fmt.Errorf("%s: %w", function, context.Cause(ctx))
 	}
 	type result struct {
 		answer
@@ -79,8 +98,11 @@ func (s *shell) call(ctx context.Context, timeout time.Duration, function string
 	select {
 	case r = <-done:
 	case <-ctx.Done():
-		p.kill() // which also ends ask
-		<-done
+		deadline := time.Now().Add(s.killTimeout())
+		p.kill() // closes pipes and kills the worker (tree) with bounded wait
+		if !waitUntil(done, deadline) {
+			s.log.Warn("PowerShell request reader did not stop in time", "function", function, "wait", s.killTimeout())
+		}
 		r.err = context.Cause(ctx)
 	}
 	if r.err != nil {
@@ -105,7 +127,7 @@ func (s *shell) call(ctx context.Context, timeout time.Duration, function string
 
 // take returns the session that was used last, or a new one. It also ends those
 // that nobody needed for a while.
-func (s *shell) take() (*session, error) {
+func (s *shell) take(ctx context.Context) (*session, error) {
 	s.mu.Lock()
 	var keep, end []*session
 	for _, p := range s.idle {
@@ -121,13 +143,27 @@ func (s *shell) take() (*session, error) {
 	}
 	s.idle = keep
 	s.mu.Unlock()
-	for _, p := range end {
-		p.kill()
+	if len(end) > 0 {
+		var wg sync.WaitGroup
+		for _, p := range end {
+			wg.Go(p.kill)
+		}
+		wg.Wait()
 	}
 	if p != nil {
 		return p, nil
 	}
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
+	}
 	return s.start()
+}
+
+func (s *shell) killTimeout() time.Duration {
+	if s.killWait > 0 {
+		return s.killWait
+	}
+	return defaultKillWait
 }
 
 type request struct {
@@ -144,20 +180,23 @@ type answer struct {
 
 // session is one PowerShell process.
 type session struct {
-	log      *slog.Logger
-	cmd      *exec.Cmd
-	in       io.WriteCloser
-	stdout   *os.File
-	lines    *bufio.Scanner
-	stderr   tail
-	started  time.Time
-	used     time.Time
-	requests uint64
-	ended    chan struct{}
+	log       *slog.Logger
+	cmd       *exec.Cmd
+	in        io.WriteCloser
+	stdout    *os.File
+	lines     *bufio.Scanner
+	stderr    tail
+	started   time.Time
+	used      time.Time
+	requests  uint64
+	ended     chan struct{}
+	terminate func() error
+	killWait  time.Duration
+	killOnce  sync.Once
 }
 
 func (s *shell) start() (*session, error) {
-	p := &session{log: s.log, cmd: s.command(), started: time.Now(), ended: make(chan struct{})}
+	p := &session{log: s.log, cmd: s.command(), started: time.Now(), ended: make(chan struct{}), killWait: s.killTimeout()}
 	in, err := p.cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -182,7 +221,9 @@ func (s *shell) start() (*session, error) {
 		_ = p.cmd.Wait()
 		close(p.ended)
 	}()
-	if err := s.bind(p.cmd.Process); err != nil {
+	terminate, err := s.bind(p.cmd.Process)
+	p.terminate = terminate
+	if err != nil {
 		p.kill()
 		return nil, err
 	}
@@ -224,9 +265,64 @@ func (p *session) gone() bool {
 }
 
 func (p *session) kill() {
-	_ = p.cmd.Process.Kill()
-	<-p.ended
-	p.stdout.Close()
+	p.killOnce.Do(func() {
+		wait := p.killWait
+		if wait <= 0 {
+			wait = defaultKillWait
+		}
+		deadline := time.Now().Add(wait)
+		if p.terminate != nil {
+			_ = p.terminate()
+		}
+		if p.cmd != nil && p.cmd.Process != nil {
+			_ = p.cmd.Process.Kill()
+		}
+		// Close stdin and stdout concurrently with waiting for exit so a stuck
+		// Write/Read (for example when a descendant inherited a pipe) unblocks,
+		// and bound the wait so a synchronous pipe close can never deadlock.
+		pipesDone := make(chan struct{})
+		var wg sync.WaitGroup
+		for _, c := range []io.Closer{p.in, p.stdout} {
+			if c == nil {
+				continue
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = c.Close()
+			}()
+		}
+		go func() {
+			wg.Wait()
+			close(pipesDone)
+		}()
+		if !waitUntil(p.ended, deadline) {
+			p.log.Warn("PowerShell worker did not exit in time", "wait", wait)
+		}
+		if !waitUntil(pipesDone, deadline) {
+			p.log.Warn("PowerShell worker pipes did not close in time", "wait", wait)
+		}
+	})
+}
+
+func waitUntil[T any](done <-chan T, deadline time.Time) bool {
+	select {
+	case <-done:
+		return true
+	default:
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return false
+	}
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 // tail keeps the end of what is written to it.

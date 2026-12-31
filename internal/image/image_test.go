@@ -76,6 +76,7 @@ func newMachine(t *testing.T) *machine {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { <-x.blobs.Done() })
 	x.web = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if b, ok := x.files[r.URL.Path]; ok {
 			_, _ = w.Write(b)
@@ -87,11 +88,15 @@ func newMachine(t *testing.T) *machine {
 	return x
 }
 
-// start runs a new agent until the returned function is called.
-func (x *machine) start(b vm.Builder) (stop func()) {
+func (x *machine) initManager() {
 	x.Manager = New(Options{
 		Dir: x.dir, Blobs: x.blobs, Bring: x.fetchFrom, Server: x, HTTP: x.web.Client(), Log: slog.New(slog.DiscardHandler),
 	})
+}
+
+// start runs a new agent until the returned function is called.
+func (x *machine) start(b vm.Builder) (stop func()) {
+	x.initManager()
 	if b != nil {
 		x.SetBuilder(b, func() api.Resources { return x.room })
 	}
@@ -743,5 +748,1404 @@ func TestImport(t *testing.T) {
 	x.eventually("the refusal", func() bool { return strings.Contains(x.state("linux").Message, "may not import linux") })
 	if s := x.state("linux"); s.Phase != "ready" || s.Digest != linux.Digest {
 		t.Errorf("the image in use should stay: %+v", s)
+	}
+}
+
+func TestRestoreProtectsReadyAndResultsFromGC(t *testing.T) {
+	t.Parallel()
+	const mib = 1 << 20
+	fast, slow, imgDir := t.TempDir(), t.TempDir(), t.TempDir()
+	_, key, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	space := func(string) (hostinfo.Disk, error) { return hostinfo.Disk{Total: 1 << 40, Free: 1 << 40}, nil }
+	openBlobs := func(ctx context.Context) *blob.Store {
+		t.Helper()
+		b, err := blob.Open(ctx, blob.Options{
+			Tiers: []config.Tier{
+				{Path: fast, Kind: "ssd", Max: 10 * mib},
+				{Path: slow, Kind: "hdd", Max: 100 * mib},
+			},
+			DemoteAfter: time.Hour,
+			Log:         slog.New(slog.DiscardHandler),
+			Space:       space,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	writeRawBlob := func(tier string, data []byte) api.BlobState {
+		t.Helper()
+		sum := sha256.Sum256(data)
+		digest := "sha256:" + hex.EncodeToString(sum[:])
+		h := strings.TrimPrefix(digest, "sha256:")
+		p := filepath.Join(tier, "blobs", h[:2], h)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		oldTime := time.Now().Add(-24 * time.Hour)
+		if err := os.Chtimes(p, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+		return api.BlobState{Digest: digest, Size: int64(len(data))}
+	}
+	blobFile := func(tier, digest string) string {
+		h := strings.TrimPrefix(digest, "sha256:")
+		return filepath.Join(tier, "blobs", h[:2], h)
+	}
+
+	// Place readyData (6 MiB) on HDD and resultData (6 MiB) on SSD (only copy).
+	// SSD limit is 10 MiB, so promoting readyData before holding resultData would
+	// evict resultData. Backdating both files ensures blobs.Run's initial tidy would
+	// demote/evict them if Restore had not pinned them first.
+	readyData := bytes.Repeat([]byte("R"), 6*mib)
+	resultData := bytes.Repeat([]byte("B"), 6*mib)
+	readyState := writeRawBlob(slow, readyData)
+	resultState := writeRawBlob(fast, resultData)
+	resultSSD := blobFile(fast, resultState.Digest)
+
+	readyDoc, err := json.Marshal(api.ImageManifest{Name: "linux", Platform: linuxX64, Digest: readyState.Digest, Size: readyState.Size, DiskGiB: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	readySpec := api.ImageSpec{
+		Name: "linux", Platform: linuxX64, Digest: readyState.Digest, Size: readyState.Size,
+		Manifest: string(readyDoc), Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(key, readyDoc)),
+	}
+	rec := record{
+		Ready: map[string]api.ImageSpec{"linux": readySpec},
+		Results: []*result{{
+			Name:   "linux",
+			ID:     "img-rollback",
+			While:  readyState.Digest,
+			Used:   true,
+			Report: api.ImageBuiltRequest{Build: "b-old", Manifest: &api.ImageManifest{Name: "linux", Platform: linuxX64, Digest: resultState.Digest, Size: resultState.Size}},
+		}},
+	}
+	rawRec, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(imgDir, recordFile), rawRec, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx2, cancel2 := context.WithCancel(t.Context())
+	defer cancel2()
+	b2 := openBlobs(ctx2)
+	mgr := New(Options{Dir: imgDir, Blobs: b2, Log: slog.New(slog.DiscardHandler)})
+
+	// Canceled Restore must not clear persisted Ready/Results.
+	canceled, stopCanceled := context.WithCancel(ctx2)
+	stopCanceled()
+	mgr.Restore(canceled)
+	mgr.mu.Lock()
+	if len(mgr.kept.Ready) != 1 || len(mgr.kept.Results) != 1 || mgr.restored {
+		t.Fatalf("canceled Restore mutated state: ready=%v results=%v restored=%v", mgr.kept.Ready, mgr.kept.Results, mgr.restored)
+	}
+	mgr.mu.Unlock()
+
+	// Restore pins both ready and rollback result before blobs.Run starts.
+	mgr.Restore(ctx2)
+	if got := b2.Idle(fast) + b2.Idle(slow); got != 0 {
+		t.Errorf("Idle after Restore = %d, want 0", got)
+	}
+	// Starting blobs.Run and cache GC Delete must not drop or demote either pinned blob.
+	blobsDone := make(chan error, 1)
+	go func() { blobsDone <- b2.Run(ctx2) }()
+	b2.Delete(readyState.Digest, resultState.Digest)
+	if _, err := os.Stat(resultSSD); err != nil {
+		t.Fatalf("rollback result on SSD was lost during Restore/GC: %v", err)
+	}
+	path, releaseReady, err := mgr.File("linux")
+	if err != nil {
+		t.Fatalf("ready image missing after Restore: %v", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, readyData) {
+		t.Fatalf("ready image content wrong: %d bytes, %v", len(got), err)
+	}
+	releaseReady()
+
+	// Calling Restore again or Run after Restore must not double-pin; releasing
+	// both pins lets Delete remove them.
+	mgr.Restore(ctx2)
+	runCtx, stopRun := context.WithCancel(ctx2)
+	runDone := make(chan error, 1)
+	go func() { runDone <- mgr.Run(runCtx) }()
+	stopRun()
+	if err := <-runDone; err != nil {
+		t.Fatal(err)
+	}
+	mgr.mu.Lock()
+	mgr.use("linux", nil, api.ImageSpec{})
+	mgr.forget(func(*result) bool { return true })
+	mgr.mu.Unlock()
+	if f, err := b2.Open(readyState.Digest); err == nil {
+		_ = f.Close()
+		t.Error("ready blob remained after single release (possible double pin)")
+	}
+	if f, err := b2.Open(resultState.Digest); err == nil {
+		_ = f.Close()
+		t.Error("result blob remained after single release (possible double pin)")
+	}
+	cancel2()
+	if err := <-blobsDone; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRestorePartialDoesNotDoublePin(t *testing.T) {
+	t.Parallel()
+	const mib = 1 << 20
+	fast, slow, imgDir := t.TempDir(), t.TempDir(), t.TempDir()
+	_, key, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var blockSpace atomic.Bool
+	promoting := make(chan struct{}, 1)
+	unblock := make(chan struct{})
+	space := func(string) (hostinfo.Disk, error) {
+		if blockSpace.Load() {
+			select {
+			case promoting <- struct{}{}:
+			default:
+			}
+			<-unblock
+		}
+		return hostinfo.Disk{Total: 1 << 40, Free: 1 << 40}, nil
+	}
+	writeRawBlob := func(tier string, data []byte) api.BlobState {
+		t.Helper()
+		sum := sha256.Sum256(data)
+		digest := "sha256:" + hex.EncodeToString(sum[:])
+		h := strings.TrimPrefix(digest, "sha256:")
+		p := filepath.Join(tier, "blobs", h[:2], h)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return api.BlobState{Digest: digest, Size: int64(len(data))}
+	}
+
+	readyData := bytes.Repeat([]byte("R"), 2*mib)
+	r1Data := bytes.Repeat([]byte("1"), 2*mib)
+	r2Data := bytes.Repeat([]byte("2"), 2*mib)
+	readyState := writeRawBlob(slow, readyData)
+	r1State := writeRawBlob(fast, r1Data)
+	r2State := writeRawBlob(fast, r2Data)
+
+	readyDoc, err := json.Marshal(api.ImageManifest{Name: "linux", Platform: linuxX64, Digest: readyState.Digest, Size: readyState.Size, DiskGiB: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	readySpec := api.ImageSpec{
+		Name: "linux", Platform: linuxX64, Digest: readyState.Digest, Size: readyState.Size,
+		Manifest: string(readyDoc), Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(key, readyDoc)),
+	}
+	r1 := &result{
+		Name: "linux", ID: "img-r1", While: readyState.Digest, Used: true,
+		Report: api.ImageBuiltRequest{Build: "b-1", Manifest: &api.ImageManifest{Name: "linux", Platform: linuxX64, Digest: r1State.Digest, Size: r1State.Size}},
+	}
+	r2 := &result{
+		Name: "linux", ID: "img-r2", While: readyState.Digest, Used: true,
+		Report: api.ImageBuiltRequest{Build: "b-2", Manifest: &api.ImageManifest{Name: "linux", Platform: linuxX64, Digest: r2State.Digest, Size: r2State.Size}},
+	}
+	rawRec, err := json.Marshal(record{
+		Ready:   map[string]api.ImageSpec{"linux": readySpec},
+		Results: []*result{r1, r2},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(imgDir, recordFile), rawRec, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	bCtx, bCancel := context.WithCancel(t.Context())
+	defer bCancel()
+	b, err := blob.Open(bCtx, blob.Options{
+		Tiers: []config.Tier{
+			{Path: fast, Kind: "ssd", Max: 100 * mib},
+			{Path: slow, Kind: "hdd", Max: 100 * mib},
+		},
+		Log:   slog.New(slog.DiscardHandler),
+		Space: space,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := New(Options{Dir: imgDir, Blobs: b, Log: slog.New(slog.DiscardHandler)})
+
+	// Part 1: cancel Restore while ready promotion is blocked in Space; holds on
+	// results must be released and restored must remain false.
+	idleBefore := b.Idle(fast)
+	blockSpace.Store(true)
+	ctx1, cancel1 := context.WithCancel(bCtx)
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		mgr.Restore(ctx1)
+	}()
+	<-promoting
+	cancel1()
+	<-done1
+	if got := b.Idle(fast); got != idleBefore {
+		close(unblock)
+		t.Fatalf("Idle(fast) after canceled Restore = %d, want %d (leaked hold)", got, idleBefore)
+	}
+	close(unblock)
+	blockSpace.Store(false)
+
+	mgr.mu.Lock()
+	if mgr.restored {
+		mgr.mu.Unlock()
+		t.Fatal("canceled Restore marked restored=true")
+	}
+	if len(mgr.kept.Ready) != 1 || len(mgr.kept.Results) != 2 {
+		mgr.mu.Unlock()
+		t.Fatalf("canceled Restore dropped state: ready=%d results=%d", len(mgr.kept.Ready), len(mgr.kept.Results))
+	}
+	mgr.mu.Unlock()
+
+	// Part 2: simulate a partial restore that already pinned Results[0] and the
+	// ready image before cancellation, then run Restore again to completion.
+	mgr.mu.Lock()
+	mgr.kept.Results[0].release = b.Hold(r1State.Digest)
+	if mgr.kept.Results[0].release == nil {
+		mgr.mu.Unlock()
+		t.Fatal("expected Hold(r1) to succeed")
+	}
+	readyPath, readyRelease, err := b.Pin(bCtx, readyState.Digest)
+	if err != nil {
+		mgr.mu.Unlock()
+		t.Fatal(err)
+	}
+	mgr.state("linux").ready = &local{digest: readyState.Digest, path: readyPath, users: 1, release: readyRelease}
+	mgr.mu.Unlock()
+
+	mgr.Restore(bCtx)
+	b.Delete(readyState.Digest, r1State.Digest, r2State.Digest)
+	for name, d := range map[string]string{"ready": readyState.Digest, "r1": r1State.Digest, "r2": r2State.Digest} {
+		f, err := b.Open(d)
+		if err != nil {
+			t.Fatalf("%s was lost before release: %v", name, err)
+		}
+		_ = f.Close()
+	}
+
+	// Releasing each image once must delete every blob (no double pin).
+	mgr.mu.Lock()
+	mgr.use("linux", nil, api.ImageSpec{})
+	mgr.forget(func(*result) bool { return true })
+	mgr.mu.Unlock()
+	for name, d := range map[string]string{"ready": readyState.Digest, "r1": r1State.Digest, "r2": r2State.Digest} {
+		if f, err := b.Open(d); err == nil {
+			_ = f.Close()
+			t.Errorf("%s remained after single release (double pin)", name)
+		}
+	}
+}
+
+func TestImportKeepsSourceOnSaveFailure(t *testing.T) {
+	t.Parallel()
+	x := newMachine(t)
+	x.cloud("")
+	// Drive the first report ourselves so a second scan cannot claim the source.
+	x.initManager()
+	x.want(api.ImageSpec{Name: "linux", Platform: linuxX64})
+	if err := os.MkdirAll(filepath.Join(x.dir, importDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(x.dir, importDir, "linux")
+	if err := os.WriteFile(dst, x.files["/noble/cloud.img"], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Block saving images.json by placing a directory at images.json.new.
+	blocker := filepath.Join(x.dir, recordFile+".new")
+	if err := os.Mkdir(blocker, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	x.take(t.Context(), "linux")
+	if _, err := os.Stat(dst); err != nil {
+		t.Fatalf("import source was removed after failed save: %v", err)
+	}
+
+	// Once saving works again, reporting the result persists images.json and
+	// cleans up the retained import source file.
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if len(x.kept.Results) != 1 {
+		t.Fatalf("expected one pending import, got %d", len(x.kept.Results))
+	}
+	x.tell(t.Context(), x.kept.Results[0])
+	x.eventually("the imported image report", func() bool {
+		if _, err := os.Stat(dst); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		got, err := load(x.dir)
+		return err == nil && len(got.Results) == 1 && got.Results[0].ID == "img-imported"
+	})
+}
+
+func TestRestoreResultsWaitForVerificationAndPreserveHDD(t *testing.T) {
+	t.Parallel()
+	const mib = 1 << 20
+	fast, slow, imgDir := t.TempDir(), t.TempDir(), t.TempDir()
+	space := func(string) (hostinfo.Disk, error) { return hostinfo.Disk{Total: 1 << 40, Free: 1 << 40}, nil }
+	writeRawBlob := func(tier, digest string, synced bool, data []byte) string {
+		t.Helper()
+		h := strings.TrimPrefix(digest, "sha256:")
+		if !synced {
+			h += ".new"
+		}
+		p := filepath.Join(tier, "blobs", h[:2], h)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	digestOf := func(data []byte) string {
+		sum := sha256.Sum256(data)
+		return "sha256:" + hex.EncodeToString(sum[:])
+	}
+
+	validNewData := bytes.Repeat([]byte("V"), 2*mib)
+	corruptNewData := bytes.Repeat([]byte("C"), mib)
+	hddData := bytes.Repeat([]byte("H"), mib)
+	missingData := bytes.Repeat([]byte("M"), mib)
+	dValidNew := digestOf(validNewData)
+	dCorruptNew := digestOf(corruptNewData)
+	dHDD := digestOf(hddData)
+	dMissing := digestOf(missingData)
+
+	corruptBytes := bytes.Clone(corruptNewData)
+	corruptBytes[0] ^= 0xff
+	writeRawBlob(slow, dValidNew, false, validNewData)
+	writeRawBlob(fast, dCorruptNew, false, corruptBytes)
+	writeRawBlob(slow, dHDD, true, hddData)
+
+	rec := record{
+		Results: []*result{
+			{Name: "valid-new", Report: api.ImageBuiltRequest{Build: "b-1", Manifest: &api.ImageManifest{Name: "valid-new", Platform: linuxX64, Digest: dValidNew, Size: int64(len(validNewData))}}},
+			{Name: "corrupt-new", Report: api.ImageBuiltRequest{Build: "b-2", Manifest: &api.ImageManifest{Name: "corrupt-new", Platform: linuxX64, Digest: dCorruptNew, Size: int64(len(corruptNewData))}}},
+			{Name: "demoted-hdd", Report: api.ImageBuiltRequest{Build: "b-3", Manifest: &api.ImageManifest{Name: "demoted-hdd", Platform: linuxX64, Digest: dHDD, Size: int64(len(hddData))}}},
+			{Name: "missing", Report: api.ImageBuiltRequest{Build: "b-4", Manifest: &api.ImageManifest{Name: "missing", Platform: linuxX64, Digest: dMissing, Size: int64(len(missingData))}}},
+		},
+	}
+	rawRec, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(imgDir, recordFile), rawRec, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	bCtx, bCancel := context.WithCancel(t.Context())
+	defer bCancel()
+	b, err := blob.Open(bCtx, blob.Options{
+		Tiers: []config.Tier{
+			{Path: fast, Kind: "ssd", Max: 100 * mib},
+			{Path: slow, Kind: "hdd", Max: 100 * mib},
+		},
+		Log:   slog.New(slog.DiscardHandler),
+		Space: space,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := New(Options{Dir: imgDir, Blobs: b, Log: slog.New(slog.DiscardHandler)})
+	finish := mgr.Hold()
+	finish(bCtx)
+
+	mgr.mu.Lock()
+	kept := make(map[string]*result, len(mgr.kept.Results))
+	for _, r := range mgr.kept.Results {
+		kept[r.Name] = r
+	}
+	mgr.mu.Unlock()
+
+	if kept["corrupt-new"] != nil {
+		t.Error("corrupt .new result was kept instead of forgotten")
+	}
+	if kept["missing"] != nil {
+		t.Error("missing result was kept instead of forgotten")
+	}
+	if kept["valid-new"] == nil || kept["valid-new"].release == nil {
+		t.Fatalf("valid .new result was not pinned: %+v", kept["valid-new"])
+	}
+	if kept["demoted-hdd"] == nil || kept["demoted-hdd"].release == nil {
+		t.Fatalf("demoted HDD result was not pinned: %+v", kept["demoted-hdd"])
+	}
+
+	// Neither HDD result should have been promoted to SSD.
+	for name, d := range map[string]string{"valid-new": dValidNew, "demoted-hdd": dHDD} {
+		h := strings.TrimPrefix(d, "sha256:")
+		for _, suffix := range []string{"", ".new"} {
+			if _, err := os.Stat(filepath.Join(fast, "blobs", h[:2], h+suffix)); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("%s was promoted to SSD: err=%v", name, err)
+			}
+		}
+	}
+
+	// Committing valid bytes for the previously corrupt .new digest must not
+	// inherit a leaked pendingPin.
+	w, err := b.Create(int64(len(corruptNewData)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(corruptNewData); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Commit(int64(len(corruptNewData))); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.Idle(fast); got != int64(len(corruptNewData)) {
+		t.Errorf("Idle(fast) after re-adding corrupt digest = %d, want %d (leaked pendingPin)", got, len(corruptNewData))
+	}
+
+	// Releasing each retained result once lets Delete remove both blobs (no double-pin).
+	b.Delete(dValidNew, dHDD)
+	mgr.mu.Lock()
+	mgr.forget(func(*result) bool { return true })
+	mgr.mu.Unlock()
+	for name, d := range map[string]string{"valid-new": dValidNew, "demoted-hdd": dHDD} {
+		if f, err := b.OpenDirect(d); err == nil {
+			_ = f.Close()
+			t.Errorf("%s remained after single release (possible double pin)", name)
+		}
+	}
+}
+
+func TestHoldProtectsBeforeFinishRestore(t *testing.T) {
+	t.Parallel()
+	const mib = 1 << 20
+	fast, imgDir := t.TempDir(), t.TempDir()
+	_, key, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	space := func(string) (hostinfo.Disk, error) { return hostinfo.Disk{Total: 1 << 40, Free: 1 << 40}, nil }
+	writeRawBlob := func(tier string, data []byte) api.BlobState {
+		t.Helper()
+		sum := sha256.Sum256(data)
+		digest := "sha256:" + hex.EncodeToString(sum[:])
+		h := strings.TrimPrefix(digest, "sha256:")
+		p := filepath.Join(tier, "blobs", h[:2], h)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return api.BlobState{Digest: digest, Size: int64(len(data))}
+	}
+
+	readyData := bytes.Repeat([]byte("R"), 4*mib)
+	resultData := bytes.Repeat([]byte("B"), 4*mib)
+	otherData := bytes.Repeat([]byte("O"), 2*mib)
+	readyState := writeRawBlob(fast, readyData)
+	resultState := writeRawBlob(fast, resultData)
+
+	readyDoc, err := json.Marshal(api.ImageManifest{Name: "linux", Platform: linuxX64, Digest: readyState.Digest, Size: readyState.Size, DiskGiB: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	readySpec := api.ImageSpec{
+		Name: "linux", Platform: linuxX64, Digest: readyState.Digest, Size: readyState.Size,
+		Manifest: string(readyDoc), Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(key, readyDoc)),
+	}
+	rec := record{
+		Ready: map[string]api.ImageSpec{"linux": readySpec},
+		Results: []*result{{
+			Name:   "linux",
+			ID:     "img-old",
+			While:  readyState.Digest,
+			Used:   true,
+			Report: api.ImageBuiltRequest{Build: "b-1", Manifest: &api.ImageManifest{Name: "linux", Platform: linuxX64, Digest: resultState.Digest, Size: resultState.Size}},
+		}},
+	}
+	rawRec, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(imgDir, recordFile), rawRec, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	bCtx, bCancel := context.WithCancel(t.Context())
+	defer bCancel()
+	b, err := blob.Open(bCtx, blob.Options{
+		Tiers: []config.Tier{{Path: fast, Kind: "ssd", Max: 10 * mib}},
+		Log:   slog.New(slog.DiscardHandler),
+		Space: space,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := New(Options{Dir: imgDir, Blobs: b, Log: slog.New(slog.DiscardHandler)})
+
+	// Acquire nonblocking holds before finish runs (mirrors host.Run before a.Run).
+	finish := mgr.Hold()
+	if got := b.Idle(fast); got != 0 {
+		t.Fatalf("Idle(fast) after Hold = %d, want 0", got)
+	}
+	// A concurrent write filling the remaining 2 MiB must not evict held blobs.
+	w, err := b.Create(int64(len(otherData)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(otherData); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Commit(int64(len(otherData))); err != nil {
+		t.Fatal(err)
+	}
+	// Writing more than available must fail with ErrFull rather than evicting held blobs.
+	if _, err := b.Create(4 * mib); !errors.Is(err, blob.ErrFull) {
+		t.Fatalf("Create while held = %v, want ErrFull", err)
+	}
+
+	// Canceling finish releases all holds and keeps restored=false.
+	canceled, stop := context.WithCancel(bCtx)
+	stop()
+	finish(canceled)
+	if got := b.Idle(fast); got != 10*mib {
+		t.Fatalf("Idle(fast) after canceled finish = %d, want %d", got, 10*mib)
+	}
+	mgr.mu.Lock()
+	if mgr.restored {
+		mgr.mu.Unlock()
+		t.Fatal("canceled finish marked restored=true")
+	}
+	mgr.mu.Unlock()
+
+	// Completing a fresh Hold+finish pins both once.
+	finish2 := mgr.Hold()
+	finish2(bCtx)
+	b.Delete(readyState.Digest, resultState.Digest)
+	mgr.mu.Lock()
+	mgr.use("linux", nil, api.ImageSpec{})
+	mgr.forget(func(*result) bool { return true })
+	mgr.mu.Unlock()
+	for name, d := range map[string]string{"ready": readyState.Digest, "result": resultState.Digest} {
+		if f, err := b.OpenDirect(d); err == nil {
+			_ = f.Close()
+			t.Errorf("%s remained after single release (double pin)", name)
+		}
+	}
+}
+
+func TestImportDelayedCleanupPreservesReplacement(t *testing.T) {
+	t.Parallel()
+	x := newMachine(t)
+	x.cloud("")
+	// Drive the first report ourselves so a second scan cannot claim the source.
+	x.initManager()
+	x.want(api.ImageSpec{Name: "linux", Platform: linuxX64})
+	if err := os.MkdirAll(filepath.Join(x.dir, importDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(x.dir, importDir, "linux")
+	if err := os.WriteFile(dst, x.files["/noble/cloud.img"], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Block saving images.json so cleanup is deferred until reporting succeeds.
+	blocker := filepath.Join(x.dir, recordFile+".new")
+	if err := os.Mkdir(blocker, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	x.take(t.Context(), "linux")
+	if _, err := os.Stat(dst); err != nil {
+		t.Fatalf("import source was removed after failed save: %v", err)
+	}
+
+	// Atomically replace dst with a newer import file (new inode and bytes).
+	newer := []byte("newer replacement image")
+	tmp := dst + ".replacement"
+	if err := os.WriteFile(tmp, newer, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if len(x.kept.Results) != 1 {
+		t.Fatalf("expected one pending import, got %d", len(x.kept.Results))
+	}
+	x.tell(t.Context(), x.kept.Results[0])
+	x.eventually("the imported image report", func() bool {
+		got, err := load(x.dir)
+		return err == nil && len(got.Results) == 1 && got.Results[0].ID == "img-imported"
+	})
+	got, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatalf("delayed cleanup deleted replacement import file: %v", err)
+	}
+	if !bytes.Equal(got, newer) {
+		t.Fatalf("replacement content changed: got %q, want %q", got, newer)
+	}
+
+	// Direct identity checks: changed mtime/size and symlink are preserved; exact match is removed.
+	info, err := os.Lstat(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp, ok := stampFile(dst, info)
+	if !ok {
+		t.Fatal("missing import identity")
+	}
+	future := info.ModTime().Add(time.Minute)
+	if err := os.Chtimes(dst, future, future); err != nil {
+		t.Fatal(err)
+	}
+	x.Manager.removeImport(dst, stamp)
+	if _, err := os.Lstat(dst); err != nil {
+		t.Fatalf("removeImport deleted file with changed mtime: %v", err)
+	}
+	link := filepath.Join(x.dir, importDir, "link")
+	if err := os.Symlink(dst, link); err != nil {
+		t.Fatal(err)
+	}
+	x.Manager.removeImport(link, stamp)
+	if _, err := os.Lstat(link); err != nil {
+		t.Fatalf("removeImport deleted symlink: %v", err)
+	}
+	cur, err := os.Lstat(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp, ok = stampFile(dst, cur)
+	if !ok {
+		t.Fatal("missing updated import identity")
+	}
+	x.Manager.removeImport(dst, stamp)
+	if _, err := os.Lstat(dst); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("removeImport did not delete matching file: %v", err)
+	}
+}
+
+func newMachineWithSpace(t *testing.T, beforeSpace func(string)) *machine {
+	t.Helper()
+	x := &machine{t: t, dir: t.TempDir(), remote: map[string][]byte{}, files: map[string][]byte{}, room: api.Resources{CPU: 16, MemoryMiB: 64 << 10}}
+	x.free.Store(1 << 40)
+	var err error
+	if _, x.key, err = ed25519.GenerateKey(nil); err != nil {
+		t.Fatal(err)
+	}
+	space := func(dir string) (hostinfo.Disk, error) {
+		if beforeSpace != nil {
+			beforeSpace(dir)
+		}
+		return hostinfo.Disk{Total: 1 << 40, Free: x.free.Load()}, nil
+	}
+	x.blobs, err = blob.Open(t.Context(), blob.Options{
+		Tiers: []config.Tier{{Path: t.TempDir()}}, Log: slog.New(slog.DiscardHandler),
+		Space: space,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { <-x.blobs.Done() })
+	x.web = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if b, ok := x.files[r.URL.Path]; ok {
+			_, _ = w.Write(b)
+		} else {
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(x.web.Close)
+	return x
+}
+
+func prepareImportDirs(t *testing.T, dir string) {
+	t.Helper()
+	for _, d := range []string{workDir, importDir} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func findStagedImports(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(dir, importDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), importClaimPrefix) {
+			out = append(out, filepath.Join(dir, importDir, e.Name()))
+		}
+	}
+	return out
+}
+
+func TestImportPreservesSourceOnFailuresAndRetriesAfterRestart(t *testing.T) {
+	t.Parallel()
+	rawFrom := func(t *testing.T, x *machine) []byte {
+		t.Helper()
+		qcow := filepath.Join(t.TempDir(), "src.qcow2")
+		raw := filepath.Join(t.TempDir(), "src.raw")
+		if err := errors.Join(os.WriteFile(qcow, x.files["/noble/cloud.img"], 0o600), disk.Convert(t.Context(), raw, disk.Raw, qcow)); err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	assertRetainedNoLoop := func(t *testing.T, x *machine, name, path string, want []byte) {
+		t.Helper()
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("source was lost: %v", err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("source content changed: got %d bytes, want %d bytes", len(got), len(want))
+		}
+		if staged := findStagedImports(t, x.dir); len(staged) != 0 {
+			t.Fatalf("unexpected staging files left behind: %v", staged)
+		}
+		x.Manager.mu.Lock()
+		next := x.Manager.nextImport(time.Now().Add(time.Minute))
+		x.Manager.mu.Unlock()
+		if next == name {
+			t.Fatalf("nextImport looped on failed %q within the same process", name)
+		}
+	}
+
+	t.Run("capacity full and restart retry", func(t *testing.T) {
+		t.Parallel()
+		x := newMachine(t)
+		x.cloud("")
+		x.free.Store(0)
+		// Drive the failed take ourselves so Run init and background scans cannot race it.
+		x.initManager()
+		prepareImportDirs(t, x.dir)
+		x.want(api.ImageSpec{Name: "linux", Platform: linuxX64})
+		src := filepath.Join(x.dir, importDir, "linux")
+		data := x.files["/noble/cloud.img"]
+		past := time.Now().Add(-time.Minute)
+		if err := errors.Join(os.WriteFile(src, data, 0o600), os.Chtimes(src, past, past)); err != nil {
+			t.Fatal(err)
+		}
+		x.take(t.Context(), "linux")
+		if s := x.state("linux"); s.Phase != "failed" {
+			t.Fatalf("state = %+v, want failed", s)
+		}
+		assertRetainedNoLoop(t, x, "linux", src, data)
+
+		// After restart with free space restored, the retained file is retried and imported.
+		x.free.Store(1 << 40)
+		x.start(nil)
+		x.want(api.ImageSpec{Name: "linux", Platform: linuxX64})
+		x.eventually("retry import after restart", func() bool {
+			return len(x.reported()) == 1 && x.reported()[0].Manifest != nil
+		})
+		if _, err := os.Stat(src); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected source to be removed after successful retry, got %v", err)
+		}
+		if staged := findStagedImports(t, x.dir); len(staged) != 0 {
+			t.Fatalf("unexpected staging files after retry: %v", staged)
+		}
+	})
+
+	t.Run("conversion failure overlay", func(t *testing.T) {
+		t.Parallel()
+		x := newMachine(t)
+		x.cloud("")
+		x.initManager()
+		prepareImportDirs(t, x.dir)
+		x.want(api.ImageSpec{Name: "linux", Platform: linuxX64})
+		base := filepath.Join(t.TempDir(), "base.qcow2")
+		src := filepath.Join(x.dir, importDir, "linux")
+		if err := errors.Join(os.WriteFile(base, x.files["/noble/cloud.img"], 0o600), disk.CreateOverlay(src, base, 1<<30)); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		x.take(t.Context(), "linux")
+		if s := x.state("linux"); s.Phase != "failed" {
+			t.Fatalf("state = %+v, want failed", s)
+		}
+		assertRetainedNoLoop(t, x, "linux", src, data)
+	})
+
+	t.Run("store failure on raw conversion space check", func(t *testing.T) {
+		t.Parallel()
+		x := newMachine(t)
+		x.cloud("")
+		x.initManager()
+		prepareImportDirs(t, x.dir)
+		x.want(api.ImageSpec{Name: "windows", Platform: windowsX64})
+		data := rawFrom(t, x)
+		src := filepath.Join(x.dir, importDir, "windows")
+		if err := os.WriteFile(src, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		x.free.Store(0)
+		x.take(t.Context(), "windows")
+		if s := x.state("windows"); s.Phase != "failed" {
+			t.Fatalf("state = %+v, want failed", s)
+		}
+		assertRetainedNoLoop(t, x, "windows", src, data)
+	})
+
+	t.Run("context canceled restores source", func(t *testing.T) {
+		t.Parallel()
+		var armed atomic.Bool
+		entered := make(chan struct{})
+		proceed := make(chan struct{})
+		var once sync.Once
+		x := newMachineWithSpace(t, func(string) {
+			if armed.Load() {
+				once.Do(func() {
+					close(entered)
+					<-proceed
+				})
+			}
+		})
+		x.cloud("")
+		x.initManager()
+		prepareImportDirs(t, x.dir)
+		x.want(api.ImageSpec{Name: "windows", Platform: windowsX64})
+		data := rawFrom(t, x)
+		src := filepath.Join(x.dir, importDir, "windows")
+		if err := os.WriteFile(src, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		armed.Store(true)
+		go func() {
+			defer close(done)
+			x.take(ctx, "windows")
+		}()
+		<-entered
+		cancel()
+		close(proceed)
+		<-done
+		assertRetainedNoLoop(t, x, "windows", src, data)
+	})
+
+	t.Run("refused after save failure preserves source and retries on restart", func(t *testing.T) {
+		t.Parallel()
+		x := newMachine(t)
+		x.cloud("")
+		blocker := filepath.Join(x.dir, recordFile+".new")
+		if err := os.Mkdir(blocker, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		x.set(func() { x.answer = httpjson.Errorf(api.CodeForbidden, "denied") })
+		x.initManager()
+		prepareImportDirs(t, x.dir)
+		x.want(api.ImageSpec{Name: "linux", Platform: linuxX64})
+		src := filepath.Join(x.dir, importDir, "linux")
+		data := x.files["/noble/cloud.img"]
+		past := time.Now().Add(-time.Minute)
+		if err := errors.Join(os.WriteFile(src, data, 0o600), os.Chtimes(src, past, past)); err != nil {
+			t.Fatal(err)
+		}
+		x.take(t.Context(), "linux")
+		if len(x.kept.Results) != 1 {
+			t.Fatalf("expected one pending import, got %d", len(x.kept.Results))
+		}
+		x.tell(t.Context(), x.kept.Results[0])
+		if s := x.state("linux"); s.Phase != "failed" || !strings.Contains(s.Message, "denied") {
+			t.Fatalf("state = %+v, want failed with denied", s)
+		}
+		if err := os.Remove(blocker); err != nil {
+			t.Fatal(err)
+		}
+		assertRetainedNoLoop(t, x, "linux", src, data)
+
+		// After restart with permission granted, the retained file is imported cleanly.
+		x.set(func() { x.answer = nil })
+		x.start(nil)
+		x.want(api.ImageSpec{Name: "linux", Platform: linuxX64})
+		x.eventually("import after restart", func() bool {
+			return len(x.reported()) == 1 && x.reported()[0].Manifest != nil
+		})
+		if _, err := os.Stat(src); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected source removed after accepted import, got %v", err)
+		}
+	})
+}
+
+func TestImportClaimProtectsConcurrentReplacement(t *testing.T) {
+	t.Parallel()
+	makeRaw := func(t *testing.T, x *machine) []byte {
+		t.Helper()
+		qcow := filepath.Join(t.TempDir(), "src.qcow2")
+		raw := filepath.Join(t.TempDir(), "src.raw")
+		if err := errors.Join(os.WriteFile(qcow, x.files["/noble/cloud.img"], 0o600), disk.Convert(t.Context(), raw, disk.Raw, qcow)); err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	runPaused := func(t *testing.T, setup func(x *machine, src string, orig []byte), whilePaused func(x *machine, src string, staged string, newer []byte)) (*machine, string, []byte) {
+		t.Helper()
+		var armed atomic.Bool
+		entered := make(chan struct{})
+		proceed := make(chan struct{})
+		var once sync.Once
+		x := newMachineWithSpace(t, func(string) {
+			if armed.Load() {
+				once.Do(func() {
+					close(entered)
+					<-proceed
+				})
+			}
+		})
+		x.cloud("")
+		x.initManager()
+		prepareImportDirs(t, x.dir)
+		x.want(api.ImageSpec{Name: "windows", Platform: windowsX64})
+		orig := makeRaw(t, x)
+		src := filepath.Join(x.dir, importDir, "windows")
+		if err := os.WriteFile(src, orig, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if setup != nil {
+			setup(x, src, orig)
+		}
+		done := make(chan struct{})
+		armed.Store(true)
+		go func() {
+			defer close(done)
+			x.take(t.Context(), "windows")
+		}()
+		<-entered
+		if _, err := os.Lstat(src); !errors.Is(err, os.ErrNotExist) {
+			close(proceed)
+			<-done
+			t.Fatalf("expected %s to be claimed into private staging name, got err=%v", src, err)
+		}
+		staged := findStagedImports(t, x.dir)
+		if len(staged) != 1 {
+			close(proceed)
+			<-done
+			t.Fatalf("expected 1 staged import file, got %v", staged)
+		}
+		newer := []byte("brand new replacement import")
+		tmp := src + ".tmp"
+		if err := errors.Join(os.WriteFile(tmp, newer, 0o600), os.Rename(tmp, src)); err != nil {
+			close(proceed)
+			<-done
+			t.Fatal(err)
+		}
+		if whilePaused != nil {
+			whilePaused(x, src, staged[0], newer)
+		}
+		close(proceed)
+		<-done
+		return x, src, newer
+	}
+
+	t.Run("success removes only staged file", func(t *testing.T) {
+		t.Parallel()
+		x, src, newer := runPaused(t, nil, nil)
+		got, err := os.ReadFile(src)
+		if err != nil || !bytes.Equal(got, newer) {
+			t.Fatalf("replacement corrupted or deleted: err=%v got=%q want=%q", err, got, newer)
+		}
+		if staged := findStagedImports(t, x.dir); len(staged) != 0 {
+			t.Fatalf("staged file was not removed after success: %v", staged)
+		}
+		if len(x.kept.Results) != 1 {
+			t.Fatalf("expected one pending import, got %d", len(x.kept.Results))
+		}
+		x.tell(t.Context(), x.kept.Results[0])
+		if r := x.reported(); len(r) != 1 || r[0].Manifest == nil {
+			t.Fatalf("expected report for original import, got %+v", r)
+		}
+	})
+
+	t.Run("failure does not overwrite replacement", func(t *testing.T) {
+		t.Parallel()
+		var origCopy []byte
+		x, src, newer := runPaused(t, func(_ *machine, _ string, orig []byte) {
+			origCopy = orig
+		}, func(x *machine, _ string, _ string, _ []byte) {
+			x.free.Store(0)
+		})
+		got, err := os.ReadFile(src)
+		if err != nil || !bytes.Equal(got, newer) {
+			t.Fatalf("replacement overwritten or deleted: err=%v got=%q want=%q", err, got, newer)
+		}
+		staged := findStagedImports(t, x.dir)
+		if len(staged) != 1 {
+			t.Fatalf("expected failed original to be kept at staging path, got %v", staged)
+		}
+		if gotOrig, err := os.ReadFile(staged[0]); err != nil || !bytes.Equal(gotOrig, origCopy) {
+			t.Fatalf("staged original lost or changed: err=%v got=%d want=%d", err, len(gotOrig), len(origCopy))
+		}
+		if s := x.state("windows"); s.Phase != "failed" {
+			t.Fatalf("state = %+v, want failed", s)
+		}
+	})
+
+	t.Run("delayed save accepted removes only staged file", func(t *testing.T) {
+		t.Parallel()
+		var blocker string
+		x, src, newer := runPaused(t, func(x *machine, _ string, _ []byte) {
+			blocker = filepath.Join(x.dir, recordFile+".new")
+			if err := os.Mkdir(blocker, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}, nil)
+		got, err := os.ReadFile(src)
+		if err != nil || !bytes.Equal(got, newer) {
+			t.Fatalf("replacement changed after save failure: err=%v got=%q want=%q", err, got, newer)
+		}
+		if staged := findStagedImports(t, x.dir); len(staged) != 1 {
+			t.Fatalf("expected original kept at staging path during delayed save, got %v", staged)
+		}
+		if err := os.Remove(blocker); err != nil {
+			t.Fatal(err)
+		}
+		if len(x.kept.Results) != 1 {
+			t.Fatalf("expected one pending import, got %d", len(x.kept.Results))
+		}
+		x.tell(t.Context(), x.kept.Results[0])
+		rec, err := load(x.dir)
+		if err != nil || len(rec.Results) != 1 || rec.Results[0].ID != "img-imported" || len(findStagedImports(t, x.dir)) != 0 {
+			t.Fatalf("expected accepted report and staged cleanup: err=%v rec=%+v staged=%v", err, rec, findStagedImports(t, x.dir))
+		}
+		got, err = os.ReadFile(src)
+		if err != nil || !bytes.Equal(got, newer) {
+			t.Fatalf("replacement changed after delayed cleanup: err=%v got=%q want=%q", err, got, newer)
+		}
+	})
+
+	t.Run("delayed save refused preserves both replacement and staged original", func(t *testing.T) {
+		t.Parallel()
+		var blocker string
+		x, src, newer := runPaused(t, func(x *machine, _ string, _ []byte) {
+			blocker = filepath.Join(x.dir, recordFile+".new")
+			if err := os.Mkdir(blocker, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			x.set(func() { x.answer = httpjson.Errorf(api.CodeForbidden, "nope") })
+		}, nil)
+		if err := os.Remove(blocker); err != nil {
+			t.Fatal(err)
+		}
+		if len(x.kept.Results) != 1 {
+			t.Fatalf("expected one pending import, got %d", len(x.kept.Results))
+		}
+		x.tell(t.Context(), x.kept.Results[0])
+		if s := x.state("windows"); s.Phase != "failed" || !strings.Contains(s.Message, "nope") {
+			t.Fatalf("state = %+v, want failed with nope", s)
+		}
+		got, err := os.ReadFile(src)
+		if err != nil || !bytes.Equal(got, newer) {
+			t.Fatalf("replacement changed after refusal: err=%v got=%q want=%q", err, got, newer)
+		}
+		if staged := findStagedImports(t, x.dir); len(staged) != 1 {
+			t.Fatalf("expected refused staged original to remain preserved, got %v", staged)
+		}
+	})
+}
+
+func TestImportRecoverOnRestart(t *testing.T) {
+	t.Parallel()
+	for _, bad := range []string{
+		"linux",
+		"linux.part",
+		importClaimPrefix + "short-linux",
+		importClaimPrefix + "0123456789abcdef-",
+		importClaimPrefix + "0123456789abcdef-../evil",
+		importClaimPrefix + "0123456789abcdef-.",
+		importClaimPrefix + "0123456789abcdef-..",
+		importClaimPrefix + "0123456789abcdef-foo.part",
+		importClaimPrefix + "0123456789ABCDEF-linux",
+	} {
+		if name, ok := parseClaimName(bad); ok {
+			t.Errorf("parseClaimName(%q) = (%q, true), want false", bad, name)
+		}
+	}
+	if name, ok := parseClaimName(importClaimPrefix + "0123456789abcdef-my-img-24.04"); !ok || name != "my-img-24.04" {
+		t.Fatalf("parseClaimName valid = (%q, %v)", name, ok)
+	}
+
+	x := newMachine(t)
+	x.cloud("")
+	dir := filepath.Join(x.dir, importDir)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := newClaimName("linux")
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged := filepath.Join(dir, claim)
+	orig := filepath.Join(dir, "linux")
+	data := x.files["/noble/cloud.img"]
+	past := time.Now().Add(-time.Minute)
+	if err := errors.Join(os.WriteFile(staged, data, 0o600), os.Chtimes(staged, past, past)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: orphan staged file is restored and imported on startup.
+	stop := x.start(nil)
+	x.want(api.ImageSpec{Name: "linux", Platform: linuxX64})
+	x.eventually("recovered import report", func() bool {
+		return len(x.reported()) == 1 && x.reported()[0].Manifest != nil
+	})
+	if left := findStagedImports(t, x.dir); len(left) != 0 {
+		t.Fatalf("staged file left behind after recovery: %v", left)
+	}
+	stop()
+
+	// Case 2: orphan staged file does not overwrite a newer file at orig.
+	claim2, err := newClaimName("linux")
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged2 := filepath.Join(dir, claim2)
+	oldBytes := []byte("older orphan")
+	newBytes := []byte("newer file")
+	if err := errors.Join(os.WriteFile(staged2, oldBytes, 0o600), os.WriteFile(orig, newBytes, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	x.Manager.recoverImports()
+	if got, err := os.ReadFile(orig); err != nil || !bytes.Equal(got, newBytes) {
+		t.Fatalf("recoverImports overwrote orig: err=%v got=%q", err, got)
+	}
+	if got, err := os.ReadFile(staged2); err != nil || !bytes.Equal(got, oldBytes) {
+		t.Fatalf("recoverImports lost orphan staged file: err=%v got=%q", err, got)
+	}
+	if err := os.Remove(staged2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 3: crash between Link and Remove (same inode at staged and orig) removes only staged link.
+	claim3, err := newClaimName("linux")
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged3 := filepath.Join(dir, claim3)
+	if err := os.Link(orig, staged3); err != nil {
+		t.Fatal(err)
+	}
+	x.Manager.recoverImports()
+	if _, err := os.Lstat(staged3); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected duplicate staged link to be removed, got %v", err)
+	}
+	if got, err := os.ReadFile(orig); err != nil || !bytes.Equal(got, newBytes) {
+		t.Fatalf("orig was damaged during duplicate link cleanup: err=%v got=%q", err, got)
+	}
+}
+
+func TestHoldFinishConcurrentNoDoubleRelease(t *testing.T) {
+	t.Parallel()
+	const mib = 1 << 20
+	fast, imgDir := t.TempDir(), t.TempDir()
+	_, key, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	space := func(string) (hostinfo.Disk, error) { return hostinfo.Disk{Total: 1 << 40, Free: 1 << 40}, nil }
+	writeRawBlob := func(tier string, data []byte) api.BlobState {
+		t.Helper()
+		sum := sha256.Sum256(data)
+		digest := "sha256:" + hex.EncodeToString(sum[:])
+		h := strings.TrimPrefix(digest, "sha256:")
+		p := filepath.Join(tier, "blobs", h[:2], h)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return api.BlobState{Digest: digest, Size: int64(len(data))}
+	}
+
+	readyData := bytes.Repeat([]byte("R"), 2*mib)
+	resultData := bytes.Repeat([]byte("B"), 2*mib)
+	readyState := writeRawBlob(fast, readyData)
+	resultState := writeRawBlob(fast, resultData)
+
+	readyDoc, err := json.Marshal(api.ImageManifest{Name: "linux", Platform: linuxX64, Digest: readyState.Digest, Size: readyState.Size, DiskGiB: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	readySpec := api.ImageSpec{
+		Name: "linux", Platform: linuxX64, Digest: readyState.Digest, Size: readyState.Size,
+		Manifest: string(readyDoc), Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(key, readyDoc)),
+	}
+	rec := record{
+		Ready: map[string]api.ImageSpec{"linux": readySpec},
+		Results: []*result{{
+			Name: "linux", ID: "img-old", While: readyState.Digest, Used: true,
+			Report: api.ImageBuiltRequest{Build: "b-1", Manifest: &api.ImageManifest{Name: "linux", Platform: linuxX64, Digest: resultState.Digest, Size: resultState.Size}},
+		}},
+	}
+	rawRec, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(imgDir, recordFile), rawRec, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	b, err := blob.Open(t.Context(), blob.Options{
+		Tiers: []config.Tier{{Path: fast, Kind: "ssd", Max: 10 * mib}},
+		Log:   slog.New(slog.DiscardHandler),
+		Space: space,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 16
+	runConcurrent := func(finish func(context.Context), ctx context.Context) {
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				finish(ctx)
+			}()
+		}
+		close(start)
+		wg.Wait()
+	}
+
+	// Case 1: Restore completes before concurrent finish calls run while finish's
+	// pendingRestore still has populated hold maps.
+	mgr1 := New(Options{Dir: imgDir, Blobs: b, Log: slog.New(slog.DiscardHandler)})
+	finish1 := mgr1.Hold()
+	mgr1.Restore(t.Context())
+	runConcurrent(finish1, t.Context())
+	if got := b.Idle(fast); got != 0 {
+		t.Fatalf("Idle(fast) after Restore + concurrent finish = %d, want 0", got)
+	}
+	mgr1.mu.Lock()
+	mgr1.use("linux", nil, api.ImageSpec{})
+	mgr1.forget(func(*result) bool { return true })
+	mgr1.mu.Unlock()
+	if got := b.Idle(fast); got != 4*mib {
+		t.Fatalf("Idle(fast) after releasing pins = %d, want %d", got, 4*mib)
+	}
+
+	// Case 2: concurrent finish calls when restored is initially false.
+	mgr2 := New(Options{Dir: imgDir, Blobs: b, Log: slog.New(slog.DiscardHandler)})
+	finish2 := mgr2.Hold()
+	runConcurrent(finish2, t.Context())
+	if got := b.Idle(fast); got != 0 {
+		t.Fatalf("Idle(fast) after concurrent finish = %d, want 0", got)
+	}
+	b.Delete(readyState.Digest, resultState.Digest)
+	mgr2.mu.Lock()
+	mgr2.use("linux", nil, api.ImageSpec{})
+	mgr2.forget(func(*result) bool { return true })
+	mgr2.mu.Unlock()
+	for name, d := range map[string]string{"ready": readyState.Digest, "result": resultState.Digest} {
+		if f, err := b.OpenDirect(d); err == nil {
+			_ = f.Close()
+			t.Errorf("%s remained after single release (possible double pin)", name)
+		}
+	}
+}
+
+func TestImportDetectsNewInodeWithSameMtime(t *testing.T) {
+	t.Parallel()
+	x := newMachine(t)
+	x.cloud("")
+	x.free.Store(0)
+	x.initManager()
+	prepareImportDirs(t, x.dir)
+	x.want(api.ImageSpec{Name: "linux", Platform: linuxX64})
+
+	src := filepath.Join(x.dir, importDir, "linux")
+	data := x.files["/noble/cloud.img"]
+	past := time.Now().Add(-time.Minute).Truncate(time.Second)
+	if err := errors.Join(os.WriteFile(src, data, 0o644), os.Chtimes(src, past, past)); err != nil {
+		t.Fatal(err)
+	}
+	x.take(t.Context(), "linux")
+	if s := x.state("linux"); s.Phase != "failed" {
+		t.Fatalf("state = %+v, want failed", s)
+	}
+	x.Manager.mu.Lock()
+	if got := x.Manager.nextImport(past.Add(time.Minute)); got != "" {
+		x.Manager.mu.Unlock()
+		t.Fatalf("nextImport looped on unchanged file: %q", got)
+	}
+	x.Manager.mu.Unlock()
+
+	// Replace with a brand-new inode that has the exact same mtime and byte size.
+	tmp := src + ".new"
+	if err := errors.Join(os.WriteFile(tmp, data, 0o644), os.Chtimes(tmp, past, past), os.Rename(tmp, src)); err != nil {
+		t.Fatal(err)
+	}
+	x.Manager.mu.Lock()
+	got := x.Manager.nextImport(past.Add(time.Minute))
+	x.Manager.mu.Unlock()
+	if got != "linux" {
+		t.Fatalf("nextImport did not detect new inode with identical mtime and size: got %q, want %q", got, "linux")
+	}
+
+	x.free.Store(1 << 40)
+	x.take(t.Context(), got)
+	if len(x.kept.Results) != 1 {
+		t.Fatalf("expected one pending import after replacement, got %d", len(x.kept.Results))
+	}
+	x.tell(t.Context(), x.kept.Results[0])
+	if r := x.reported(); len(r) != 1 || r[0].Manifest == nil {
+		t.Fatalf("expected report for replacement image, got %+v", r)
+	}
+}
+
+func TestCleanupRecognizesRestoredImportAfterRename(t *testing.T) {
+	dir := t.TempDir()
+	m := New(Options{Dir: dir, Log: slog.New(slog.DiscardHandler)})
+	checkDir := filepath.Join(dir, importDir)
+	if err := os.Mkdir(checkDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(checkDir, "disk")
+	if err := os.WriteFile(path, []byte("image"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	staged, stamp, ok := m.claimImport("disk", path)
+	if !ok {
+		t.Fatal("claim failed")
+	}
+	if restored, err := m.restoreImport(staged, path); !restored || err != nil {
+		t.Fatalf("restore failed: %v", err)
+	}
+	m.removeImport(path, stamp)
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("accepted file still present: %v", err)
 	}
 }

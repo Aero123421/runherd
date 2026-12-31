@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os/exec"
 	"path/filepath"
@@ -27,7 +28,6 @@ import (
 	"github.com/Aero123421/runherd/internal/config"
 	"github.com/Aero123421/runherd/internal/guestbin"
 	"github.com/Aero123421/runherd/internal/hostinfo"
-	"github.com/Aero123421/runherd/internal/id"
 	"github.com/Aero123421/runherd/internal/image"
 	"github.com/Aero123421/runherd/internal/presence"
 	"github.com/Aero123421/runherd/internal/private"
@@ -78,11 +78,21 @@ func Run(parent context.Context, cfg config.Agent, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	g, ctx := errgroup.WithContext(parent)
+	ctx, cancel := context.WithCancel(parent)
+	g, ctx := errgroup.WithContext(ctx)
 	blobs, err := blob.Open(ctx, blob.Options{Tiers: disks, DemoteAfter: cfg.Cache.DemoteAfter.D(), Log: log})
 	if err != nil {
+		cancel()
 		return err
 	}
+	restored := make(chan struct{})
+	g.Go(func() error { return runBlobUpkeep(ctx, blobs, restored) })
+	// Startup can fail before the normal shutdown path is reached.
+	wait := sync.OnceValue(g.Wait)
+	defer func() {
+		cancel()
+		_ = wait()
+	}()
 	store := cache.New(cache.Options{Blobs: blobs, Server: link, Peer: peerTLS, Log: log})
 	images := image.New(image.Options{Dir: ImageDir(cfg), Blobs: blobs, Bring: store.Bring, Server: link, HTTP: internet, Log: log})
 	b, err := openBackend(cfg, images, blobs.Space, log) // the cache makes room when an image needs it
@@ -104,27 +114,36 @@ func Run(parent context.Context, cfg config.Agent, log *slog.Logger) error {
 	if cfg.Mode == "shared" {
 		m.idle = presence.Watch(ctx, log).Idle
 	}
+	var peerListener net.Listener
 	if cfg.Peer.Listen != "off" {
 		l, err := net.Listen("tcp", cfg.Peer.Listen)
 		if err != nil {
 			// Others fetch from elsewhere or do without.
 			log.Error("other machines cannot copy cached data from this one", "error", err)
 		} else {
-			m.peers = true
-			g.Go(func() error { return store.ServePeers(ctx, l) })
+			peerListener = l
 		}
 	}
+	defer func() {
+		if peerListener != nil {
+			_ = peerListener.Close()
+		}
+	}()
 	end := func() error {
-		if err := g.Wait(); parent.Err() == nil {
+		if err := wait(); parent.Err() == nil {
 			return err
 		}
 		return nil
+	}
+	m.session, err = link.BeginSync()
+	if err != nil {
+		return err
 	}
 	if m.await(ctx) != nil {
 		return end()
 	}
 	a, err := agent.New(ctx, agent.Options{
-		Link: link, VMDir: cfg.VMDir, Backend: b, Cache: store, Log: log,
+		Link: link, Session: m.session, VMDir: cfg.VMDir, Backend: b, Cache: store, Log: log,
 		GuestBinary: func(p api.Platform) (string, error) { return guestbin.Extract(filepath.Join(cfg.DataDir, "guest"), p) },
 		Facts:       m.currentFacts, Wake: m.wake, Space: m.space,
 		State: func() api.AgentState {
@@ -139,9 +158,39 @@ func Run(parent context.Context, cfg config.Agent, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	g.Go(func() error { return blobs.Run(ctx) })
-	g.Go(func() error { return store.Run(ctx) })
-	g.Go(func() error { return images.Run(ctx) })
+	// Acquire nonblocking holds for persisted images before starting guest
+	// uploads (a.Run), serving peers, blob upkeep, or cache GC, without blocking
+	// startup on slow verification or HDD-to-SSD promotion.
+	var finishRestore func(context.Context)
+	if ctx.Err() == nil {
+		finishRestore = images.Hold()
+	}
+	g.Go(func() error {
+		if finishRestore != nil {
+			finishRestore(ctx)
+		}
+		close(restored)
+		if ctx.Err() != nil {
+			return nil
+		}
+		return images.Run(ctx)
+	})
+	if peerListener != nil {
+		l := peerListener
+		peerListener = nil
+		g.Go(func() error { return m.servePeers(ctx, restored, l, store.ServePeers) })
+	}
+	g.Go(func() error {
+		select {
+		case <-restored:
+			if ctx.Err() != nil {
+				return nil
+			}
+			return store.Run(ctx)
+		case <-ctx.Done():
+			return nil
+		}
+	})
 	g.Go(func() error { m.pass(ctx, images.Changed()); return nil })
 	if own != nil {
 		g.Go(func() error { return own.Run(ctx, room) })
@@ -151,6 +200,15 @@ func Run(parent context.Context, cfg config.Agent, log *slog.Logger) error {
 	g.Go(func() error { return a.Run(ctx) })
 	log.Info("ready", "machine", cfg.Name)
 	return end()
+}
+
+func runBlobUpkeep(ctx context.Context, blobs *blob.Store, restored <-chan struct{}) error {
+	select {
+	case <-restored:
+	case <-ctx.Done():
+	}
+	// Even on cancellation, Run waits for verification to release the tier locks.
+	return blobs.Run(ctx)
 }
 
 // Check finds out whether this machine can run VMs. It describes the machine and
@@ -259,11 +317,14 @@ func tiers(cfg config.Agent) ([]config.Tier, error) {
 // machine knows the condition of this machine and tells the agent when it
 // changes.
 type machine struct {
-	cfg       config.Agent
-	info      hostinfo.Info
-	backend   vm.Backend
-	link      *agent.Link
-	peers     bool // other machines can copy blobs from this one
+	session agent.SyncSession
+	cfg     config.Agent
+	info    hostinfo.Info
+	backend vm.Backend
+	link    interface {
+		Do(context.Context, string, string, any, any) (bool, error)
+		LocalAddr() (netip.Addr, error)
+	}
 	log       *slog.Logger
 	wake      chan struct{}
 	idle      func() time.Duration          // since its owner has used it
@@ -278,9 +339,40 @@ type machine struct {
 	free    peak
 
 	mu      sync.Mutex
+	peers   bool // ServePeers is running and other machines can copy blobs from this one
 	facts   api.Facts
 	problem string // why it cannot run VMs
 	state   api.AgentState
+}
+
+func (m *machine) setPeers(on bool) {
+	var peerURL string
+	if on {
+		peerURL = m.peerURL()
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.peers = on
+	if m.facts.PeerURL != peerURL {
+		m.facts.PeerURL = peerURL
+		m.poke()
+	}
+}
+
+func (m *machine) servePeers(ctx context.Context, restored <-chan struct{}, l net.Listener, serve func(context.Context, net.Listener) error) error {
+	select {
+	case <-restored:
+		if ctx.Err() != nil {
+			_ = l.Close()
+			return nil
+		}
+		m.setPeers(true)
+		defer m.setPeers(false)
+		return serve(ctx, l)
+	case <-ctx.Done():
+		_ = l.Close()
+		return nil
+	}
 }
 
 func (m *machine) currentFacts(context.Context) (api.Facts, error) {
@@ -327,10 +419,17 @@ func (m *machine) await(ctx context.Context) error {
 	for {
 		m.probe(ctx)
 		m.look()
-		if len(m.facts.Backends) > 0 {
+		m.mu.Lock()
+		facts, state := m.facts, m.state
+		m.mu.Unlock()
+		if len(facts.Backends) > 0 || ctx.Err() != nil {
 			return ctx.Err()
 		}
-		req := api.SyncRequest{Session: id.New("ses"), Seq: 1, Facts: m.facts, State: m.state, Instances: []api.InstanceStatus{}}
+		req := api.SyncRequest{
+			Facts: facts, State: state,
+			Instances: []api.InstanceStatus{}, InventoryIncomplete: true,
+		}
+		m.session.Stamp(&req)
 		if _, err := m.link.Do(ctx, http.MethodPost, "/agent/v1/sync", req, nil); err != nil && ctx.Err() == nil {
 			m.log.Warn("cannot reach the server", "error", err)
 		}
@@ -352,7 +451,10 @@ func (m *machine) probe(ctx context.Context) {
 		return
 	}
 	if err != nil && limited.Err() != nil {
-		if len(m.facts.Backends) > 0 {
+		m.mu.Lock()
+		hasBackend := len(m.facts.Backends) > 0
+		m.mu.Unlock()
+		if hasBackend {
 			return // it is only busy
 		}
 		err = errors.New("its hypervisor does not answer")
@@ -361,11 +463,22 @@ func (m *machine) probe(ctx context.Context) {
 	if err != nil {
 		facts, problem = m.describe(), "it cannot run VMs: "+err.Error()
 	}
-	if m.peers {
-		facts.PeerURL = m.peerURL()
+	m.mu.Lock()
+	peers := m.peers
+	m.mu.Unlock()
+	var peerURL string
+	if peers {
+		peerURL = m.peerURL()
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.peers {
+		if !peers {
+			// setPeers(true) ran while probe was resolving; keep its URL.
+			peerURL = m.facts.PeerURL
+		}
+		facts.PeerURL = peerURL
+	}
 	if problem != m.problem {
 		if problem != "" {
 			m.log.Error("this machine cannot run VMs", "error", err)

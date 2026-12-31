@@ -1,7 +1,9 @@
 package agent
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"maps"
@@ -9,6 +11,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,6 +21,7 @@ import (
 
 	"github.com/Aero123421/runherd/internal/api"
 	"github.com/Aero123421/runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/secrets"
 	"github.com/Aero123421/runherd/internal/vm"
 )
 
@@ -206,4 +211,152 @@ func TestAdoptBesideOthers(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
+}
+
+type recBackend struct {
+	vm.Backend
+	Cache
+	mu                        sync.Mutex
+	dir                       string
+	vms                       map[string]bool
+	started, destroyed, ended []string
+	saved                     record
+}
+
+func (b *recBackend) Start(_ context.Context, s vm.Spec) error {
+	b.mu.Lock()
+	if data, err := os.ReadFile(filepath.Join(b.dir, s.ID+".json")); err == nil {
+		_ = json.Unmarshal(data, &b.saved)
+	}
+	b.started, b.vms[s.ID] = append(b.started, s.ID), true
+	b.mu.Unlock()
+	return nil
+}
+func (b *recBackend) List(context.Context) (out []vm.State, _ error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for id, running := range b.vms {
+		out = append(out, vm.State{ID: id, Running: running})
+	}
+	return out, nil
+}
+func (b *recBackend) Destroy(_ context.Context, id string) error {
+	b.mu.Lock()
+	delete(b.vms, id)
+	b.destroyed = append(b.destroyed, id)
+	b.mu.Unlock()
+	return nil
+}
+func (b *recBackend) Images() vm.Images                          { return noImages{} }
+func (b *recBackend) Configure(context.Context, api.Reach) error { return nil }
+func (b *recBackend) Ended(id string)                            { b.mu.Lock(); b.ended = append(b.ended, id); b.mu.Unlock() }
+func (b *recBackend) Tiers() []api.TierState                     { return nil }
+func (b *recBackend) snap() (started, destroyed, ended []string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	started, destroyed, ended = slices.Clone(b.started), slices.Clone(b.destroyed), slices.Clone(b.ended)
+	for _, s := range [][]string{started, destroyed, ended} {
+		slices.Sort(s)
+	}
+	return started, destroyed, ended
+}
+
+// TestCreateSaveFailure ensures failed initial persistence prevents launch,
+// avoids retry loops, keeps terminal state, and never removes unowned paths.
+func TestCreateSaveFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vmDir, blocked := t.TempDir(), "ins-new"
+		var logs bytes.Buffer
+		var helpers atomic.Int32
+		b := &recBackend{dir: vmDir, vms: map[string]bool{"ins-kept": true, "ins-cancel": true, "ins-gone": false}}
+		a := &Agent{
+			Options: Options{
+				Backend: b, VMDir: vmDir, Cache: b, Log: slog.New(slog.NewTextHandler(&logs, nil)),
+				GuestBinary: func(api.Platform) (string, error) { helpers.Add(1); return "/guest", nil },
+				Facts:       func(context.Context) (api.Facts, error) { return api.Facts{}, nil },
+				State:       func() api.AgentState { return api.AgentState{} },
+			},
+			wake: make(chan struct{}, 1), instances: map[string]*instance{},
+		}
+		for _, id := range []string{"ins-kept", "ins-cancel", "ins-gone"} {
+			phase := api.PhaseRunning
+			if id == "ins-gone" {
+				phase = api.PhaseBooting
+			}
+			r := record{Spec: api.InstanceSpec{ID: id, BootSeconds: 60}, TokenHash: secrets.Hash(id), Status: api.InstanceStatus{ID: id, Phase: phase}, CreatedAt: time.Now(), HandedAt: time.Now()}
+			if err := a.newInstance(r).store(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := a.adopt(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		// Block after adopt (which removes unreadable ins-*.json files).
+		if err := os.MkdirAll(filepath.Join(vmDir, blocked+".json", "keep"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		asgn := &api.Assignment{MaxSeconds: 60}
+		resp := &api.SyncResponse{Revision: "rev-1", Instances: []api.InstanceSpec{
+			{ID: "ins-kept", BootSeconds: 60}, {ID: "ins-ok", BootSeconds: 60},
+			{ID: "ins-gone", BootSeconds: 60, Assignment: asgn}, {ID: blocked, BootSeconds: 60, Assignment: asgn},
+		}}
+		a.apply(t.Context(), resp)
+		synctest.Wait()
+
+		started, destroyed, ended := b.snap()
+		wantDestroyed := []string{"ins-cancel", "ins-gone"}
+		b.mu.Lock()
+		saved := b.saved
+		b.mu.Unlock()
+		if !slices.Equal(started, []string{"ins-ok"}) || helpers.Load() != 1 || saved.Spec.ID != "ins-ok" || saved.TokenHash == "" {
+			t.Fatalf("started=%v helpers=%d saved=%+v", started, helpers.Load(), saved)
+		}
+		if !slices.Equal(destroyed, wantDestroyed) || !slices.Equal(ended, wantDestroyed) {
+			t.Fatalf("destroyed=%v ended=%v, want %v", destroyed, ended, wantDestroyed)
+		}
+		req, err := a.request(t.Context())
+		if err != nil || !slices.ContainsFunc(req.Instances, func(s api.InstanceStatus) bool {
+			return s.ID == blocked && s.Phase == api.PhaseFailed && strings.Contains(s.Message, "could not save")
+		}) {
+			t.Fatalf("sync request=%+v err=%v", req.Instances, err)
+		}
+		a.mu.Lock()
+		n, k, g := a.instances[blocked], a.instances["ins-kept"], a.instances["ins-gone"]
+		if n == nil || !n.gone || !n.destroyed || n.assignment != nil || n.set(api.PhaseRunning, "") {
+			t.Fatalf("ins-new=%+v, want terminal gone/destroyed/unassigned", n)
+		}
+		n.assign(asgn)
+		if n.assignment != nil || k == nil || k.Status.Phase != api.PhaseRunning || g == nil || !g.gone || g.assignment != nil || a.instances["ins-cancel"] != nil {
+			t.Errorf("unexpected state: new=%+v kept=%+v gone=%+v cancel=%+v", n, k, g, a.instances["ins-cancel"])
+		}
+		a.mu.Unlock()
+		keptReq := post("")
+		keptReq.Header.Set("X-Runherd-Token", "ins-kept")
+		if _, err := a.caller(keptReq); err != nil || a.VMs() != 2 {
+			t.Errorf("caller(ins-kept)=%v VMs=%d, want nil and 2", err, a.VMs())
+		}
+
+		// Re-apply must not recreate ins-new or log another save error.
+		a.apply(t.Context(), resp)
+		synctest.Wait()
+		if started, _, _ = b.snap(); !slices.Equal(started, []string{"ins-ok"}) || helpers.Load() != 1 || strings.Count(logs.String(), "could not save the state of a VM") != 1 {
+			t.Fatalf("re-apply retried: started=%v helpers=%d logs:\n%s", started, helpers.Load(), logs.String())
+		}
+
+		// Dropping ins-new removes it without Destroy, Cache.Ended, or touching the blocking dir.
+		a.apply(t.Context(), &api.SyncResponse{Revision: "rev-2", Instances: []api.InstanceSpec{{ID: "ins-kept", BootSeconds: 60}, {ID: "ins-ok", BootSeconds: 60}}})
+		synctest.Wait()
+		if _, destroyed, ended = b.snap(); !slices.Equal(destroyed, wantDestroyed) || !slices.Equal(ended, wantDestroyed) {
+			t.Errorf("after drop destroyed=%v ended=%v", destroyed, ended)
+		}
+		if st, err := os.Stat(filepath.Join(vmDir, blocked+".json", "keep")); err != nil || !st.IsDir() || strings.Contains(logs.String(), "could not remove a VM record") {
+			t.Errorf("blocking path altered or remove error logged: st=%v err=%v logs:\n%s", st, err, logs.String())
+		}
+		a.mu.Lock()
+		left := len(a.instances)
+		a.mu.Unlock()
+		if a.VMs() != 2 || left != 2 {
+			t.Errorf("after drop VMs=%d instances=%d, want 2 and 2", a.VMs(), left)
+		}
+	})
 }

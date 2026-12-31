@@ -59,6 +59,30 @@ func testPolicy() policy {
 	}
 }
 
+func TestProxyPort(t *testing.T) {
+	p := testPolicy()
+	const self = "10.213.0.7"
+	ap := netip.MustParseAddrPort("10.0.5.20:3128")
+	p.reach.AllowProxy = &ap
+	for _, building := range []bool{false, true} {
+		rules := p.rules(netip.MustParseAddr(self), building)
+		q := packet{outbound, "TCP", self, "10.0.5.20", 50000, 3128}
+		if !verdict(t, rules, q) {
+			t.Fatal("proxy port is unreachable")
+		}
+		for _, other := range []packet{
+			{outbound, "UDP", self, q.remote, 50000, 3128},
+			{outbound, "TCP", self, q.remote, 50000, 3129},
+			{outbound, "TCP", self, "10.0.5.21", 50000, 3128},
+			{inbound, "TCP", self, q.remote, 50000, 3128},
+		} {
+			if verdict(t, rules, other) {
+				t.Errorf("unexpected proxy permission for %+v", other)
+			}
+		}
+	}
+}
+
 func TestRules(t *testing.T) {
 	const self = "10.213.0.7"
 	plain := testPolicy().rules(netip.MustParseAddr(self), false)
@@ -141,9 +165,54 @@ func TestRules(t *testing.T) {
 
 // The switch refuses stateful rules that deny.
 func TestOnlyAllowingRulesAreStateful(t *testing.T) {
-	for _, r := range testPolicy().rules(netip.MustParseAddr("10.213.0.7"), true) {
-		if r.Stateful && r.Action != allow {
-			t.Errorf("rule %+v", r)
+	p := testPolicy()
+	for _, localDNS := range []bool{false, true} {
+		p.localDNS = localDNS
+		for _, r := range p.rules(netip.MustParseAddr("10.213.0.7"), true) {
+			if r.Stateful && r.Action != allow {
+				t.Errorf("localDNS=%v rule %+v", localDNS, r)
+			}
+		}
+	}
+}
+
+func TestRulesLocalDNS(t *testing.T) {
+	const self = "10.213.0.7"
+	p := testPolicy()
+	p.localDNS = true
+	p.reach = api.Reach{Allow: prefixes("10.20.0.0/16"), Block: prefixes("130.92.0.0/16")}
+	rules := p.rules(netip.MustParseAddr(self), false)
+	out := func(protocol, remote string, port int) packet {
+		return packet{outbound, protocol, self, remote, 50000, port}
+	}
+	in := func(protocol, remote string, port int) packet {
+		return packet{inbound, protocol, self, remote, 50000, port}
+	}
+	for _, c := range []struct {
+		name string
+		packet
+		want bool
+	}{
+		{"host DNS UDP out", out("UDP", "10.213.0.1", 53), true},
+		{"host DNS UDP in", in("UDP", "10.213.0.1", 53), true},
+		{"host DNS TCP out", out("TCP", "10.213.0.1", 53), true},
+		{"host DNS TCP in", in("TCP", "10.213.0.1", 53), true},
+		{"agent guest port", out("TCP", "10.213.0.1", 7470), true},
+		{"other host port", out("TCP", "10.213.0.1", 445), false},
+		{"other guest DNS", out("UDP", "10.213.0.8", 53), false},
+		{"forged source to host DNS", packet{outbound, "UDP", "10.213.0.8", "10.213.0.1", 50000, 53}, false},
+		{"direct upstream private DNS blocked", out("UDP", "192.168.1.1", 53), false},
+		{"direct upstream private DNS TCP blocked", out("TCP", "192.168.1.1", 53), false},
+		{"private network still blocked", out("TCP", "192.168.1.2", 443), false},
+		{"host own public subnet still blocked", out("TCP", "8.8.4.5", 443), false},
+		{"allowed private network still works", out("TCP", "10.20.1.2", 5432), true},
+		{"blocked public network still blocked", out("TCP", "130.92.1.1", 443), false},
+		{"metadata still blocked", out("TCP", "169.254.169.254", 80), false},
+		{"IPv6 still blocked", packet{outbound, "TCP", "fe80::1", "2606:4700::1111", 50000, 443}, false},
+		{"public internet still allowed", out("TCP", "140.82.121.4", 443), true},
+	} {
+		if got := verdict(t, rules, c.packet); got != c.want {
+			t.Errorf("%s: allowed is %v, want %v", c.name, got, c.want)
 		}
 	}
 }

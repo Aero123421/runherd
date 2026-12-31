@@ -8,7 +8,9 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -21,8 +23,16 @@ import (
 // open it is an administrator, so the command line works on this machine without
 // any setup.
 func (p *adminPart) socket(ctx context.Context, s *Server) {
+	admin := p.api()
 	p.keep(ctx, s, "admin.sock", func() (net.Listener, error) { return adminListen(ctx, s.cfg.DataDir) }, &http.Server{
-		Handler: p.api(),
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Don't let ServeMux redirect a local command outside the admin API.
+			if !strings.HasPrefix(path.Clean(r.URL.Path), "/api/v1/") {
+				http.NotFound(w, r)
+				return
+			}
+			admin.ServeHTTP(w, r)
+		}),
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 			return auth.With(ctx, auth.Identity{Name: "local:" + adminPeer(c), Role: api.RoleAdmin})
 		},

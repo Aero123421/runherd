@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -33,14 +34,16 @@ import (
 
 // Server is one server process. Only the one that leads does anything.
 type Server struct {
-	cfg    config.Server
-	log    *slog.Logger
-	db     *store.Store
-	box    *secrets.Box
-	ca     *pki.CA
-	fleet  *fleet.Fleet
-	github *github.Controller
-	http   *http.Client // for everything outside
+	cfg          config.Server
+	log          *slog.Logger
+	db           *store.Store
+	box          *secrets.Box
+	ca           *pki.CA
+	fleet        *fleet.Fleet
+	github       *github.Controller
+	http         *http.Client // for everything outside
+	recoveryMode bool
+	recovery     *recoveryState
 
 	// Parts with a file of their own.
 	admin  adminPart
@@ -132,7 +135,11 @@ func (s *Server) Run(ctx context.Context) error {
 	waits, leads := context.WithCancel(ctx)
 	var standby sync.WaitGroup
 	lost, release, err := s.db.Lead(ctx, func() {
-		s.log.Info("another server leads, this one stands by")
+		if s.recoveryMode {
+			s.log.Warn("another server leads this database; stop all other Runherd servers before continuing recovery")
+		} else {
+			s.log.Info("another server leads, this one stands by")
+		}
 		standby.Go(func() { s.standBy(waits) })
 	})
 	leads()
@@ -146,11 +153,16 @@ func (s *Server) Run(ctx context.Context) error {
 	go func() {
 		select {
 		case <-lost:
-			cancel(errors.New("the database lock was lost, another server may lead now"))
+			cancel(fmt.Errorf("the database lock was lost, another server may lead now: %w", api.ErrNotLeader))
 		case <-ctx.Done():
 		}
 	}()
-	if err := s.open(ctx); err != nil {
+	if s.recoveryMode {
+		err = s.openRecovery(ctx)
+	} else {
+		err = s.open(ctx)
+	}
+	if err != nil {
 		return err
 	}
 	err = s.serve(ctx)
@@ -162,15 +174,33 @@ func (s *Server) Run(ctx context.Context) error {
 
 // open loads everything a leader needs.
 func (s *Server) open(ctx context.Context) (err error) {
+	if err := s.db.EnsureCacheIndexes(ctx); err != nil {
+		return err
+	}
 	if err := s.admin.audit.begin(ctx, s); err != nil { // before the CA
 		return err
 	}
 	if s.ca, err = pki.Open(ctx, s.db, s.box); err != nil {
 		return err
 	}
+	var minJobs map[string]int
+	for _, g := range s.cfg.GitHub {
+		if g.MinJobs > 0 {
+			if minJobs == nil {
+				minJobs = map[string]int{}
+			}
+			minJobs[g.Name] = g.MinJobs
+		}
+	}
+	s.admin.metrics.open()
 	if s.fleet, err = fleet.Open(ctx, s.db, s.box, fleet.Config{
-		Sizes: s.cfg.Sizes, Warm: s.cfg.Warm, Jobs: s.cfg.Jobs, Settings: s.settings,
+		Sizes: s.cfg.Sizes, Warm: s.cfg.Warm, Jobs: s.cfg.Jobs,
+		MinJobs: minJobs, MinVMs: s.cfg.GitLab.MinVMs, Settings: s.settings,
+		Saved: s.admin.metrics.observeInstance,
 	}, s.log); err != nil {
+		return err
+	}
+	if err := s.applyRevokedAgents(ctx); err != nil {
 		return err
 	}
 	if s.http, err = outbound(s.cfg); err != nil {
@@ -210,8 +240,12 @@ func (s *Server) serve(ctx context.Context) error {
 	s.Addr <- l.Addr().String()
 	s.log.Info("ready", "address", l.Addr().String())
 	g, ctx := errgroup.WithContext(ctx)
+	handler := s.routes()
+	if s.recovery != nil {
+		handler = s.recovery.routes(s.ca, s.log)
+	}
 	srv := &http.Server{
-		Handler: s.routes(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: time.Minute, IdleTimeout: 2 * time.Minute,
+		Handler: handler, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: time.Minute, IdleTimeout: 2 * time.Minute,
 		ErrorLog:    slog.NewLogLogger(s.log.Handler(), slog.LevelDebug),
 		BaseContext: func(net.Listener) context.Context { return ctx },
 	}
@@ -230,6 +264,9 @@ func (s *Server) serve(ctx context.Context) error {
 		}
 		return nil
 	})
+	if s.recovery != nil {
+		return g.Wait()
+	}
 	g.Go(func() error { s.fleet.Run(ctx); return nil })
 	g.Go(func() error { s.forget(ctx); return nil })
 	for _, p := range s.parts() {
@@ -249,14 +286,40 @@ func (s *Server) serve(ctx context.Context) error {
 	return g.Wait()
 }
 
-// remembered is how long finished jobs and their VMs stay in the database.
-const remembered = 30 * 24 * time.Hour
+const (
+	// remembered is how long finished jobs and their VMs stay in the database.
+	remembered         = 30 * 24 * time.Hour
+	cleanupDelayMin    = time.Minute
+	cleanupDelayJitter = 4 * time.Minute
+)
+
+// cleanupDelay returns a small randomized stagger before first startup cleanup.
+func cleanupDelay() time.Duration {
+	return cleanupDelayMin + rand.N(cleanupDelayJitter)
+}
 
 // forget removes what is long over, and tries every hour.
 func (s *Server) forget(ctx context.Context) {
-	t := time.NewTicker(time.Hour)
+	s.forgetEvery(ctx, time.Hour, cleanupDelay())
+}
+
+func (s *Server) forgetEvery(ctx context.Context, every, firstDelay time.Duration) {
+	if ctx.Err() != nil {
+		return
+	}
+	first := time.NewTimer(firstDelay)
+	defer first.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-first.C:
+	}
+	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		if err := s.db.Prune(ctx, time.Now().Add(-remembered)); err != nil && ctx.Err() == nil {
 			s.log.Error("could not remove old jobs", "error", err)
 		}

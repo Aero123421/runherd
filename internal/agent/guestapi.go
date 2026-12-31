@@ -131,9 +131,10 @@ func (a *Agent) hello(r *http.Request, i *instance) (any, error) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if i.Status.Phase == api.PhaseBooting {
+	if i.Status.Phase == api.PhaseBooting && !i.gone && !i.Unwanted && !a.unwanted(i.Spec.ID) {
 		i.Status.ReadyAt, i.Status.Runner = time.Now().UTC(), in.RunnerVersion
 		i.set(api.PhaseReady, "")
+		a.schedulePersist(i)
 		a.poke()
 	}
 	return nil, nil
@@ -142,36 +143,100 @@ func (a *Agent) hello(r *http.Request, i *instance) (any, error) {
 // handOut gives the guest its assignment. It may ask again until the job starts,
 // in case the answer got lost.
 func (a *Agent) handOut(r *http.Request, i *instance) (any, error) {
+	a.mu.Lock()
+	assigned, done := i.assigned, i.done
+	lost := i.Status.AssignmentReceived && i.assignment == nil && i.AssignmentID == ""
+	a.mu.Unlock()
+	if lost {
+		return nil, httpjson.Errorf(api.CodeConflict, "the assignment is used up")
+	}
 	select {
-	case <-i.assigned:
+	case <-assigned:
+	case <-done:
+		return nil, httpjson.Errorf(api.CodeConflict, "the assignment is used up")
 	case <-time.After(api.MaxPoll):
 		return nil, nil
 	case <-r.Context().Done():
 		return nil, r.Context().Err()
 	}
+	i.saveMu.Lock()
+	defer i.saveMu.Unlock()
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if i.Status.Job != nil || i.Status.Phase.Ended() {
+	if i.Status.Job != nil || i.Status.Phase.Ended() || i.gone || i.Unwanted || a.unwanted(i.Spec.ID) || i.assignment == nil {
+		a.mu.Unlock()
+		return nil, httpjson.Errorf(api.CodeConflict, "the assignment is used up")
+	}
+	resp := api.GuestAssignment{Assignment: *i.assignment, Proxy: a.proxy}
+	if !i.HandedAt.IsZero() {
+		a.mu.Unlock()
+		return resp, nil
+	}
+	if i.save == nil {
+		i.HandedAt = time.Now()
+		if !i.set(api.PhaseRunning, "") {
+			i.seq++
+		}
+		a.poke()
+		a.mu.Unlock()
+		return resp, nil
+	}
+	if i.initPending {
+		a.mu.Unlock()
+		return nil, httpjson.Errorf(api.CodeUnavailable, "could not save the state of the VM")
+	}
+	handedAt := time.Now()
+	cand := i.record
+	cand.HandedAt = handedAt
+	if !cand.Status.Phase.Ended() && cand.Status.Phase != api.PhaseRunning {
+		cand.Status.Phase, cand.Status.Message = api.PhaseRunning, ""
+	}
+	snapSeq := i.seq
+	save := i.save
+	a.mu.Unlock()
+
+	if err := save(cand); err != nil {
+		return nil, httpjson.Errorf(api.CodeUnavailable, "could not save the state of the VM")
+	}
+
+	a.mu.Lock()
+	if i.Status.Job != nil || i.Status.Phase.Ended() || i.gone || i.Unwanted || a.unwanted(i.Spec.ID) || i.assignment == nil {
+		a.mu.Unlock()
 		return nil, httpjson.Errorf(api.CodeConflict, "the assignment is used up")
 	}
 	if i.HandedAt.IsZero() {
-		i.HandedAt = time.Now()
-		i.set(api.PhaseRunning, "")
+		i.HandedAt = handedAt
+		if !i.set(api.PhaseRunning, "") {
+			i.seq++
+		}
+		if i.seq == snapSeq+1 {
+			i.savedSeq = i.seq
+		} else {
+			if snapSeq > i.savedSeq {
+				i.savedSeq = snapSeq
+			}
+			a.schedulePersist(i)
+		}
 		a.poke()
 	}
-	return api.GuestAssignment{Assignment: *i.assignment, Proxy: a.proxy}, nil
+	resp = api.GuestAssignment{Assignment: *i.assignment, Proxy: a.proxy}
+	a.mu.Unlock()
+	return resp, nil
 }
 
 // listening is called once a job could come.
 func (a *Agent) listening(r *http.Request, i *instance) (any, error) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	// A job may say it again and again. Every poke makes the agent start over with
 	// its question to the server, so it would never get an answer.
-	if !i.Status.Listening {
+	changed := !i.Status.Listening && !i.gone && !i.Unwanted && !a.unwanted(i.Spec.ID) && !i.Status.Phase.Ended()
+	if changed {
 		i.Status.Listening = true
-		i.store()
+		i.seq++
 		a.poke()
+	}
+	a.mu.Unlock()
+	if changed {
+		_ = a.persist(i, false)
 	}
 	return nil, nil
 }
@@ -191,26 +256,94 @@ func (a *Agent) jobStarted(r *http.Request, i *instance) (any, error) {
 	if _, err := in.StartedAt.MarshalJSON(); err != nil {
 		return nil, httpjson.Errorf(api.CodeBadRequest, "started_at is not a time")
 	}
+	i.saveMu.Lock()
+	defer i.saveMu.Unlock()
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	if i.gone || i.Unwanted || a.unwanted(i.Spec.ID) || i.Status.Phase.Ended() {
+		a.mu.Unlock()
+		return nil, httpjson.Errorf(api.CodeConflict, "the VM is ending")
+	}
 	if i.HandedAt.IsZero() || i.GitLab {
+		a.mu.Unlock()
 		return nil, httpjson.Errorf(api.CodeConflict, "no job was assigned")
 	}
 	if was := i.Status.Job; was != nil {
 		if !was.StartedAt.Equal(in.StartedAt) {
+			a.mu.Unlock()
 			return nil, httpjson.Errorf(api.CodeConflict, "a job has started already")
 		}
-		return api.JobStartedResponse{Allow: was.Refused == "", Message: was.Refused, Lines: a.banner(i)}, nil
+		resp := api.JobStartedResponse{Allow: was.Refused == "", Message: was.Refused, Lines: a.banner(i)}
+		a.mu.Unlock()
+		return resp, nil
 	}
 	in.Refused = ""
+	var refusedAt time.Time
 	if in.Fork() && !i.AllowForks {
 		in.Refused = "This pull request comes from a fork. Runherd does not run code from forks unless allow_forks is set for this GitHub App, because anyone could send some."
-		i.RefusedAt = time.Now()
+		refusedAt = time.Now()
+	}
+	resp := api.JobStartedResponse{Allow: in.Refused == "", Message: in.Refused, Lines: a.banner(i)}
+	if i.save == nil {
+		if !refusedAt.IsZero() {
+			i.RefusedAt = refusedAt
+		}
+		i.Status.Job = &in
+		i.seq++
+		a.poke()
+		a.mu.Unlock()
+		return resp, nil
+	}
+	if i.initPending {
+		a.mu.Unlock()
+		return nil, httpjson.Errorf(api.CodeUnavailable, "could not save the state of the VM")
+	}
+	cand := i.record
+	cand.Status.Job = &in
+	if !refusedAt.IsZero() {
+		cand.RefusedAt = refusedAt
+	}
+	snapSeq := i.seq
+	save := i.save
+	a.mu.Unlock()
+
+	if err := save(cand); err != nil {
+		return nil, httpjson.Errorf(api.CodeUnavailable, "could not save the state of the VM")
+	}
+
+	a.mu.Lock()
+	if i.gone || i.Unwanted || a.unwanted(i.Spec.ID) || i.Status.Phase.Ended() {
+		a.mu.Unlock()
+		return nil, httpjson.Errorf(api.CodeConflict, "the VM is ending")
+	}
+	if i.HandedAt.IsZero() || i.GitLab {
+		a.mu.Unlock()
+		return nil, httpjson.Errorf(api.CodeConflict, "no job was assigned")
+	}
+	if was := i.Status.Job; was != nil {
+		if !was.StartedAt.Equal(in.StartedAt) {
+			a.mu.Unlock()
+			return nil, httpjson.Errorf(api.CodeConflict, "a job has started already")
+		}
+		resp = api.JobStartedResponse{Allow: was.Refused == "", Message: was.Refused, Lines: a.banner(i)}
+		a.mu.Unlock()
+		return resp, nil
+	}
+	if !refusedAt.IsZero() {
+		i.RefusedAt = refusedAt
 	}
 	i.Status.Job = &in
-	i.store()
+	i.seq++
+	if i.seq == snapSeq+1 {
+		i.savedSeq = i.seq
+	} else {
+		if snapSeq > i.savedSeq {
+			i.savedSeq = snapSeq
+		}
+		a.schedulePersist(i)
+	}
 	a.poke()
-	return api.JobStartedResponse{Allow: in.Refused == "", Message: in.Refused, Lines: a.banner(i)}, nil
+	a.mu.Unlock()
+	return resp, nil
 }
 
 // banner is what people see in the job's log.
@@ -246,16 +379,65 @@ func (a *Agent) exited(r *http.Request, i *instance) (any, error) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if i.Status.Phase.Ended() {
+	if i.Status.Phase.Ended() || i.gone || i.Unwanted || a.unwanted(i.Spec.ID) {
 		return nil, nil
 	}
 	i.Status.Result = &api.RunResult{ExitCode: in.ExitCode, EndedAt: time.Now().UTC(), PeakMemoryMiB: in.PeakMemoryMiB}
 	i.set(api.PhaseExited, "")
+	a.schedulePersist(i)
 	if i.Status.Job == nil {
 		a.Log.Warn("a runner has ended without a job", "instance", i.Spec.ID, "exit_code", in.ExitCode, "output", in.Output[max(0, len(in.Output)-1000):])
 	}
 	a.poke()
 	return nil, nil
+}
+
+// lockAttach serializes Backend.Attach calls with each other and with Start and
+// Destroy for one VM while remaining cancellable by ctx and i.done.
+func (a *Agent) lockAttach(ctx context.Context, i *instance) (func(), error) {
+	for {
+		a.mu.Lock()
+		if i.gone || i.Unwanted || a.unwanted(i.Spec.ID) || i.Status.Phase.Ended() || i.destroyPending {
+			a.mu.Unlock()
+			return nil, httpjson.Errorf(api.CodeConflict, "the VM is ending")
+		}
+		if err := ctx.Err(); err != nil {
+			a.mu.Unlock()
+			return nil, err
+		}
+		if !i.attaching && !i.busy {
+			i.attaching = true
+			a.mu.Unlock()
+			return func() {
+				a.mu.Lock()
+				i.attaching = false
+				wait := i.attachWait
+				i.attachWait = nil
+				if i.destroyPending && !i.busy {
+					dctx := i.destroyCtx
+					if dctx == nil {
+						dctx = context.Background()
+					}
+					a.destroy(dctx, i)
+				}
+				a.mu.Unlock()
+				if wait != nil {
+					close(wait)
+				}
+			}, nil
+		}
+		if i.attachWait == nil {
+			i.attachWait = make(chan struct{})
+		}
+		wait, done := i.attachWait, i.done
+		a.mu.Unlock()
+		select {
+		case <-wait:
+		case <-done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 }
 
 // attach plugs a cached volume into the VM. The code unsupported makes jobs use
@@ -268,27 +450,94 @@ func (a *Agent) attach(r *http.Request, i *instance) (any, error) {
 	if a.Cache == nil {
 		return nil, httpjson.Errorf(api.CodeUnsupported, "this machine has no cache")
 	}
-	resp, path, err := a.Cache.Volume(r.Context(), i.Spec.ID, in)
+	a.mu.Lock()
+	ending := i.gone || i.Unwanted || a.unwanted(i.Spec.ID) || i.Status.Phase.Ended() || i.destroyPending
+	a.mu.Unlock()
+	if ending {
+		return nil, httpjson.Errorf(api.CodeConflict, "the VM is ending")
+	}
+	// A VM can be cancelled while its guest is still connected and waiting
+	// for a download. Do not keep a transfer or a hotplug alive until Destroy.
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	go func() {
+		select {
+		case <-i.done:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	resp, path, finish, err := a.Cache.PrepareVolume(ctx, i.Spec.ID, in)
 	if err != nil || !resp.Hit {
 		return api.AttachResponse{}, err
 	}
+	attached := false
+	unlock, err := a.lockAttach(ctx, i)
+	defer func() {
+		if finish != nil {
+			finish(attached)
+		}
+		if unlock != nil {
+			unlock()
+		}
+	}()
+	if err != nil {
+		return nil, err
+	}
 	a.mu.Lock()
-	known, ok := i.attached[resp.Serial]
-	if !ok {
-		i.attached[resp.Serial] = resp
-	}
+	already := i.attached[resp.Serial]
 	a.mu.Unlock()
-	if ok {
-		return known, nil
+	if already {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		// Return this caller's MatchedKey rather than the first caller's.
+		return resp, nil
 	}
-	if err := a.Backend.Attach(r.Context(), i.Spec.ID, vm.Disk{Serial: resp.Serial, Path: path}); err != nil {
-		a.mu.Lock()
-		delete(i.attached, resp.Serial)
-		a.mu.Unlock()
+	if err := a.Backend.Attach(ctx, i.Spec.ID, vm.Disk{Serial: resp.Serial, Path: path}); err != nil {
+		if errors.Is(err, vm.ErrAttached) {
+			attached = true
+			a.mu.Lock()
+			ending = i.gone || i.Unwanted || a.unwanted(i.Spec.ID) || i.Status.Phase.Ended()
+			if i.attached == nil {
+				i.attached = map[string]bool{}
+			}
+			i.attached[resp.Serial] = true
+			a.mu.Unlock()
+			if ending {
+				return nil, httpjson.Errorf(api.CodeConflict, "the VM is ending")
+			}
+			return nil, err
+		}
+		if errors.Is(err, vm.ErrAttachUncertain) {
+			attached = true
+			a.mu.Lock()
+			ending = i.gone || i.Unwanted || a.unwanted(i.Spec.ID) || i.Status.Phase.Ended()
+			a.mu.Unlock()
+			if ending {
+				return nil, httpjson.Errorf(api.CodeConflict, "the VM is ending")
+			}
+			return nil, err
+		}
 		if errors.Is(err, vm.ErrUnsupported) {
 			return nil, httpjson.Errorf(api.CodeUnsupported, "this VM cannot get another volume")
 		}
 		return nil, err
+	}
+	attached = true
+	a.mu.Lock()
+	ending = i.gone || i.Unwanted || a.unwanted(i.Spec.ID) || i.Status.Phase.Ended()
+	ctxErr := ctx.Err()
+	if i.attached == nil {
+		i.attached = map[string]bool{}
+	}
+	i.attached[resp.Serial] = true
+	a.mu.Unlock()
+	if ending {
+		return nil, httpjson.Errorf(api.CodeConflict, "the VM is ending")
+	}
+	if ctxErr != nil {
+		return nil, ctxErr
 	}
 	return resp, nil
 }

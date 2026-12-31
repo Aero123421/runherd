@@ -26,6 +26,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -88,11 +89,16 @@ type Backend struct {
 	softnet  bool
 	problem  error
 
-	mu       sync.Mutex
-	port     int // of the agent's listener for guests
-	reach    api.Reach
-	controls map[string]*control // by name of the VM
-	yielding bool
+	configMu configLock // serializes Configure with VM control creation, registration, and post-boot sync
+
+	mu          sync.Mutex
+	port        int // of the agent's listener for guests
+	reach       api.Reach
+	configGen   uint64              // incremented on every Configure call
+	controls    map[string]*control // by name of the VM
+	yielding    bool
+	listOwn     func() ([]netip.Prefix, error) // nil uses ownAddresses; overridden in tests
+	listBridges func() ([]netip.Prefix, error) // nil uses bridgePrefixes; overridden in tests
 }
 
 var _ interface {
@@ -355,18 +361,6 @@ func (b *Backend) boot(ctx context.Context, name string, args ...string) (*machi
 	// The VM must not end with ctx, which only limits its start.
 	cmd := b.command(context.WithoutCancel(ctx), b.home(), args...)
 	cmd.SysProcAttr = ownSession()
-	if softnet {
-		control, theirs, err := b.newControl()
-		if err != nil {
-			return nil, err
-		}
-		defer theirs.Close()
-		cmd.Args = append(cmd.Args, control.sent.flags(3)...)
-		cmd.ExtraFiles = []*os.File{theirs} // number 3 in the new process
-		b.mu.Lock()
-		b.controls[name] = control
-		b.mu.Unlock()
-	}
 	if err := private.Dir(b.guestDir(name)); err != nil {
 		return nil, err
 	}
@@ -377,13 +371,38 @@ func (b *Backend) boot(ctx context.Context, name string, args ...string) (*machi
 	}
 	defer log.Close()
 	cmd.Stdout, cmd.Stderr = log, log
-	if err := cmd.Start(); err != nil {
+	var ctrl *control
+	if softnet {
+		// Serialize policy snapshot, process launch, and control registration with
+		// Configure so a VM cannot boot with a stale policy missed by Configure.
+		b.configMu.Lock()
+		control, theirs, err := b.newControl()
+		if err != nil {
+			b.configMu.Unlock()
+			return nil, err
+		}
+		defer theirs.Close()
+		cmd.Args = append(cmd.Args, control.sent.flags(3)...)
+		cmd.ExtraFiles = []*os.File{theirs} // number 3 in the new process
+		if err := cmd.Start(); err != nil {
+			b.configMu.Unlock()
+			control.conn.Close()
+			return nil, err
+		}
+		ctrl = control
+		b.mu.Lock()
+		b.controls[name] = control
+		b.mu.Unlock()
+		b.configMu.Unlock()
+	} else if err := cmd.Start(); err != nil {
 		return nil, err
 	}
 	go func() {
 		m.err = cmd.Wait()
-		b.dropControl(name)
 		close(m.done)
+		if ctrl != nil {
+			b.dropControlIf(name, ctrl)
+		}
 	}()
 	if err := b.booted(ctx, name, m); err != nil {
 		if errors.Is(err, errKeychain) {
@@ -392,6 +411,20 @@ func (b *Backend) boot(ctx context.Context, name string, args ...string) (*machi
 			b.checking.Unlock()
 		}
 		return nil, errors.Join(err, b.stop(context.WithoutCancel(ctx), name))
+	}
+	if ctrl != nil {
+		if err := b.syncBootedControlContext(ctx, name, ctrl); err != nil {
+			select {
+			case <-m.done:
+				// A short-lived guest may have already finished and closed its control.
+				if m.err != nil {
+					return nil, m.failure()
+				}
+				return m, nil
+			default:
+				return nil, errors.Join(err, b.stop(context.WithoutCancel(ctx), name))
+			}
+		}
 	}
 	return m, nil
 }

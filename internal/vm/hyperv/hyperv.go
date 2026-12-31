@@ -22,12 +22,15 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	stdpath "path"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/Aero123421/runherd/internal/api"
 	"github.com/Aero123421/runherd/internal/config"
@@ -51,8 +54,8 @@ type system interface {
 	powershell() *exec.Cmd
 	// bind makes a process end with this one, however that ends. Otherwise one
 	// that hangs would stay after a crash, or one that works would go on behind the
-	// back of the next agent.
-	bind(p *os.Process) error
+	// back of the next agent. It may return a terminator for the worker's process tree.
+	bind(p *os.Process) (func() error, error)
 	// adapters lists the network adapters that are up. uplink is the index of the
 	// one that leads to the internet, or 0.
 	adapters() (list []adapter, uplink int, err error)
@@ -83,23 +86,219 @@ type Backend struct {
 	probed  time.Time
 	facts   facts
 
-	mu       sync.Mutex
-	vms      map[string]record
-	next     uint32 // which address a guest gets, see nth
-	port     int    // the guest port
-	reach    api.Reach
-	enforced *policy // what all VMs have, nil when that is unknown
-	noNAT    error
-	listener *listener
-	yielding bool
+	mu             sync.Mutex
+	vms            map[string]record
+	broken         map[string]error // VM IDs whose vm.json is unreadable or invalid
+	next           uint32           // which address a guest gets, see nth
+	port           int              // the guest port
+	dnsPort        int              // defaults to 53; tests may override
+	reach          api.Reach
+	enforcedLocal  *policy // rules for VMs using the host DNS proxy
+	enforcedDirect *policy // rules for legacy VMs using direct upstream DNS
+	noNAT          error
+	listener       *listener
+	dns            *dnsForwarder
+	reopenListener bool
+	reopenDNS      bool
+	yielding       bool
 }
 
 // record is what has to be known about a VM after a restart of the agent. It is on
 // the disk before anything else of the VM exists.
 type record struct {
-	Address netip.Addr `json:"address"`
-	Base    string     `json:"base,omitempty"` // file that the disk is based on
-	Build   bool       `json:"build,omitempty"`
+	Address  netip.Addr `json:"address"`
+	Base     string     `json:"base,omitempty"` // file that the disk is based on
+	Build    bool       `json:"build,omitempty"`
+	VMID     string     `json:"vm_id,omitempty"`     // authoritative Hyper-V VM GUID
+	Owner    string     `json:"owner,omitempty"`     // random token written to VM Notes
+	LocalDNS bool       `json:"local_dns,omitempty"` // guest uses the agent's DNS proxy on host:53
+}
+
+const maxVHDXBytes = 64 << 40 // 64 TiB VHDX limit
+
+// vmTarget identifies one VM for authoritative ownership checks in script.ps1.
+type vmTarget struct {
+	ID        string `json:"id,omitempty"`
+	Name      string `json:"name"`
+	Directory string `json:"directory"`
+	Disk      string `json:"disk"`
+	Notes     string `json:"notes,omitempty"`
+	Legacy    bool   `json:"legacy,omitempty"`
+}
+
+func parseGUID(s string) (string, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", false
+	}
+	g, err := uuid.Parse(s)
+	if err != nil || g == uuid.Nil {
+		return "", false
+	}
+	return g.String(), true
+}
+
+func sameGUID(a, b string) bool {
+	ga, oka := parseGUID(a)
+	gb, okb := parseGUID(b)
+	return oka && okb && ga == gb
+}
+
+func ownerNote(id, owner string) string {
+	if owner == "" {
+		return ""
+	}
+	return "runherd:v1:id=" + id + ":owner=" + owner
+}
+
+func normPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	lower := strings.ToLower(p)
+	if strings.HasPrefix(lower, `\\?\unc\`) {
+		p = `\\` + p[8:]
+	} else if strings.HasPrefix(lower, `\\?\`) {
+		p = p[4:]
+	}
+	p = strings.ReplaceAll(p, `\`, "/")
+	// Preserve UNC prefix (//server/share/...) across stdpath.Clean.
+	if strings.HasPrefix(p, "//") {
+		p = "//" + strings.TrimLeft(stdpath.Clean("/"+strings.TrimLeft(p, "/")), "/")
+	} else {
+		p = stdpath.Clean(p)
+	}
+	if p == "." {
+		return ""
+	}
+	return strings.ToLower(strings.TrimRight(p, "/"))
+}
+
+func isOwnedPath(vmPath, dir, vmName string) bool {
+	p, d := normPath(vmPath), normPath(dir)
+	if p == "" || d == "" {
+		return false
+	}
+	if p == d {
+		return true
+	}
+	if vmName != "" {
+		return p == d+"/"+strings.ToLower(vmName)
+	}
+	return false
+}
+
+func isPathWithin(path, dir string) bool {
+	p, d := normPath(path), normPath(dir)
+	if p == "" || d == "" {
+		return false
+	}
+	return p == d || strings.HasPrefix(p, d+"/")
+}
+
+func vmReferencesDir(v listedVM, dir string) bool {
+	if isPathWithin(v.Path, dir) {
+		return true
+	}
+	for _, d := range v.Disks {
+		if isPathWithin(d, dir) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasOwnedDisk(disks []string, want string) bool {
+	w := normPath(want)
+	if w == "" {
+		return false
+	}
+	for _, d := range disks {
+		if normPath(d) == w {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNoteLine(notes, want string) bool {
+	if notes == "" || want == "" {
+		return false
+	}
+	for line := range strings.SplitSeq(strings.ReplaceAll(notes, "\r\n", "\n"), "\n") {
+		if line == want {
+			return true
+		}
+	}
+	return false
+}
+
+func hasRunherdNote(notes string) bool {
+	if notes == "" {
+		return false
+	}
+	for line := range strings.SplitSeq(strings.ReplaceAll(notes, "\r\n", "\n"), "\n") {
+		if strings.HasPrefix(line, "runherd:v1:") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasVMIdNote(notes, id string) bool {
+	if notes == "" || id == "" {
+		return false
+	}
+	pfx := "runherd:v1:id=" + id + ":"
+	for line := range strings.SplitSeq(strings.ReplaceAll(notes, "\r\n", "\n"), "\n") {
+		if strings.HasPrefix(line, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+type listedVM struct {
+	ID    string   `json:"id"`
+	Name  string   `json:"name"`
+	State int      `json:"state"`
+	Path  string   `json:"path"`
+	Notes string   `json:"notes"`
+	Disks []string `json:"disks"`
+}
+
+func verifyListedOwnership(v listedVM, t vmTarget) bool {
+	if _, ok := parseGUID(v.ID); !ok {
+		return false
+	}
+	if !isOwnedPath(v.Path, t.Directory, t.Name) {
+		return false
+	}
+	if t.Notes != "" {
+		if hasNoteLine(v.Notes, t.Notes) {
+			return true
+		}
+		// Narrow fallback if worker exited between New-VM and Set-VM -Notes.
+		return v.Notes == "" && hasOwnedDisk(v.Disks, t.Disk)
+	}
+	// Legacy record or leftover directory without notes: require exact disk path and no Runherd v1 note.
+	return hasOwnedDisk(v.Disks, t.Disk) && !hasRunherdNote(v.Notes)
+}
+
+func (b *Backend) targetFor(id string, r record, hasRecord bool) vmTarget {
+	dir := b.path("vms", id)
+	t := vmTarget{
+		Name:      prefix + id,
+		Directory: dir,
+		Disk:      filepath.Join(dir, "disk.vhdx"),
+	}
+	if hasRecord {
+		t.ID = r.VMID
+		t.Notes = ownerNote(id, r.Owner)
+		t.Legacy = r.VMID == "" && r.Owner == ""
+	}
+	return t
 }
 
 // prefix and the ID are the name of a VM in Hyper-V.
@@ -117,6 +316,11 @@ var templates = map[api.Platform]string{
 
 // newBackend changes nothing on this machine, see Listen.
 func newBackend(o Options, sys system) (*Backend, error) {
+	dir, err := filepath.Abs(o.Dir)
+	if err != nil {
+		return nil, fmt.Errorf("dir: %w", err)
+	}
+	o.Dir = dir
 	subnet, err := netip.ParsePrefix(o.Network.Subnet)
 	if err != nil {
 		return nil, fmt.Errorf("network.subnet: %w", err)
@@ -124,7 +328,7 @@ func newBackend(o Options, sys system) (*Backend, error) {
 	b := &Backend{
 		Options: o, sys: sys, shell: newShell(sys.powershell, sys.bind, o.Log),
 		subnet: subnet.Masked(), host: subnet.Masked().Addr().Next(), port: api.GuestPort,
-		vms: map[string]record{}, next: rand.Uint32(),
+		vms: map[string]record{}, broken: map[string]error{}, next: rand.Uint32(),
 	}
 	b.images = &images{b: b, poke: make(chan struct{}, 1), bases: map[string]base{}, failures: map[string]failure{}}
 	entries, err := os.ReadDir(b.path("vms"))
@@ -132,16 +336,101 @@ func newBackend(o Options, sys system) (*Backend, error) {
 		return nil, err
 	}
 	for _, e := range entries {
-		var r record
-		text, err := os.ReadFile(b.path("vms", e.Name(), "vm.json"))
-		if err == nil {
-			err = json.Unmarshal(text, &r)
+		if !e.IsDir() || !validName.MatchString(e.Name()) {
+			continue
 		}
-		if err == nil && r.Address.Is4() {
+		r, exists, err := b.readRecordFile(e.Name())
+		if err != nil {
+			b.broken[e.Name()] = err
+			if r.Address.Is4() {
+				b.vms[e.Name()] = r // keep address reserved and prevent unverified mutations
+			}
+			continue
+		}
+		if exists {
 			b.vms[e.Name()] = r
 		}
 	}
 	return b, nil
+}
+
+// readRecordFile reads and validates vms/<id>/vm.json from disk.
+// When the file does not exist, exists is false and err is nil.
+// On an invalid VMID with a valid IPv4 address, the partially parsed record is
+// returned alongside the error so callers can keep its address reserved.
+func (b *Backend) readRecordFile(id string) (record, bool, error) {
+	recordPath := b.path("vms", id, "vm.json")
+	text, err := os.ReadFile(recordPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return record{}, false, nil
+	}
+	if err != nil {
+		return record{}, true, fmt.Errorf("cannot read %s: %w", recordPath, err)
+	}
+	var r record
+	if err := json.Unmarshal(text, &r); err != nil {
+		return record{}, true, fmt.Errorf("cannot parse %s: %w", recordPath, err)
+	}
+	if !r.Address.Is4() {
+		return record{}, true, fmt.Errorf("record %s has invalid IPv4 address %q", recordPath, r.Address)
+	}
+	if r.VMID != "" {
+		g, ok := parseGUID(r.VMID)
+		if !ok {
+			return r, true, fmt.Errorf("record %s has invalid VM GUID %q", recordPath, r.VMID)
+		}
+		r.VMID = g
+	}
+	return r, true, nil
+}
+
+// reloadBroken re-reads vm.json for any VM currently marked broken so transient
+// startup or runtime read errors recover without requiring Destroy.
+// A broken record whose vm.json disappeared stays protected in b.broken.
+func (b *Backend) reloadBroken() {
+	b.mu.Lock()
+	if len(b.broken) == 0 {
+		b.mu.Unlock()
+		return
+	}
+	ids := slices.Sorted(maps.Keys(b.broken))
+	b.mu.Unlock()
+
+	for _, id := range ids {
+		diskRec, exists, err := b.readRecordFile(id)
+		b.mu.Lock()
+		if _, stillBroken := b.broken[id]; !stillBroken {
+			b.mu.Unlock()
+			continue
+		}
+		if err != nil {
+			b.broken[id] = err
+			if diskRec.Address.Is4() {
+				if _, ok := b.vms[id]; !ok {
+					b.vms[id] = diskRec
+				}
+			}
+			b.mu.Unlock()
+			continue
+		}
+		if !exists {
+			b.mu.Unlock()
+			continue
+		}
+		if cur, ok := b.vms[id]; ok && diskRec.VMID == "" {
+			if g, ok := parseGUID(cur.VMID); ok {
+				diskRec.VMID = g
+			}
+		}
+		b.vms[id] = diskRec
+		delete(b.broken, id)
+		if diskRec.LocalDNS {
+			b.enforcedLocal = nil
+		} else {
+			b.enforcedDirect = nil
+		}
+		b.mu.Unlock()
+	}
 }
 
 // prepare makes the directories.
@@ -180,6 +469,7 @@ type machine struct {
 	Weight     int    `json:"weight"`
 	Nested     bool   `json:"nested"`
 	Template   string `json:"template"`
+	Notes      string `json:"notes,omitempty"`   // ownership marker
 	Console    string `json:"console,omitempty"` // named pipe
 	Switch     string `json:"switch"`
 	Interface  int    `json:"interface"` // of this machine on the switch
@@ -214,12 +504,18 @@ func (b *Backend) Start(ctx context.Context, s vm.Spec) (err error) {
 	if err != nil {
 		return err
 	}
+	if s.Resources.DiskGiB < 0 || s.Resources.DiskGiB > maxVHDXBytes>>30 {
+		return fmt.Errorf("disk size %d GiB is out of range for VHDX", s.Resources.DiskGiB)
+	}
 	m.Parent = b.path("images", r.Base)
 	parent, err := disk.Stat(m.Parent)
 	if err != nil {
 		return err
 	}
 	m.DiskBytes = max(parent.Size, s.Resources.DiskGiB<<30)
+	if m.DiskBytes > maxVHDXBytes {
+		return fmt.Errorf("disk size %d bytes exceeds the 64 TiB VHDX limit", m.DiskBytes)
+	}
 	if err := b.sys.share(m.Parent); err != nil {
 		return err
 	}
@@ -243,7 +539,53 @@ func (b *Backend) Start(ctx context.Context, s vm.Spec) (err error) {
 	if err := iso.Write(m.Medium, "RUNHERD", iso.Bytes("bootstrap.json", boot), guest); err != nil {
 		return err
 	}
-	return b.shell.call(ctx, 2*time.Minute, "start", m, nil)
+	return b.launch(ctx, s.ID, m)
+}
+
+func (b *Backend) launch(ctx context.Context, id string, m machine) error {
+	var out struct {
+		ID string `json:"id"`
+	}
+	if err := b.shell.call(ctx, 2*time.Minute, "start", m, &out); err != nil {
+		return err
+	}
+	guid, ok := parseGUID(out.ID)
+	if !ok {
+		return fmt.Errorf("start did not return a valid VM GUID (%q)", out.ID)
+	}
+	return b.saveVMID(id, guid)
+}
+
+func (b *Backend) saveVMID(id, guid string) error {
+	b.mu.Lock()
+	r, ok := b.vms[id]
+	if !ok {
+		b.mu.Unlock()
+		return fmt.Errorf("VM %s record disappeared while starting", id)
+	}
+	r.VMID = guid
+	b.vms[id] = r
+	b.mu.Unlock()
+	text, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	return private.Write(filepath.Join(b.path("vms", id), "vm.json"), text)
+}
+
+func (b *Backend) backfillVMID(id string, expected record, guid string) {
+	b.mu.Lock()
+	cur, ok := b.vms[id]
+	if !ok || cur.VMID != "" || cur != expected {
+		b.mu.Unlock()
+		return
+	}
+	cur.VMID = guid
+	b.vms[id] = cur
+	b.mu.Unlock()
+	if text, err := json.Marshal(cur); err == nil {
+		_ = private.Write(filepath.Join(b.path("vms", id), "vm.json"), text)
+	}
 }
 
 // create makes the directory and the record of a new VM. A build has no image.
@@ -251,6 +593,7 @@ func (b *Backend) create(id, image string) (r record, err error) {
 	if !validName.MatchString(id) {
 		return r, fmt.Errorf("%q cannot be the ID of a VM", id)
 	}
+	b.reloadBroken()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	used := map[netip.Addr]bool{}
@@ -273,6 +616,8 @@ func (b *Backend) create(id, image string) (r record, err error) {
 		}
 		r.Base = base.file
 	}
+	r.Owner = uuid.NewString()
+	r.LocalDNS = b.dns != nil
 	dir := b.path("vms", id)
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		return r, fmt.Errorf("cannot create the VM: %w", err)
@@ -306,7 +651,7 @@ func (b *Backend) describe(id string, r record, platform api.Platform, size api.
 	if s.link == nil {
 		return m, p, 0, errors.New("the network of the guests is gone")
 	}
-	if p, err = b.policy(s); err != nil {
+	if p, err = b.policyFor(s, r.LocalDNS); err != nil {
 		return m, p, 0, err
 	}
 	if len(p.dns) == 0 {
@@ -321,6 +666,7 @@ func (b *Backend) describe(id string, r record, platform api.Platform, size api.
 		Name: prefix + id, Directory: dir, Disk: filepath.Join(dir, "disk.vhdx"), Medium: filepath.Join(dir, "medium.iso"),
 		Memory:     size.MemoryMiB / 2 * 2 << 20, // Hyper-V only takes even numbers
 		Processors: size.CPU, Weight: b.weight(), Nested: b.Nested, Template: templates[platform],
+		Notes:  ownerNote(id, r.Owner),
 		Switch: network, Interface: s.link.Index, MAC: windowsMAC(hardware(r.Address)), Address: r.Address.String(), Unprotected: b.Network.Unprotected,
 	}
 	if !m.Unprotected {
@@ -346,7 +692,10 @@ func (b *Backend) List(ctx context.Context) ([]vm.State, error) {
 		return nil, err
 	}
 	for _, e := range entries {
-		if _, ok := states[e.Name()]; !ok && validName.MatchString(e.Name()) {
+		if !e.IsDir() || !validName.MatchString(e.Name()) {
+			continue
+		}
+		if _, ok := states[e.Name()]; !ok {
 			states[e.Name()] = false
 		}
 	}
@@ -361,23 +710,240 @@ func (b *Backend) List(ctx context.Context) ([]vm.State, error) {
 	return out, nil
 }
 
-// states returns the VMs that Hyper-V has, and whether they run.
+// states returns only Hyper-V VMs verified to belong to this backend, and whether they run.
+// Unrelated VMs that merely share the runherd- name prefix are never adopted.
 func (b *Backend) states(ctx context.Context) (map[string]bool, error) {
-	var out struct {
-		VMs []struct {
-			Name  string `json:"name"`
-			State int    `json:"state"`
-		} `json:"vms"`
+	b.reloadBroken()
+	b.mu.Lock()
+	records := maps.Clone(b.vms)
+	brokenIDs := maps.Clone(b.broken)
+	b.mu.Unlock()
+
+	localDirs := map[string]bool{}
+	entries, err := os.ReadDir(b.path("vms"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
 	}
-	if err := b.shell.call(ctx, 30*time.Second, "list", nil, &out); err != nil {
+	for _, e := range entries {
+		if e.IsDir() && validName.MatchString(e.Name()) {
+			localDirs[e.Name()] = true
+		}
+	}
+
+	var ids, names []string
+	dirSet := map[string]bool{}
+	noteSet := map[string]bool{}
+	prefixSet := map[string]bool{}
+	for id, r := range records {
+		dirSet[b.path("vms", id)] = true
+		if r.VMID != "" {
+			if g, ok := parseGUID(r.VMID); ok {
+				ids = append(ids, g)
+			}
+		} else {
+			names = append(names, prefix+id)
+		}
+		if r.Owner != "" {
+			noteSet[ownerNote(id, r.Owner)] = true
+		} else {
+			prefixSet["runherd:v1:id="+id+":"] = true
+		}
+	}
+	for id := range localDirs {
+		dirSet[b.path("vms", id)] = true
+		if _, ok := records[id]; !ok {
+			prefixSet["runherd:v1:id="+id+":"] = true
+		}
+	}
+	slices.Sort(ids)
+	slices.Sort(names)
+	dirs := slices.Sorted(maps.Keys(dirSet))
+	notes := slices.Sorted(maps.Keys(noteSet))
+	notePrefixes := slices.Sorted(maps.Keys(prefixSet))
+	var in any
+	if len(ids) > 0 || len(names) > 0 || len(dirs) > 0 || len(notes) > 0 || len(notePrefixes) > 0 {
+		in = struct {
+			IDs          []string `json:"ids,omitempty"`
+			Names        []string `json:"names,omitempty"`
+			Dirs         []string `json:"dirs,omitempty"`
+			Notes        []string `json:"notes,omitempty"`
+			NotePrefixes []string `json:"notePrefixes,omitempty"`
+		}{IDs: ids, Names: names, Dirs: dirs, Notes: notes, NotePrefixes: notePrefixes}
+	}
+	var out struct {
+		VMs []*listedVM `json:"vms"`
+	}
+	if err := b.shell.call(ctx, 30*time.Second, "list", in, &out); err != nil {
 		return nil, fmt.Errorf("cannot list the VMs: %w", err)
 	}
-	states := map[string]bool{}
+	if out.VMs == nil {
+		return nil, errors.New("cannot list the VMs: incomplete response from Hyper-V")
+	}
+	vms := make([]listedVM, 0, len(out.VMs))
 	for _, v := range out.VMs {
-		if id, ok := strings.CutPrefix(v.Name, prefix); ok && validName.MatchString(id) {
-			// Msvm_ComputerSystem.EnabledState: 3 is off, 6 saved. All others take up
-			// memory, also a VM that Hyper-V paused because the disk is full.
-			states[id] = v.State != 3 && v.State != 6
+		if v == nil {
+			return nil, errors.New("cannot list the VMs: incomplete VM entry from Hyper-V")
+		}
+		if _, ok := parseGUID(v.ID); !ok {
+			return nil, fmt.Errorf("cannot list the VMs: invalid VM GUID %q from Hyper-V", v.ID)
+		}
+		vms = append(vms, *v)
+	}
+
+	// Msvm_ComputerSystem.EnabledState: 3 is off, 6 saved. All others take up
+	// memory, also a VM that Hyper-V paused because the disk is full.
+	isRunning := func(state int) bool { return state != 3 && state != 6 }
+
+	states := map[string]bool{}
+	consumed := map[string]bool{}
+
+	// First pass: authoritative GUID records (even if ElementName was renamed).
+	for _, id := range slices.Sorted(maps.Keys(records)) {
+		r := records[id]
+		if r.VMID == "" {
+			continue
+		}
+		if _, ok := parseGUID(r.VMID); !ok {
+			continue
+		}
+		t := b.targetFor(id, r, true)
+		for _, v := range vms {
+			g, ok := parseGUID(v.ID)
+			if !ok || consumed[g] || !sameGUID(v.ID, r.VMID) {
+				continue
+			}
+			if normPath(v.Path) == "" {
+				return nil, fmt.Errorf("cannot list the VMs: VM %s (%s) is missing path metadata", id, g)
+			}
+			if verifyListedOwnership(v, t) {
+				states[id] = isRunning(v.State)
+				consumed[g] = true
+			}
+			break
+		}
+	}
+
+	// Second pass: records without a GUID yet (interrupted start or legacy record).
+	// Require a unique ownership-verified match by path + notes (or path + disk for legacy).
+	for _, id := range slices.Sorted(maps.Keys(records)) {
+		r := records[id]
+		if r.VMID != "" {
+			continue
+		}
+		t := b.targetFor(id, r, true)
+		var matches []listedVM
+		for _, v := range vms {
+			g, ok := parseGUID(v.ID)
+			if !ok || consumed[g] || v.Name != t.Name {
+				continue
+			}
+			if normPath(v.Path) == "" {
+				return nil, fmt.Errorf("cannot list the VMs: VM %s (%s) is missing path metadata", id, g)
+			}
+			if verifyListedOwnership(v, t) {
+				matches = append(matches, v)
+			}
+		}
+		if len(matches) == 1 {
+			g, _ := parseGUID(matches[0].ID)
+			states[id] = isRunning(matches[0].State)
+			consumed[g] = true
+			b.backfillVMID(id, r, g)
+		}
+	}
+
+	// If a record was not fully verified (for example after Move-VMStorage moved
+	// its files or a re-import changed its GUID), never adopt or backfill it, and
+	// do not misreport a running VM carrying its directory, disk, ownership note,
+	// or recorded GUID as stopped.
+	for _, id := range slices.Sorted(maps.Keys(records)) {
+		if _, matched := states[id]; matched {
+			continue
+		}
+		r := records[id]
+		dir := b.path("vms", id)
+		wantNote := ownerNote(id, r.Owner)
+		for _, v := range vms {
+			match := vmReferencesDir(v, dir) ||
+				(wantNote != "" && hasNoteLine(v.Notes, wantNote)) ||
+				(wantNote == "" && hasVMIdNote(v.Notes, id)) ||
+				(r.VMID != "" && sameGUID(v.ID, r.VMID))
+			if !match {
+				continue
+			}
+			if normPath(v.Path) == "" {
+				return nil, fmt.Errorf("cannot list the VMs: VM %s referencing %s is missing path metadata", v.ID, id)
+			}
+			if isRunning(v.State) {
+				states[id] = true
+				break
+			}
+		}
+	}
+
+	// Third pass: local VM directories without vm.json (for example interrupted Destroy).
+	// Directories with corrupt or unreadable vm.json are never adopted as unowned;
+	// only surface whether any listed VM still references their path, disk, or ID note.
+	for _, id := range slices.Sorted(maps.Keys(localDirs)) {
+		if _, ok := records[id]; ok {
+			continue
+		}
+		if _, ok := brokenIDs[id]; ok {
+			dir := b.path("vms", id)
+			for _, v := range vms {
+				g, ok := parseGUID(v.ID)
+				if ok && !consumed[g] && v.Name == prefix+id && normPath(v.Path) == "" {
+					return nil, fmt.Errorf("cannot list the VMs: VM %s (%s) is missing path metadata", id, g)
+				}
+				if vmReferencesDir(v, dir) || hasVMIdNote(v.Notes, id) {
+					if normPath(v.Path) == "" {
+						return nil, fmt.Errorf("cannot list the VMs: VM %s referencing %s is missing path metadata", v.ID, id)
+					}
+					if isRunning(v.State) {
+						states[id] = true
+						break
+					}
+					if _, seen := states[id]; !seen {
+						states[id] = false
+					}
+				}
+			}
+			continue
+		}
+		t := b.targetFor(id, record{}, false)
+		var matches []listedVM
+		for _, v := range vms {
+			g, ok := parseGUID(v.ID)
+			if !ok || consumed[g] || v.Name != t.Name {
+				continue
+			}
+			if normPath(v.Path) == "" {
+				return nil, fmt.Errorf("cannot list the VMs: VM %s (%s) is missing path metadata", id, g)
+			}
+			if verifyListedOwnership(v, t) {
+				matches = append(matches, v)
+			}
+		}
+		var matchedGUID string
+		if len(matches) == 1 {
+			matchedGUID, _ = parseGUID(matches[0].ID)
+			states[id] = isRunning(matches[0].State)
+			consumed[matchedGUID] = true
+		}
+		if !states[id] {
+			dir := b.path("vms", id)
+			for _, v := range vms {
+				if vg, ok := parseGUID(v.ID); ok && vg == matchedGUID {
+					continue
+				}
+				if vmReferencesDir(v, dir) || hasVMIdNote(v.Notes, id) {
+					if normPath(v.Path) == "" {
+						return nil, fmt.Errorf("cannot list the VMs: VM %s referencing %s is missing path metadata", v.ID, id)
+					}
+					states[id] = true
+					break
+				}
+			}
 		}
 	}
 	return states, nil
@@ -397,19 +963,108 @@ func (b *Backend) Destroy(ctx context.Context, id string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	delete(b.vms, id)
+	delete(b.broken, id)
 	return nil
 }
 
-// remove takes a VM out of Hyper-V, whatever it is doing. Its disk stays.
+type destroyRequest struct {
+	vmTarget
+	Address   string `json:"address,omitempty"`
+	MAC       string `json:"mac,omitempty"`
+	Switch    string `json:"switch,omitempty"`
+	Interface int    `json:"interface,omitempty"`
+}
+
+type destroyResult struct {
+	Status string `json:"status"`
+}
+
+func (b *Backend) recordError(id string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.broken[id]
+}
+
+// remove takes a verified VM out of Hyper-V, whatever it is doing. Its disk stays.
 func (b *Backend) remove(ctx context.Context, id string) error {
-	in := map[string]any{"name": prefix + id}
-	if r, ok := b.record(id); ok {
-		in["address"] = r.Address
+	prevBroken := b.recordError(id)
+	r, hasRecord := b.record(id)
+	if !hasRecord && prevBroken == nil {
+		_, err := os.Stat(b.path("vms", id))
+		if errors.Is(err, os.ErrNotExist) {
+			return nil // no record and no local directory; never touch unrelated Hyper-V VMs
+		}
+		if err != nil {
+			return err
+		}
 	}
-	if err := b.shell.call(ctx, 2*time.Minute, "destroy", in, nil); err != nil {
+	diskRec, exists, readErr := b.readRecordFile(id)
+	if readErr != nil {
+		b.mu.Lock()
+		b.broken[id] = readErr
+		b.mu.Unlock()
+		return fmt.Errorf("cannot remove VM %s: %w", id, readErr)
+	}
+	if prevBroken != nil {
+		// Only recover from b.broken when a valid vm.json is actually read back;
+		// a previously broken record whose file vanished must stay protected.
+		if !exists {
+			return fmt.Errorf("cannot remove VM %s: %w", id, prevBroken)
+		}
+		b.mu.Lock()
+		if cur, ok := b.vms[id]; ok && diskRec.VMID == "" {
+			if g, ok := parseGUID(cur.VMID); ok {
+				diskRec.VMID = g
+			}
+		}
+		b.vms[id] = diskRec
+		delete(b.broken, id)
+		if diskRec.LocalDNS {
+			b.enforcedLocal = nil
+		} else {
+			b.enforcedDirect = nil
+		}
+		b.mu.Unlock()
+		r, hasRecord = diskRec, true
+	} else if !hasRecord && exists {
+		r, hasRecord = diskRec, true
+	} else if hasRecord && exists {
+		if diskRec.VMID == "" {
+			if g, ok := parseGUID(r.VMID); ok {
+				diskRec.VMID = g
+			}
+		}
+		r = diskRec
+	}
+	t := b.targetFor(id, r, hasRecord)
+	if hasRecord && r.VMID != "" {
+		g, ok := parseGUID(r.VMID)
+		if !ok {
+			return fmt.Errorf("cannot remove VM %s: recorded VM GUID %q is invalid", id, r.VMID)
+		}
+		t.ID = g
+	}
+	in := destroyRequest{vmTarget: t}
+	if hasRecord && r.Address.Is4() {
+		in.Address = r.Address.String()
+		in.MAC = windowsMAC(hardware(r.Address))
+		in.Switch = network
+		if s, err := b.look(); err == nil && s.link != nil {
+			in.Interface = s.link.Index
+		}
+	}
+	var out destroyResult
+	if err := b.shell.call(ctx, 2*time.Minute, "destroy", in, &out); err != nil {
 		return fmt.Errorf("cannot remove VM %s: %w", id, err)
 	}
-	return nil
+	switch out.Status {
+	case "removed", "absent":
+		return nil
+	case "":
+		return fmt.Errorf("cannot remove VM %s: Hyper-V did not confirm removal or absence", id)
+	default:
+		return fmt.Errorf("cannot remove VM %s: unexpected Hyper-V destroy status %q", id, out.Status)
+	}
 }
 
 // retry repeats f for the time that Windows may need to let go of a file, a port or
@@ -431,6 +1086,7 @@ func (b *Backend) record(id string) (record, bool) {
 
 // Dial implements vm.Backend.
 func (b *Backend) Dial(ctx context.Context, id string, port int) (net.Conn, error) {
+	b.reloadBroken()
 	r, ok := b.record(id)
 	if !ok {
 		return nil, fmt.Errorf("there is no VM %s", id)
@@ -440,12 +1096,28 @@ func (b *Backend) Dial(ctx context.Context, id string, port int) (net.Conn, erro
 
 // Yield implements vm.Backend.
 func (b *Backend) Yield(ctx context.Context, yield bool) error {
+	b.reloadBroken()
 	b.starting.Lock()
 	defer b.starting.Unlock()
 	b.mu.Lock()
 	b.yielding = yield
+	weight := 100
+	if yield {
+		weight = 1
+	}
+	var targets []vmTarget
+	for id, r := range b.vms {
+		if _, broken := b.broken[id]; broken {
+			continue
+		}
+		targets = append(targets, b.targetFor(id, r, true))
+	}
 	b.mu.Unlock()
-	if err := b.shell.call(ctx, time.Minute, "yield", map[string]any{"weight": b.weight()}, nil); err != nil {
+	slices.SortFunc(targets, func(a, b vmTarget) int { return strings.Compare(a.Name, b.Name) })
+	if len(targets) == 0 {
+		return nil
+	}
+	if err := b.shell.call(ctx, time.Minute, "yield", map[string]any{"weight": weight, "targets": targets}, nil); err != nil {
 		return fmt.Errorf("cannot change the priority of the VMs: %w", err)
 	}
 	return nil

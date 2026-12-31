@@ -47,16 +47,15 @@ func (p *adminPart) open(_ context.Context, s *Server) error {
 	if err := p.openUI(s); err != nil {
 		return err
 	}
-	p.metrics.open()
 	p.outside.count = func(code string) { p.metrics.github.WithLabelValues(code).Inc() }
 	s.github.Watch = p.outside.watch
+	s.github.JobStarted = p.metrics.observeJobWait
 	return nil
 }
 
 func (p *adminPart) run(ctx context.Context, s *Server) error {
 	g, ctx := errgroup.WithContext(ctx)
 	g.Go(func() error { p.audit.run(ctx, s); return nil })
-	g.Go(func() error { p.watch(ctx, s); return nil })
 	g.Go(func() error { p.socket(ctx, s); return nil })
 	g.Go(func() error { p.ui(ctx, s); return nil })
 	g.Go(func() error { p.metrics.run(ctx, s); return nil })

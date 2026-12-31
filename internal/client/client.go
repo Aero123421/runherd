@@ -157,6 +157,12 @@ func (c *Client) Do(ctx context.Context, method, path string, in, out any) error
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if !httpjson.CanRetry(method, err) {
+			if e, ok := errors.AsType[*api.Error](err); ok {
+				return errors.New(e.Message)
+			}
+			return fmt.Errorf("lost the server's answer: %w", err)
+		}
 		errs = append(errs, err)
 	}
 	err := errors.Join(errs...)

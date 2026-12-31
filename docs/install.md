@@ -206,7 +206,7 @@ sudo runherd service stop agent     # ends its jobs; "start" or the next start o
 | From | To | Port | |
 |---|---|---|---|
 | machines, command line, GitLab plugin | server | 7443/tcp | always needed |
-| machines | machines | 7444/tcp | copies of cached data and images; without it every machine fetches for itself |
+| machines | machines | 7444/tcp | copies of cached data and images. Without it, import images on each machine that needs them or provide another source. |
 | server and machines | internet | 443/tcp | GitHub or GitLab, images |
 
 On Linux and macOS, `runherd setup` and `join` do not touch the firewall of the machine itself. On Windows they let
@@ -214,12 +214,17 @@ these connections in with a rule named `runherd-server` or `runherd-agent`. Chan
 delete it, it comes back. Where a policy makes Windows ignore it, the policy has to allow the same: TCP for the program
 `C:\Program Files\Runherd\runherd.exe`.
 
+Hyper-V guests also need access to the agent's guest port (7470/tcp) and DNS (UDP and TCP port 53) on the host's
+internal switch. Scope those rules to the guest subnet and the host's address on that switch. For image
+builds, allow DHCP requests from UDP port 68 to UDP port 67 on that adapter. Keep these rules off the
+external network.
+
 The web interface only listens on the server's own `localhost:7480` until you
 [change that](enterprise.md#web-interface).
 
 ## Update
 
-Run the installer again on every machine, the server first. The parts that run go on with the new version, and jobs of
+For multiple servers, follow the [upgrade order](ha.md#upgrades). Run the installer on servers before machines. The parts that run go on with the new version, and jobs of
 GitHub do not notice. Jobs of [GitLab](gitlab.md#updates) would break off, so let them finish first. Machines may lag
 behind the server by a minor version.
 
@@ -237,33 +242,32 @@ two settings. They are for Ethernet and Wi-Fi. Whether they also cover the netwo
 
 ## Back up and restore
 
-The server's data directory holds everything: the database, the private CA and the master key.
+With SQLite, choose a new filename for each snapshot. Runherd checks the copy with `PRAGMA quick_check` and
+checks for CA and signing records before publishing it. Existing files stay untouched. Use the server account
+so SQLite creates any temporary WAL files with the right owner, even if the backup is interrupted.
+
+On a Linux service installation, create a private backup directory once and run both commands as `runherd`.
 
 ```bash
-sudo runherd backup /var/backups/runherd.db
+sudo install -d -m 0700 -o runherd -g runherd /var/backups/runherd
+sudo -u runherd env STATE_DIRECTORY=/var/lib/runherd/server runherd backup /var/backups/runherd/snapshot.db
+sudo -u runherd env STATE_DIRECTORY=/var/lib/runherd/server runherd backup verify /var/backups/runherd/snapshot.db
 ```
 
-copies the database while the server runs. Keep a copy of `master.key` somewhere else: without it the secrets in the
-database cannot be read, and with both, somebody has all of them. With PostgreSQL use `pg_dump`.
+Keep the matching master key and configuration separately. Verification loads the configured key and checks
+the CA and signing key on a private temporary copy. Allow temporary space for one extra copy. Use a standalone
+backup file without WAL or journal files beside it. Pass `--config` if you use a different server configuration.
+With PostgreSQL, use `pg_dump` and a [restore drill](ha.md#restore-drill). A database backup includes the cache
+index. Cached data and image files remain on the machines.
 
-To restore, on the same machine or on a new one with the program installed, put both files into the data directory while
-no server runs there:
+To restore SQLite, stop all servers. Preserve the original directory, including `runherd.db`, `runherd.db-wal`
+and `runherd.db-shm` together. Put the verified snapshot in an empty, private directory as `runherd.db` and
+set `data_dir` to that directory. Restore the matching `master.key` there if you use the default key location.
+Make the directory and files accessible to the server account. Keep the original address so machines can reconnect.
 
-```bash
-sudo runherd service stop server    # where one ran before
-sudo sh -c 'cd /var/lib/runherd/server && rm -f runherd.db runherd.db-wal runherd.db-shm'
-```
-
-```bash
-sudo mkdir -p /var/lib/runherd/server
-sudo cp runherd.db master.key /var/lib/runherd/server/
-sudo runherd setup
-```
-
-The three old files have to go together: SQLite would mix what is in them with the copy. On a Mac the directory is
-`~/Library/Application Support/Runherd/server`, on Windows `C:\ProgramData\Runherd\server`; otherwise the steps are the
-same. Machines find the server again if it has the same address. Tokens and machines that you removed after the copy was
-made are back, so remove them again. Cached data is on the machines and needs no backup.
+**Before restarting normally**, follow [recovery with live agents](ha.md#recover-with-live-agents) if any machine
+or VM may have changed since the snapshot. Review removed machines and tokens even when all machines are offline.
+Starting normally can terminate VMs missing from the restored database.
 
 ## Remove
 
@@ -278,7 +282,8 @@ sudo runherd service remove agent    # on the machine; "server" for the server
 Removing the agent ends its VMs and takes back what they needed on the machine: on Linux the nftables tables
 `inet runherd` and `arp runherd`, the address 10.213.0.1 of the interface `lo`, the iptables rules with the comment
 `runherd` and the interfaces `rh+` in firewalld's zone `trusted`; on Windows the virtual switch, the NAT network and the
-firewall rules named `runherd`. IP forwarding stays on until the next start of the machine, because others may use it by
+firewall rules `runherd-guests`, `runherd-builds`, `runherd-dns-udp` and `runherd-dns-tcp`.
+IP forwarding stays on until the next start of the machine, because others may use it by
 now.
 
 The data, the settings and the program stay. To have nothing left, delete these as well, together with the directories

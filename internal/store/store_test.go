@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"errors"
+	"net/url"
 	"path/filepath"
 	"testing"
 	"time"
@@ -19,6 +20,54 @@ func check(t *testing.T, err error) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestConcurrentPostgresMigration(t *testing.T) {
+	u, err := url.Parse(storetest.PostgresURL(t))
+	check(t, err)
+	q := u.Query()
+	q.Set("default_transaction_isolation", "serializable")
+	u.RawQuery = q.Encode()
+	start := make(chan struct{})
+	const servers = 4
+	results := make(chan error, servers)
+	for range servers {
+		go func() {
+			<-start
+			db, err := store.Open(t.Context(), u.String(), "")
+			if err == nil {
+				err = db.Close()
+			}
+			results <- err
+		}()
+	}
+	close(start)
+	for range servers {
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+func TestPruneWaitsForRunnerCleanup(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, s *store.Store) {
+		ctx := t.Context()
+		now := time.Now()
+		vm := &store.Instance{ID: "old", ScaleSetID: "ss", Runner: "cleanup", State: api.InstanceGone, CreatedAt: now.Add(-time.Hour)}
+		check(t, s.PutInstance(ctx, vm))
+		check(t, s.Prune(ctx, now))
+		left, err := s.Leftovers(ctx, vm.ScaleSetID)
+		check(t, err)
+		if len(left) != 1 || left[0].ID != vm.ID {
+			t.Fatalf("pending cleanup lost: %v", left)
+		}
+		vm.RunnerDone = true
+		check(t, s.PutInstance(ctx, vm))
+		check(t, s.Prune(ctx, now))
+		if _, err := s.Instance(ctx, vm.ID); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("expected completed record to be pruned, got %v", err)
+		}
+	})
 }
 
 func TestDocuments(t *testing.T) {

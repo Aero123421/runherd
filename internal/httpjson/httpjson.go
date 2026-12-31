@@ -10,8 +10,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"reflect"
 	"strings"
+	"sync/atomic"
 
 	"github.com/Aero123421/runherd/internal/api"
 	"github.com/Aero123421/runherd/internal/version"
@@ -42,13 +45,33 @@ func Errorf(code, format string, args ...any) error {
 	return &api.Error{Code: code, Message: fmt.Sprintf(format, args...)}
 }
 
+type appliedKey struct{}
+
+// Applied records that a step has already taken effect. Retrying the whole
+// request on a new leader could repeat it.
+func Applied(ctx context.Context) {
+	if applied, ok := ctx.Value(appliedKey{}).(*atomic.Bool); ok {
+		applied.Store(true)
+	}
+}
+
 // Handle turns fn into an http.Handler. Errors that are not api.Errors are
 // logged and hidden from the caller.
 func Handle(log *slog.Logger, fn Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, MaxBody)
+		var applied atomic.Bool
+		r = r.WithContext(context.WithValue(r.Context(), appliedKey{}, &applied))
 		v, err := fn(r)
 		if err != nil {
+			if applied.Load() && (errors.Is(err, api.ErrNotLeader) || IsCode(err, api.CodeNotLeader) ||
+				IsCode(err, api.CodeUnavailable) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+				log.Error("request stopped after a completed step", "method", r.Method, "path", r.URL.Path, "error", err)
+				write(w, http.StatusInternalServerError, &api.Error{
+					Code: api.CodeInternal, Message: "part of the request took effect. Check the result before trying again",
+				})
+				return
+			}
 			WriteError(log, w, r, err)
 			return
 		}
@@ -60,15 +83,38 @@ func Handle(log *slog.Logger, fn Handler) http.Handler {
 	})
 }
 
+// isUncertain reports whether err indicates a side effect may have committed
+// without confirming the outcome.
+func isUncertain(err error) bool {
+	var u interface{ Uncertain() bool }
+	return errors.As(err, &u) && u.Uncertain()
+}
+
 // WriteError answers with an error.
 func WriteError(log *slog.Logger, w http.ResponseWriter, r *http.Request, err error) {
-	if r.Context().Err() != nil {
-		return // the caller has left
-	}
 	var e *api.Error
-	if !errors.As(err, &e) {
-		log.Error("request failed", "method", r.Method, "path", r.URL.Path, "error", err)
-		e = &api.Error{Code: api.CodeInternal, Message: "something went wrong, see the server's log"}
+	hasAPI := errors.As(err, &e)
+	if isUncertain(err) && (!hasAPI || e.Code == api.CodeNotLeader || e.Code == api.CodeUnavailable) {
+		log.Error("request failed with uncertain outcome", "method", r.Method, "path", r.URL.Path, "error", err)
+		write(w, http.StatusInternalServerError, &api.Error{
+			Code: api.CodeInternal, Message: "the request outcome is unknown. Check the result before trying again",
+		})
+		return
+	}
+	if !hasAPI {
+		ctx := r.Context()
+		canceled := ctx.Err() != nil && errors.Is(err, ctx.Err())
+		switch {
+		case errors.Is(err, api.ErrNotLeader) || (canceled && errors.Is(context.Cause(ctx), api.ErrNotLeader)):
+			e = &api.Error{Code: api.CodeNotLeader, Message: "another server leads, this one stands by"}
+		case canceled:
+			// The server may be shutting down with the client still connected.
+			// An empty return would send 200. The operation's outcome is unknown.
+			e = &api.Error{Code: api.CodeInternal, Message: "request interrupted. Check the result before trying again"}
+		default:
+			log.Error("request failed", "method", r.Method, "path", r.URL.Path, "error", err)
+			e = &api.Error{Code: api.CodeInternal, Message: "something went wrong, see the server's log"}
+		}
 	}
 	status := statuses[e.Code]
 	if status == 0 {
@@ -124,7 +170,13 @@ func (c *Client) Do(ctx context.Context, method, path string, in, out any) (bool
 	if c.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.Token.Reveal())
 	}
-	resp, err := c.HTTP.Do(req)
+	hc := c.HTTP
+	if !isSafeMethod(method) && hc.CheckRedirect == nil {
+		cp := *hc
+		cp.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		hc = &cp
+	}
+	resp, err := hc.Do(req)
 	if err != nil {
 		return false, err
 	}
@@ -143,7 +195,18 @@ func (c *Client) Do(ctx context.Context, method, path string, in, out any) (bool
 	if out == nil {
 		return true, nil
 	}
-	return true, json.NewDecoder(limited).Decode(out)
+	if rv := reflect.ValueOf(out); rv.Kind() == reflect.Pointer && !rv.IsNil() {
+		tmp := reflect.New(rv.Elem().Type())
+		if err := json.NewDecoder(limited).Decode(tmp.Interface()); err != nil {
+			return true, fmt.Errorf("the server gave an unexpected answer: %s: %w", resp.Status, err)
+		}
+		rv.Elem().Set(tmp.Elem())
+		return true, nil
+	}
+	if err := json.NewDecoder(limited).Decode(out); err != nil {
+		return true, fmt.Errorf("the server gave an unexpected answer: %s: %w", resp.Status, err)
+	}
+	return true, nil
 }
 
 // Decided reports whether err is a server's own answer, so that asking another
@@ -151,6 +214,41 @@ func (c *Client) Do(ctx context.Context, method, path string, in, out any) (bool
 func Decided(err error) bool {
 	var e *api.Error
 	return errors.As(err, &e) && e.Code != api.CodeNotLeader && e.Code != api.CodeUnavailable
+}
+
+// Replayable reports whether err proves the request was never executed by the
+// server, so trying another address is safe even for a call with side effects.
+func Replayable(err error) bool {
+	if IsCode(err, api.CodeNotLeader) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return true
+	}
+	var dnsErr *net.DNSError
+	return errors.As(err, &dnsErr)
+}
+
+func isSafeMethod(method string) bool {
+	switch method {
+	case "", http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	}
+	return false
+}
+
+// CanRetry reports whether trying another server after err is safe for method.
+// Decided errors are never retried. Safe methods may retry any undecided error;
+// other methods may only retry when Replayable(err) is true.
+func CanRetry(method string, err error) bool {
+	if err == nil || Decided(err) {
+		return false
+	}
+	if isSafeMethod(method) {
+		return true
+	}
+	return Replayable(err)
 }
 
 // IsCode reports whether err is an api.Error with the code.

@@ -32,7 +32,8 @@ directory into the VM as a disk.
   run: npm ci
 ```
 
-Jobs can change the directory as usual. It is saved again when the key is new. On Macs, on Windows and on GitHub's own
+Jobs can change the directory as usual. It is saved again when the key is new. A Linux VM can attach up to
+12 distinct cache volumes. Beyond that the action falls back to the regular cache. On Macs, on Windows and on GitHub's own
 runners the action does the same as `actions/cache`, so the workflow runs everywhere. Its
 [README](../actions/cache/README.md) has the details.
 
@@ -78,6 +79,12 @@ gives way as soon as something else needs the space, so a full cache keeps no jo
 
 Memory needs no setting. The system keeps what was read lately in free memory, so a server with a lot of it answers from
 there.
+
+When a machine saves an Actions or volume cache for a GitHub scale set, or confirms on lookup that it already holds a
+matching entry locally, Runherd keeps a bounded, in-memory hint (no keys or contents, up to 4 machines per scale set and
+1024 scale sets, expiring after 2 hours without another save or confirmed local lookup). Cold placement for that scale
+set prefers these machines when loads are comparable. Remote lookups leave the hints unchanged. The preference
+applies only to new GitHub VMs and respects explicit placement preferences, load and available capacity.
 
 All limits are in [configuration.md](configuration.md#cache).
 

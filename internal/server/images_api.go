@@ -21,7 +21,7 @@ import (
 )
 
 func (p *imagesPart) routes(s *Server, mux *http.ServeMux) {
-	mux.Handle("POST /agent/v1/images/built", s.forAgents(func(r *http.Request, a *store.Agent) (any, error) {
+	mux.Handle("POST /agent/v1/images/built", s.forLeadAgents(func(r *http.Request, a *store.Agent) (any, error) {
 		var in api.ImageBuiltRequest
 		if err := httpjson.Read(r, &in); err != nil {
 			return nil, err
@@ -69,6 +69,7 @@ func (p *imagesPart) reported(ctx context.Context, s *Server, a *store.Agent, in
 	if err != nil {
 		return nil, err
 	}
+	httpjson.Applied(ctx)
 	return imagesDescribe(b), p.update(ctx, s)
 }
 

@@ -42,7 +42,6 @@ func skipWithoutPort(t *testing.T, err error) {
 
 func TestBuild(t *testing.T) {
 	b, m := testBackend(t)
-	m.answer(t, "list", `{"vms":[{"name":"runherd-build-1","state":2}]}`)
 	m.console = "login: "
 	v := testBuild(t)
 	done := make(chan error, 1)
@@ -58,7 +57,13 @@ func TestBuild(t *testing.T) {
 	if err := json.Unmarshal(m.requests(t, "start")[0], &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Console != `\\.\pipe\runherd-build-1` || got.Parent != "" || got.Unprotected || got.Template != "MicrosoftUEFICertificateAuthority" {
+	m.answer(t, "list", asJSON(t, map[string]any{
+		"vms": []listedVM{{
+			ID: testGUID1, Name: "runherd-build-1", State: 2,
+			Path: filepath.Join(got.Directory, got.Name), Notes: got.Notes, Disks: []string{got.Disk},
+		}},
+	}))
+	if got.Console != `\\.\pipe\runherd-build-1` || got.Parent != "" || got.Unprotected || got.Template != "MicrosoftUEFICertificateAuthority" || got.Notes == "" {
 		t.Errorf("%+v", got)
 	}
 	if text, err := os.ReadFile(got.Medium); err != nil || string(text) != "the seed" {
@@ -86,7 +91,12 @@ func TestBuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	blank(t, got.Disk, disk.VHDX, 3<<20)
-	m.answer(t, "list", `{"vms":[{"name":"runherd-build-1","state":3}]}`)
+	m.answer(t, "list", asJSON(t, map[string]any{
+		"vms": []listedVM{{
+			ID: testGUID1, Name: "runherd-build-1", State: 3,
+			Path: filepath.Join(got.Directory, got.Name), Notes: got.Notes, Disks: []string{got.Disk},
+		}},
+	}))
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +113,13 @@ func TestBuild(t *testing.T) {
 
 func TestBuildIsCancelled(t *testing.T) {
 	b, m := testBackend(t)
-	m.answer(t, "list", `{"vms":[{"name":"runherd-build-1","state":2}]}`)
+	m.answer(t, "list", asJSON(t, map[string]any{
+		"vms": []listedVM{{
+			ID: testGUID1, Name: "runherd-build-1", State: 2,
+			Path:  filepath.Join(b.path("vms", "build-1"), "runherd-build-1"),
+			Disks: []string{b.path("vms", "build-1", "disk.vhdx")},
+		}},
+	}))
 	v := testBuild(t)
 	before, err := os.ReadFile(v.Disk)
 	if err != nil {

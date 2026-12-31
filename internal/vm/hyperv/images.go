@@ -188,6 +188,7 @@ func (i *images) prune(wanted []api.ImageSpec) {
 	if err != nil {
 		return
 	}
+	i.b.reloadBroken()
 	// Under the lock, so that no VM starts from a base that is about to go.
 	i.b.mu.Lock()
 	defer i.b.mu.Unlock()
@@ -202,6 +203,9 @@ func (i *images) prune(wanted []api.ImageSpec) {
 			delete(i.bases, name)
 		}
 	}
+	if i.hasUnknownVM() {
+		return
+	}
 	for _, e := range entries {
 		name, _, _ := strings.Cut(e.Name(), "@")
 		// While the file of an image is on its way, such as after a restart, nobody
@@ -211,6 +215,31 @@ func (i *images) prune(wanted []api.ImageSpec) {
 			os.Remove(i.b.path("images", e.Name())) // or later, when it is still open
 		}
 	}
+}
+
+// hasUnknownVM reports whether any VM directory cannot have its parent image
+// determined (corrupt/unreadable record, missing vm.json, or directory read error).
+// Caller must hold i.b.mu.
+func (i *images) hasUnknownVM() bool {
+	if len(i.b.broken) > 0 {
+		return true
+	}
+	vmEntries, err := os.ReadDir(i.b.path("vms"))
+	if err != nil {
+		return !errors.Is(err, os.ErrNotExist)
+	}
+	for _, e := range vmEntries {
+		if !validName.MatchString(e.Name()) {
+			continue
+		}
+		if !e.IsDir() && e.Type()&os.ModeSymlink == 0 {
+			continue
+		}
+		if _, ok := i.b.vms[e.Name()]; !ok {
+			return true
+		}
+	}
+	return false
 }
 
 // copyFile copies src to a new file dst.

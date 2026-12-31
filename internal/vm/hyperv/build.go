@@ -90,7 +90,7 @@ func (b *Backend) boot(ctx context.Context, background *sync.WaitGroup, v vm.Bui
 		return err
 	}
 	background.Go(func() { b.follow(ctx, m.Console, console) })
-	return b.shell.call(ctx, 2*time.Minute, "start", m, nil)
+	return b.launch(ctx, v.ID, m)
 }
 
 // follow writes what a VM prints on its serial console to out. The pipe exists as
@@ -101,10 +101,16 @@ func (b *Backend) follow(ctx context.Context, pipe string, out *os.File) {
 	for left := int64(maxConsole); ctx.Err() == nil; {
 		in, err := b.sys.pipe(pipe)
 		if err == nil {
+			if ctx.Err() != nil {
+				_ = in.Close()
+				return
+			}
 			stop := context.AfterFunc(ctx, func() { in.Close() })
 			n, _ := io.Copy(out, io.LimitReader(in, left))
 			left -= n
-			_, _ = io.Copy(io.Discard, in)
+			if ctx.Err() == nil {
+				_, _ = io.Copy(io.Discard, in)
+			}
 			stop()
 			in.Close()
 		}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"regexp"
@@ -74,30 +75,54 @@ func (p *cachePart) open(ctx context.Context, s *Server) error {
 }
 
 func (p *cachePart) routes(s *Server, mux *http.ServeMux) {
-	mux.Handle("POST /agent/v1/cache/lookup", s.forAgents(s.cacheLookup))
-	mux.Handle("POST /agent/v1/cache/reserve", s.forAgents(s.cacheReserve))
-	mux.Handle("POST /agent/v1/cache/commit", s.forAgents(s.cacheCommit))
-	mux.Handle("POST /agent/v1/cache/abort", s.forAgents(s.cacheAbort))
-	mux.Handle("POST /agent/v1/cache/object", s.forAgents(s.cacheObject))
-	mux.Handle("POST /agent/v1/cache/inventory", s.forAgents(s.cacheInventory))
+	mux.Handle("POST /agent/v1/cache/lookup", s.forLeadAgents(s.cacheLookup))
+	mux.Handle("POST /agent/v1/cache/reserve", s.forLeadAgents(s.cacheReserve))
+	mux.Handle("POST /agent/v1/cache/commit", s.forLeadAgents(s.cacheCommit))
+	mux.Handle("POST /agent/v1/cache/abort", s.forLeadAgents(s.cacheAbort))
+	mux.Handle("POST /agent/v1/cache/object", s.forLeadAgents(s.cacheObject))
+	mux.Handle("POST /agent/v1/cache/inventory", s.forLeadAgents(s.cacheInventory))
+	mux.Handle("POST "+api.PeerCheckPath, s.forLeadAgents(s.cachePeer))
 	mux.Handle("GET /api/v1/gitlab/cache", s.allow(api.RoleAdmin, s.cacheGitLab))
 }
 
 func (p *cachePart) run(ctx context.Context, s *Server) error {
-	minute, hour := time.Tick(time.Minute), time.Tick(time.Hour)
-	p.clean(ctx, s)
+	// Apply changed repository limits soon after a restart, ahead of the
+	// heavier job history cleanup that starts after at least a minute.
+	firstClean := 2*time.Second + rand.N(3*time.Second)
+	return p.runWithSchedule(ctx, s, time.Minute, time.Hour, firstClean)
+}
+
+func (p *cachePart) runWithSchedule(ctx context.Context, s *Server, statsEvery, cleanEvery, firstClean time.Duration) error {
+	flush := func() error {
+		last, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		p.write(last, s)
+		return nil
+	}
+	minute := time.NewTicker(statsEvery)
+	defer minute.Stop()
+	clean := time.NewTimer(firstClean)
+	defer clean.Stop()
+	first := true
 	for {
+		if ctx.Err() != nil {
+			return flush()
+		}
 		select {
-		case <-minute:
+		case <-minute.C:
 			p.write(ctx, s)
-		case <-hour:
-			p.warned.Clear()
+		case <-clean.C:
+			if ctx.Err() != nil {
+				return flush()
+			}
+			if !first {
+				p.warned.Clear()
+			}
+			first = false
+			clean.Reset(cleanEvery)
 			p.clean(ctx, s)
 		case <-ctx.Done():
-			last, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			defer cancel()
-			p.write(last, s)
-			return nil
+			return flush()
 		}
 	}
 }
@@ -159,17 +184,24 @@ func (s *Server) cacheLookup(r *http.Request, a *store.Agent) (any, error) {
 		return nil, err
 	}
 	machines := sync.OnceValue(s.fleet.Machines) // only needed when there is an entry
+	local := false
 	e, err := s.cacheFind(ctx, j, &in, func(digest string) (err error) {
-		out.Sources, err = s.cacheSources(ctx, machines(), a, digest)
+		out.Sources, local, err = s.cacheSources(ctx, machines(), a, digest)
 		return err
 	})
 	switch {
 	case err == nil:
 		out.Entry = e
+		if local {
+			s.fleet.NoteCache(in.Instance, a.ID)
+		}
 		s.cache.count(j.Report.Repository, 1, 0)
 	case errors.Is(err, store.ErrNotFound):
 		s.cache.count(j.Report.Repository, 0, 1)
 	default:
+		return nil, err
+	}
+	if err := s.db.CheckLead(ctx); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -203,7 +235,7 @@ func (s *Server) cacheReserve(r *http.Request, a *store.Agent) (any, error) {
 	// anybody, though, and would block its key for as long as a machine is away.
 	e, err := s.db.CacheEntry(ctx, in.Kind, store.CacheScope{RepoID: j.repoID, Ref: ref}, in.Key, in.Version)
 	if err == nil {
-		if _, err = s.cacheSources(ctx, s.fleet.Machines(), a, e.Digest); errors.Is(err, store.ErrNotFound) {
+		if _, _, err = s.cacheSources(ctx, s.fleet.Machines(), a, e.Digest); errors.Is(err, store.ErrNotFound) {
 			u.Lost = e.Digest
 		}
 	}
@@ -261,6 +293,9 @@ func (s *Server) cacheCommit(r *http.Request, a *store.Agent) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if e.Kind == api.CacheActions || e.Kind == api.CacheVolume {
+		s.fleet.NoteCache(in.Instance, a.ID)
+	}
 	return api.CacheCommitResponse{EntryID: e.ID}, nil
 }
 
@@ -304,7 +339,7 @@ func (s *Server) cacheObjectGet(ctx context.Context, a *store.Agent, in *api.Obj
 	}
 	e, err := s.db.CacheEntry(ctx, api.CacheObject, store.CacheScope{RepoID: project}, key, "")
 	if err == nil {
-		out.Sources, err = s.cacheSources(ctx, s.fleet.Machines(), a, e.Digest)
+		out.Sources, _, err = s.cacheSources(ctx, s.fleet.Machines(), a, e.Digest)
 	}
 	if err == nil {
 		out.Entry = e
@@ -315,9 +350,15 @@ func (s *Server) cacheObjectGet(ctx context.Context, a *store.Agent, in *api.Obj
 	// object in pieces. Every download has one request for its beginning.
 	part := in.Header["range"]
 	if in.Method == http.MethodHead || part == "bytes=0-0" || part != "" && !strings.HasPrefix(part, "bytes=0-") {
+		if err := s.db.CheckLead(ctx); err != nil {
+			return nil, err
+		}
 		return out, nil
 	}
 	if out.Entry == nil {
+		if err := s.db.CheckLead(ctx); err != nil {
+			return nil, err
+		}
 		s.cache.count(project, 0, 1)
 		return out, nil
 	}
@@ -363,6 +404,7 @@ func (s *Server) cacheInventory(r *http.Request, a *store.Agent) (any, error) {
 	if err := s.db.PutInventory(ctx, a.ID, in); err != nil {
 		return nil, err
 	}
+	httpjson.Applied(ctx)
 	unused, err := s.db.UnusedBlobs(ctx, a.ID, time.Now().Add(-cacheUnused))
 	if err != nil {
 		return nil, err
@@ -370,6 +412,43 @@ func (s *Server) cacheInventory(r *http.Request, a *store.Agent) (any, error) {
 	// Images are kept in the same stores, and no entry refers to them.
 	images := s.images.digests()
 	return api.InventoryResponse{Delete: slices.DeleteFunc(unused, func(d string) bool { return slices.Contains(images, d) })}, nil
+}
+
+// cachePeer reports whether another machine's TLS identity matches a currently
+// enrolled agent and its current or previous recorded certificate serial. It
+// does not mutate the peer's record and remains available when the job cache is
+// disabled so image transfers keep working.
+func (s *Server) cachePeer(r *http.Request, _ *store.Agent) (any, error) {
+	var in api.PeerCheckRequest
+	if err := httpjson.Read(r, &in); err != nil {
+		return nil, err
+	}
+	if in.AgentID == "" || in.CertSerial == "" {
+		return nil, httpjson.Errorf(api.CodeBadRequest, "the peer identity is incomplete")
+	}
+	ctx := r.Context()
+	if err := s.db.CheckLead(ctx); err != nil {
+		return nil, err
+	}
+	peer, err := s.db.Agent(ctx, in.AgentID)
+	if !errors.Is(err, store.ErrNotLeader) {
+		if errors.Is(context.Cause(ctx), api.ErrNotLeader) {
+			return nil, store.ErrNotLeader
+		}
+		if leadErr := s.db.CheckLead(ctx); leadErr != nil {
+			if errors.Is(leadErr, store.ErrNotLeader) || err == nil || errors.Is(err, store.ErrNotFound) {
+				return nil, leadErr
+			}
+		}
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		return api.PeerCheckResponse{Allowed: false}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	allowed := in.CertSerial == peer.CertSerial || (peer.PrevSerial != "" && in.CertSerial == peer.PrevSerial)
+	return api.PeerCheckResponse{Allowed: allowed}, nil
 }
 
 // cacheGitLab tells an administrator what to write into gitlab-runner's
@@ -387,17 +466,20 @@ func (s *Server) cacheGitLab(r *http.Request, who auth.Identity) (any, error) {
 }
 
 // cacheSources returns the other machines that can deliver a blob right now, SSDs
-// first. It fails with ErrNotFound when there are none and the asking machine
-// does not have the blob either.
-func (s *Server) cacheSources(ctx context.Context, machines []api.Machine, a *store.Agent, digest string) ([]api.BlobSource, error) {
+// first, and whether the asking machine already holds it. It fails with
+// ErrNotFound when there are none and the asking machine does not have the blob
+// either.
+func (s *Server) cacheSources(ctx context.Context, machines []api.Machine, a *store.Agent, digest string) ([]api.BlobSource, bool, error) {
 	holders, err := s.db.BlobHolders(ctx, digest)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	return cacheReachable(machines, holders, a.ID, digest)
 }
 
-func cacheReachable(machines []api.Machine, holders []store.BlobHolder, asking, digest string) ([]api.BlobSource, error) {
+// Images and job caches use the same peer endpoint. A holder can still have
+// a local copy when it has no address for other machines to use.
+func cacheReachable(machines []api.Machine, holders []store.BlobHolder, asking, digest string) ([]api.BlobSource, bool, error) {
 	peers := map[string]string{}
 	for _, m := range machines {
 		if m.Online {
@@ -409,14 +491,14 @@ func cacheReachable(machines []api.Machine, holders []store.BlobHolder, asking, 
 	for _, h := range holders {
 		if h.Agent == asking {
 			has = true
-		} else if u := peers[h.Agent]; u != "" {
-			out = append(out, api.BlobSource{Agent: h.Agent, URL: strings.TrimRight(u, "/") + api.PeerBlobPath + digest, Tier: h.Tier})
+		} else if u := peerBlobURL(peers[h.Agent], digest); u != "" {
+			out = append(out, api.BlobSource{Agent: h.Agent, URL: u, Tier: h.Tier})
 		}
 	}
 	if !has && out == nil {
-		return nil, store.ErrNotFound
+		return nil, false, store.ErrNotFound
 	}
-	return out, nil
+	return out, has, nil
 }
 
 // cacheWarn logs what a job can cause as often as it likes, but for each VM only

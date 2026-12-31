@@ -57,7 +57,7 @@ func findAccount(name string) (*account, error) {
 // and nothing of the helper's own.
 func (a *account) use(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &a.credential}
-	file, _ := os.ReadFile("/etc/environment")
+	file, _ := os.ReadFile(linuxEnvironmentFile)
 	cmd.Env = append([]string{
 		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 		"LANG=C.UTF-8",
@@ -74,15 +74,25 @@ func (a *account) own(path string) error {
 // user, sudo and SSH read them from the file, Docker and other services get them
 // from systemd.
 func (a *account) setEnvironment(ctx context.Context, env []string) error {
-	f, err := os.OpenFile("/etc/environment", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err := validateProxyEnv(env); err != nil {
+		return err
+	}
+	existing, err := os.ReadFile(linuxEnvironmentFile)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	updated, err := updateEnvironmentFile(string(existing), env)
 	if err != nil {
 		return err
 	}
-	_, err = f.WriteString("\n" + strings.Join(env, "\n") + "\n")
-	if err := errors.Join(err, f.Close()); err != nil {
+	mode := os.FileMode(0o644)
+	if info, statErr := os.Stat(linuxEnvironmentFile); statErr == nil {
+		mode = info.Mode().Perm()
+	}
+	if err := writeEnvironmentFile(linuxEnvironmentFile, []byte(updated), mode); err != nil {
 		return err
 	}
-	if _, err := os.Stat("/run/systemd/system"); err != nil {
+	if !hasSystemd() {
 		return nil // there is no systemd
 	}
 	return command(ctx, "systemctl", append([]string{"set-environment"}, env...)...)
@@ -92,10 +102,12 @@ func (a *account) setEnvironment(ctx context.Context, env []string) error {
 func parseEnvironment(file string) []string {
 	var env []string
 	for line := range strings.Lines(file) {
+		// pam_env(8) strips '#' comments before quote parsing.
+		line, _, _ = strings.Cut(line, "#")
 		line = strings.TrimPrefix(strings.TrimSpace(line), "export ")
 		name, value, ok := strings.Cut(line, "=")
-		if !ok || strings.ContainsFunc(name, func(r rune) bool { return r != '_' && !unicode.IsLetter(r) && !unicode.IsDigit(r) }) {
-			continue // a comment, most likely
+		if !ok || name == "" || strings.ContainsFunc(name, func(r rune) bool { return r != '_' && !unicode.IsLetter(r) && !unicode.IsDigit(r) }) {
+			continue // a comment or malformed line
 		}
 		if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[len(value)-1] == value[0] {
 			value = value[1 : len(value)-1]

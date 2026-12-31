@@ -43,6 +43,25 @@ CREATE INDEX instances_created ON instances (created_at);
 ` + schemaApps + schemaAuth + schemaAudit + schemaCache + schemaImages,
 }
 
+// EnsureCacheIndexes runs on the normal leader before it serves requests.
+// A standby opening the database must not take table locks on a live cache.
+// These indexes are compatible with earlier binaries and need no schema bump.
+func (s *Store) EnsureCacheIndexes(ctx context.Context) error {
+	return s.tx(ctx, func(q querier) error {
+		for _, stmt := range []string{
+			"CREATE INDEX IF NOT EXISTS cache_blobs_agent_digest ON cache_blobs (agent_id, digest)",
+			"CREATE INDEX IF NOT EXISTS cache_blobs_agent_unused ON cache_blobs (agent_id, unused_since, digest) WHERE unused_since > 0",
+			"CREATE INDEX IF NOT EXISTS cache_entries_lost ON cache_entries (lost_since) WHERE lost_since > 0",
+			"DROP INDEX IF EXISTS cache_blobs_agent",
+		} {
+			if _, err := q.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("prepare cache indexes: %w", err)
+			}
+		}
+		return nil
+	})
+}
+
 func (s *Store) migrate(ctx context.Context) error {
 	types := strings.NewReplacer("SERIALKEY", "INTEGER PRIMARY KEY AUTOINCREMENT", "BYTES", "BLOB", "BYTEORDER", "TEXT")
 	if s.postgres {
@@ -50,7 +69,11 @@ func (s *Store) migrate(ctx context.Context) error {
 	}
 	return s.tx(ctx, func(q querier) error {
 		if s.postgres {
-			// Two servers may start at the same moment.
+			// A waiter must see the first server's DDL after taking the lock,
+			// even if this role defaults to repeatable read or serializable.
+			if _, err := q.ExecContext(ctx, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
+				return err
+			}
 			if _, err := q.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1)", int64(lockMigrate)); err != nil {
 				return err
 			}
@@ -64,6 +87,9 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 		if have > len(migrations) {
 			return errors.New("the database was written by a newer version of Runherd")
+		}
+		if have < 0 {
+			return fmt.Errorf("the database has an invalid schema version %d", have)
 		}
 		for i := have; i < len(migrations); i++ {
 			for stmt := range strings.SplitSeq(migrations[i], ";\n") {

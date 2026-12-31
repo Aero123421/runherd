@@ -8,11 +8,16 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"hash/fnv"
 	"maps"
+	"net/netip"
+	"net/url"
 	"os"
 	"reflect"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -43,6 +48,8 @@ const (
 	// imagesSources bounds the machines that others copy from at the same time.
 	imagesSources = 8
 
+	imagesReasonUnserved = "no online machine that has the last one can serve it to peers"
+
 	imagesKey = "images"
 )
 
@@ -60,12 +67,13 @@ type imagesPart struct {
 	view atomic.Pointer[imagesView]
 	ca   string // the certificates in ca_file
 
-	mu    sync.Mutex
-	all   []*store.Image         // the table, by name and newest first
-	work  map[string]*imagesWork // by image name
-	saved []byte                 // work as it is in the database
-	lost  map[string]time.Time   // since when nobody online has the active build
-	bad   map[string]api.Problem // what is wrong now
+	mu       sync.Mutex
+	all      []*store.Image         // the table, by name and newest first
+	work     map[string]*imagesWork // by image name
+	saved    []byte                 // work as it is in the database
+	lost     map[string]time.Time   // since when nobody online has the active build
+	unserved map[string]time.Time   // since when another online machine lacks the active build and no online holder has a usable PeerURL
+	bad      map[string]api.Problem // what is wrong now
 }
 
 // imagesView never changes; update puts another one in its place.
@@ -120,7 +128,7 @@ func (w *imagesWork) next() time.Time {
 }
 
 func (p *imagesPart) open(ctx context.Context, s *Server) error {
-	p.work, p.lost = map[string]*imagesWork{}, map[string]time.Time{}
+	p.work, p.lost, p.unserved = map[string]*imagesWork{}, map[string]time.Time{}, map[string]time.Time{}
 	if s.cfg.CAFile != "" {
 		pem, err := os.ReadFile(s.cfg.CAFile)
 		if err != nil {
@@ -327,13 +335,15 @@ func (p *imagesPart) update(ctx context.Context, s *Server) error {
 		builds := p.builds(name)
 		if plan.active = p.active(name); plan.active != nil {
 			var err error
-			if plan.sources, err = p.sources(ctx, s, plan.active, able, now); err != nil {
+			if plan.sources, err = p.sources(ctx, s, plan.active, able, machines, now); err != nil {
 				return err
 			}
 		}
 		if w.ID == "" && imagesBuilds(img) {
 			if reason := p.reason(name, img, recipe, builds, now); reason != "" && !now.Before(w.next()) {
-				if m := p.choose(able, img, w.FailedOn, now); m != nil {
+				needPeer := reason == imagesReasonUnserved ||
+					(w.Asked && !p.unserved[name].IsZero() && p.hasPeerBuilder(able, img, w.FailedOn, now))
+				if m := p.chooseFor(able, img, w.FailedOn, now, needPeer); m != nil {
 					w.ID, w.Recipe, w.Machine, w.Started = id.New("img"), recipe, m.ID, now
 					s.log.Info("a machine builds an image", "image", name, "machine", m.Name, "because", reason)
 				}
@@ -345,6 +355,7 @@ func (p *imagesPart) update(ctx context.Context, s *Server) error {
 		}
 		view.plans[name] = plan
 		p.judge(report, name, img, builds, able, now)
+		p.judgeUnserved(report, name, img, plan.active, able, now)
 	}
 	p.bad = bad
 	for _, b := range p.all {
@@ -462,7 +473,8 @@ func (p *imagesPart) holders(ctx context.Context, s *Server, digest, name string
 			tiers[m.ID] = "ssd" // VMs start from it
 		}
 		if m.Online && tiers[m.ID] != "" {
-			out = append(out, api.BlobSource{Agent: m.ID, URL: m.Facts.PeerURL, Tier: tiers[m.ID]})
+			url := peerBlobURL(m.Facts.PeerURL, digest)
+			out = append(out, api.BlobSource{Agent: m.ID, URL: url, Tier: tiers[m.ID]})
 		}
 	}
 	return out, nil
@@ -471,20 +483,33 @@ func (p *imagesPart) holders(ctx context.Context, s *Server, digest, name string
 // sources returns where to copy the active build from. The list stays as it is
 // while it serves its purpose, because every change makes all machines that wait
 // ask again.
-func (p *imagesPart) sources(ctx context.Context, s *Server, active *store.Image, able []api.Machine, now time.Time) ([]api.BlobSource, error) {
+func (p *imagesPart) sources(ctx context.Context, s *Server, active *store.Image, able, machines []api.Machine, now time.Time) ([]api.BlobSource, error) {
 	lacking := slices.ContainsFunc(able, func(m api.Machine) bool {
 		return m.Online && imagesState(m.State, active.Name).Digest != active.Digest
 	})
-	holders, err := p.holders(ctx, s, active.Digest, active.Name, able, lacking)
+	holders, err := p.holders(ctx, s, active.Digest, active.Name, machines, lacking)
 	if err != nil {
 		return nil, err
 	}
-	if !lacking || len(holders) > 0 {
-		delete(p.lost, active.Name)
-	} else if p.lost[active.Name].IsZero() {
-		p.lost[active.Name] = now
-	}
+	total := len(holders)
 	holders = slices.DeleteFunc(holders, func(b api.BlobSource) bool { return b.URL == "" })
+	switch {
+	case !lacking || len(holders) > 0:
+		delete(p.lost, active.Name)
+		delete(p.unserved, active.Name)
+	case total == 0:
+		delete(p.unserved, active.Name)
+		if p.lost[active.Name].IsZero() {
+			p.lost[active.Name] = now
+		}
+	default:
+		// Online holder(s) exist, so the image is not lost, but none has a
+		// usable PeerURL to serve the online machine(s) that lack it.
+		delete(p.lost, active.Name)
+		if p.unserved[active.Name].IsZero() {
+			p.unserved[active.Name] = now
+		}
+	}
 	var out []api.BlobSource
 	if v := p.view.Load(); v != nil && v.plans[active.Name].active != nil && v.plans[active.Name].active.ID == active.ID {
 		for _, old := range v.plans[active.Name].sources {
@@ -512,7 +537,7 @@ func (p *imagesPart) reason(name string, img config.Image, recipe string, builds
 			newest = b
 		}
 	}
-	lost := p.lost[name]
+	lost, unserved := p.lost[name], p.unserved[name]
 	switch {
 	case p.task(name).Asked:
 		return "an administrator asked for it"
@@ -528,21 +553,37 @@ func (p *imagesPart) reason(name string, img config.Image, recipe string, builds
 		// The newest and not the active one counts: after a rollback the next
 		// build would otherwise follow at once, and be as bad as the last.
 		return "the last one is old"
+	case !unserved.IsZero() && now.Sub(unserved) > imagesLostTime:
+		return imagesReasonUnserved
 	}
 	return ""
 }
 
 // choose picks the machine for a build, or returns nil when none can do it now.
 func (p *imagesPart) choose(able []api.Machine, img config.Image, failed string, now time.Time) *api.Machine {
+	return p.chooseFor(able, img, failed, now, false)
+}
+
+// chooseFor picks the machine for a build. Ranking order (worst first):
+//   - too small to build (api.CanBuild)
+//   - failed the previous attempt or currently resting
+//   - shared workstation (mode: shared); dedicated and schedule are preferred,
+//     while a single-machine shared setup remains eligible
+//   - currently running job instances
+//   - no usable PeerURL so other machines cannot copy from it
+//   - backend other than qemu (requires disk conversion)
+//
+// When needPeer is true (rebuilding because all online holders lack a usable
+// PeerURL), only machines with a usable PeerURL are considered, and shared
+// workstations are excluded while an eligible non-shared builder exists.
+func (p *imagesPart) chooseFor(able []api.Machine, img config.Image, failed string, now time.Time, needPeer bool) *api.Machine {
 	rank := func(m *api.Machine) (n int) {
-		// The worst first: it is too small and can only say so, it failed last,
-		// jobs run on it, others cannot copy from it, or its backend has to convert
-		// the disk there and back.
 		for _, bad := range []bool{
 			!api.CanBuild(m.State.Room),
 			m.ID == failed || now.Before(m.RestingUntil),
+			m.State.Mode == "shared",
 			m.Instances > 0,
-			m.Facts.PeerURL == "",
+			!imagesHasPeerURL(m.Facts.PeerURL),
 			!slices.ContainsFunc(m.Facts.Backends, func(b api.BackendFacts) bool {
 				return b.Name == "qemu" && slices.Contains(b.Guests, imagesPlatform(img))
 			}),
@@ -554,14 +595,14 @@ func (p *imagesPart) choose(able []api.Machine, img config.Image, failed string,
 		}
 		return n
 	}
+	hasDedicated := imagesEligibleDedicated(able, img, failed, now)
 	var best *api.Machine
 	for i := range able {
 		m := &able[i]
-		busy := false
-		for _, w := range p.work {
-			busy = busy || w.ID != "" && w.Machine == m.ID
+		if p.busy(m.ID) || !m.Online || m.Drained || !m.State.Accepting || !imagesLabels(m.Labels, img.Builders) {
+			continue
 		}
-		if busy || !m.Online || m.Drained || !m.State.Accepting || !imagesLabels(m.Labels, img.Builders) {
+		if needPeer && !imagesPeerEligible(m, img, hasDedicated) {
 			continue
 		}
 		if best == nil || rank(m) < rank(best) {
@@ -569,6 +610,151 @@ func (p *imagesPart) choose(able []api.Machine, img config.Image, failed string,
 		}
 	}
 	return best
+}
+
+func (p *imagesPart) busy(machineID string) bool {
+	for _, w := range p.work {
+		if w.ID != "" && w.Machine == machineID {
+			return true
+		}
+	}
+	return false
+}
+
+// imagesPeerEligible reports whether m is eligible to build img and serve it to
+// peers, ignoring whether m is currently busy building another image.
+func imagesPeerEligible(m *api.Machine, img config.Image, hasDedicated bool) bool {
+	return m.Online && !m.Drained && m.State.Accepting && imagesLabels(m.Labels, img.Builders) &&
+		api.CanBuild(m.State.Room) && imagesHasPeerURL(m.Facts.PeerURL) && !(hasDedicated && m.State.Mode == "shared")
+}
+
+func (p *imagesPart) hasPeerBuilder(able []api.Machine, img config.Image, failed string, now time.Time) bool {
+	hasDedicated := imagesEligibleDedicated(able, img, failed, now)
+	for i := range able {
+		if imagesPeerEligible(&able[i], img, hasDedicated) {
+			return true
+		}
+	}
+	return false
+}
+
+// busyPeerBuilders returns the sorted names of eligible peer-capable builders
+// for img that are currently busy building another image.
+func (p *imagesPart) busyPeerBuilders(able []api.Machine, img config.Image, failed string, now time.Time) []string {
+	hasDedicated := imagesEligibleDedicated(able, img, failed, now)
+	var names []string
+	for i := range able {
+		m := &able[i]
+		if imagesPeerEligible(m, img, hasDedicated) && p.busy(m.ID) {
+			names = append(names, m.Name)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+// judgeUnserved reports when other online machines lack the active build and
+// every online holder lacks a usable PeerURL past imagesLostTime, and no
+// rebuild is underway to replace it.
+func (p *imagesPart) judgeUnserved(report func(string, api.Problem), name string, img config.Image, active *store.Image, able []api.Machine, now time.Time) {
+	since, w := p.unserved[name], p.task(name)
+	if active == nil || since.IsZero() || now.Sub(since) <= imagesLostTime || w.ID != "" {
+		return
+	}
+	byHand := !imagesBuilds(img) || active.Recipe == ""
+	hasPeer := !byHand && p.hasPeerBuilder(able, img, w.FailedOn, now)
+	if hasPeer && now.Before(w.next()) {
+		return // a peer-serving builder is eligible and simply backing off
+	}
+	var busyPeers []string
+	if hasPeer && p.chooseFor(able, img, w.FailedOn, now, true) == nil {
+		busyPeers = p.busyPeerBuilders(able, img, w.FailedOn, now)
+	}
+	var holderNames []string
+	for _, m := range able {
+		if st := imagesState(m.State, name); m.Online && st.Phase == "ready" && st.Digest == active.Digest && !imagesHasPeerURL(m.Facts.PeerURL) {
+			holderNames = append(holderNames, m.Name)
+		}
+	}
+	who := "online machines that hold the image"
+	if len(holderNames) == 1 {
+		who = holderNames[0]
+	} else if len(holderNames) > 1 {
+		slices.Sort(holderNames)
+		who = strings.Join(holderNames, ", ")
+	}
+	msg := fmt.Sprintf("Other online machines lack the image, and %s cannot serve it to peers (no usable peer URL).", who)
+	fix := "Configure `peer.listen` (and `peer.url` if needed) on a machine that holds the image, or start another machine that has it with a usable peer URL."
+	switch {
+	case byHand:
+		fix += " Otherwise import the image on the other machines."
+		if imagesBuilds(img) {
+			fix += " To rebuild with a machine that can serve peers, run `runherd image build " + name + "`."
+		}
+	case len(busyPeers) > 0:
+		if len(busyPeers) == 1 {
+			msg += fmt.Sprintf(" Eligible peer-capable builder %s is busy building another image.", busyPeers[0])
+		} else {
+			msg += fmt.Sprintf(" Eligible peer-capable builders %s are busy building another image.", strings.Join(busyPeers, ", "))
+		}
+		fix = "Wait for the current image build to finish. Runherd can then rebuild " + name + " there. Alternatively, configure `peer.listen` (and `peer.url` if needed) on a machine that holds the image."
+	case imagesEligibleDedicated(able, img, w.FailedOn, now) && slices.ContainsFunc(able, func(m api.Machine) bool {
+		return m.Online && !m.Drained && m.State.Accepting && imagesLabels(m.Labels, img.Builders) &&
+			api.CanBuild(m.State.Room) && m.State.Mode == "shared" && imagesHasPeerURL(m.Facts.PeerURL)
+	}):
+		msg += " No eligible dedicated builder has a usable peer URL and shared workstations are not used to replace it."
+		fix = "Configure `peer.listen` (and `peer.url` if needed) on an eligible dedicated builder, or set explicit `images." + name + ".builders` labels."
+	default:
+		fix = "Configure `peer.listen` (and `peer.url` if needed) on a machine that holds the image or on an eligible builder"
+		if len(img.Builders) > 0 {
+			fix += " with the labels " + imagesShow(img.Builders)
+		}
+		fix += ". No rebuild is started until a builder can serve peers."
+	}
+	report("unserved/"+name, api.Problem{Subject: name, Since: since, Message: msg, Fix: fix})
+}
+
+func imagesHasPeerURL(base string) bool {
+	return peerBlobURL(base, "") != ""
+}
+
+// peerBlobURL validates an agent's PeerURL and returns the blob endpoint
+// URL for digest, or "" if base is not a usable HTTPS origin URL.
+func peerBlobURL(base, digest string) string {
+	if strings.ContainsAny(base, " \t\r\n#") {
+		return ""
+	}
+	base = strings.TrimSuffix(base, "/")
+	if base == "" {
+		return ""
+	}
+	u, err := url.Parse(base)
+	if err != nil || u.Scheme != "https" || u.Opaque != "" || u.Host == "" || u.Hostname() == "" || u.User != nil ||
+		u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.HasSuffix(u.Host, ":") {
+		return ""
+	}
+	if strings.HasPrefix(u.Host, "[") {
+		if addr, err := netip.ParseAddr(u.Hostname()); err != nil || !addr.Is6() {
+			return ""
+		}
+	} else if strings.ContainsAny(u.Hostname(), "[]:") {
+		return ""
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 || port[0] == '0' {
+			return ""
+		}
+	}
+	u.Path = api.PeerBlobPath + digest
+	return u.String()
+}
+
+func imagesEligibleDedicated(able []api.Machine, img config.Image, failed string, now time.Time) bool {
+	return slices.ContainsFunc(able, func(m api.Machine) bool {
+		return m.Online && !m.Drained && m.State.Accepting && imagesLabels(m.Labels, img.Builders) &&
+			api.CanBuild(m.State.Room) && m.State.Mode != "shared" && m.ID != failed && !now.Before(m.RestingUntil)
+	})
 }
 
 // imagesUsed returns the names of the images that a size uses, sorted. Machines

@@ -4,6 +4,7 @@
 package api
 
 import (
+	"errors"
 	"log/slog"
 	"runtime"
 	"strconv"
@@ -76,6 +77,10 @@ func (r Resources) Add(o Resources) Resources {
 func GiB(mib int64) string {
 	return strings.TrimSuffix(strconv.FormatFloat(float64(mib)/1024, 'f', 1, 64), ".0") + " GiB"
 }
+
+// ErrNotLeader reports that a server rejected an operation before executing it
+// because another server leads.
+var ErrNotLeader = errors.New("no longer leader")
 
 // Error is the body of every failed request.
 type Error struct {

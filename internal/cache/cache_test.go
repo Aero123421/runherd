@@ -40,21 +40,53 @@ type reservation struct {
 
 // fakeServer decides like the real one, but everybody may do everything.
 type fakeServer struct {
-	mu       sync.Mutex
-	entries  []*api.CacheEntry
-	uploads  map[string]reservation
-	aborted  []string
-	sources  []api.BlobSource // of every entry; URL ends before the digest
-	reports  []api.InventoryRequest
-	unused   []string
-	max      int64
-	err      error // what every call answers
-	made     int
-	lastSeen api.ObjectRequest
-	silent   bool // no call is ever answered
+	mu        sync.Mutex
+	entries   []*api.CacheEntry
+	uploads   map[string]reservation
+	aborted   []string
+	sources   []api.BlobSource // of every entry; URL ends before the digest
+	reports   []api.InventoryRequest
+	unused    []string
+	max       int64
+	err       error // what every call answers
+	made      int
+	lastSeen  api.ObjectRequest
+	silent    bool // no call is ever answered
+	peerCheck func(ctx context.Context, req api.PeerCheckRequest) (api.PeerCheckResponse, error)
 }
 
 func (s *fakeServer) Do(ctx context.Context, method, path string, in, out any) (bool, error) {
+	if path == api.PeerCheckPath {
+		s.mu.Lock()
+		silent, err, fn := s.silent, s.err, s.peerCheck
+		s.mu.Unlock()
+		if silent {
+			<-ctx.Done()
+			return false, ctx.Err()
+		}
+		if err != nil {
+			return false, err
+		}
+		req, ok := in.(api.PeerCheckRequest)
+		if !ok {
+			return false, fmt.Errorf("unexpected peer check request %T", in)
+		}
+		resp := api.PeerCheckResponse{Allowed: true}
+		if fn != nil {
+			resp, err = fn(ctx, req)
+			if err != nil {
+				return false, err
+			}
+		}
+		if out == nil {
+			return true, nil
+		}
+		b, err := json.Marshal(resp)
+		if err != nil {
+			return false, err
+		}
+		return true, json.Unmarshal(b, out)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.silent {

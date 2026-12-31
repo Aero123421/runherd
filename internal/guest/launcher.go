@@ -3,6 +3,7 @@ package guest
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -105,11 +106,8 @@ func redirect(file string) error {
 	if results != "" {
 		os.Setenv("ACTIONS_RESULTS_URL", f.URL+"/")
 	}
-	if cmp.Or(os.Getenv("http_proxy"), os.Getenv("HTTP_PROXY"), os.Getenv("all_proxy"), os.Getenv("ALL_PROXY")) != "" {
-		direct := strings.Join(f.Direct, ",")
-		if old := cmp.Or(os.Getenv("no_proxy"), os.Getenv("NO_PROXY")); old != "" {
-			direct = old + "," + direct
-		}
+	if cmp.Or(os.Getenv("http_proxy"), os.Getenv("HTTP_PROXY"), os.Getenv("https_proxy"), os.Getenv("HTTPS_PROXY"), os.Getenv("all_proxy"), os.Getenv("ALL_PROXY")) != "" {
+		direct := mergeNoProxy(os.Getenv("no_proxy"), os.Getenv("NO_PROXY"), strings.Join(f.Direct, ","))
 		os.Setenv("no_proxy", direct)
 		os.Setenv("NO_PROXY", direct)
 	}
@@ -148,30 +146,62 @@ func (h *Helper) installLauncher(f forwarding) (string, error) {
 				return "", err
 			}
 		}
-		link := node + ".new"
-		_ = os.Remove(link)
-		if err := os.Link(program, link); err != nil {
-			return "", err
-		}
-		if err := os.Rename(link, node); err != nil {
+		if err := replaceLink(program, node); err != nil {
 			return "", err
 		}
 	}
 	return program, nil
 }
 
-// replaceFile writes a file in such a way that nobody ever sees half of it.
-func replaceFile(path string, data []byte, mode fs.FileMode) error {
-	tmp := path + ".new"
-	_ = os.Remove(tmp)
-	if err := os.WriteFile(tmp, data, mode); err != nil {
+// replaceLink atomically replaces path with a new hard link to target without
+// clobbering unrelated sibling files or leaving temp links behind on error.
+func replaceLink(target, path string) error {
+	dir, base := filepath.Dir(path), filepath.Base(path)
+	var tmp string
+	for {
+		tmp = filepath.Join(dir, "."+base+".tmp-"+rand.Text())
+		err := os.Link(target, tmp)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return err
+		}
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
-	// Not left to the umask: other users have to read these files.
+	return nil
+}
+
+// replaceFile writes a file in such a way that nobody ever sees half of it.
+func replaceFile(path string, data []byte, mode fs.FileMode) error {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	remove := true
+	defer func() {
+		if remove {
+			_ = os.Remove(tmp)
+		}
+	}()
+	_, writeErr := f.Write(data)
+	closeErr := f.Close()
+	if err := errors.Join(writeErr, closeErr); err != nil {
+		return err
+	}
+	// Not left to the umask or CreateTemp's 0600: other users have to read these files.
 	if err := os.Chmod(tmp, mode); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	remove = false
+	return nil
 }
 
 func copyProgram(from, to string) error {
@@ -180,15 +210,28 @@ func copyProgram(from, to string) error {
 		return err
 	}
 	defer in.Close()
-	tmp := to + ".new"
-	_ = os.Remove(tmp)
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o755)
+	out, err := os.CreateTemp(filepath.Dir(to), "."+filepath.Base(to)+".tmp-*")
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(out, in)
-	if err := errors.Join(err, out.Chmod(0o755), out.Close()); err != nil {
+	tmp := out.Name()
+	remove := true
+	defer func() {
+		if remove {
+			_ = os.Remove(tmp)
+		}
+	}()
+	_, copyErr := io.Copy(out, in)
+	closeErr := out.Close()
+	if err := errors.Join(copyErr, closeErr); err != nil {
 		return err
 	}
-	return os.Rename(tmp, to)
+	if err := os.Chmod(tmp, 0o755); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, to); err != nil {
+		return err
+	}
+	remove = false
+	return nil
 }

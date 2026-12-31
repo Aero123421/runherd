@@ -13,9 +13,11 @@ package blob
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -34,6 +36,8 @@ var (
 	ErrFull = errors.New("there is not enough room")
 	// ErrDigest means the content is not what its digest promised.
 	ErrDigest = errors.New("the content does not match its digest")
+	// errNotRegular means a blob path on disk is not a regular file (for example, a symlink).
+	errNotRegular = errors.New("not a regular file")
 )
 
 // Options describe the disks.
@@ -61,12 +65,21 @@ type Store struct {
 	// mu guards everything below, blobs and the numbers in tiers. It is never
 	// held while a disk works: a tier's own mutex, which is always taken first,
 	// keeps its files and what is known about them together.
-	mu        sync.Mutex
-	stopped   bool
-	blobs     map[string]*blob
-	transfers map[string]*transfer
-	seq       uint64   // number of the latest change
-	changes   []string // digests of the latest changes
+	mu          sync.Mutex
+	stopped     bool
+	blobs       map[string]*blob
+	transfers   map[string]*transfer
+	pendingPins map[string]map[*pendingPin]struct{} // holds on blobs still being verified
+	seq         uint64                              // number of the latest change
+	changes     []string                            // digests of the latest changes
+	diskID      func(dir string) (string, bool)
+	conflicted  map[string]bool  // only during start
+	unsynced    map[string]int64 // only during start: leftover .new sizes
+}
+
+type pendingPin struct {
+	digest string
+	b      *blob // set under Store.mu when transferred into b.pins
 }
 
 // blob is a file on an SSD, an HDD or both.
@@ -81,11 +94,13 @@ type blob struct {
 
 // place is one copy of a blob.
 type place struct {
-	b      *blob
-	t      *tier
-	synced bool      // it survives a power failure and has its final name
-	twice  bool      // it has its first name as well, which somebody may have pinned
-	saved  time.Time // the last use as the file itself remembers it, if it does
+	b        *blob
+	t        *tier
+	size     int64     // length of this copy on t
+	synced   bool      // it survives a power failure and has its final name
+	twice    bool      // it has its first name as well, which somebody may have pinned
+	verified bool      // its content matched b.digest during this run
+	saved    time.Time // the last use as the file itself remembers it, if it does
 }
 
 // name is the one to use. Either mu or the tier's own mutex is held.
@@ -133,7 +148,8 @@ func (b *blob) places() (all []*place) {
 }
 
 func (b *blob) state() api.BlobState {
-	return api.BlobState{Digest: b.digest, Size: b.size, Tier: b.best().t.kind()}
+	best := b.best()
+	return api.BlobState{Digest: b.digest, Size: best.size, Tier: best.t.kind()}
 }
 
 // Open looks through the tiers and removes what a crash left behind. It goes on
@@ -148,6 +164,9 @@ func Open(ctx context.Context, o Options) (*Store, error) {
 	return s, nil
 }
 
+// Done is closed after all background work has stopped and all tiers are closed.
+func (s *Store) Done() <-chan struct{} { return s.closed }
+
 func newStore(o Options) *Store {
 	if o.DemoteAfter == 0 {
 		o.DemoteAfter = 3 * config.Day
@@ -158,7 +177,9 @@ func newStore(o Options) *Store {
 	s := &Store{
 		o: o, log: o.Log, now: time.Now, stall: 30 * time.Second,
 		closed: make(chan struct{}), wake: make(chan struct{}, 1),
-		blobs: map[string]*blob{}, transfers: map[string]*transfer{}, seq: 1,
+		blobs: map[string]*blob{}, transfers: map[string]*transfer{},
+		pendingPins: map[string]map[*pendingPin]struct{}{}, seq: 1,
+		diskID: diskID,
 	}
 	if s.log == nil {
 		s.log = slog.Default()
@@ -182,6 +203,8 @@ func (s *Store) start(ctx context.Context) error {
 			return err
 		}
 	}
+	s.conflicted = nil
+	s.unsynced = nil
 	if len(s.tiers) == 0 {
 		return errors.Join(errors.New("there is no disk to keep blobs on"), broken)
 	}
@@ -232,6 +255,47 @@ func valid(digest string) bool {
 	return ok && len(hex) == 64 && strings.Trim(hex, "0123456789abcdef") == ""
 }
 
+func (s *Store) quarantineKeyLocked(t *tier, digest string, synced bool, size int64) {
+	if t.quarantined == nil {
+		t.quarantined = map[quarantineKey]int64{}
+	}
+	key := quarantineKey{digest: digest, synced: synced}
+	if prev, ok := t.quarantined[key]; ok {
+		t.held -= prev
+	}
+	t.quarantined[key] = size
+	t.held += size
+	t.quarantineDirty = true
+}
+
+func (s *Store) clearQuarantinedLocked(t *tier, digest string, synced bool) {
+	key := quarantineKey{digest: digest, synced: synced}
+	if size, ok := t.quarantined[key]; ok {
+		t.held -= size
+		delete(t.quarantined, key)
+		t.quarantineDirty = true
+	}
+}
+
+// quarantinePlace removes p from s.blobs without deleting its file from disk,
+// keeping its space reserved in t.held and persisted across restarts until it is
+// replaced or verified.
+func (s *Store) quarantinePlace(p *place) bool {
+	t := p.t
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	s.mu.Lock()
+	if p.b.on(t) != p || t.failed.Load() {
+		s.mu.Unlock()
+		return false
+	}
+	s.quarantineKeyLocked(t, p.b.digest, p.synced, p.size)
+	s.take(p)
+	s.mu.Unlock()
+	s.saveQuarantine(t)
+	return true
+}
+
 // put notes that t has a blob now, and when it was used according to the file, or
 // zero if the file does not know. It returns nil when another disk of the same
 // kind has the blob already, or when t has failed. mu is held.
@@ -240,21 +304,29 @@ func (s *Store) put(t *tier, digest string, size int64, used time.Time, synced b
 		return nil
 	}
 	b := s.blobs[digest]
+	if b != nil && *b.slot(t) != nil {
+		return nil
+	}
+	s.clearQuarantinedLocked(t, digest, synced)
 	if b == nil {
 		b = &blob{digest: digest, size: size}
 		s.blobs[digest] = b
+	}
+	if pps := s.pendingPins[digest]; len(pps) > 0 {
+		for pp := range pps {
+			pp.b = b
+			b.pins++
+		}
+		delete(s.pendingPins, digest)
 	}
 	if used.After(b.used) {
 		b.used = used
 	}
 	slot := b.slot(t)
-	if *slot != nil {
-		return nil
-	}
 	if b.ssd == nil {
 		s.changed(digest)
 	}
-	*slot = &place{b: b, t: t, synced: synced, saved: used}
+	*slot = &place{b: b, t: t, size: size, synced: synced, saved: used}
 	t.used += size
 	t.blobs++
 	return *slot
@@ -267,7 +339,7 @@ func (s *Store) take(p *place) {
 		s.changed(b.digest)
 	}
 	*b.slot(p.t) = nil
-	p.t.used -= b.size
+	p.t.used -= p.size
 	p.t.blobs--
 	if b.best() == nil {
 		delete(s.blobs, b.digest)
@@ -314,7 +386,16 @@ func (s *Store) find(digest string, stay bool) (b *blob, p *place, t *transfer) 
 
 // Open returns a blob, or ErrNotFound. It counts as a use.
 func (s *Store) Open(digest string) (*File, error) {
+	return s.OpenContext(context.Background(), digest)
+}
+
+// OpenContext is like Open but lets a caller stop waiting for a transfer.
+// A local promotion may continue for other readers.
+func (s *Store) OpenContext(ctx context.Context, digest string) (*File, error) {
 	for stay := false; ; {
+		if err := context.Cause(ctx); err != nil {
+			return nil, err
+		}
 		s.mu.Lock()
 		b, p, t := s.find(digest, stay)
 		if t != nil {
@@ -322,8 +403,8 @@ func (s *Store) Open(digest string) (*File, error) {
 		}
 		s.mu.Unlock()
 		if t != nil {
-			f, err := s.follow(context.Background(), t)
-			if f != nil || err != nil && b == nil {
+			f, err := s.follow(ctx, t)
+			if f != nil || err != nil && (b == nil || ctx.Err() != nil) {
 				return f, err
 			}
 			stay = err != nil // reading from the HDD is slow, but it works
@@ -343,20 +424,88 @@ func (s *Store) Open(digest string) (*File, error) {
 	}
 }
 
-// openPlace opens one copy of a blob.
-func (s *Store) openPlace(p *place) (*File, error) {
+// OpenDirect returns a blob from its current local disk without promoting it to
+// an SSD or following a transfer, or ErrNotFound. It counts as a use.
+func (s *Store) OpenDirect(digest string) (*File, error) {
 	for {
 		s.mu.Lock()
-		file := p.name()
+		_, p, _ := s.find(digest, true)
 		s.mu.Unlock()
-		f, err := p.t.root.Open(file)
-		if err == nil {
-			return s.file(p.t, f, p.b.size), nil
+		if p == nil {
+			return nil, ErrNotFound
 		}
-		if !errors.Is(err, fs.ErrNotExist) || s.missing(p) {
-			return nil, s.check(p.t, err)
+		f, err := s.openPlace(p)
+		if err == nil {
+			return f, nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) && !isOneOf(err, diskBroken) {
+			return nil, err
+		}
+		// That copy is out, but there may be another one.
+	}
+}
+
+// openPlace opens one copy of a blob.
+func (s *Store) openPlace(p *place) (*File, error) {
+	for range maxVerifyAttempts {
+		s.mu.Lock()
+		if p.b.on(p.t) != p || p.t.failed.Load() {
+			s.mu.Unlock()
+			return nil, fs.ErrNotExist
+		}
+		file, size := p.name(), p.size
+		s.mu.Unlock()
+		linfo, lerr := p.t.root.Lstat(file)
+		if lerr == nil && !linfo.Mode().IsRegular() {
+			s.quarantinePlace(p)
+			return nil, fmt.Errorf("blob %s is %w", file, errNotRegular)
+		}
+		if lerr == nil {
+			f, err := p.t.root.Open(file)
+			if err == nil {
+				info, statErr := f.Stat()
+				if statErr != nil {
+					_ = f.Close()
+					return nil, s.check(p.t, statErr)
+				}
+				if !info.Mode().IsRegular() {
+					_ = f.Close()
+					s.quarantinePlace(p)
+					return nil, fmt.Errorf("blob %s is %w", file, errNotRegular)
+				}
+				if !os.SameFile(linfo, info) {
+					_ = f.Close()
+					continue
+				}
+				return s.file(p.t, f, size), nil
+			}
+			lerr = err
+		}
+		if !errors.Is(lerr, fs.ErrNotExist) {
+			return nil, s.check(p.t, lerr)
+		}
+		p.t.mu.Lock()
+		curName := p.name()
+		curInfo, curErr := p.t.root.Lstat(curName)
+		if errors.Is(curErr, fs.ErrNotExist) {
+			s.mu.Lock()
+			if p.b.on(p.t) == p {
+				s.take(p)
+			}
+			s.mu.Unlock()
+			p.t.mu.Unlock()
+			return nil, s.check(p.t, lerr)
+		}
+		p.t.mu.Unlock()
+		if curErr != nil {
+			return nil, s.check(p.t, curErr)
+		}
+		if !curInfo.Mode().IsRegular() {
+			s.quarantinePlace(p)
+			return nil, fmt.Errorf("blob %s is %w", curName, errNotRegular)
 		}
 	}
+	return nil, fmt.Errorf("blob %s kept changing while being opened", p.b.digest)
 }
 
 // missing says whether a blob's file is gone because somebody removed it by hand,
@@ -389,9 +538,13 @@ func (s *Store) Pin(ctx context.Context, digest string) (path string, release fu
 		if t != nil {
 			t.followers++
 		}
+		var checked <-chan struct{}
+		if b == nil && t == nil {
+			checked = s.leftover(digest)
+		}
 		s.mu.Unlock()
 		if b == nil && t == nil {
-			if checked := s.leftover(digest); checked != nil {
+			if checked != nil {
 				select {
 				case <-checked:
 					continue
@@ -417,6 +570,10 @@ func (s *Store) Pin(ctx context.Context, digest string) (path string, release fu
 			s.mu.Lock()
 			p = b.best() // still on the HDD if the SSD has no room
 			s.mu.Unlock()
+			if p == nil && err != nil {
+				s.unpin(b)
+				return "", nil, err
+			}
 		}
 		if p == nil || s.missing(p) {
 			s.unpin(b)
@@ -428,6 +585,78 @@ func (s *Store) Pin(ctx context.Context, digest string) (path string, release fu
 		path := filepath.Join(p.t.path, filepath.FromSlash(p.name()))
 		return path, sync.OnceFunc(func() { s.unpin(b) }), nil
 	}
+}
+
+// PinLocal keeps a blob on its current disk until release is called, without
+// promoting it to an SSD or following a transfer. Like Pin, it waits for any
+// pending verification of the digest to finish.
+func (s *Store) PinLocal(ctx context.Context, digest string) (release func(), err error) {
+	for {
+		s.mu.Lock()
+		b, p, _ := s.find(digest, true)
+		if b != nil {
+			b.pins++
+		}
+		var checked <-chan struct{}
+		if b == nil {
+			checked = s.leftover(digest)
+		}
+		s.mu.Unlock()
+		if b == nil {
+			if checked != nil {
+				select {
+				case <-checked:
+					continue
+				case <-ctx.Done():
+					return nil, context.Cause(ctx)
+				}
+			}
+			return nil, ErrNotFound
+		}
+		if p == nil || s.missing(p) {
+			s.unpin(b)
+			continue
+		}
+		return sync.OnceFunc(func() { s.unpin(b) }), nil
+	}
+}
+
+// Hold keeps a blob that is already loaded or waiting to be verified on its
+// current disk until release is called, without promoting it or evicting other
+// blobs. It returns nil when the blob is neither loaded nor being verified.
+func (s *Store) Hold(digest string) func() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if b := s.blobs[digest]; b != nil {
+		b.pins++
+		return sync.OnceFunc(func() { s.unpin(b) })
+	}
+	if s.leftover(digest) == nil {
+		return nil
+	}
+	pp := &pendingPin{digest: digest}
+	if s.pendingPins[digest] == nil {
+		s.pendingPins[digest] = map[*pendingPin]struct{}{}
+	}
+	s.pendingPins[digest][pp] = struct{}{}
+	return sync.OnceFunc(func() { s.releasePendingPin(pp) })
+}
+
+func (s *Store) releasePendingPin(pp *pendingPin) {
+	s.mu.Lock()
+	b := pp.b
+	if b == nil {
+		if pps := s.pendingPins[pp.digest]; pps != nil {
+			delete(pps, pp)
+			if len(pps) == 0 {
+				delete(s.pendingPins, pp.digest)
+			}
+		}
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
+	s.unpin(b)
 }
 
 func (s *Store) unpin(b *blob) {
@@ -460,7 +689,7 @@ func (s *Store) Fetch(ctx context.Context, digest string, size int64, get func(c
 		return nil, errors.New("cannot fetch " + digest + ": not a blob's digest and size")
 	}
 	for {
-		if f, err := s.Open(digest); !errors.Is(err, ErrNotFound) {
+		if f, err := s.OpenContext(ctx, digest); !errors.Is(err, ErrNotFound) {
 			return f, err
 		}
 		s.mu.Lock()
@@ -550,10 +779,16 @@ func (s *Store) Changes(since uint64) (latest uint64, blobs []api.BlobState, rem
 // Idle returns how much of the disk that dir is on belongs to blobs that nobody
 // is using. Run drops them as soon as something else needs the room.
 func (s *Store) Idle(dir string) (n int64) {
+	dirID, ok := s.diskID(dir)
+	if !ok {
+		return 0
+	}
 	var here []*tier
 	for _, t := range s.tiers {
-		if !t.failed.Load() && s.sameDisk(t.path, dir) {
-			here = append(here, t)
+		if !t.failed.Load() {
+			if id, ok := s.diskID(t.path); ok && id == dirID {
+				here = append(here, t)
+			}
 		}
 	}
 	s.mu.Lock()
@@ -561,7 +796,7 @@ func (s *Store) Idle(dir string) (n int64) {
 	for _, b := range s.blobs {
 		for _, p := range b.places() {
 			if b.pins == 0 && slices.Contains(here, p.t) {
-				n += b.size
+				n += p.size
 			}
 		}
 	}
@@ -571,30 +806,32 @@ func (s *Store) Idle(dir string) (n int64) {
 // Space says how full the disk of dir is. What Idle returns counts as free.
 func (s *Store) Space(dir string) (hostinfo.Disk, error) {
 	d, err := s.o.Space(dir)
-	d.Free += s.Idle(dir)
-	return d, err
+	if err != nil {
+		return d, err
+	}
+	idle := s.Idle(dir)
+	if d.Total > 0 {
+		d.Free = min(d.Free, d.Total)
+		if d.Free >= 0 && idle > d.Total-d.Free {
+			d.Free = d.Total
+		} else {
+			d.Free = min(d.Free+idle, d.Total)
+		}
+	} else {
+		d.Free += idle
+	}
+	return d, nil
 }
 
-// sameDisk reports whether two directories share their free space. Volumes can do
-// that too, so comparing devices would not be enough.
+// sameDisk reports whether two directories share their free space using platform
+// disk identity. It returns false when either identity cannot be determined.
 func (s *Store) sameDisk(a, b string) bool {
-	x, err := s.o.Space(a)
-	for range 10 {
-		if err != nil {
-			return false
-		}
-		y, err2 := s.o.Space(b)
-		if err2 != nil {
-			return false
-		}
-		before := x
-		if x, err = s.o.Space(a); x == before { // nobody wrote anything in between
-			return x == y || x.Free == y.Free && x.Free > 0
-		} else if x.Total != y.Total {
-			return false
-		}
+	idA, okA := s.diskID(a)
+	if !okA {
+		return false
 	}
-	return true
+	idB, okB := s.diskID(b)
+	return okB && idA == idB
 }
 
 // Tiers reports the fill level.

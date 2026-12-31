@@ -9,8 +9,10 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -205,22 +207,39 @@ func answerTo(q *dns.Msg) *dns.Msg {
 	return a
 }
 
+// startDNS serves handler on an ephemeral loopback UDP+TCP pair and returns its address.
+func startDNS(t *testing.T, handler dns.Handler) string {
+	t.Helper()
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	must(t, err)
+	packets, err := net.ListenPacket("udp4", listener.Addr().String())
+	must(t, err)
+	for _, s := range []*dns.Server{{PacketConn: packets, Handler: handler}, {Listener: listener, Handler: handler}} {
+		started := make(chan struct{})
+		s.NotifyStartedFunc = func() { close(started) }
+		go func() { _ = s.ActivateAndServe() }()
+		<-started
+		t.Cleanup(func() { _ = s.Shutdown() })
+	}
+	return listener.Addr().String()
+}
+
 func TestResolverTriesAllServers(t *testing.T) {
 	server, queries := upstream(t)
 	dead, err := net.ListenPacket("udp4", "127.0.0.1:0") // nobody reads from it
 	must(t, err)
 	defer dead.Close()
 	r := newResolver(t, dead.LocalAddr().String(), server)
-	start := time.Now()
-	if a := r.answer(query("public.example.", dns.TypeA)); answers(a) != "A "+website {
-		t.Error(a)
-	}
-	if took := time.Since(start); took < time.Second || took > 3*time.Second {
-		t.Errorf("the first answer took %s", took)
-	}
-	start = time.Now()
-	if a := r.answer(query("corp.example.", dns.TypeA)); a.Rcode != dns.RcodeSuccess || time.Since(start) > time.Second {
-		t.Errorf("%v after %s", a, time.Since(start))
+	for _, name := range []string{"public.example.", "corp.example."} {
+		start := time.Now()
+		a := r.answer(query(name, dns.TypeA))
+		if a.Rcode != dns.RcodeSuccess {
+			t.Errorf("%s: %v", name, a)
+		}
+		// Primary is still tried first on every query (never permanently demoted).
+		if took := time.Since(start); took < time.Second || took > 3*time.Second {
+			t.Errorf("%s took %s, expected primary timeout before fallback", name, took)
+		}
 	}
 	if queries.Load() != 2 {
 		t.Errorf("%d queries", queries.Load())
@@ -228,6 +247,245 @@ func TestResolverTriesAllServers(t *testing.T) {
 	r.servers = func() []string { return nil }
 	if a := r.answer(query("other.example.", dns.TypeA)); a.Rcode != dns.RcodeServerFailure {
 		t.Error(a)
+	}
+}
+
+func TestResolverPreservesOrderSplitDNSAndNXDOMAIN(t *testing.T) {
+	var primaryCalls, fallbackCalls atomic.Int32
+	var primaryFail atomic.Bool
+	primary := startDNS(t, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		primaryCalls.Add(1)
+		ask := q.Question[0]
+		a := new(dns.Msg).SetReply(q)
+		if primaryFail.Load() {
+			a.Rcode = dns.RcodeServerFailure
+			_ = w.WriteMsg(a)
+			return
+		}
+		switch strings.ToLower(ask.Name) {
+		case "split.internal.":
+			a.Answer = []dns.RR{&dns.A{
+				Hdr: dns.RR_Header{Name: ask.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+				A:   net.ParseIP(website),
+			}}
+		case "mixed.internal.":
+			a.Answer = []dns.RR{
+				&dns.A{Hdr: dns.RR_Header{Name: ask.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP(website)},
+				&dns.A{Hdr: dns.RR_Header{Name: ask.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.IPv4(10, 1, 2, 3)},
+			}
+		default:
+			a.Rcode = dns.RcodeNameError
+			soa, _ := dns.NewRR("internal. 300 IN SOA ns.internal. admin.internal. 1 2 3 4 20")
+			a.Ns = []dns.RR{soa}
+		}
+		_ = w.WriteMsg(a)
+	}))
+	fallback := startDNS(t, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		fallbackCalls.Add(1)
+		ask := q.Question[0]
+		a := new(dns.Msg).SetReply(q)
+		if strings.ToLower(ask.Name) == "public-only.example." {
+			a.Answer = []dns.RR{&dns.A{
+				Hdr: dns.RR_Header{Name: ask.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+				A:   net.ParseIP(website),
+			}}
+		} else {
+			a.Rcode = dns.RcodeNameError
+			soa, _ := dns.NewRR("internal. 300 IN SOA ns.internal. admin.internal. 1 2 3 4 20")
+			a.Ns = []dns.RR{soa}
+		}
+		_ = w.WriteMsg(a)
+	}))
+	r := newResolver(t, primary, fallback)
+
+	// Transient SERVFAIL on primary falls back to secondary and returns valid NXDOMAIN,
+	// without caching the fallback NXDOMAIN, promoting the fallback, or letting a guest
+	// cache the fallback answer.
+	primaryFail.Store(true)
+	if a := r.answer(query("split.internal.", dns.TypeA)); a.Rcode != dns.RcodeNameError || len(a.Ns) != 1 || a.Ns[0].Header().Ttl != 0 {
+		t.Fatalf("during primary failure: got %v, want NXDOMAIN with TTL 0", a)
+	}
+	if a := r.answer(query("public-only.example.", dns.TypeA)); answers(a) != "A "+website || a.Answer[0].Header().Ttl != 0 {
+		t.Fatalf("during primary failure: got %v, want %s with TTL 0", a, website)
+	}
+	if primaryCalls.Load() != 2 || fallbackCalls.Load() != 2 {
+		t.Fatalf("calls during primary failure: primary=%d fallback=%d", primaryCalls.Load(), fallbackCalls.Load())
+	}
+
+	// Once primary recovers, configured order wins immediately and split.internal.
+	// resolves with its normal TTL instead of sticking on fallback's NXDOMAIN.
+	primaryFail.Store(false)
+	if a := r.answer(query("split.internal.", dns.TypeA)); a.Rcode != dns.RcodeSuccess || answers(a) != "A "+website || a.Answer[0].Header().Ttl != 60 {
+		t.Fatalf("after primary recovery: got %v, want A %s with TTL 60", a, website)
+	}
+	if primaryCalls.Load() != 3 || fallbackCalls.Load() != 2 {
+		t.Fatalf("calls after recovery: primary=%d fallback=%d (fallback must not be promoted)", primaryCalls.Load(), fallbackCalls.Load())
+	}
+
+	// Valid NXDOMAIN from primary is returned without touching fallback and is cached.
+	if a := r.answer(query("absent.internal.", dns.TypeA)); a.Rcode != dns.RcodeNameError {
+		t.Fatalf("primary NXDOMAIN: %v", a)
+	}
+	if a := r.answer(query("absent.internal.", dns.TypeA)); a.Rcode != dns.RcodeNameError {
+		t.Fatalf("cached primary NXDOMAIN: %v", a)
+	}
+	if primaryCalls.Load() != 4 || fallbackCalls.Load() != 2 {
+		t.Fatalf("calls after primary NXDOMAIN: primary=%d fallback=%d", primaryCalls.Load(), fallbackCalls.Load())
+	}
+
+	// Address filtering remains intact.
+	if a := r.answer(query("mixed.internal.", dns.TypeA)); answers(a) != "A "+website {
+		t.Fatalf("private address leaked: %v", a)
+	}
+}
+
+func TestResolverSystemdStubFallback(t *testing.T) {
+	var stubCalls, upstreamCalls atomic.Int32
+	var stubRcode atomic.Int32
+	stubRcode.Store(dns.RcodeSuccess)
+	stub := startDNS(t, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		stubCalls.Add(1)
+		ask := q.Question[0]
+		a := new(dns.Msg).SetReply(q)
+		a.Rcode = int(stubRcode.Load())
+		if a.Rcode == dns.RcodeSuccess {
+			a.Answer = []dns.RR{&dns.A{
+				Hdr: dns.RR_Header{Name: ask.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+				A:   net.ParseIP(website),
+			}}
+		}
+		_ = w.WriteMsg(a)
+	}))
+	upstreamSrv := startDNS(t, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		upstreamCalls.Add(1)
+		ask := q.Question[0]
+		a := new(dns.Msg).SetReply(q)
+		a.Answer = []dns.RR{&dns.A{
+			Hdr: dns.RR_Header{Name: ask.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+			A:   net.ParseIP(website),
+		}}
+		_ = w.WriteMsg(a)
+	}))
+	const (
+		deadStub1   = "127.0.0.53:53"
+		deadStub2   = "127.0.0.54:53"
+		timeoutStub = "127.0.0.55:53"
+		truncStub   = "127.0.0.56:53"
+		nonStubDown = "192.0.2.53:53"
+	)
+
+	r := newResolver(t, stub)
+	r.isStub = func(s string) bool {
+		return s == stub || s == deadStub1 || s == deadStub2 || s == timeoutStub || s == truncStub
+	}
+	r.fallback = func([]string) []string { return []string{upstreamSrv} }
+	r.exchange = func(ctx context.Context, network, server string, q *dns.Msg) (*dns.Msg, error) {
+		switch server {
+		case deadStub1, deadStub2, nonStubDown:
+			return nil, syscall.ECONNREFUSED
+		case timeoutStub:
+			return nil, context.DeadlineExceeded
+		case truncStub:
+			if network == "udp" {
+				a := new(dns.Msg).SetReply(q)
+				a.Truncated = true
+				return a, nil
+			}
+			return nil, syscall.ECONNREFUSED
+		default:
+			return exchange(ctx, network, server, q)
+		}
+	}
+
+	// Live stub returning SERVFAIL must NOT bypass split DNS to systemd's flat resolv.conf.
+	stubRcode.Store(dns.RcodeServerFailure)
+	if a := r.answer(query("split.internal.", dns.TypeA)); a.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("live stub SERVFAIL: got %v, want SERVFAIL", a)
+	}
+	if stubCalls.Load() != 1 || upstreamCalls.Load() != 0 {
+		t.Fatalf("live stub SERVFAIL bypassed stub: stub=%d upstream=%d", stubCalls.Load(), upstreamCalls.Load())
+	}
+
+	// One unreachable stub + another reachable stub returning SERVFAIL/REFUSED must NOT fall through.
+	for _, tc := range []struct {
+		name    string
+		servers []string
+		rcode   int
+	}{
+		{"dead+servfail", []string{deadStub1, stub}, dns.RcodeServerFailure},
+		{"dead+refused", []string{deadStub1, stub}, dns.RcodeRefused},
+		{"dead+timeout", []string{deadStub1, timeoutStub}, dns.RcodeServerFailure},
+		{"dead+truncated-tcp-refused", []string{deadStub1, truncStub}, dns.RcodeServerFailure},
+		{"dead+nonstub-down", []string{deadStub1, nonStubDown}, dns.RcodeServerFailure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			beforeUpstream := upstreamCalls.Load()
+			stubRcode.Store(int32(tc.rcode))
+			r.servers = func() []string { return tc.servers }
+			if a := r.answer(query("split.internal.", dns.TypeA)); a.Rcode != dns.RcodeServerFailure {
+				t.Fatalf("got %v, want SERVFAIL without fallback", a)
+			}
+			if upstreamCalls.Load() != beforeUpstream {
+				t.Fatalf("partially reachable config bypassed split DNS: upstream %d -> %d", beforeUpstream, upstreamCalls.Load())
+			}
+		})
+	}
+
+	// All configured stubs unreachable (ECONNREFUSED) falls back with TTL 0, without
+	// caching or promoting the fallback.
+	r.servers = func() []string { return []string{deadStub1, deadStub2} }
+	beforeUpstream := upstreamCalls.Load()
+	if a := r.answer(query("public.example.", dns.TypeA)); answers(a) != "A "+website || a.Answer[0].Header().Ttl != 0 {
+		t.Fatalf("dead stubs fallback: %v", a)
+	}
+	if upstreamCalls.Load() != beforeUpstream+1 {
+		t.Fatalf("expected 1 upstream call, got %d", upstreamCalls.Load()-beforeUpstream)
+	}
+	beforeStub := stubCalls.Load()
+	stubRcode.Store(dns.RcodeSuccess)
+	r.servers = func() []string { return []string{stub} }
+	if a := r.answer(query("public.example.", dns.TypeA)); answers(a) != "A "+website || a.Answer[0].Header().Ttl != 60 {
+		t.Fatalf("recovered stub: %v", a)
+	}
+	if stubCalls.Load() != beforeStub+1 || upstreamCalls.Load() != beforeUpstream+1 {
+		t.Fatalf("expected stub to be used again: stub=%d upstream=%d", stubCalls.Load(), upstreamCalls.Load())
+	}
+}
+
+func TestZeroTTLPreservesOPT(t *testing.T) {
+	a := new(dns.Msg).SetReply(query("example.", dns.TypeA))
+	a.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: "example.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300}, A: net.ParseIP(website)}}
+	soa, err := dns.NewRR("example. 300 IN SOA ns.example. admin.example. 1 2 3 4 20")
+	must(t, err)
+	a.Ns = []dns.RR{soa}
+	a.Extra = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: "ns.example.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 120}, A: net.ParseIP(website)}}
+	a.SetEdns0(maxPacket, true)
+	optTTL := a.IsEdns0().Hdr.Ttl
+	zeroTTL(a)
+	if a.Answer[0].Header().Ttl != 0 || a.Ns[0].Header().Ttl != 0 || a.Extra[0].Header().Ttl != 0 {
+		t.Fatalf("expected non-OPT TTLs zeroed: %v", a)
+	}
+	if got := a.IsEdns0().Hdr.Ttl; got != optTTL {
+		t.Fatalf("OPT TTL mutated: got %x want %x", got, optTTL)
+	}
+}
+
+func TestSystemServersFromAndFallback(t *testing.T) {
+	dir := t.TempDir()
+	resolv := filepath.Join(dir, "resolv.conf")
+	systemd := filepath.Join(dir, "systemd-resolv.conf")
+	must(t, os.WriteFile(resolv, []byte("nameserver 127.0.0.53\nnameserver 192.0.2.53\nnameserver fd00::53\n"), 0o644))
+	got := systemServersFrom(resolv)
+	if fmt.Sprint(got) != "[127.0.0.53:53 192.0.2.53:53 [fd00::53]:53]" {
+		t.Fatalf("got %v", got)
+	}
+	must(t, os.WriteFile(systemd, []byte("nameserver 127.0.0.53\nnameserver 10.0.0.2\nnameserver 10.0.0.2\nnameserver fd00::54\n"), 0o644))
+	fb := systemdFallbackFrom(systemd, got)
+	if fmt.Sprint(fb) != "[10.0.0.2:53 [fd00::54]:53]" {
+		t.Fatalf("fallback got %v", fb)
+	}
+	if !isSystemdStub("127.0.0.53:53") || !isSystemdStub("127.0.0.54:53") || isSystemdStub("127.0.0.1:53") {
+		t.Fatal("unexpected isSystemdStub classification")
 	}
 }
 
@@ -338,7 +596,10 @@ func TestSystemServers(t *testing.T) {
 	}
 	must(t, os.MkdirAll("/run/systemd/resolve", 0o755))
 	must(t, os.WriteFile("/run/systemd/resolve/resolv.conf", []byte("nameserver 10.0.0.2\n"), 0o644))
-	if got := fmt.Sprint(systemServers()); got != "[10.0.0.2:53]" {
+	if got := fmt.Sprint(systemServers()); got != "[127.0.0.53:53]" {
+		t.Error(got)
+	}
+	if got := fmt.Sprint(systemdFallback(systemServers())); got != "[10.0.0.2:53]" {
 		t.Error(got)
 	}
 }

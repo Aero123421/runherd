@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/miekg/dns"
@@ -31,21 +32,28 @@ const (
 
 var globalIPv6 = netip.MustParsePrefix("2000::/3")
 
+const (
+	resolvConfPath        = "/etc/resolv.conf"
+	systemdResolvConfPath = "/run/systemd/resolve/resolv.conf"
+)
+
 // resolver answers the DNS queries of guests: it asks this machine's servers, and
 // knows the name of the cache.
 type resolver struct {
-	ctx     context.Context
-	log     *slog.Logger
-	host    netip.Addr
-	servers func() []string       // host and port
-	hidden  func(netip.Addr) bool // addresses that guests are not told
+	ctx      context.Context
+	log      *slog.Logger
+	host     netip.Addr
+	servers  func() []string         // host and port, in configured order
+	fallback func([]string) []string // used only when all systemd-resolved stubs are unreachable
+	isStub   func(string) bool       // defaults to isSystemdStub
+	exchange func(context.Context, string, string, *dns.Msg) (*dns.Msg, error)
+	hidden   func(netip.Addr) bool // addresses that guests are not told
 
 	complain rate.Sometimes // a guest can make every query fail
 
 	mu    sync.Mutex
 	busy  map[netip.Addr]int // queries by guest
 	cache map[question]answer
-	last  string // the server that has answered last
 }
 
 type question struct {
@@ -86,8 +94,9 @@ func (n *Network) serveDNS(ctx context.Context) (udp, tcp int, err error) {
 	r.servers = func() []string { return n.servers }
 	if len(n.servers) == 0 {
 		r.servers = systemServers
+		r.fallback = systemdFallback
 	}
-	for _, s := range []*dns.Server{{PacketConn: packets, Handler: r}, {Listener: listener, Handler: r}} {
+	for _, s := range []*dns.Server{{PacketConn: packets, Handler: r, UDPSize: dns.MaxMsgSize}, {Listener: listener, Handler: r}} {
 		started := make(chan struct{})
 		s.NotifyStartedFunc = sync.OnceFunc(func() { close(started) })
 		go func() {
@@ -119,21 +128,50 @@ func (n *Network) hidden(a netip.Addr) bool {
 // systemServers are those of this machine. They are read again for every query,
 // because they change when it moves to another network.
 func systemServers() []string {
-	c, err := dns.ClientConfigFromFile("/etc/resolv.conf")
+	return systemServersFrom(resolvConfPath)
+}
+
+func systemServersFrom(path string) []string {
+	c, err := dns.ClientConfigFromFile(path)
 	if err != nil {
 		return nil
-	}
-	// systemd-resolved has put itself in there.
-	if slices.Contains(c.Servers, "127.0.0.53") || slices.Contains(c.Servers, "127.0.0.54") {
-		if real, err := dns.ClientConfigFromFile("/run/systemd/resolve/resolv.conf"); err == nil && len(real.Servers) > 0 {
-			c = real
-		}
 	}
 	var out []string
 	for _, s := range c.Servers {
 		out = append(out, net.JoinHostPort(s, "53"))
 	}
 	return out
+}
+
+func systemdFallback(configured []string) []string {
+	return systemdFallbackFrom(systemdResolvConfPath, configured)
+}
+
+func systemdFallbackFrom(path string, configured []string) []string {
+	c, err := dns.ClientConfigFromFile(path)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, s := range c.Servers {
+		addr := net.JoinHostPort(s, "53")
+		if !slices.Contains(configured, addr) && !slices.Contains(out, addr) {
+			out = append(out, addr)
+		}
+	}
+	return out
+}
+
+func isSystemdStub(server string) bool {
+	host, _, err := net.SplitHostPort(server)
+	return err == nil && (host == "127.0.0.53" || host == "127.0.0.54")
+}
+
+func stubUnavailable(err error) bool {
+	return errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.ENETUNREACH) ||
+		errors.Is(err, syscall.EADDRNOTAVAIL)
 }
 
 // ServeDNS implements dns.Handler. The server has made sure that a query has
@@ -190,11 +228,16 @@ func (r *resolver) answer(q *dns.Msg) *dns.Msg {
 	a := r.cached(key)
 	if a == nil {
 		var err error
-		if a, err = r.forward(key, o != nil); err != nil {
+		var fromFallback bool
+		if a, fromFallback, err = r.forward(key, o != nil); err != nil {
 			r.complain.Do(func() { r.log.Warn("could not answer a DNS query of a guest", "name", ask.Name, "error", err) })
 			return new(dns.Msg).SetRcode(q, dns.RcodeServerFailure)
 		}
-		r.keep(key, a)
+		if fromFallback {
+			zeroTTL(a)
+		} else {
+			r.keep(key, a)
+		}
 	}
 	a.Id, a.Question = q.Id, q.Question
 	tell := func(rr dns.RR) bool {
@@ -215,10 +258,24 @@ func (r *resolver) answer(q *dns.Msg) *dns.Msg {
 	return a
 }
 
-// forward asks the servers one after the other, beginning with the one that has
-// answered last. They get to see nothing of the guest's message but the question,
-// because they may trust this machine more than others.
-func (r *resolver) forward(q question, extended bool) (*dns.Msg, error) {
+// zeroTTL prevents guest resolvers from caching fallback responses (such as
+// NXDOMAIN for split-DNS names) past the transient failure. OPT pseudo-records
+// encode EDNS flags in their TTL field and must be left untouched.
+func zeroTTL(a *dns.Msg) {
+	for _, rr := range slices.Concat(a.Answer, a.Ns, a.Extra) {
+		if rr.Header().Rrtype != dns.TypeOPT {
+			rr.Header().Ttl = 0
+		}
+	}
+}
+
+// forward asks the servers in configured order so a transient failure never
+// permanently promotes a fallback resolver or breaks split DNS. Only when every
+// configured server is a systemd-resolved local stub and all of them are
+// unreachable does it fall back to systemd's upstream resolv.conf. Servers get
+// to see nothing of the guest's message but the question, because they may
+// trust this machine more than others.
+func (r *resolver) forward(q question, extended bool) (*dns.Msg, bool, error) {
 	ctx, stop := context.WithTimeout(r.ctx, 5*time.Second) // guests ask again after that
 	defer stop()
 	ask := new(dns.Msg).SetQuestion(q.Name, q.Qtype)
@@ -226,31 +283,51 @@ func (r *resolver) forward(q question, extended bool) (*dns.Msg, error) {
 	if extended {
 		ask.SetEdns0(maxPacket, q.dnssec)
 	}
+	isStub := r.isStub
+	if isStub == nil {
+		isStub = isSystemdStub
+	}
+	exch := r.exchange
+	if exch == nil {
+		exch = exchange
+	}
 	servers := slices.Clone(r.servers())
-	r.mu.Lock()
-	if i := slices.Index(servers, r.last); i > 0 {
-		servers = slices.Insert(slices.Delete(servers, i, i+1), 0, r.last)
-	}
-	r.mu.Unlock()
 	err := errors.New("this machine has no DNS servers; set network.dns in agent.yaml")
-	for _, s := range servers {
-		var a *dns.Msg
-		if a, err = exchange(ctx, "udp", s, ask); err == nil && a.Truncated {
-			a, err = exchange(ctx, "tcp", s, ask)
+	allStubsDown := len(servers) > 0
+	askList := func(list []string, fallbackList bool) (*dns.Msg, bool, bool) {
+		for i, s := range list {
+			if ctx.Err() != nil {
+				err = ctx.Err()
+				return nil, false, false
+			}
+			var a *dns.Msg
+			a, err = exch(ctx, "udp", s, ask)
+			if !fallbackList && (err == nil || !isStub(s) || !stubUnavailable(err)) {
+				allStubsDown = false
+			}
+			if err == nil && a.Truncated {
+				a, err = exch(ctx, "tcp", s, ask)
+			}
+			if err == nil && (a.Rcode == dns.RcodeServerFailure || a.Rcode == dns.RcodeRefused) {
+				err = fmt.Errorf("the DNS server %s answers %s", s, dns.RcodeToString[a.Rcode])
+			}
+			if err == nil {
+				// This is between two neighbours, ServeDNS adds its own.
+				a.Extra = slices.DeleteFunc(a.Extra, func(rr dns.RR) bool { return rr.Header().Rrtype == dns.TypeOPT })
+				return a, fallbackList || i > 0, true
+			}
 		}
-		if err == nil && (a.Rcode == dns.RcodeServerFailure || a.Rcode == dns.RcodeRefused) {
-			err = fmt.Errorf("the DNS server %s answers %s", s, dns.RcodeToString[a.Rcode])
-		}
-		if err == nil {
-			r.mu.Lock()
-			r.last = s
-			r.mu.Unlock()
-			// This is between two neighbours, ServeDNS adds its own.
-			a.Extra = slices.DeleteFunc(a.Extra, func(rr dns.RR) bool { return rr.Header().Rrtype == dns.TypeOPT })
-			return a, nil
+		return nil, false, false
+	}
+	if a, fromFallback, ok := askList(servers, false); ok {
+		return a, fromFallback, nil
+	}
+	if allStubsDown && r.fallback != nil && ctx.Err() == nil {
+		if a, fromFallback, ok := askList(r.fallback(servers), true); ok {
+			return a, fromFallback, nil
 		}
 	}
-	return nil, err
+	return nil, false, err
 }
 
 func exchange(ctx context.Context, network, server string, q *dns.Msg) (*dns.Msg, error) {

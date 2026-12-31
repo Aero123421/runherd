@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -38,8 +39,10 @@ type tier struct {
 	failed atomic.Bool // set under Store.mu, when all blobs leave the tier
 
 	// Guarded by Store.mu.
-	unsynced []*place // for settle
-	settling bool
+	unsynced        []*place // for settle
+	settling        bool
+	quarantined     map[quarantineKey]int64 // unreadable copies left on disk until replaced or verified
+	quarantineDirty bool                    // quarantined changed since quarantine.json was written
 
 	// Guarded by Store.mu, and changed only while mu is held as well.
 	max    int64 // what the configuration allows
@@ -50,11 +53,27 @@ type tier struct {
 	blobs  int
 }
 
-// leftover is a blob that was not synced when the machine or the process stopped.
-type leftover struct {
+const quarantineFile = "quarantine.json"
+
+type quarantineKey struct {
 	digest string
-	size   int64
-	used   time.Time
+	synced bool
+}
+
+type quarantineEntry struct {
+	Digest string `json:"digest"`
+	Size   int64  `json:"size"`
+	Synced bool   `json:"synced"`
+}
+
+// leftover is a blob that was not synced when the machine or the process stopped,
+// or a synced copy whose size disagrees with another copy of the same digest.
+type leftover struct {
+	digest      string
+	size        int64
+	used        time.Time
+	synced      bool
+	quarantined bool // already accounted for in t.quarantined and t.held
 }
 
 func (t *tier) kind() string {
@@ -147,6 +166,101 @@ func (t *tier) letGo() {
 	}
 }
 
+// loadQuarantine reads persisted quarantine entries for t into t.quarantined
+// and t.held. Called during openTier before the tier is exposed.
+func (s *Store) loadQuarantine(t *tier) error {
+	data, err := t.root.ReadFile(quarantineFile)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("cannot read %s: %w", quarantineFile, err)
+	}
+	var entries []quarantineEntry
+	if err := json.Unmarshal(data, &entries); err != nil {
+		return fmt.Errorf("cannot parse %s: %w", quarantineFile, err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, e := range entries {
+		if !valid(e.Digest) || e.Size < 0 {
+			return fmt.Errorf("invalid entry in %s: %q (%d bytes)", quarantineFile, e.Digest, e.Size)
+		}
+		if t.quarantined == nil {
+			t.quarantined = map[quarantineKey]int64{}
+		}
+		key := quarantineKey{digest: e.Digest, synced: e.Synced}
+		if prev, ok := t.quarantined[key]; ok {
+			t.held -= prev
+		}
+		t.quarantined[key] = e.Size
+		t.held += e.Size
+	}
+	return nil
+}
+
+// saveQuarantine atomically writes t.quarantined to quarantine.json if it has
+// changed (or removes the file when empty). t.mu must be held and s.mu must not.
+func (s *Store) saveQuarantine(t *tier) {
+	s.mu.Lock()
+	if !t.quarantineDirty {
+		s.mu.Unlock()
+		return
+	}
+	entries := make([]quarantineEntry, 0, len(t.quarantined))
+	for k, size := range t.quarantined {
+		entries = append(entries, quarantineEntry{Digest: k.digest, Size: size, Synced: k.synced})
+	}
+	t.quarantineDirty = false
+	s.mu.Unlock()
+
+	var err error
+	if len(entries) == 0 {
+		err = t.root.Remove(quarantineFile)
+		if errors.Is(err, fs.ErrNotExist) {
+			err = nil
+		}
+	} else {
+		slices.SortFunc(entries, func(a, b quarantineEntry) int {
+			return cmp.Or(cmp.Compare(a.Digest, b.Digest), cmp.Compare(boolInt(a.Synced), boolInt(b.Synced)))
+		})
+		var data []byte
+		if data, err = json.Marshal(entries); err == nil {
+			const tmp = "tmp/quarantine.tmp"
+			var f *os.File
+			if f, err = t.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600); err == nil {
+				if _, err = f.Write(data); err == nil {
+					err = f.Sync()
+				}
+				if cerr := f.Close(); err == nil {
+					err = cerr
+				}
+				if err == nil {
+					err = t.root.Rename(tmp, quarantineFile)
+				}
+				if err != nil {
+					_ = t.root.Remove(tmp)
+				}
+			}
+		}
+	}
+	if err != nil {
+		s.mu.Lock()
+		t.quarantineDirty = true
+		s.mu.Unlock()
+		if err = s.check(t, err); !t.failed.Load() {
+			s.log.Warn("could not persist quarantine state", "path", t.path, "error", err)
+		}
+	}
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
 // load finds the blobs of a tier and removes unfinished files.
 func (s *Store) load(t *tier) error {
 	unfinished, err := fs.Glob(t.root.FS(), "tmp/blob-*")
@@ -158,7 +272,11 @@ func (s *Store) load(t *tier) error {
 			return err
 		}
 	}
-	return fs.WalkDir(t.root.FS(), "blobs", func(file string, d fs.DirEntry, err error) error {
+	if err := s.loadQuarantine(t); err != nil {
+		return err
+	}
+	seenQuarantined := map[quarantineKey]bool{}
+	err = fs.WalkDir(t.root.FS(), "blobs", func(file string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -171,21 +289,104 @@ func (s *Store) load(t *tier) error {
 		if err != nil {
 			return err
 		}
+		synced := !unsynced
+		qKey := quarantineKey{digest: digest, synced: synced}
+		s.mu.Lock()
+		qSize, isQuarantined := t.quarantined[qKey]
+		s.mu.Unlock()
+		if !info.Mode().IsRegular() {
+			if isQuarantined {
+				seenQuarantined[qKey] = true
+			}
+			s.log.Warn("ignoring a blob entry that is not a regular file", "digest", digest, "path", t.path, "mode", info.Mode())
+			return nil
+		}
 		// A clock that was wrong once must not protect a blob for years.
 		used := info.ModTime()
 		if now := s.now(); used.After(now) {
 			used = now
 		}
+		if unsynced && !isQuarantined {
+			if finalInfo, statErr := t.root.Lstat(name(digest, true)); statErr == nil && finalInfo.Mode().IsRegular() && os.SameFile(info, finalInfo) {
+				_ = t.root.Remove(file) // unless a VM still uses it, on Windows
+				return nil
+			}
+		}
 		s.mu.Lock()
+		existing := s.blobs[digest]
 		if unsynced {
-			twice := s.blobs[digest].on(t) != nil // the final name came first
-			if !twice {
-				t.old = append(t.old, leftover{digest, info.Size(), used})
+			if s.unsynced == nil {
+				s.unsynced = map[string]int64{}
+			}
+			prev, seen := s.unsynced[digest]
+			diffUnsynced := seen && prev != info.Size()
+			if !seen {
+				s.unsynced[digest] = info.Size()
+			}
+			same := existing.on(t)
+			sameKind := existing != nil && *existing.slot(t) != nil && same == nil
+			diffSize := diffUnsynced || (existing != nil && existing.size != info.Size())
+			if existing != nil || seen || isQuarantined || s.conflicted[digest] {
+				if diffSize {
+					s.log.Warn("found copies of a blob with different sizes; checking them", "digest", digest, "path", t.path)
+				} else if sameKind {
+					s.log.Warn("found copies of a blob on multiple disks of the same kind; checking them", "digest", digest, "path", t.path)
+				} else if !isQuarantined {
+					s.log.Warn("found duplicate copies of a blob; checking them", "digest", digest, "path", t.path)
+				}
+				if existing != nil {
+					s.quarantineLocked(existing)
+				}
+				if s.conflicted == nil {
+					s.conflicted = map[string]bool{}
+				}
+				s.conflicted[digest] = true
+			}
+			if isQuarantined {
+				seenQuarantined[qKey] = true
+				if info.Size() != qSize {
+					t.held += info.Size() - qSize
+					t.quarantined[qKey] = info.Size()
+					t.quarantineDirty = true
+				}
+			} else {
 				t.held += info.Size()
 			}
+			t.old = append(t.old, leftover{digest: digest, size: info.Size(), used: used, synced: false, quarantined: isQuarantined})
 			s.mu.Unlock()
-			if twice {
-				_ = t.root.Remove(file) // unless a VM still uses it, on Windows
+			return nil
+		}
+		unsyncedSize, hasUnsynced := s.unsynced[digest]
+		sameKind := existing != nil && *existing.slot(t) != nil && existing.on(t) == nil
+		diffSize := (existing != nil && existing.size != info.Size()) || (hasUnsynced && unsyncedSize != info.Size())
+		if existing != nil || s.conflicted[digest] || hasUnsynced || isQuarantined {
+			if existing != nil {
+				s.quarantineLocked(existing)
+			}
+			if s.conflicted == nil {
+				s.conflicted = map[string]bool{}
+			}
+			s.conflicted[digest] = true
+			if isQuarantined {
+				seenQuarantined[qKey] = true
+				if info.Size() != qSize {
+					t.held += info.Size() - qSize
+					t.quarantined[qKey] = info.Size()
+					t.quarantineDirty = true
+				}
+			} else {
+				t.held += info.Size()
+			}
+			t.old = append(t.old, leftover{digest: digest, size: info.Size(), used: used, synced: true, quarantined: isQuarantined})
+			s.mu.Unlock()
+			if diffSize {
+				s.log.Warn("found copies of a blob with different sizes; checking them", "digest", digest, "path", t.path)
+			} else if sameKind {
+				s.log.Warn("found copies of a blob on multiple disks of the same kind; checking them", "digest", digest, "path", t.path)
+			} else if isQuarantined {
+				s.log.Warn("found a quarantined blob; checking it before serving", "digest", digest, "path", t.path)
+			} else {
+				s.log.Warn("found duplicate copies of a blob; checking them", "digest", digest, "path", t.path)
 			}
 			return nil
 		}
@@ -194,11 +395,53 @@ func (s *Store) load(t *tier) error {
 			p.saved = info.ModTime() // saveUses corrects it
 		}
 		s.mu.Unlock()
-		if p == nil {
-			return t.root.Remove(file) // another disk of this kind has it
-		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	// Drop quarantine records whose files are no longer on disk.
+	s.mu.Lock()
+	var stale []quarantineKey
+	for k := range t.quarantined {
+		if !seenQuarantined[k] {
+			stale = append(stale, k)
+		}
+	}
+	s.mu.Unlock()
+	for _, k := range stale {
+		if _, statErr := t.root.Lstat(name(k.digest, k.synced)); errors.Is(statErr, fs.ErrNotExist) {
+			s.mu.Lock()
+			s.clearQuarantinedLocked(t, k.digest, k.synced)
+			s.mu.Unlock()
+		}
+	}
+	s.saveQuarantine(t)
+	return nil
+}
+
+// quarantineLocked moves all loaded copies of b out of s.blobs and into their
+// tiers' leftover queues so verify checks every copy before serving or dropping
+// any of them. mu is held during load, before verify goroutines start.
+func (s *Store) quarantineLocked(b *blob) {
+	if s.conflicted == nil {
+		s.conflicted = map[string]bool{}
+	}
+	s.conflicted[b.digest] = true
+	now := s.now()
+	for _, p := range b.places() {
+		used := p.saved
+		if used.After(now) {
+			used = now
+		}
+		p.t.old = append(p.t.old, leftover{digest: b.digest, size: p.size, used: used, synced: p.synced})
+		p.t.held += p.size
+		if p.twice {
+			p.t.old = append(p.t.old, leftover{digest: b.digest, size: p.size, used: used, synced: false})
+			p.t.held += p.size
+		}
+		s.take(p)
+	}
 }
 
 // leftover returns what ends once it is known whether this machine has a blob that
@@ -217,53 +460,401 @@ func (s *Store) leftover(digest string) <-chan struct{} {
 	return nil
 }
 
-// verify offers the blobs that were not synced before the last stop once their
-// content has proved to be right.
+// verify offers the blobs that were not synced before the last stop, or whose
+// copies disagreed on size, once their content has proved to be right.
 func (s *Store) verify(t *tier) {
-	defer close(t.checked)
-	for _, l := range t.old {
-		file := name(l.digest, false)
-		digest, err := s.hashFile(t, file, l.size)
-		if s.ctx.Err() != nil || t.failed.Load() {
-			return
-		}
-		if err == nil && digest != l.digest {
-			s.log.Warn("dropped a blob that had not reached the disk when the machine stopped", "digest", l.digest, "path", t.path)
-		}
-		t.mu.Lock()
+	var pending sync.WaitGroup
+	defer func() {
+		pending.Wait()
+		close(t.checked)
+	}()
+	releaseRemaining := func(from int) {
 		s.mu.Lock()
-		t.held -= l.size
-		if p := s.blobs[l.digest].on(t); p != nil && !p.synced {
-			file = "" // the same blob has come again, and this is its file now
-		} else if digest == l.digest {
-			if p := s.put(t, digest, l.size, l.used, false); p != nil {
-				file = ""
-				s.settleLater(p)
+		for _, rem := range t.old[from:] {
+			if !rem.quarantined {
+				t.held -= rem.size
 			}
 		}
 		s.mu.Unlock()
-		if file != "" {
-			s.remove(t, file)
+	}
+	for i, l := range t.old {
+		file := name(l.digest, l.synced)
+		digest, actualSize, openedInfo, err := s.hashFile(t, file)
+		if s.ctx.Err() != nil || t.failed.Load() {
+			releaseRemaining(i)
+			return
 		}
+		corrupt := err == nil && digest != l.digest
+		var dropFile string
+		var checkOther *place
+		t.mu.Lock()
+		cur, statErr := t.root.Lstat(file)
+		sameFile := statErr == nil && openedInfo != nil && cur.Mode().IsRegular() && os.SameFile(openedInfo, cur)
+		var dropSameTier bool
+		var finalName string
+		s.mu.Lock()
+		if !l.quarantined {
+			t.held -= l.size
+		} else if err == nil && actualSize != l.size {
+			if qSize, ok := t.quarantined[quarantineKey{digest: l.digest, synced: l.synced}]; ok && qSize == l.size {
+				t.held += actualSize - qSize
+				t.quarantined[quarantineKey{digest: l.digest, synced: l.synced}] = actualSize
+				t.quarantineDirty = true
+			}
+		}
+		b := s.blobs[l.digest]
+		p := b.on(t)
+		switch {
+		case errors.Is(statErr, fs.ErrNotExist):
+			// A concurrent upload may have settled this name before we opened it.
+			// A missing file no longer takes up any reserved space.
+			s.clearQuarantinedLocked(t, l.digest, l.synced)
+		case p != nil && (p.synced == l.synced || (!l.synced && p.twice)):
+			// A new upload owns the name, even if hashing the leftover failed.
+			// Its bytes already count toward used space.
+			s.clearQuarantinedLocked(t, l.digest, l.synced)
+		case err != nil:
+			// Never delete on a read or transient error; keep it quarantined and accounted.
+			if !l.quarantined {
+				s.quarantineKeyLocked(t, l.digest, l.synced, l.size)
+			}
+		case !sameFile:
+			// Replaced while hashing.
+		case corrupt:
+			dropFile = file
+		case p != nil && l.synced && !p.synced:
+			// Keep the verified synced copy untouched while the newer unsynced copy settles.
+		case p == nil:
+			if b != nil && b.size != actualSize {
+				// Another tier holds an unverified copy with a different size; keep
+				// both on disk until that other copy is hash-checked, then put ours
+				// if it is still needed.
+				if !s.stopped {
+					checkOther = b.best()
+					if !l.quarantined {
+						t.held += actualSize
+					}
+					s.work.Add(1)
+					pending.Add(1)
+				} else if !l.quarantined {
+					s.quarantineKeyLocked(t, l.digest, l.synced, actualSize)
+				}
+			} else if placed := s.put(t, digest, actualSize, l.used, l.synced); placed != nil {
+				placed.verified = true
+				s.settleLater(placed)
+			} else if b != nil && !t.failed.Load() {
+				other := *b.slot(t)
+				if other != nil && !other.t.failed.Load() && other.size == actualSize && other.verified && other.synced {
+					dropFile = file
+				} else if !s.stopped && other != nil && !other.t.failed.Load() {
+					checkOther = other
+					if !l.quarantined {
+						t.held += actualSize
+					}
+					s.work.Add(1)
+					pending.Add(1)
+				} else if !l.quarantined {
+					s.quarantineKeyLocked(t, l.digest, l.synced, actualSize)
+				}
+			}
+		default:
+			// p != nil && !l.synced && p.synced && !p.twice: the final name is already in place.
+			if p.verified && p.synced && p.size == actualSize && !p.t.failed.Load() {
+				dropSameTier = true
+				finalName = p.name()
+			} else if !s.stopped && !p.t.failed.Load() {
+				checkOther = p
+				if !l.quarantined {
+					t.held += actualSize
+				}
+				s.work.Add(1)
+				pending.Add(1)
+			} else if !l.quarantined {
+				s.quarantineKeyLocked(t, l.digest, l.synced, actualSize)
+			}
+		}
+		s.mu.Unlock()
+		if dropSameTier {
+			if pInfo, pErr := t.root.Lstat(finalName); pErr == nil && pInfo.Mode().IsRegular() && !os.SameFile(openedInfo, pInfo) {
+				dropFile = file
+			}
+		}
+		if err != nil {
+			s.log.Warn("could not check a blob; leaving it on disk", "digest", l.digest, "path", t.path, "error", err)
+		} else if corrupt && dropFile != "" {
+			if l.synced {
+				s.log.Error("dropped a blob because its content has changed on the disk", "digest", l.digest, "path", t.path)
+			} else {
+				s.log.Warn("dropped a blob that had not reached the disk when the machine stopped", "digest", l.digest, "path", t.path)
+			}
+		}
+		if dropFile != "" && s.removeOne(t, dropFile) && l.quarantined {
+			s.mu.Lock()
+			s.clearQuarantinedLocked(t, l.digest, l.synced)
+			s.mu.Unlock()
+		}
+		s.saveQuarantine(t)
 		t.mu.Unlock()
+		if checkOther != nil {
+			l.size = actualSize
+			go func() {
+				defer s.work.Done()
+				defer pending.Done()
+				s.resolveVerified(t, l, file, actualSize, openedInfo, checkOther)
+			}()
+		}
 	}
 }
 
-func (s *Store) hashFile(t *tier, file string, size int64) (digest string, err error) {
+// resolveVerified checks an alternate tier's copy for digest and durability
+// before putting or dropping t's already-hashed copy so a healthy copy is never
+// stranded or deleted in favor of an unverified or unsynced copy.
+func (s *Store) resolveVerified(t *tier, l leftover, file string, actualSize int64, openedInfo fs.FileInfo, checkOther *place) {
+	held := actualSize
+	if l.quarantined {
+		held = 0
+	}
+	defer func() {
+		if held != 0 {
+			s.mu.Lock()
+			t.held -= held
+			s.mu.Unlock()
+		}
+	}()
+	triedSettle := map[*place]bool{}
+	for checkOther != nil {
+		if s.ctx.Err() != nil || t.failed.Load() {
+			return
+		}
+		var verifyErr error
+		s.mu.Lock()
+		otherAlive := checkOther.b.on(checkOther.t) == checkOther && !checkOther.t.failed.Load()
+		otherVerified := checkOther.verified
+		otherSynced := checkOther.synced
+		otherSameKind := checkOther.t.hdd == t.hdd
+		s.mu.Unlock()
+		if otherAlive && !otherVerified {
+			_, _, verifyErr = s.verifyPlace(checkOther)
+			if verifyErr != nil && s.ctx.Err() == nil && s.quarantinePlace(checkOther) {
+				s.log.Warn("could not check a conflicting blob; quarantining it", "digest", l.digest, "path", checkOther.t.path, "error", verifyErr)
+			}
+		} else if otherAlive && !otherSynced && otherSameKind && !triedSettle[checkOther] {
+			triedSettle[checkOther] = true
+			s.settle(checkOther)
+		}
+		if s.ctx.Err() != nil || t.failed.Load() {
+			return
+		}
+		t.mu.Lock()
+		cur, statErr := t.root.Lstat(file)
+		sameFile := statErr == nil && cur.Mode().IsRegular() && os.SameFile(openedInfo, cur)
+		var dropFile string
+		var dropSameTier bool
+		var finalName string
+		var nextOther *place
+		s.mu.Lock()
+		b := s.blobs[l.digest]
+		p := b.on(t)
+		switch {
+		case !sameFile:
+			// Gone or replaced while checking the other tier.
+			if l.quarantined && errors.Is(statErr, fs.ErrNotExist) {
+				s.clearQuarantinedLocked(t, l.digest, l.synced)
+			}
+		case p != nil && (p.synced == l.synced || (!l.synced && p.twice)):
+			// The same blob has come again, and this is its file now.
+		case p != nil && l.synced && !p.synced:
+			// Keep the verified synced copy untouched while the newer unsynced copy settles.
+		case p != nil:
+			// p.synced && !l.synced && !p.twice: the final name is already in place.
+			if p.verified && p.synced && p.size == actualSize && !p.t.failed.Load() {
+				dropSameTier = true
+				finalName = p.name()
+			} else if p != checkOther && !p.t.failed.Load() {
+				nextOther = p
+			} else if !l.quarantined {
+				s.quarantineKeyLocked(t, l.digest, l.synced, actualSize)
+			}
+		case b == nil || b.size == actualSize:
+			if placed := s.put(t, l.digest, actualSize, l.used, l.synced); placed != nil {
+				placed.verified = true
+				s.settleLater(placed)
+			} else if b != nil && !t.failed.Load() {
+				other := *b.slot(t)
+				if other != nil && !other.t.failed.Load() && other.size == actualSize && other.verified && other.synced {
+					dropFile = file
+				} else if other != nil && !other.t.failed.Load() && (other != checkOther || (other.verified && !other.synced && !triedSettle[other])) {
+					nextOther = other
+				} else if !l.quarantined {
+					s.quarantineKeyLocked(t, l.digest, l.synced, actualSize)
+				}
+			}
+		case verifyErr == nil && b.best() != checkOther:
+			nextOther = b.best()
+		default:
+			// checkOther could not be verified (e.g. a transient read error). Keep
+			// this verified copy on disk and expose it when on the other tier kind.
+			if b.best().t.hdd != t.hdd {
+				if placed := s.put(t, l.digest, actualSize, l.used, l.synced); placed != nil {
+					placed.verified = true
+					if b.best() == placed {
+						b.size = actualSize
+					}
+					s.settleLater(placed)
+				}
+			} else if !l.quarantined {
+				s.quarantineKeyLocked(t, l.digest, l.synced, actualSize)
+			}
+		}
+		if nextOther == nil {
+			t.held -= held
+			held = 0
+		}
+		s.mu.Unlock()
+		if dropSameTier {
+			if pInfo, pErr := t.root.Lstat(finalName); pErr == nil && pInfo.Mode().IsRegular() && !os.SameFile(openedInfo, pInfo) {
+				dropFile = file
+			}
+		}
+		if dropFile != "" && s.removeOne(t, dropFile) && l.quarantined {
+			s.mu.Lock()
+			s.clearQuarantinedLocked(t, l.digest, l.synced)
+			s.mu.Unlock()
+		}
+		s.saveQuarantine(t)
+		t.mu.Unlock()
+		checkOther = nextOther
+	}
+}
+
+func (s *Store) hashFile(t *tier, file string) (digest string, size int64, info fs.FileInfo, err error) {
+	linfo, err := t.root.Lstat(file)
+	if err != nil {
+		return "", 0, nil, s.check(t, err)
+	}
+	if !linfo.Mode().IsRegular() {
+		return "", 0, nil, fmt.Errorf("blob %s is not a regular file", file)
+	}
 	r, err := t.root.Open(file)
 	if err != nil {
-		return "", s.check(t, err)
+		return "", 0, nil, s.check(t, err)
 	}
+	info, err = r.Stat()
+	if err != nil {
+		_ = r.Close()
+		return "", 0, nil, s.check(t, err)
+	}
+	if !info.Mode().IsRegular() {
+		_ = r.Close()
+		return "", 0, nil, fmt.Errorf("blob %s is not a regular file", file)
+	}
+	size = info.Size()
 	f := s.file(t, r, size)
 	defer f.Close()
 	defer context.AfterFunc(s.ctx, func() { f.Close() })()
 	buf := buffers.Get().(*[]byte)
 	defer buffers.Put(buf)
 	h := sha256.New()
-	if _, err := io.CopyBuffer(h, f, *buf); err != nil {
-		return "", err
+	n, err := io.CopyBuffer(h, f, *buf)
+	if err != nil {
+		return "", 0, nil, err
 	}
-	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
+	if n != size {
+		return "", 0, nil, fmt.Errorf("the file changed while it was being checked (%d of %d bytes)", n, size)
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil)), size, info, nil
+}
+
+// verifyCorrupt hashes p's actual file on disk before removing it. It never
+// deletes p on a size mismatch alone or on a read/transient error, and it checks
+// that the directory entry still refers to the same file it hashed.
+func (s *Store) verifyCorrupt(p *place) (corrupt bool, err error) {
+	_, corrupt, err = s.verifyPlace(p)
+	return corrupt, err
+}
+
+const maxVerifyAttempts = 8
+
+// verifyPlace hashes p's actual file on disk before removing it. It never
+// deletes p on a size mismatch alone or on a read/transient error, and it checks
+// that the directory entry still refers to the same file it hashed. intact is
+// true only when p matched its digest and remained present as that same file.
+func (s *Store) verifyPlace(p *place) (intact, corrupt bool, err error) {
+	for attempt := range maxVerifyAttempts {
+		if s.ctx.Err() != nil {
+			return false, false, nil
+		}
+		s.mu.Lock()
+		if p.b.on(p.t) != p || p.t.failed.Load() {
+			s.mu.Unlock()
+			return false, false, nil
+		}
+		digest, file := p.b.digest, p.name()
+		s.mu.Unlock()
+		got, actualSize, openedInfo, err := s.hashFile(p.t, file)
+		if errors.Is(err, fs.ErrNotExist) {
+			if s.missing(p) {
+				return false, false, nil
+			}
+			p.t.mu.Lock()
+			curName := p.name()
+			linfo, lerr := p.t.root.Lstat(curName)
+			p.t.mu.Unlock()
+			if lerr == nil && !linfo.Mode().IsRegular() {
+				return false, false, fmt.Errorf("blob %s is not a regular file", curName)
+			}
+			if attempt+1 == maxVerifyAttempts {
+				return false, false, fmt.Errorf("blob %s kept changing while being checked", curName)
+			}
+			continue
+		}
+		if err != nil {
+			return false, false, err
+		}
+		p.t.mu.Lock()
+		curName := p.name()
+		cur, statErr := p.t.root.Lstat(curName)
+		if statErr == nil && !cur.Mode().IsRegular() {
+			p.t.mu.Unlock()
+			return false, false, fmt.Errorf("blob %s is not a regular file", curName)
+		}
+		var files []string
+		s.mu.Lock()
+		if p.b.on(p.t) == p && !p.t.failed.Load() && statErr == nil && os.SameFile(openedInfo, cur) {
+			if got == digest {
+				if p.size != actualSize {
+					p.t.used += actualSize - p.size
+					p.size = actualSize
+					if p.b.best() == p {
+						p.b.size = actualSize
+					}
+				}
+				p.verified = true
+				intact = true
+			} else {
+				s.log.Error("dropped a blob because its content has changed on the disk", "digest", digest, "path", p.t.path)
+				files = p.names()
+				s.take(p)
+				corrupt = true
+			}
+		} else if errors.Is(statErr, fs.ErrNotExist) && p.b.on(p.t) == p {
+			s.take(p)
+		}
+		gone := p.b.on(p.t) != p || p.t.failed.Load()
+		s.mu.Unlock()
+		s.remove(p.t, files...)
+		p.t.mu.Unlock()
+		if intact || corrupt {
+			return intact, corrupt, nil
+		}
+		if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+			return false, false, s.check(p.t, statErr)
+		}
+		if gone {
+			return false, false, nil
+		}
+	}
+	return false, false, fmt.Errorf("blob %s kept changing while being checked", p.b.digest)
 }
 
 // settle makes a blob survive a power failure and gives it its final name. One
@@ -271,7 +862,7 @@ func (s *Store) hashFile(t *tier, file string, size int64) (digest string, err e
 func (s *Store) settle(p *place) {
 	t, first, final := p.t, name(p.b.digest, false), name(p.b.digest, true)
 	s.mu.Lock()
-	synced := p.synced
+	synced, size := p.synced, p.size
 	s.mu.Unlock()
 	var err error
 	if !synced {
@@ -280,7 +871,7 @@ func (s *Store) settle(p *place) {
 			_ = s.check(t, openErr)
 			return // gone, or it is checked at the next start
 		}
-		if err = writeOut(f, p.b.size); err == nil {
+		if err = writeOut(f, size); err == nil {
 			err = f.Sync()
 		}
 		f.Close()
@@ -290,28 +881,46 @@ func (s *Store) settle(p *place) {
 	defer t.mu.Unlock()
 	s.mu.Lock()
 	ours, pinned := p.b.on(t) == p, p.b.pins > 0
-	drop := ours && !pinned && err != nil
+	synced, twice := p.synced, p.twice
+	drop := ours && !synced && !pinned && err != nil
 	if drop {
 		s.take(p)
 	}
 	s.mu.Unlock()
 	switch {
-	case !ours, synced && pinned:
+	case !ours:
+		return
+	case synced:
+		if twice && !pinned {
+			if s.removeOne(t, first) {
+				s.mu.Lock()
+				if p.b.on(t) == p {
+					p.twice = false
+				}
+				s.mu.Unlock()
+			}
+		}
 		return
 	case drop:
 		s.remove(t, first)
+		_ = s.check(t, err)
+		return
 	case err != nil:
+		_ = s.check(t, err)
+		return
 	case pinned:
 		err = t.root.Link(first, final)
-	case synced:
-		s.remove(t, first)
 	default:
 		err = t.root.Rename(first, final)
 	}
 	if err == nil {
 		s.mu.Lock()
-		p.synced, p.twice = true, pinned
+		if p.b.on(t) == p {
+			p.synced, p.twice = true, pinned
+			s.clearQuarantinedLocked(t, p.b.digest, true)
+		}
 		s.mu.Unlock()
+		s.saveQuarantine(t)
 		return
 	}
 	// Some file systems have no links. The blob gets its name later then.
@@ -350,14 +959,20 @@ func (s *Store) settleAll(t *tier) {
 // remove deletes files. t.mu is held.
 func (s *Store) remove(t *tier, files ...string) {
 	for _, file := range files {
-		err := t.root.Remove(file)
-		if err == nil || errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err = s.check(t, err); !t.failed.Load() {
-			s.log.Warn("could not delete a file", "error", err)
-		}
+		s.removeOne(t, file)
 	}
+}
+
+// removeOne deletes one file and reports whether it is gone. t.mu is held.
+func (s *Store) removeOne(t *tier, file string) bool {
+	err := t.root.Remove(file)
+	if err == nil || errors.Is(err, fs.ErrNotExist) {
+		return true
+	}
+	if err = s.check(t, err); !t.failed.Load() {
+		s.log.Warn("could not delete a file", "error", err)
+	}
+	return false
 }
 
 // measure asks the disk how much it can take. t.mu is held.
@@ -458,7 +1073,7 @@ func (s *Store) oldest(t *tier, n int64) (out []*place, size int64) {
 		if size >= n {
 			break
 		}
-		size += p.b.size
+		size += p.size
 		out = append(out, p)
 	}
 	return out, size

@@ -79,9 +79,22 @@ func (s *Server) identify(r *http.Request) (auth.Identity, error) {
 // audit records what somebody did. It fails the operation when it cannot: an
 // action that leaves no trace must not happen, so call it first.
 func (s *Server) audit(ctx context.Context, who auth.Identity, action, object string, detail map[string]any) error {
+	return s.auditStep(ctx, who, action, object, detail, true)
+}
+
+// auditReplayable records an idempotent audit event (such as promoting a newer
+// agent certificate) without marking the enclosing request as non-replayable.
+func (s *Server) auditReplayable(ctx context.Context, who auth.Identity, action, object string, detail map[string]any) error {
+	return s.auditStep(ctx, who, action, object, detail, false)
+}
+
+func (s *Server) auditStep(ctx context.Context, who auth.Identity, action, object string, detail map[string]any, markApplied bool) error {
 	err := s.db.AppendAudit(ctx, &api.AuditEvent{Actor: who.Name, Action: action, Object: object, Detail: detail})
 	if err != nil {
 		return fmt.Errorf("write the audit log: %w", err)
+	}
+	if markApplied {
+		httpjson.Applied(ctx)
 	}
 	s.admin.audit.poke()
 	return nil

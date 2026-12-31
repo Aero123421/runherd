@@ -130,37 +130,99 @@ func (b *Backend) look() (surroundings, error) {
 	return s, nil
 }
 
-// policy is what guests may reach at the moment.
-func (b *Backend) policy(s surroundings) (policy, error) {
+func cloneReach(r api.Reach) api.Reach {
+	r.Allow = slices.Clone(r.Allow)
+	r.Block = slices.Clone(r.Block)
+	if r.AllowProxy != nil {
+		ap := *r.AllowProxy
+		r.AllowProxy = &ap
+	}
+	return r
+}
+
+func hasAddr(prefixes []netip.Prefix, addr netip.Addr) bool {
+	addr = addr.Unmap()
+	for _, p := range prefixes {
+		if p.Addr().Unmap() == addr {
+			return true
+		}
+	}
+	return false
+}
+
+// policyFor builds the guest network policy for the current DNS mode.
+func (b *Backend) policyFor(s surroundings, localDNS bool) (policy, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if len(b.reach.Allow)+len(b.reach.Block) > 200 && !b.Network.Unprotected {
 		return policy{}, errors.New("network.allow_private and network.block: Hyper-V machines can handle up to 200 networks")
 	}
-	p := policy{subnet: b.subnet, host: b.host, port: b.port, reach: b.reach, dns: resolvers(b.Network.DNS, s.uplink, b.subnet)}
+	reach := cloneReach(b.reach)
+	if reach.AllowProxy != nil {
+		addr := reach.AllowProxy.Addr().Unmap()
+		if b.subnet.Contains(addr) || hasAddr(s.own, addr) {
+			reach.AllowProxy = nil
+		}
+	}
+	p := policy{subnet: b.subnet, host: b.host, port: b.port, localDNS: localDNS, reach: reach}
+	if localDNS {
+		p.dns = []netip.Addr{b.host}
+	} else {
+		p.dns = resolvers(b.Network.DNS, s.uplink, b.subnet)
+	}
 	for _, a := range s.own {
 		// The others are out of reach anyway, and may come and go without new rules.
-		if alone := netip.PrefixFrom(a.Addr(), a.Addr().BitLen()); !vm.Within(alone, vm.Reserved) || vm.Within(alone, b.reach.Allow) {
+		if alone := netip.PrefixFrom(a.Addr(), a.Addr().BitLen()); !vm.Within(alone, vm.Reserved) || vm.Within(alone, reach.Allow) {
 			p.own = append(p.own, a)
 		}
 	}
 	return p, nil
 }
 
+// withoutNATError removes any natError from err while keeping other errors
+// joined alongside it (such as listener or DNS reopen failures).
+func withoutNATError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if _, ok := errors.AsType[natError](err); !ok {
+		return err
+	}
+	if u, ok := err.(interface{ Unwrap() []error }); ok {
+		var rest []error
+		for _, e := range u.Unwrap() {
+			if e = withoutNATError(e); e != nil {
+				rest = append(rest, e)
+			}
+		}
+		return errors.Join(rest...)
+	}
+	return nil
+}
+
 // Configure sets which networks guests may reach.
 func (b *Backend) Configure(ctx context.Context, r api.Reach) error {
 	b.mu.Lock()
-	b.reach = r
+	b.reach = cloneReach(r)
 	b.mu.Unlock()
-	err := b.connect(ctx)
-	if _, ok := errors.AsType[natError](err); ok {
-		err = nil // Probe and Start say so
-	}
+	err := withoutNATError(b.connect(ctx))
 	return errors.Join(err, b.enforce(ctx))
 }
 
-// enforce brings the rules of all VMs up to date.
+type protectRequest struct {
+	vmTarget
+	Rules []rule `json:"rules"`
+}
+
+// enforce brings the rules of all VMs up to date and refreshes upstream DNS servers.
 func (b *Backend) enforce(ctx context.Context) error {
+	b.reloadBroken()
+	b.mu.Lock()
+	dnsSrv := b.dns
+	b.mu.Unlock()
+	if dnsSrv != nil {
+		dnsSrv.refresh()
+	}
 	if b.Network.Unprotected {
 		return nil
 	}
@@ -168,44 +230,135 @@ func (b *Backend) enforce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	want, err := b.policy(s)
+	wantLocal, err := b.policyFor(s, true)
+	if err != nil {
+		return err
+	}
+	wantDirect, err := b.policyFor(s, false)
 	if err != nil {
 		return err
 	}
 	b.mu.Lock()
-	before := b.enforced
-	b.mu.Unlock()
-	if before != nil {
-		// Without a connection there are no DNS servers. The guests still have the
-		// previous ones and need them again when it is back.
-		if s.uplink == nil {
-			want.dns = before.dns
+	beforeLocal, beforeDirect := b.enforcedLocal, b.enforcedDirect
+	hasLocal, hasDirect := false, false
+	for id, r := range b.vms {
+		if _, broken := b.broken[id]; broken {
+			continue
 		}
-		if reflect.DeepEqual(*before, want) {
-			return nil
+		if r.LocalDNS {
+			hasLocal = true
+		} else {
+			hasDirect = true
 		}
 	}
+	if !hasLocal && !hasDirect {
+		if dnsSrv != nil {
+			hasLocal = true
+		} else {
+			hasDirect = true
+		}
+	}
+	b.mu.Unlock()
+
+	if beforeDirect != nil && s.uplink == nil {
+		// Without a connection there are no DNS servers. Legacy direct-DNS guests
+		// still have the previous ones and need them again when it is back.
+		wantDirect.dns = beforeDirect.dns
+	}
+	needLocal := hasLocal && (beforeLocal == nil || !reflect.DeepEqual(*beforeLocal, wantLocal))
+	needDirect := hasDirect && (beforeDirect == nil || !reflect.DeepEqual(*beforeDirect, wantDirect))
+	if !needLocal && !needDirect {
+		return nil
+	}
+
 	b.starting.Lock()
 	defer b.starting.Unlock()
 	b.mu.Lock()
 	vms := make(map[string]record, len(b.vms))
 	for id, r := range b.vms {
+		if _, broken := b.broken[id]; broken {
+			continue
+		}
 		vms[id] = r
 	}
-	b.enforced = nil
+	if needLocal {
+		b.enforcedLocal = nil
+	}
+	if needDirect {
+		b.enforcedDirect = nil
+	}
 	b.mu.Unlock()
+
+	var localErr, directErr error
 	for id, r := range vms {
-		in := map[string]any{"name": prefix + id, "rules": want.rules(r.Address, r.Build)}
+		if r.LocalDNS && !needLocal {
+			continue
+		}
+		if !r.LocalDNS && !needDirect {
+			continue
+		}
+		p := wantDirect
+		if r.LocalDNS {
+			p = wantLocal
+		}
+		in := protectRequest{vmTarget: b.targetFor(id, r, true), Rules: p.rules(r.Address, r.Build)}
 		if e := b.shell.call(ctx, time.Minute, "protect", in, nil); e != nil {
-			err = errors.Join(err, fmt.Errorf("cannot change what VM %s may reach: %w", id, e))
+			wrapped := fmt.Errorf("cannot change what VM %s may reach: %w", id, e)
+			if r.LocalDNS {
+				localErr = errors.Join(localErr, wrapped)
+			} else {
+				directErr = errors.Join(directErr, wrapped)
+			}
 		}
 	}
-	if err == nil {
-		b.mu.Lock()
-		b.enforced = &want
-		b.mu.Unlock()
+	b.mu.Lock()
+	if needLocal && localErr == nil {
+		b.enforcedLocal = &wantLocal
 	}
-	return err
+	if needDirect && directErr == nil {
+		b.enforcedDirect = &wantDirect
+	}
+	b.mu.Unlock()
+	return errors.Join(localErr, directErr)
+}
+
+func (b *Backend) reopenPending() error {
+	b.mu.Lock()
+	listener, dnsSrv := b.listener, b.dns
+	if listener == nil {
+		b.reopenListener = false
+	}
+	if dnsSrv == nil {
+		b.reopenDNS = false
+	}
+	needListener := b.reopenListener
+	needDNS := b.reopenDNS || (dnsSrv != nil && dnsSrv.needsReopen())
+	b.mu.Unlock()
+
+	var reopenErr error
+	if needListener {
+		if err := listener.reopen(); err != nil {
+			reopenErr = errors.Join(reopenErr, err)
+		} else {
+			b.mu.Lock()
+			if b.listener == listener {
+				b.reopenListener = false
+			}
+			b.mu.Unlock()
+		}
+	}
+	if needDNS {
+		if err := dnsSrv.reopen(); err != nil {
+			reopenErr = errors.Join(reopenErr, err)
+		} else {
+			b.mu.Lock()
+			if b.dns == dnsSrv {
+				b.reopenDNS = dnsSrv.needsReopen()
+			}
+			b.mu.Unlock()
+		}
+	}
+	return reopenErr
 }
 
 // connect makes sure that the network of the guests exists: the switch, our address
@@ -222,14 +375,32 @@ func (b *Backend) connect(ctx context.Context) error {
 		return err
 	}
 	b.mu.Lock()
-	port, listener, noNAT := b.port, b.listener, b.noNAT
+	port, noNAT := b.port, b.noNAT
+	if b.listener == nil {
+		b.reopenListener = false
+	}
+	if b.dns == nil {
+		b.reopenDNS = false
+	}
+	needReopen := b.reopenListener || b.reopenDNS || (b.dns != nil && b.dns.needsReopen())
 	b.mu.Unlock()
 	if s.link != nil && time.Since(b.connected) < time.Minute {
+		if needReopen {
+			return errors.Join(noNAT, b.reopenPending())
+		}
 		return noNAT
 	}
 	lost := s.link == nil && !b.connected.IsZero()
 	if lost {
 		b.Log.Warn("the network of the guests is gone, creating it again")
+		b.mu.Lock()
+		if b.listener != nil {
+			b.reopenListener = true
+		}
+		if b.dns != nil {
+			b.reopenDNS = true
+		}
+		b.mu.Unlock()
 	}
 	var out struct {
 		NATs []nat `json:"nats"`
@@ -260,41 +431,63 @@ func (b *Backend) connect(ctx context.Context) error {
 	b.noNAT = err
 	b.mu.Unlock()
 	b.connected = time.Now()
-	if lost && listener != nil {
-		if err := listener.reopen(); err != nil {
-			return err
-		}
-	}
-	return err
+	return errors.Join(err, b.reopenPending())
 }
 
-// Listen opens the port on our address in the guests' network.
+// Listen opens the port on our address in the guests' network and starts the local
+// DNS forwarder on host:53 (UDP and TCP).
 func (b *Backend) Listen(ctx context.Context, port int) (net.Listener, string, error) {
 	if err := b.prepare(); err != nil {
 		return nil, "", err
 	}
 	b.mu.Lock()
 	b.port = port
+	dnsPort := b.dnsPort
 	b.mu.Unlock()
-	if err := b.connect(ctx); err != nil {
-		if _, ok := errors.AsType[natError](err); !ok {
-			return nil, "", b.explain(ctx, err)
+	if err := withoutNATError(b.connect(ctx)); err != nil {
+		explained := b.explain(ctx, err)
+		if _, isNAT := errors.AsType[natError](explained); isNAT {
+			explained = err
 		}
+		return nil, "", explained
+	}
+	d := newDNSForwarder(ctx, b, dnsPort)
+	if err := d.reopen(); err != nil {
+		_ = d.close()
+		return nil, "", err
+	}
+	if err := ctx.Err(); err != nil {
+		_ = d.close()
+		return nil, "", err
 	}
 	address := netip.AddrPortFrom(b.host, uint16(port)).String()
-	l := &listener{open: func() (l net.Listener, err error) {
-		// The previous process of the agent may still be closing its own.
-		err = retry(ctx, func() (err error) {
-			l, err = (&net.ListenConfig{}).Listen(ctx, "tcp4", address)
-			return err
-		})
-		return l, err
-	}}
+	l := &listener{
+		open: func() (l net.Listener, err error) {
+			// The previous process of the agent may still be closing its own.
+			err = retry(ctx, func() (err error) {
+				l, err = (&net.ListenConfig{}).Listen(ctx, "tcp4", address)
+				return err
+			})
+			return l, err
+		},
+		onClose: func() {
+			_ = d.close()
+			b.mu.Lock()
+			if b.dns == d {
+				b.dns = nil
+			}
+			b.mu.Unlock()
+		},
+	}
 	if err := l.reopen(); err != nil {
+		_ = d.close()
 		return nil, "", fmt.Errorf("cannot open the port for guests: %w", err)
 	}
 	b.mu.Lock()
 	b.listener = l
+	b.dns = d
+	b.reopenListener = false
+	b.reopenDNS = d.needsReopen()
 	b.mu.Unlock()
 	go b.images.run(ctx)
 	return l, "http://" + address, nil
@@ -307,27 +500,51 @@ func (b *Backend) Leave(ctx context.Context) error {
 
 // listener goes on when its address was gone for a while.
 type listener struct {
-	open func() (net.Listener, error)
+	open     func() (net.Listener, error)
+	onClose  func()
+	reopenMu sync.Mutex
 
-	mu     sync.Mutex
-	inner  net.Listener
-	closed bool
+	mu       sync.Mutex
+	inner    net.Listener
+	lastAddr net.Addr
+	ready    chan struct{} // closed when inner is set or the listener is closed
+	closed   bool
 }
 
 func (l *listener) reopen() error {
+	l.reopenMu.Lock()
+	defer l.reopenMu.Unlock()
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if l.closed {
+		l.mu.Unlock()
 		return nil
 	}
-	if l.inner != nil {
-		l.inner.Close()
+	old := l.inner
+	l.inner = nil
+	if l.ready == nil {
+		l.ready = make(chan struct{})
+	}
+	l.mu.Unlock()
+	if old != nil {
+		_ = old.Close()
 	}
 	n, err := l.open()
 	if err != nil {
 		return err
 	}
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		_ = n.Close()
+		return nil
+	}
 	l.inner = n
+	l.lastAddr = n.Addr()
+	if l.ready != nil {
+		close(l.ready)
+		l.ready = nil
+	}
+	l.mu.Unlock()
 	return nil
 }
 
@@ -339,9 +556,27 @@ func (l *listener) current() net.Listener {
 
 func (l *listener) Accept() (net.Conn, error) {
 	for {
-		inner := l.current()
+		l.mu.Lock()
+		if l.closed {
+			l.mu.Unlock()
+			return nil, net.ErrClosed
+		}
+		inner := l.inner
+		ready := l.ready
+		l.mu.Unlock()
+		if inner == nil {
+			<-ready
+			continue
+		}
 		c, err := inner.Accept()
-		if err == nil || l.current() == inner {
+		if err == nil {
+			return c, nil
+		}
+		l.mu.Lock()
+		same := !l.closed && l.inner == inner
+		closed := l.closed
+		l.mu.Unlock()
+		if closed || same {
 			return c, err
 		}
 	}
@@ -349,9 +584,33 @@ func (l *listener) Accept() (net.Conn, error) {
 
 func (l *listener) Close() error {
 	l.mu.Lock()
-	defer l.mu.Unlock()
+	if l.closed {
+		l.mu.Unlock()
+		return nil
+	}
 	l.closed = true
-	return l.inner.Close()
+	inner := l.inner
+	l.inner = nil
+	if l.ready != nil {
+		close(l.ready)
+		l.ready = nil
+	}
+	onClose := l.onClose
+	l.mu.Unlock()
+	if onClose != nil {
+		onClose()
+	}
+	if inner != nil {
+		return inner.Close()
+	}
+	return nil
 }
 
-func (l *listener) Addr() net.Addr { return l.current().Addr() }
+func (l *listener) Addr() net.Addr {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.inner != nil {
+		return l.inner.Addr()
+	}
+	return l.lastAddr
+}

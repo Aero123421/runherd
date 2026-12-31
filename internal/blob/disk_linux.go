@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -137,4 +139,150 @@ func deviceRotates(sys string, major, minor uint32) (bool, error) {
 	}
 	flag, err := os.ReadFile(filepath.Join(device, "queue/rotational"))
 	return strings.TrimSpace(string(flag)) == "1", err
+}
+
+// From linux/btrfs.h: BTRFS_IOCTL_MAGIC (0x94), BTRFS_FSID_SIZE (16),
+// struct btrfs_ioctl_fs_info_args (1024 bytes), and
+// BTRFS_IOC_FS_INFO = _IOR(BTRFS_IOCTL_MAGIC, 31, struct btrfs_ioctl_fs_info_args)
+// using the generic Linux ioctl encoding shared by amd64 and arm64.
+const (
+	btrfsFSIDSize  = 16
+	btrfsIOCFSInfo = 0x8400941f
+)
+
+// btrfsIOCTLFSInfoArgs matches struct btrfs_ioctl_fs_info_args in linux/btrfs.h.
+type btrfsIOCTLFSInfoArgs struct {
+	maxID          uint64
+	numDevices     uint64
+	fsid           [btrfsFSIDSize]byte
+	nodesize       uint32
+	sectorsize     uint32
+	cloneAlignment uint32
+	csumType       uint16
+	csumSize       uint16
+	flags          uint64
+	generation     uint64
+	metadataUUID   [btrfsFSIDSize]byte
+	reserved       [944]byte
+}
+
+type diskOps struct {
+	stat    func(string, *unix.Stat_t) error
+	statfs  func(string, *unix.Statfs_t) error
+	open    func(string, uint32) (int, error)
+	close   func(int) error
+	fstat   func(int, *unix.Stat_t) error
+	fstatfs func(int, *unix.Statfs_t) error
+	btrfsID func(int) ([btrfsFSIDSize]byte, bool)
+}
+
+var realDiskOps = diskOps{
+	stat:    unix.Stat,
+	statfs:  unix.Statfs,
+	open:    openForDiskID,
+	close:   unix.Close,
+	fstat:   unix.Fstat,
+	fstatfs: unix.Fstatfs,
+	btrfsID: btrfsFSID,
+}
+
+func isBtrfsIoctlMode(mode uint32) bool {
+	kind := mode & unix.S_IFMT
+	return kind == unix.S_IFDIR || kind == unix.S_IFREG
+}
+
+func openForDiskID(path string, mode uint32) (int, error) {
+	flags := unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NONBLOCK
+	switch mode & unix.S_IFMT {
+	case unix.S_IFDIR:
+		flags |= unix.O_DIRECTORY
+	case unix.S_IFREG:
+	default:
+		return -1, unix.ENOTDIR
+	}
+	for {
+		fd, err := unix.Open(path, flags, 0)
+		if !errors.Is(err, unix.EINTR) {
+			return fd, err
+		}
+	}
+}
+
+func btrfsFSID(fd int) ([btrfsFSIDSize]byte, bool) {
+	if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
+		return [btrfsFSIDSize]byte{}, false
+	}
+	var args btrfsIOCTLFSInfoArgs
+	for {
+		_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), btrfsIOCFSInfo, uintptr(unsafe.Pointer(&args)))
+		if errno == unix.EINTR {
+			continue
+		}
+		if errno != 0 || args.fsid == [btrfsFSIDSize]byte{} {
+			return [btrfsFSIDSize]byte{}, false
+		}
+		return args.fsid, true
+	}
+}
+
+// diskID returns a stable identity for the file system holding dir (or its
+// nearest existing parent). Returns ok=false when the identity cannot be
+// determined reliably.
+func diskID(dir string) (string, bool) {
+	return resolveDiskID(dir, realDiskOps)
+}
+
+func resolveDiskID(dir string, ops diskOps) (string, bool) {
+	var st unix.Stat_t
+	for {
+		err := ops.stat(dir, &st)
+		if err == nil {
+			break
+		}
+		parent := filepath.Dir(dir)
+		if !errors.Is(err, unix.ENOENT) || parent == dir {
+			return "", false
+		}
+		dir = parent
+	}
+	if unix.Major(st.Dev) != 0 {
+		return diskIDFromStat(st, unix.Statfs_t{}, false, [btrfsFSIDSize]byte{}, false)
+	}
+	var fs unix.Statfs_t
+	var fsid [btrfsFSIDSize]byte
+	fsOK, fsidOK := false, false
+	if fd, err := ops.open(dir, st.Mode); err == nil {
+		defer ops.close(fd)
+		if err := ops.fstat(fd, &st); err != nil {
+			return "", false
+		}
+		if unix.Major(st.Dev) != 0 {
+			return diskIDFromStat(st, unix.Statfs_t{}, false, [btrfsFSIDSize]byte{}, false)
+		}
+		fsOK = ops.fstatfs(fd, &fs) == nil
+		if fsOK && fs.Type == unix.BTRFS_SUPER_MAGIC && isBtrfsIoctlMode(st.Mode) {
+			fsid, fsidOK = ops.btrfsID(fd)
+		}
+	} else {
+		fsOK = ops.statfs(dir, &fs) == nil
+	}
+	return diskIDFromStat(st, fs, fsOK, fsid, fsidOK)
+}
+
+func diskIDFromStat(st unix.Stat_t, fs unix.Statfs_t, fsOK bool, btrfsUUID [btrfsFSIDSize]byte, btrfsOK bool) (string, bool) {
+	if unix.Major(st.Dev) == 0 {
+		if !fsOK {
+			return "", false
+		}
+		// Btrfs assigns each subvolume its own anonymous st_dev and mixes the
+		// subvolume ID into statfs f_fsid, so only the filesystem UUID from
+		// BTRFS_IOC_FS_INFO identifies the shared filesystem.
+		if fs.Type == unix.BTRFS_SUPER_MAGIC && btrfsOK && btrfsUUID != [btrfsFSIDSize]byte{} {
+			return fmt.Sprintf("btrfs:%x", btrfsUUID), true
+		}
+	}
+	if st.Dev == 0 {
+		return "", false
+	}
+	return fmt.Sprintf("dev:%d", st.Dev), true
 }

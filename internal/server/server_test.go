@@ -242,7 +242,8 @@ func TestAccess(t *testing.T) {
 	}
 }
 
-// TestJoinAgain shows that a name that is taken does not use up the token.
+// TestJoinAgain checks that a bad certificate request or a name in use
+// leaves the one-use token available for a corrected request.
 func TestJoinAgain(t *testing.T) {
 	s := startServer(t)
 	s.machine("one", api.Facts{})
@@ -252,6 +253,15 @@ func TestJoinAgain(t *testing.T) {
 	}
 	if err := agent.Join(t.Context(), t.TempDir(), join.Join.Reveal(), "one", api.Facts{}); !httpjson.IsCode(err, api.CodeConflict) {
 		t.Errorf("two machines have the same name: %v", err)
+	}
+	token, err := pki.ParseJoin(join.Join.Reveal())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := httpjson.Client{HTTP: s.person(api.RoleAdmin).HTTP, Base: s.base}
+	bad := api.EnrollRequest{Name: "two", Token: api.Secret(token.ID + "." + token.Secret), CSR: "invalid"}
+	if _, err := c.Do(t.Context(), http.MethodPost, "/agent/v1/enroll", bad, nil); !httpjson.IsCode(err, api.CodeBadRequest) {
+		t.Fatalf("invalid certificate request: %v", err)
 	}
 	if err := agent.Join(t.Context(), t.TempDir(), join.Join.Reveal(), "two", api.Facts{}); err != nil {
 		t.Errorf("the token is gone: %v", err)

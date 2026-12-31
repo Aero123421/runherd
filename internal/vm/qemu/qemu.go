@@ -55,12 +55,13 @@ type Options struct {
 
 // Backend implements vm.Backend and vm.Builder.
 type Backend struct {
-	dir     string
-	images  vm.ImageFiles
-	nested  bool
-	log     *slog.Logger
-	net     *netiso.Network
-	emulate bool // do without KVM, for tests
+	dir              string
+	images           vm.ImageFiles
+	nested           bool
+	log              *slog.Logger
+	net              *netiso.Network
+	emulate          bool          // do without KVM, for tests
+	reconcileTimeout time.Duration // bounded QMP reconcile timeout; 0 uses defaultReconcileTimeout
 
 	mu     sync.Mutex
 	guests map[string]*guest
@@ -81,11 +82,12 @@ type guest struct {
 	release func() // lets go of the image
 
 	// Backend.mu guards the rest.
-	starting bool
-	lost     bool             // its address is not one of ours any more
-	unwanted bool             // nobody has to be told when QEMU ends
-	qemu     *os.Process      // nil when there is none
-	result   *os.ProcessState // how QEMU has ended, if this process had started it
+	starting  bool
+	lost      bool             // its address is not one of ours any more
+	unwanted  bool             // nobody has to be told when QEMU ends
+	qemu      *os.Process      // nil when there is none
+	result    *os.ProcessState // how QEMU has ended, if this process had started it
+	uncertain map[string]bool  // serials whose last attach or orphan cleanup was uncertain
 }
 
 func (g *guest) file(name string) string { return filepath.Join(g.dir, name) }
@@ -282,20 +284,117 @@ func (b *Backend) find(id string) (*guest, error) {
 }
 
 // Attach implements vm.Backend. Attaching a disk again does nothing.
-func (b *Backend) Attach(_ context.Context, id string, d vm.Disk) error {
+func (b *Backend) Attach(ctx context.Context, id string, d vm.Disk) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	g, err := b.find(id)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return err
 	}
-	m, err := connect(g.file("qmp.sock"), 10*time.Second)
+	wasUncertain := b.isAttachUncertain(g, d.Serial)
+	if err := ctx.Err(); err != nil {
+		if wasUncertain {
+			return uncertainError(err, nil)
+		}
+		return err
+	}
+	socket := g.file("qmp.sock")
+	m, err := connect(ctx, socket, 10*time.Second)
 	if err != nil {
-		return fmt.Errorf("cannot reach QEMU: %w", err)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if wasUncertain {
+				return uncertainError(err, nil)
+			}
+			return err
+		}
+		err = fmt.Errorf("cannot reach QEMU: %w", err)
+		if wasUncertain {
+			return uncertainError(err, nil)
+		}
+		return err
 	}
-	defer m.close()
 	if err := m.greet(); err != nil {
-		return fmt.Errorf("QEMU does not answer: %w", err)
+		m.close()
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if wasUncertain {
+				return uncertainError(err, nil)
+			}
+			return err
+		}
+		err = fmt.Errorf("QEMU does not answer: %w", err)
+		if wasUncertain {
+			return uncertainError(err, nil)
+		}
+		return err
 	}
-	return m.attach(d)
+
+	attempt := &attachAttempt{
+		opaque:       newFDOpaque(d.Serial),
+		cleanOrphans: wasUncertain,
+	}
+	err = m.attachAttempt(d, attempt)
+	// QEMU serves one QMP connection at a time; always close the primary
+	// monitor before opening an independent reconcile connection.
+	m.close()
+
+	if attempt.attached {
+		b.setAttachUncertain(g, d.Serial, false)
+		if err == nil {
+			err = ctx.Err()
+		}
+		if err != nil {
+			return errors.Join(err, vm.ErrAttached)
+		}
+		return nil
+	}
+	if err == nil {
+		b.setAttachUncertain(g, d.Serial, false)
+		return nil
+	}
+	if attempt.needReconcile() {
+		err = b.reconcileAttach(socket, d, attempt, err)
+		if err == nil && attempt.attached {
+			err = ctx.Err()
+		}
+	} else if wasUncertain && !attempt.orphansCleaned {
+		err = uncertainError(err, nil)
+	}
+	switch {
+	case errors.Is(err, vm.ErrAttached):
+		b.setAttachUncertain(g, d.Serial, false)
+	case errors.Is(err, vm.ErrAttachUncertain):
+		b.setAttachUncertain(g, d.Serial, true)
+	default:
+		if attempt.attached && err != nil {
+			b.setAttachUncertain(g, d.Serial, false)
+			return errors.Join(err, vm.ErrAttached)
+		}
+		b.setAttachUncertain(g, d.Serial, false)
+	}
+	return err
+}
+
+func (b *Backend) isAttachUncertain(g *guest, serial string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return g.uncertain[serial]
+}
+
+func (b *Backend) setAttachUncertain(g *guest, serial string, uncertain bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if uncertain {
+		if g.uncertain == nil {
+			g.uncertain = map[string]bool{}
+		}
+		g.uncertain[serial] = true
+		return
+	}
+	delete(g.uncertain, serial)
 }
 
 // Dial implements vm.Backend.
@@ -491,7 +590,7 @@ func (b *Backend) boot(g *guest, m *machine) error {
 	}
 	// The connection waits in the socket until QEMU comes for it, and breaks when
 	// QEMU ends instead. It does not matter how long QEMU takes.
-	control, err := connect(g.file("qmp.sock"), 30*time.Second)
+	control, err := connect(context.Background(), g.file("qmp.sock"), 30*time.Second)
 	if err != nil {
 		return err
 	}

@@ -12,9 +12,9 @@ into it.
 The data is in `/var/lib/runherd/server` and `/var/lib/runherd/agent` on Linux, and next to these files, in the
 directories `server` and `agent`, on macOS and Windows.
 
-`runherd config check server` finds mistakes, and `runherd config show server` prints every option with the value in
-effect. The same works for `agent`. Changes apply after `runherd service restart server` (or `agent`); running jobs go
-on.
+`runherd config check server` finds mistakes, and `runherd config show server` prints the effective settings.
+It masks database and proxy URL credentials. The same works for `agent`. Changes apply after
+`runherd service restart server` (or `agent`). Running jobs go on.
 
 Below, a value is the default unless its comment says *example*. Sizes are written like `64GiB`, times like `90s`, `6h`
 or `14d`.
@@ -53,6 +53,7 @@ urls:                               # example. How machines reach this server, b
 # With PostgreSQL, several servers can stand by for each other; see enterprise.md. Default: SQLite in data_dir.
 database: postgres://runherd@db.example.com/runherd     # example
 database_password_file: /etc/runherd/db-password        # example
+revoked_agents: [agt-0123456789abcdef]                  # example. Keep these enrollment IDs removed after a restore.
 
 master_key:                         # encrypts the secrets in the database
   file: /var/lib/runherd/server/master.key              # made on the first start
@@ -66,6 +67,10 @@ log:
   format: text                      # text, json
   file: /var/log/runherd/server.log # example. Default: what `runherd service status` shows.
 ```
+
+`revoked_agents` lists exact enrollment IDs from an external record of machine removals. A normal leader removes
+matching machines before opening its listeners. Use the same list on every server. Machine names and wildcards
+are invalid. See [recovery with live agents](ha.md#recover-with-live-agents) before restoring an older backup.
 
 ### Sizes, images and warm VMs
 
@@ -99,8 +104,11 @@ sizes:                              # example
 
 warm:                               # example. VMs that are booted already, so that jobs start at once. Default: none.
   runherd-linux:
-    count: 2
+    count: 2                        # minimum number of warm VMs
+    max: 4                          # omit for a fixed pool
+    idle_timeout: 10m               # required when max exceeds count
     hours: mon-fri 08:00-20:00      # only then; default: always
+    machines: { team: web }         # preboot only on machines with these labels
 
 images:                             # example. See images.md. Entries change the built-in ones or add new ones.
   linux-x64:
@@ -112,6 +120,19 @@ images:                             # example. See images.md. Entries change the
     rebuild: 7d                     # how old an image may get. Much more than two weeks is risky: GitHub gives no jobs to old runners.
     builders: { trusted: "yes" }    # only machines with these labels build it. Default: any machine.
 ```
+
+During `hours`, Runherd keeps `count` VMs ready if there is room. It stops them outside those hours or while paused.
+Jobs take priority over idle VMs. To grow the pool after a burst, set `max` above `count` and choose a positive
+`idle_timeout`. Both counts are limited to 100.
+
+For example, if three jobs overlap on eligible machines with the settings above, Runherd tries to keep three VMs
+ready for the next burst. After ten minutes without another burst it returns to two. The target follows the highest
+concurrency seen at placement during that interval, up to four. Jobs waiting for a machine do not count. Restarting
+the server clears this history.
+
+`machines` limits where Runherd preboots VMs and measures demand. Any job allowed to run on the machine can take
+a matching VM. To restrict jobs to particular machines, also set `machines` under GitHub or GitLab. Runherd retires
+idle VMs when the size definition or the required machine labels change.
 
 ### GitHub
 
@@ -125,9 +146,10 @@ github:                             # example
     except: [acme/secret-project]
     labels: [runherd-linux]         # sizes to offer. Default: all that a machine can run.
     runner_group: default           # which repositories of an organization may use these runners, set at GitHub
+    min_jobs: 2                     # give this App priority below two VMs
     max_jobs: 20                    # at the same time. Default: as many as fit.
     machines: { team: web }         # only machines with these labels
-    allow_forks: false              # let pull requests from forks run
+    allow_forks: false              # reject fork pull requests and workflow_run jobs from forks
 
   - name: internal
     url: https://github.example.com # GitHub Enterprise Server. Default: https://github.com
@@ -139,6 +161,11 @@ github:                             # example
     sign_command: [/usr/local/bin/sign-with-hsm]        # gets the bytes on standard input, prints the RS256 signature in base64
 ```
 
+`min_jobs` gives an App priority for the next available matching machine while it has fewer than that many VMs
+across its scale sets. The default is zero. Running jobs keep their VMs, and other Apps may use idle capacity.
+If several Apps are below their minimum, they take turns in the usual queue order. The minimum cannot exceed
+a configured `max_jobs`. A minimum does not guarantee capacity when too few machines match.
+
 ### Jobs and network
 
 ```yaml server.yaml
@@ -148,12 +175,18 @@ jobs:
 
 network:
   allow_private:                    # example. Jobs reach the internet but nothing in your network, except for this.
-    - 10.0.5.20                     # Default: nothing.
-    - 10.0.8.0/24
+    - 10.0.8.0/24                   # Default: nothing.
   block: [130.92.0.0/16]            # example. Networks of yours with public addresses, which look like the internet.
   proxy: http://10.0.5.20:3128      # example. How jobs and image builds reach the internet, if they need a proxy.
+  allow_proxy: true                 # example. Allow TCP to just the configured IPv4 address and proxy port.
   no_proxy: [.example.com]          # example. Names that they reach without it, besides the addresses in allow_private.
 ```
+
+`allow_proxy` defaults to false. Enable it for a private proxy using an HTTP or HTTPS URL with a literal IPv4
+address. The exception permits TCP to the proxy port (80 or 443 by default). Choose a separate machine outside
+the guest subnet and `network.block`. A broader `allow_private` entry still allows other ports. Remove any
+such entry that you added solely for the proxy. Jobs can read credentials embedded in the URL. Restrict the
+destinations at the proxy itself. See [enterprise networking](enterprise.md#networks).
 
 ### Cache
 
@@ -177,9 +210,13 @@ code in the name of the default branch.
 
 ```yaml server.yaml
 gitlab:
+  min_vms: 2                        # example. Give GitLab priority below two VMs.
   max_vms: 10                       # example. Default: as many as fit.
   machines: { team: web }           # example. Only machines with these labels.
 ```
+
+`min_vms` works like GitHub’s `min_jobs` across all GitLab groups together. Its default is zero and it cannot
+exceed a configured `max_vms`.
 
 ### People
 
@@ -261,7 +298,7 @@ peer:                               # other machines copy cached data and images
   url: https://build-01.example.com:7444                # example. Default: this machine's address in the LAN.
 
 network:
-  subnet: 10.213.0.0/16             # for the VMs; change it when your network uses these addresses. Ends running VMs.
+  subnet: 10.213.0.0/16             # choose a range that does not overlap your network
   dns: [10.0.0.53]                  # example. Default: the servers this machine uses. On Macs, macOS decides about both.
   unprotected: false                # run VMs even if they cannot be kept away from the local network; Linux always can
 
@@ -276,6 +313,10 @@ log:
   file: /var/log/runherd-agent.log  # example. Keep it out of the server's directories: the agent has more rights.
 ```
 
-On a Mac some of this is different: `network.subnet` and `network.dns` have no effect, because macOS decides about both.
+Before changing `network.subnet`, drain the machine, wait for its jobs to finish and stop any remaining
+VMs. On Linux a subnet change can end running VMs. Hyper-V can keep VMs with addresses on the old
+subnet, so make sure they have stopped before restarting the agent with the new subnet.
+
+On a Mac, `network.subnet` and `network.dns` have no effect, because macOS decides about both.
 `nested` is for Linux VMs only and needs an M3 or newer. Tart downloads the images for macOS, and it uses the proxy from
 System Settings instead of `proxy`.

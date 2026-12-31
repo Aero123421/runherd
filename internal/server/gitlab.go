@@ -26,6 +26,9 @@ import (
 const (
 	// gitlabSilence is how long a plugin may be silent before its VMs end.
 	gitlabSilence = 10 * time.Minute
+	// gitlabReadyTimeout bounds how long a ready or assigned GitLab VM may go
+	// without starting to listen on SSH, independent of plugin heartbeats.
+	gitlabReadyTimeout = 2 * time.Minute
 	// gitlabAtOnce bounds how many VMs one request makes. The plugin asks again.
 	gitlabAtOnce = 100
 	// gitlabConns bounds the SSH connections to one VM. gitlab-runner needs one or
@@ -52,14 +55,18 @@ type gitlabPart struct {
 	s       *Server
 	started time.Time
 
-	mu    sync.Mutex
-	heard map[string]time.Time // when a group's plugin last gave a sign of life
-	conns map[string]int       // open SSH connections by VM
+	launchMu   sync.Mutex // serializes launch/takeover conflict checks without holding mu over I/O
+	mu         sync.Mutex
+	heard      map[string]time.Time // when a group's plugin last gave a sign of life
+	readySeen  map[string]time.Time // when an unassigned ready VM was first seen by this server
+	conns      map[string]int       // open SSH connections by VM
+	groupConns map[string]int       // open or dialing SSH connections by group
 }
 
 func (p *gitlabPart) open(ctx context.Context, s *Server) error {
 	p.s, p.started = s, time.Now()
-	p.heard, p.conns = map[string]time.Time{}, map[string]int{}
+	p.heard, p.readySeen = map[string]time.Time{}, map[string]time.Time{}
+	p.conns, p.groupConns = map[string]int{}, map[string]int{}
 	return nil
 }
 
@@ -92,34 +99,98 @@ func (p *gitlabPart) run(ctx context.Context, s *Server) error {
 	}
 }
 
+type upkeepActionKind uint8
+
+const (
+	actSilence upkeepActionKind = iota + 1
+	actNotListening
+	actPaused
+	actAssign
+)
+
+type upkeepAction struct {
+	kind upkeepActionKind
+	inst store.Instance
+}
+
 // upkeep lets the plugin into VMs that have become ready, and ends those that
-// nobody can use.
+// nobody can use. It never holds p.mu across fleet calls or database I/O.
 func (p *gitlabPart) upkeep(ctx context.Context, now time.Time) error {
+	snapshotAt := time.Now()
+	vms := p.vms("")
+	paused := p.s.fleet.Paused() != nil
+	actions := p.planUpkeep(vms, paused, now, snapshotAt)
+	return p.applyUpkeep(ctx, actions, now)
+}
+
+func (p *gitlabPart) planUpkeep(vms []store.Instance, paused bool, now, snapshotAt time.Time) []upkeepAction {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	vms := p.vms("")
 	groups := map[string]bool{}
+	waitingReady := map[string]bool{}
 	for _, i := range vms {
 		groups[i.Group] = true
 		if p.conns[i.ID] > 0 {
 			p.heard[i.Group] = now
 		}
+		if !i.Listening && (i.State == api.InstanceReady || i.State == api.InstanceAssigned && i.AssignedAt.IsZero()) {
+			waitingReady[i.ID] = true
+		}
 	}
-	maps.DeleteFunc(p.heard, func(group string, _ time.Time) bool { return !groups[group] })
-	var errs []error
+	maps.DeleteFunc(p.heard, func(group string, t time.Time) bool { return !groups[group] && t.Before(snapshotAt) })
+	maps.DeleteFunc(p.readySeen, func(id string, t time.Time) bool { return !waitingReady[id] && t.Before(snapshotAt) })
+	var actions []upkeepAction
 	for _, i := range vms {
 		heard := p.heard[i.Group]
 		if heard.Before(p.started) {
 			heard = p.started
 		}
-		var err error
 		switch {
 		case i.State == api.InstanceEnding:
 		case now.Sub(heard) > gitlabSilence:
-			err = p.s.fleet.End(ctx, i.ID, "its gitlab-runner has not been heard of for "+gitlabSilence.String())
-		case i.StartedAt.IsZero() && p.conns[i.ID] == 0 && p.s.fleet.Paused() != nil:
-			err = p.s.fleet.End(ctx, i.ID, "new work is paused")
+			actions = append(actions, upkeepAction{kind: actSilence, inst: i})
+		case p.notListeningLong(i, now):
+			actions = append(actions, upkeepAction{kind: actNotListening, inst: i})
+		case i.StartedAt.IsZero() && p.conns[i.ID] == 0 && paused:
+			actions = append(actions, upkeepAction{kind: actPaused, inst: i})
 		case i.State == api.InstanceReady:
+			actions = append(actions, upkeepAction{kind: actAssign, inst: i})
+		}
+	}
+	return actions
+}
+
+func (p *gitlabPart) applyUpkeep(ctx context.Context, actions []upkeepAction, now time.Time) error {
+	var errs []error
+	for _, a := range actions {
+		i := a.inst
+		var err error
+		switch a.kind {
+		case actSilence:
+			if !p.isSilent(i.ID, i.Group, now) {
+				continue
+			}
+			err = p.s.fleet.EndIf(ctx, i.ID, "its gitlab-runner has not been heard of for "+gitlabSilence.String(), func(live *store.Instance) bool {
+				return live.Purpose == api.PurposeGitLab && live.Group == i.Group && live.State != api.InstanceEnding
+			})
+		case actNotListening:
+			err = p.s.fleet.EndIf(ctx, i.ID, "the SSH server of the VM did not become ready within "+gitlabReadyTimeout.String(), func(live *store.Instance) bool {
+				return live.Purpose == api.PurposeGitLab && live.Group == i.Group &&
+					live.State == i.State && (live.State == api.InstanceReady || live.State == api.InstanceAssigned) &&
+					live.AssignedAt.Equal(i.AssignedAt) && !live.Listening && live.StartedAt.IsZero()
+			})
+			if err == nil {
+				p.s.log.Warn("ending GitLab VM that did not become ready for SSH", "instance", i.ID, "group", i.Group, "state", i.State, "timeout", gitlabReadyTimeout)
+			}
+		case actPaused:
+			if p.hasConn(i.ID) {
+				continue
+			}
+			err = p.s.fleet.EndIfPaused(ctx, i.ID, "new work is paused", func(live *store.Instance) bool {
+				return live.Purpose == api.PurposeGitLab && live.Group == i.Group &&
+					live.State != api.InstanceEnding && live.StartedAt.IsZero()
+			})
+		case actAssign:
 			err = p.s.fleet.Assign(ctx, i.ID, api.Assignment{GitLab: &api.GitLabAssignment{AuthorizedKey: i.SSHKey}})
 		}
 		if err != nil && !errors.Is(err, store.ErrNotFound) && !errors.Is(err, fleet.ErrState) {
@@ -127,6 +198,60 @@ func (p *gitlabPart) upkeep(ctx context.Context, now time.Time) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (p *gitlabPart) isSilent(id, group string, now time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.conns[id] > 0 || p.groupConns[group] > 0 {
+		return false
+	}
+	heard := p.heard[group]
+	if heard.Before(p.started) {
+		heard = p.started
+	}
+	return now.Sub(heard) > gitlabSilence
+}
+
+func (p *gitlabPart) hasConn(id string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.conns[id] > 0
+}
+
+// notListeningLong reports whether a ready or assigned GitLab VM has failed to
+// start listening on SSH within gitlabReadyTimeout. It ignores group heartbeats
+// and never interrupts listening or busy VMs. Caller holds p.mu.
+func (p *gitlabPart) notListeningLong(i store.Instance, now time.Time) bool {
+	if i.Listening || !i.StartedAt.IsZero() || p.conns[i.ID] > 0 {
+		return false
+	}
+	var since time.Time
+	switch i.State {
+	case api.InstanceReady:
+		// Warm VMs keep their original ReadyAt when claimed, so track readiness
+		// from when this server first saw the VM awaiting GitLab assignment.
+		var ok bool
+		if since, ok = p.readySeen[i.ID]; !ok {
+			p.readySeen[i.ID] = now
+			return false
+		}
+	case api.InstanceAssigned:
+		since = i.AssignedAt
+		if since.IsZero() {
+			var ok bool
+			if since, ok = p.readySeen[i.ID]; !ok {
+				p.readySeen[i.ID] = now
+				return false
+			}
+		}
+	default:
+		return false
+	}
+	if since.After(now) || since.Before(p.started) {
+		since = p.started
+	}
+	return now.Sub(since) > gitlabReadyTimeout
 }
 
 // vms returns the VMs of a group, or all that GitLab has, oldest first.
@@ -194,11 +319,13 @@ func (p *gitlabPart) launch(r *http.Request, who auth.Identity) (any, error) {
 		return nil, httpjson.Errorf(api.CodeBadRequest, "count: must not be negative")
 	}
 
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.launchMu.Lock()
+	defer p.launchMu.Unlock()
+	vms := p.vms("")
 	used := 0
 	var strange []string // VMs of the group that are not the caller's
-	for _, i := range p.vms("") {
+	p.mu.Lock()
+	for _, i := range vms {
 		if i.State == api.InstanceEnding {
 			continue
 		}
@@ -207,11 +334,16 @@ func (p *gitlabPart) launch(r *http.Request, who auth.Identity) (any, error) {
 		}
 		if i.Group == in.Group && i.SSHKey != authorized {
 			if in.Count > 0 || p.conns[i.ID] > 0 {
+				p.mu.Unlock()
 				return nil, httpjson.Errorf(api.CodeConflict, "the group %s is in use by another gitlab-runner. Every [[runners]] section needs a group of its own in plugin_config. If the other one has crashed, this passes within minutes", in.Group)
 			}
 			strange = append(strange, i.ID)
 		}
 	}
+	if in.Count > 0 {
+		p.heard[in.Group] = time.Now()
+	}
+	p.mu.Unlock()
 	if in.Count == 0 {
 		return []api.GitLabInstance{}, p.takeOver(r.Context(), who, in.Group, strange)
 	}
@@ -229,7 +361,6 @@ func (p *gitlabPart) launch(r *http.Request, who auth.Identity) (any, error) {
 	}
 	// VMs for jobs are daily work, not changes, so the audit log has none of them.
 	s.log.Info("GitLab asks for VMs", "group", in.Group, "size", in.Size, "count", n, "by", who.Name)
-	p.heard[in.Group] = time.Now()
 	out := []api.GitLabInstance{}
 	for range n {
 		i, err := s.fleet.Launch(r.Context(), fleet.Launch{
@@ -291,20 +422,26 @@ func (p *gitlabPart) ssh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer guest.Close()
-	defer p.hangUp(i.ID)
-	caller, err := hijack(w, r)
-	if err != nil {
-		httpjson.WriteError(p.s.log, w, r, err)
-		return
-	}
-	defer caller.Close()
+	defer p.hangUp(i.ID, i.Group)
 	if i.StartedAt.IsZero() {
 		// From now on the VM works for a job, and nothing may replace it.
+		// Record this before sending 101 so a failure returns an HTTP error.
 		if err := p.s.fleet.Started(r.Context(), i.ID, ""); err != nil {
-			p.s.log.Error("could not record that a VM is in use", "instance", i.ID, "error", err)
+			if errors.Is(err, store.ErrNotFound) {
+				err = httpjson.Errorf(api.CodeNotFound, "GitLab has no such VM")
+			}
+			httpjson.WriteError(p.s.log, w, r, err)
 			return
 		}
 	}
+	caller, hijacked, err := hijack(w, r)
+	if err != nil {
+		if !hijacked {
+			httpjson.WriteError(p.s.log, w, r, err)
+		}
+		return
+	}
+	defer caller.Close()
 	gitlab.Join(r.Context(), caller, guest)
 }
 
@@ -322,6 +459,12 @@ func (p *gitlabPart) dial(r *http.Request) (store.Instance, io.ReadWriteCloser, 
 	if err != nil {
 		return none, nil, err
 	}
+	if r.ProtoMajor != 1 || !r.ProtoAtLeast(1, 1) {
+		return none, nil, httpjson.Errorf(api.CodeBadRequest, "tunnels need HTTP/1.1")
+	}
+	if r.Header.Get("Upgrade") != api.TunnelProtocol {
+		return none, nil, httpjson.Errorf(api.CodeBadRequest, "this address needs an upgrade to %s", api.TunnelProtocol)
+	}
 	if !i.Listening || i.State == api.InstanceEnding {
 		return none, nil, httpjson.Errorf(api.CodeConflict, "the VM is %s and does not accept SSH connections", i.State)
 	}
@@ -331,19 +474,26 @@ func (p *gitlabPart) dial(r *http.Request) (store.Instance, io.ReadWriteCloser, 
 		return none, nil, httpjson.Errorf(api.CodeUnavailable, "the VM has %d SSH connections already", gitlabConns)
 	}
 	p.conns[i.ID]++
+	p.groupConns[i.Group]++
 	p.mu.Unlock()
 	guest, err := p.s.fleet.Dial(r.Context(), i.ID, gitlabPort)
 	if err != nil {
-		p.hangUp(i.ID)
+		p.hangUp(i.ID, i.Group)
 		return none, nil, httpjson.Errorf(api.CodeUnavailable, "the VM cannot be reached: %v", err)
 	}
+	p.mu.Lock()
+	p.heard[i.Group] = time.Now()
+	p.mu.Unlock()
 	return i, guest, nil
 }
 
-func (p *gitlabPart) hangUp(id string) {
+func (p *gitlabPart) hangUp(id, group string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.conns[id]--; p.conns[id] <= 0 {
 		delete(p.conns, id)
+	}
+	if p.groupConns[group]--; p.groupConns[group] <= 0 {
+		delete(p.groupConns, group)
 	}
 }

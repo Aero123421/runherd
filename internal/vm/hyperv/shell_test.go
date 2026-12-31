@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,14 +20,35 @@ import (
 
 // The test binary stands in for PowerShell when it finds this variable, which names
 // the directory of the test.
-const standInDir = "RUNHERD_STANDIN"
+const (
+	standInDir        = "RUNHERD_STANDIN"
+	standInGrandchild = "RUNHERD_STANDIN_GRANDCHILD"
+)
 
 func TestMain(m *testing.M) {
+	if addr := os.Getenv(standInGrandchild); addr != "" {
+		standInHoldPipe(addr)
+		return
+	}
 	if dir := os.Getenv(standInDir); dir != "" {
 		standIn(dir)
 		return
 	}
 	os.Exit(m.Run())
+}
+
+// The connection tells the test exactly when the grandchild holds stdout.
+// Once the test releases us, close that pipe before acknowledging with EOF.
+func standInHoldPipe(addr string) {
+	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+	var stop [1]byte
+	_, _ = conn.Read(stop[:])
+	_ = os.Stdout.Close()
 }
 
 func standInCommand(dir string) *exec.Cmd {
@@ -80,6 +102,21 @@ func standIn(dir string) {
 			return
 		case "hang":
 			time.Sleep(time.Hour)
+		case "grandchild_hang":
+			// Spawn a grandchild holding stdout open, then sleep so Kill only hits the direct worker.
+			var addr string
+			if err := json.Unmarshal(r.Argument, &addr); err != nil {
+				return
+			}
+			child := exec.Command(os.Args[0])
+			child.Env = append(os.Environ(), standInGrandchild+"="+addr, "GORACE=atexit_sleep_ms=0")
+			child.Stdout = os.Stdout
+			if err := child.Start(); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return
+			}
+			_ = child.Process.Release()
+			time.Sleep(time.Hour)
 		default:
 			text, err := os.ReadFile(filepath.Join(dir, r.Function))
 			if why, failed := strings.CutPrefix(string(text), "!"); failed {
@@ -99,7 +136,7 @@ func standIn(dir string) {
 
 func testShell(t *testing.T) *shell {
 	dir := t.TempDir()
-	s := newShell(func() *exec.Cmd { return standInCommand(dir) }, func(*os.Process) error { return nil }, slog.New(slog.DiscardHandler))
+	s := newShell(func() *exec.Cmd { return standInCommand(dir) }, func(*os.Process) (func() error, error) { return nil, nil }, slog.New(slog.DiscardHandler))
 	t.Cleanup(func() {
 		for _, p := range s.idle {
 			p.kill()
@@ -230,4 +267,93 @@ func TestTail(t *testing.T) {
 	if text := s.text(); len(text) > 2100 || !strings.HasSuffix(text, "the end") {
 		t.Errorf("%d bytes: %.20s", len(text), text)
 	}
+}
+
+func TestHungWorkerWithInheritedPipe(t *testing.T) {
+	s := testShell(t)
+	s.killWait = 300 * time.Millisecond
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if err := ln.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- s.call(ctx, 20*time.Second, "grandchild_hang", ln.Addr().String(), nil) }()
+	conn, err := ln.Accept()
+	if err != nil {
+		cancel()
+		t.Fatalf("grandchild did not start: %v, call returned %v", err, <-done)
+	}
+	defer conn.Close()
+	start := time.Now()
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation, got %v", err)
+	}
+	if took := time.Since(start); took > 3*time.Second {
+		t.Fatalf("hung worker with inherited stdout took %v to abort", took)
+	}
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(io.Discard, conn); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.slots) != 0 || len(s.idle) != 0 {
+		t.Fatal("hung worker or its slot was retained")
+	}
+	_ = s.pid(t)
+}
+
+type blockingCloser struct {
+	block chan struct{}
+}
+
+func (b blockingCloser) Write(p []byte) (int, error) { return len(p), nil }
+func (b blockingCloser) Close() error                { <-b.block; return nil }
+
+func TestKillBoundedWaitAndIdempotent(t *testing.T) {
+	block := make(chan struct{})
+	defer close(block)
+	p := &session{
+		log:      slog.New(slog.DiscardHandler),
+		in:       blockingCloser{block},
+		ended:    make(chan struct{}), // never closes
+		killWait: 100 * time.Millisecond,
+	}
+	start := time.Now()
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(p.kill)
+	}
+	wg.Wait()
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("kill() did not respect bounded wait: took %v", took)
+	}
+}
+
+func TestBindFailureCleansUpWorker(t *testing.T) {
+	s := testShell(t)
+	bind := s.bind
+	terminated := false
+	s.bind = func(*os.Process) (func() error, error) {
+		return func() error { terminated = true; return nil }, errors.New("job assignment refused")
+	}
+	err := s.call(t.Context(), 5*time.Second, "pid", nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "job assignment refused") {
+		t.Fatalf("expected bind error, got %v", err)
+	}
+	if !terminated || len(s.slots) != 0 || len(s.idle) != 0 {
+		t.Fatalf("worker terminated=%v, occupied slots=%d, idle workers=%d", terminated, len(s.slots), len(s.idle))
+	}
+	s.bind = bind
+	_ = s.pid(t)
 }

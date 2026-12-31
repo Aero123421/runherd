@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"sync"
 	"time"
 )
 
@@ -32,7 +33,12 @@ var dhcpCookie = []byte{99, 130, 83, 99}
 
 // serveDHCP answers one guest until ctx ends.
 func serveDHCP(ctx context.Context, conn net.PacketConn, l lease) {
-	defer context.AfterFunc(ctx, func() { conn.Close() })()
+	closeConn := sync.OnceFunc(func() { _ = conn.Close() })
+	stop := context.AfterFunc(ctx, closeConn)
+	defer func() {
+		stop()
+		closeConn()
+	}()
 	buf := make([]byte, 1500)
 	for {
 		n, _, err := conn.ReadFrom(buf)

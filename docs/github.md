@@ -68,6 +68,37 @@ warm:
 `runherd pause` starts no more jobs anywhere, and `runherd target pause acme` none of one account. Jobs that run go on
 to their end. The others wait at GitHub until `runherd resume` or `runherd target resume acme`, also for up to a day.
 
+## If scale set creation was interrupted
+
+If GitHub created a scale set but its reply was lost, Runherd may find a matching name on the next attempt.
+The name and runner group alone cannot establish who created it. Runherd leaves the matching set untouched.
+Check the account, runner group and (when present) scale set ID in the error against your GitHub settings and other
+runner installations.
+
+If GitHub returned `409 Conflict` when retrying an interrupted creation, the error cannot include a scale set ID. Open
+*Settings → Actions → Runners* (and *Settings → Actions → Runner groups* for an organization) for the account and runner
+group named in the error, and inspect any scale set with that name against other Runherd or Actions Runner Controller
+installations. Delete a leftover set only after confirming it belongs to the interrupted operation and has no active
+jobs. If another installation owns the name, give this one a distinct name or runner group.
+
+Older versions of Runherd could leave a pending scale set without a recorded runner group. An administrator can
+confirm which group Runherd should check before retrying.
+
+1. Use `runherd target list` or `runherd status` to identify the target and scale set label in the error.
+2. In GitHub, check *Settings → Actions → Runners*. For an organization, also check every group under
+   *Settings → Actions → Runner groups*. Delete a leftover set only after confirming it belonged to the interrupted
+   operation and has no active jobs.
+3. Record the verified group with the following command. For a personal repository, omit `--group` to use `default`.
+
+   ```bash
+   sudo runherd github resolve-pending TARGET LABEL --group RUNNER_GROUP --confirm
+   ```
+
+Runherd records the confirmation in the audit log and wakes the worker for that target and label. The command
+only applies to a pending creation and cannot replace a recorded group. It leaves remote scale sets untouched.
+If a matching set exists in the confirmed group, reconciliation stops again. Once the name is free, Runherd
+retries creation or finishes removing the local record if the target no longer needs the set.
+
 ## Public repositories and forks
 
 A pull request from a fork contains code from a stranger. Runherd refuses such jobs before any of their code runs, and

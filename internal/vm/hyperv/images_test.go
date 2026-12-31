@@ -2,6 +2,7 @@ package hyperv
 
 import (
 	"context"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -144,5 +145,169 @@ func TestCopyFile(t *testing.T) {
 	cancel()
 	if err := copyFile(ctx, dst+"2", src); err == nil {
 		t.Error("copied after the end of the context")
+	}
+}
+
+func TestPruneDefersForUnknownOrCorruptVM(t *testing.T) {
+	const (
+		oldFile    = "linux-x64@old.vhdx"
+		newFile    = "linux-x64@new.vhdx"
+		unusedFile = "removed@x.vhdx"
+	)
+	setup := func(t *testing.T) (*Backend, *machineForTest) {
+		t.Helper()
+		b, m := testBackend(t)
+		for _, f := range []string{oldFile, newFile, unusedFile} {
+			if err := os.WriteFile(b.path("images", f), []byte("sentinel"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return b, m
+	}
+	exists := func(b *Backend, name string) bool {
+		_, err := os.Stat(b.path("images", name))
+		return err == nil
+	}
+
+	t.Run("valid record preserves own base and prunes others", func(t *testing.T) {
+		b, m := setup(t)
+		writeRecord(t, b, "vm-1", record{Address: netip.MustParseAddr("127.77.0.10"), VMID: testGUID1, Owner: "tok", Base: oldFile})
+		b = openBackend(t, b.Options, m)
+		b.images.bases["linux-x64"] = base{file: newFile, digest: "new"}
+		b.images.bases["removed"] = base{file: unusedFile, digest: "x"}
+		b.images.prune([]api.ImageSpec{{Name: "linux-x64"}})
+		if !exists(b, oldFile) || !exists(b, newFile) {
+			t.Fatalf("expected old and new bases kept: old=%v new=%v", exists(b, oldFile), exists(b, newFile))
+		}
+		if exists(b, unusedFile) {
+			t.Fatalf("expected unused base pruned when all VM records are valid")
+		}
+		if _, ok := b.images.bases["removed"]; ok {
+			t.Fatalf("expected unwanted image dropped from bases map")
+		}
+	})
+
+	t.Run("valid record with new base prunes old base", func(t *testing.T) {
+		b, m := setup(t)
+		writeRecord(t, b, "vm-1", record{Address: netip.MustParseAddr("127.77.0.10"), VMID: testGUID1, Owner: "tok", Base: newFile})
+		b = openBackend(t, b.Options, m)
+		b.images.bases["linux-x64"] = base{file: newFile, digest: "new"}
+		b.images.prune([]api.ImageSpec{{Name: "linux-x64"}})
+		if exists(b, oldFile) || exists(b, unusedFile) {
+			t.Fatalf("expected old and unused bases pruned: old=%v unused=%v", exists(b, oldFile), exists(b, unusedFile))
+		}
+		if !exists(b, newFile) {
+			t.Fatalf("expected active base kept")
+		}
+	})
+
+	for _, tc := range []struct {
+		name    string
+		corrupt func(t *testing.T, b *Backend)
+	}{
+		{
+			name: "corrupt json",
+			corrupt: func(t *testing.T, b *Backend) {
+				writeRecord(t, b, "vm-1", record{Address: netip.MustParseAddr("127.77.0.10"), VMID: testGUID1, Owner: "tok", Base: oldFile})
+				if err := os.WriteFile(b.path("vms", "vm-1", "disk.vhdx"), []byte("child"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(b.path("vms", "vm-1", "vm.json"), []byte("{"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "corrupt invalid guid",
+			corrupt: func(t *testing.T, b *Backend) {
+				writeRecord(t, b, "vm-1", record{Address: netip.MustParseAddr("127.77.0.10"), VMID: "bad-guid", Owner: "tok", Base: oldFile})
+			},
+		},
+		{
+			name: "missing vm.json with disk",
+			corrupt: func(t *testing.T, b *Backend) {
+				dir := b.path("vms", "vm-1")
+				if err := os.Mkdir(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "disk.vhdx"), []byte("child"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "missing vm.json empty dir",
+			corrupt: func(t *testing.T, b *Backend) {
+				if err := os.Mkdir(b.path("vms", "vm-1"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "vms directory unreadable",
+			corrupt: func(t *testing.T, b *Backend) {
+				if err := os.Remove(b.path("vms")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(b.path("vms"), []byte("not a dir"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, m := setup(t)
+			tc.corrupt(t, b)
+			b, err := newBackend(b.Options, m)
+			if tc.name == "vms directory unreadable" {
+				if err == nil {
+					t.Fatal("expected newBackend to fail when vms is unreadable")
+				}
+				// Also verify runtime prune defers when vms becomes unreadable after startup.
+				b2, _ := setup(t)
+				if err := os.Remove(b2.path("vms")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(b2.path("vms"), []byte("not a dir"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				b2.images.bases["linux-x64"] = base{file: newFile, digest: "new"}
+				b2.images.bases["removed"] = base{file: unusedFile, digest: "x"}
+				b2.images.prune([]api.ImageSpec{{Name: "linux-x64"}})
+				if !exists(b2, oldFile) || !exists(b2, newFile) || !exists(b2, unusedFile) {
+					t.Fatalf("expected all images kept when vms unreadable: old=%v new=%v unused=%v", exists(b2, oldFile), exists(b2, newFile), exists(b2, unusedFile))
+				}
+				if _, ok := b2.images.bases["removed"]; ok {
+					t.Fatalf("expected unwanted image dropped from bases map despite deferred prune")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			b.images.bases["linux-x64"] = base{file: newFile, digest: "new"}
+			b.images.bases["removed"] = base{file: unusedFile, digest: "x"}
+			b.images.prune([]api.ImageSpec{{Name: "linux-x64"}})
+			if !exists(b, oldFile) || !exists(b, newFile) || !exists(b, unusedFile) {
+				t.Fatalf("expected parent cleanup deferred for %s (broken=%d vms=%d): old=%v new=%v unused=%v",
+					tc.name, len(b.broken), len(b.vms), exists(b, oldFile), exists(b, newFile), exists(b, unusedFile))
+			}
+			if _, ok := b.images.bases["removed"]; ok {
+				t.Fatalf("expected unwanted image dropped from bases map despite deferred prune")
+			}
+
+			// For missing vm.json, legitimate cleanup resumes after Destroy confirms absence.
+			if tc.name == "missing vm.json with disk" || tc.name == "missing vm.json empty dir" {
+				m.answer(t, "destroy", `{"status":"absent"}`)
+				if err := b.Destroy(t.Context(), "vm-1"); err != nil {
+					t.Fatal(err)
+				}
+				b.images.prune([]api.ImageSpec{{Name: "linux-x64"}})
+				if exists(b, oldFile) || exists(b, unusedFile) || !exists(b, newFile) {
+					t.Fatalf("expected cleanup to resume after unknown dir removed: old=%v new=%v unused=%v",
+						exists(b, oldFile), exists(b, newFile), exists(b, unusedFile))
+				}
+			}
+		})
 	}
 }

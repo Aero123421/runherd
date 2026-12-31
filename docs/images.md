@@ -67,6 +67,26 @@ images:
     builders: { trusted: "yes" }    # set with: runherd machine label build-01 trusted=yes
 ```
 
+Runherd selects an online machine that supports the platform, accepts work and matches the `builders` labels.
+Drained machines and machines already building another image are ineligible. Among eligible machines, the
+following preferences apply in order.
+
+1. Machines with enough room to build (at least 2 CPUs and 2 GiB of memory).
+2. Machines that did not fail the previous attempt and are not resting.
+3. Dedicated or scheduled machines (`mode: dedicated` or `mode: schedule`) over shared workstations (`mode: shared`). A
+   single shared workstation can still build an image when it is the only eligible machine.
+4. Machines with no running VMs.
+5. Machines with a usable peer URL (`peer.listen` / `peer.url`) so other machines can copy the image.
+6. Machines using the QEMU backend.
+
+If other online machines need the image but none of its online holders can serve it, a 15-minute timer starts.
+It resets when a holder advertises a usable peer URL or the demand disappears. Once the timer expires, Runherd
+can rebuild an automatically built image on a machine with a peer URL. It waits for a busy dedicated builder
+when appropriate. A manual rebuild of an image in this state also favors a machine that can serve its peers.
+
+Check `runherd status` if no eligible machine can serve the image. An imported image or a missing `source`
+requires operator action.
+
 For another image next to the standard one, add an entry with a name of your own and use it in a size:
 
 ```yaml

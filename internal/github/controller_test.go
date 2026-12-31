@@ -280,6 +280,9 @@ func TestForeignScaleSet(t *testing.T) {
 }
 
 // The answer to "make a scale set" gets lost, and then the server crashes.
+// Because GitHub's scale set API exposes no owner field, the server must not
+// adopt the existing scale set automatically; once an operator removes the
+// orphaned set at GitHub, it creates a new one and continues.
 func TestLostCreation(t *testing.T) {
 	inWorld(t, func(w *world) {
 		w.github.Lose(func(r *http.Request) bool {
@@ -290,6 +293,11 @@ func TestLostCreation(t *testing.T) {
 		w.stop()
 		w.github.Lose(nil)
 		w.serve()
+		w.within(time.Minute, "an explanation", w.says("acme", "unknown result"))
+		if got := w.github.Sessions(); len(got) != 0 {
+			w.Fatalf("must not open a session on an unverified scale set: %v", got)
+		}
+		w.github.RemoveSet("acme", "linux")
 		w.succeeds(5*time.Minute, w.job("acme/site", "linux", time.Second))
 		if err := w.target("acme").Error; err != "" {
 			w.Error(err)

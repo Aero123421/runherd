@@ -107,15 +107,33 @@ type TierState struct {
 type SyncRequest struct {
 	// Session is new each time the agent process starts. Seq counts up within
 	// it, so that a request that was overtaken by a later one can be ignored.
-	Session   string           `json:"session"`
-	Seq       uint64           `json:"seq"`
-	Facts     Facts            `json:"facts"`
-	State     AgentState       `json:"state"`
-	Instances []InstanceStatus `json:"instances"`
+	// Generation counts process starts for this enrollment, including probes.
+	// Older agents send zero and use only the random session ID.
+	Generation uint64           `json:"generation,omitempty"`
+	Session    string           `json:"session"`
+	Seq        uint64           `json:"seq"`
+	Facts      Facts            `json:"facts"`
+	State      AgentState       `json:"state"`
+	Instances  []InstanceStatus `json:"instances"`
+	// InventoryIncomplete reports that Instances is not a complete VM inventory
+	// (for example, while the agent is still retrying its hypervisor probe
+	// before adopting existing VMs). Servers must not treat missing IDs as lost.
+	InventoryIncomplete bool `json:"inventory_incomplete,omitempty"`
 	// Revision is the desired state the agent already has. The server answers at
 	// once when its own differs, and otherwise holds the request.
 	Revision    string `json:"revision,omitempty"`
 	WaitSeconds int    `json:"wait_seconds"`
+}
+
+// IncompleteInventory reports whether the request must not be used to detect
+// missing VMs. It also recognizes pre-adoption probe-failure requests sent by
+// older agents before InventoryIncomplete existed.
+func (r SyncRequest) IncompleteInventory() bool {
+	if r.InventoryIncomplete {
+		return true
+	}
+	return r.Revision == "" && len(r.Facts.Backends) == 0 && !r.State.Accepting &&
+		len(r.Instances) == 0 && strings.HasPrefix(r.State.Reason, "it cannot run VMs:")
 }
 
 // SyncResponse is the complete state the server wants.
@@ -142,6 +160,10 @@ type AgentSettings struct {
 type Reach struct {
 	Allow []netip.Prefix `json:"allow,omitempty"`
 	Block []netip.Prefix `json:"block,omitempty"`
+	// AllowProxy permits guests to reach only this single IPv4 TCP proxy
+	// endpoint without adding its host to Allow. Explicit Block entries and
+	// host restrictions still apply.
+	AllowProxy *netip.AddrPort `json:"allow_proxy,omitempty"`
 }
 
 // Proxy is how guests reach the internet where no other way leads there.
@@ -153,10 +175,32 @@ type Proxy struct {
 
 // Environment returns the variables that programs look for.
 func (p Proxy) Environment() []string {
-	direct := strings.Join(append([]string{"localhost", "127.0.0.1", "::1", CacheHost}, p.Direct...), ",")
+	var direct []string
+	seen := map[string]bool{}
+	add := func(list string) {
+		for item := range strings.SplitSeq(list, ",") {
+			item = strings.TrimSpace(item)
+			if item == "" {
+				continue
+			}
+			key := strings.ToLower(item)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			direct = append(direct, item)
+		}
+	}
+	for _, base := range []string{"localhost", "127.0.0.1", "::1", CacheHost} {
+		add(base)
+	}
+	for _, d := range p.Direct {
+		add(d)
+	}
+	joined := strings.Join(direct, ",")
 	return []string{
-		"http_proxy=" + p.URL, "https_proxy=" + p.URL, "no_proxy=" + direct,
-		"HTTP_PROXY=" + p.URL, "HTTPS_PROXY=" + p.URL, "NO_PROXY=" + direct,
+		"http_proxy=" + p.URL, "https_proxy=" + p.URL, "no_proxy=" + joined,
+		"HTTP_PROXY=" + p.URL, "HTTPS_PROXY=" + p.URL, "NO_PROXY=" + joined,
 	}
 }
 
@@ -250,6 +294,8 @@ type InstanceSpec struct {
 
 // Assignment turns a ready VM into a runner for exactly one job.
 type Assignment struct {
+	// ID lets an agent that restarted accept a replay of this assignment only.
+	ID     string            `json:"id,omitempty"`
 	GitHub *GitHubAssignment `json:"github,omitempty"`
 	GitLab *GitLabAssignment `json:"gitlab,omitempty"`
 	// MaxSeconds is the longest the VM may live after it got the assignment.
@@ -284,6 +330,9 @@ type InstanceStatus struct {
 	// Listening is set once GitHub's runner waits for its job, or the SSH server
 	// for GitLab's.
 	Listening bool `json:"listening,omitempty"`
+	// AssignmentReceived is set once the agent has received an assignment for
+	// this VM, even before the guest fetches it.
+	AssignmentReceived bool `json:"assignment_received,omitempty"`
 }
 
 // JobReport is what the job-started hook saw. The hook runs before any code
@@ -305,7 +354,14 @@ type JobReport struct {
 
 // Fork reports whether the job runs code from another repository.
 func (j JobReport) Fork() bool {
-	return j.HeadRepository != "" && j.HeadRepository != j.Repository
+	head := strings.TrimSpace(j.HeadRepository)
+	if head == "" {
+		return false
+	}
+	if strings.EqualFold(head, "unknown") {
+		return true
+	}
+	return !strings.EqualFold(head, strings.TrimSpace(j.Repository))
 }
 
 // RunResult is what is known once a runner ended.

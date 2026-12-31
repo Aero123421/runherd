@@ -70,8 +70,8 @@ type volumes struct {
 	attached []vm.Disk
 }
 
-func (*volumes) Volume(_ context.Context, _ string, r api.AttachRequest) (api.AttachResponse, string, error) {
-	return api.AttachResponse{Hit: true, MatchedKey: r.Key, Serial: r.Key}, "/cache/" + r.Key, nil
+func (*volumes) PrepareVolume(_ context.Context, _ string, r api.AttachRequest) (api.AttachResponse, string, func(bool), error) {
+	return api.AttachResponse{Hit: true, MatchedKey: r.Key, Serial: r.Key}, "/cache/" + r.Key, func(bool) {}, nil
 }
 
 func (v *volumes) Attach(_ context.Context, _ string, d vm.Disk) error {
@@ -84,7 +84,7 @@ func (v *volumes) Attach(_ context.Context, _ string, d vm.Disk) error {
 
 func TestAttach(t *testing.T) {
 	v := &volumes{}
-	a, i := &Agent{Options: Options{Backend: v}}, &instance{attached: map[string]api.AttachResponse{}}
+	a, i := &Agent{Options: Options{Backend: v}}, &instance{attached: map[string]bool{}}
 	attach := func(key string) (any, error) {
 		return a.attach(httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"key": "`+key+`"}`)), i)
 	}

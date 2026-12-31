@@ -185,8 +185,9 @@ func TestGuestProxy(t *testing.T) {
 		"network: {proxy: 'http://me:secret@10.0.0.9:3128', no_proxy: [.lan], allow_private: [10.0.0.0/24, 10.0.1.1]}\n": {
 			URL: "http://me:secret@10.0.0.9:3128", Direct: []string{".lan", "10.0.0.0/24", "10.0.1.1"},
 		},
-		"network: {proxy: 'http://proxy.lan:3128'}\n": {URL: "http://proxy.lan:3128"}, // nobody knows its address here
-		"network: {proxy: 'http://8.8.8.8:3128'}\n":   {URL: "http://8.8.8.8:3128"},   // jobs reach it anyway
+		"network: {proxy: 'http://10.0.5.20:3128', allow_proxy: true}\n": {URL: "http://10.0.5.20:3128"}, // not added to Direct/Allow
+		"network: {proxy: 'http://proxy.lan:3128'}\n":                    {URL: "http://proxy.lan:3128"}, // nobody knows its address here
+		"network: {proxy: 'http://8.8.8.8:3128'}\n":                      {URL: "http://8.8.8.8:3128"},   // jobs reach it anyway
 	} {
 		c, err := LoadServer(write(t, file))
 		if err != nil {
@@ -194,6 +195,111 @@ func TestGuestProxy(t *testing.T) {
 		} else if got := c.Network.GuestProxy(); !reflect.DeepEqual(got, want) {
 			t.Errorf("%s: got %+v, want %+v", file, got, want)
 		}
+	}
+}
+
+func TestAllowProxy(t *testing.T) {
+	for name, tt := range map[string]struct {
+		yaml string
+		want string
+	}{
+		"explicit port":       {"network: {proxy: 'http://10.0.5.20:3128', allow_proxy: true}\n", "10.0.5.20:3128"},
+		"trailing slash":      {"network: {proxy: 'http://10.0.5.20:3128/', allow_proxy: true}\n", "10.0.5.20:3128"},
+		"http default port":   {"network: {proxy: 'http://10.0.5.20', allow_proxy: true}\n", "10.0.5.20:80"},
+		"https default port":  {"network: {proxy: 'https://172.16.4.9', allow_proxy: true}\n", "172.16.4.9:443"},
+		"overlay address":     {"network: {proxy: 'http://100.64.0.9:3128', allow_proxy: true}\n", "100.64.0.9:3128"},
+		"public address":      {"network: {proxy: 'http://130.92.0.9:8080', allow_proxy: true}\n", "130.92.0.9:8080"},
+		"credentials allowed": {"network: {proxy: 'http://user:secret@192.168.1.9:3128', allow_proxy: true}\n", "192.168.1.9:3128"},
+		"opt-out preserves":   {"network: {proxy: 'http://10.0.5.20:3128', allow_private: [10.0.5.20]}\n", ""},
+		"explicit false":      {"network: {proxy: 'http://10.0.5.20:3128', allow_private: [10.0.5.20], allow_proxy: false}\n", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, err := LoadServer(write(t, tt.yaml))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			reach := c.Network.Reach()
+			if tt.want == "" {
+				if reach.AllowProxy != nil {
+					t.Fatalf("AllowProxy = %v, want nil", reach.AllowProxy)
+				}
+				return
+			}
+			if reach.AllowProxy == nil || reach.AllowProxy.String() != tt.want {
+				t.Fatalf("AllowProxy = %v, want %s", reach.AllowProxy, tt.want)
+			}
+			if len(reach.Allow) != 0 {
+				t.Fatalf("Allow = %v, want empty (proxy host must not be added to allow_private)", reach.Allow)
+			}
+		})
+	}
+
+	for name, tt := range map[string]struct{ yaml, want string }{
+		"empty proxy":                {"network: {allow_proxy: true}\n", "requires network.proxy"},
+		"hostname proxy":             {"network: {proxy: 'http://proxy.lan:3128', allow_proxy: true}\n", "IPv4 address"},
+		"opt-out still rejects":      {"network: {proxy: 'http://10.0.5.20:3128'}\n", "allow_private"},
+		"blocked exact host":         {"network: {proxy: 'http://10.0.5.20:3128', allow_proxy: true, block: [10.0.5.20]}\n", "network.block"},
+		"blocked subnet":             {"network: {proxy: 'http://10.0.5.20:3128', allow_proxy: true, block: [10.0.5.0/24]}\n", "network.block"},
+		"blocked all":                {"network: {proxy: 'http://10.0.5.20:3128', allow_proxy: true, block: [0.0.0.0/0]}\n", "network.block"},
+		"blocked public":             {"network: {proxy: 'http://130.92.0.9:3128', allow_proxy: true, block: [130.92.0.0/16]}\n", "network.block"},
+		"blocked despite allow":      {"network: {proxy: 'http://10.0.5.20:3128', allow_proxy: true, allow_private: [10.0.5.20], block: [10.0.5.0/24]}\n", "network.block"},
+		"loopback":                   {"network: {proxy: 'http://127.0.0.1:3128', allow_proxy: true}\n", "itself"},
+		"loopback range":             {"network: {proxy: 'http://127.0.0.2:3128', allow_proxy: true}\n", "itself"},
+		"localhost":                  {"network: {proxy: 'http://localhost:3128', allow_proxy: true}\n", "itself"},
+		"unspecified":                {"network: {proxy: 'http://0.0.0.0:3128', allow_proxy: true}\n", "cannot be allowed"},
+		"this network":               {"network: {proxy: 'http://0.1.2.3:3128', allow_proxy: true}\n", "cannot be allowed"},
+		"link-local metadata":        {"network: {proxy: 'http://169.254.169.254:80', allow_proxy: true}\n", "cannot be allowed"},
+		"link-local":                 {"network: {proxy: 'http://169.254.1.2:3128', allow_proxy: true}\n", "cannot be allowed"},
+		"azure metadata":             {"network: {proxy: 'http://168.63.129.16:80', allow_proxy: true}\n", "cannot be allowed"},
+		"alibaba metadata":           {"network: {proxy: 'http://100.100.100.200:80', allow_proxy: true}\n", "cannot be allowed"},
+		"ietf protocol":              {"network: {proxy: 'http://192.0.0.1:3128', allow_proxy: true}\n", "cannot be allowed"},
+		"anycast relay":              {"network: {proxy: 'http://192.88.99.1:3128', allow_proxy: true}\n", "cannot be allowed"},
+		"multicast":                  {"network: {proxy: 'http://224.0.0.1:3128', allow_proxy: true}\n", "cannot be allowed"},
+		"reserved high":              {"network: {proxy: 'http://240.0.0.1:3128', allow_proxy: true}\n", "cannot be allowed"},
+		"broadcast":                  {"network: {proxy: 'http://255.255.255.255:3128', allow_proxy: true}\n", "cannot be allowed"},
+		"ipv6":                       {"network: {proxy: 'http://[fd00::9]:3128', allow_proxy: true}\n", "IPv4"},
+		"ipv4 mapped ipv6":           {"network: {proxy: 'http://[::ffff:10.0.5.20]:3128', allow_proxy: true}\n", "IPv4"},
+		"bracketed ipv4":             {"network: {proxy: 'http://[10.0.5.20]:3128', allow_proxy: true}\n", "network.proxy"},
+		"non-canonical ipv4":         {"network: {proxy: 'http://127.1:3128', allow_proxy: true}\n", "IPv4 address"},
+		"octal ipv4":                 {"network: {proxy: 'http://010.0.0.1:3128', allow_proxy: true}\n", "IPv4 address"},
+		"bad scheme":                 {"network: {proxy: 'socks5://10.0.5.20:1080', allow_proxy: true}\n", "network.proxy"},
+		"missing scheme":             {"network: {proxy: '10.0.5.20:3128', allow_proxy: true}\n", "network.proxy"},
+		"empty port":                 {"network: {proxy: 'http://10.0.5.20:', allow_proxy: true}\n", "empty port"},
+		"port zero":                  {"network: {proxy: 'http://10.0.5.20:0', allow_proxy: true}\n", "TCP port"},
+		"port overflow":              {"network: {proxy: 'http://10.0.5.20:65536', allow_proxy: true}\n", "TCP port"},
+		"port leading zero":          {"network: {proxy: 'http://10.0.5.20:03128', allow_proxy: true}\n", "TCP port"},
+		"non-numeric port":           {"network: {proxy: 'http://10.0.5.20:abc', allow_proxy: true}\n", "network.proxy"},
+		"path rejected":              {"network: {proxy: 'http://10.0.5.20:3128/proxy', allow_proxy: true}\n", "network.proxy"},
+		"double slash rejected":      {"network: {proxy: 'http://10.0.5.20:3128//', allow_proxy: true}\n", "network.proxy"},
+		"query rejected":             {"network: {proxy: 'http://10.0.5.20:3128?a=1', allow_proxy: true}\n", "network.proxy"},
+		"empty query rejected":       {"network: {proxy: 'http://10.0.5.20:3128?', allow_proxy: true}\n", "network.proxy"},
+		"fragment rejected":          {"network: {proxy: 'http://10.0.5.20:3128#f', allow_proxy: true}\n", "network.proxy"},
+		"surrounding space rejected": {"network: {proxy: ' http://10.0.5.20:3128', allow_proxy: true}\n", "network.proxy"},
+		"secret not leaked on error": {"network: {proxy: 'http://u:supersecret@10.0.5.20:0', allow_proxy: true}\n", "TCP port"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := LoadServer(write(t, tt.yaml))
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error = %v, want it to mention %q", err, tt.want)
+			}
+			if strings.Contains(err.Error(), "supersecret") {
+				t.Fatalf("error leaked credentials: %v", err)
+			}
+		})
+	}
+
+	// Direct Reach() call without Finish() must still enforce block and address checks.
+	blocked := ServerNetwork{
+		Proxy:      "http://10.0.5.20:3128",
+		AllowProxy: true,
+		Block:      []Network{{Prefix: netip.MustParsePrefix("10.0.5.0/24")}},
+	}
+	if got := blocked.Reach().AllowProxy; got != nil {
+		t.Fatalf("Reach() returned blocked AllowProxy %v", got)
+	}
+	meta := ServerNetwork{Proxy: "http://169.254.169.254:80", AllowProxy: true}
+	if got := meta.Reach().AllowProxy; got != nil {
+		t.Fatalf("Reach() returned unsuitable AllowProxy %v", got)
 	}
 }
 
@@ -238,5 +344,16 @@ func TestDefaultDir(t *testing.T) {
 	}
 	if got := DefaultDir("agent"); got == "/var/lib/runherd/server" {
 		t.Error("the agent takes the server's directory")
+	}
+}
+
+func TestServerUsesOneDataDirectory(t *testing.T) {
+	root := t.TempDir()
+	c := Server{DataDir: filepath.Join(root, "link") + string(filepath.Separator) + ".."}
+	if err := c.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	if c.DataDir != root || c.MasterKey.File != filepath.Join(root, "master.key") {
+		t.Fatalf("different directories for data %q and key %q", c.DataDir, c.MasterKey.File)
 	}
 }

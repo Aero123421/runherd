@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/blob"
 	"github.com/Aero123421/runherd/internal/config"
 	"github.com/Aero123421/runherd/internal/hostinfo"
 	"github.com/Aero123421/runherd/internal/presence"
@@ -225,5 +226,21 @@ func TestStaysAwake(t *testing.T) {
 				t.Errorf("%s %s with %d VMs: stays awake: %v", c.mode, c.hours, c.vms, awake)
 			}
 		})
+	}
+}
+
+func TestCancelBeforeRestoreReleasesTiers(t *testing.T) {
+	opts := blob.Options{Tiers: []config.Tier{{Kind: "ssd", Path: t.TempDir(), Max: config.GiB}}, Log: slog.New(slog.DiscardHandler)}
+	// Reopen immediately to ensure cancellation released the previous lock.
+	for range 2 {
+		ctx, cancel := context.WithCancel(t.Context())
+		b, err := blob.Open(ctx, opts)
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := runBlobUpkeep(ctx, b, make(chan struct{})); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

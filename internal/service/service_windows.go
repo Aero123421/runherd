@@ -65,12 +65,28 @@ func Allowed() error {
 
 var errElevate = errors.New("this needs administrator rights: open the terminal with \"Run as administrator\"")
 
-func install(ctx context.Context, d Definition) error {
+func validateInstallDirs(d Definition) error {
+	settings := config.DefaultDir("")
 	for _, dir := range d.Writable {
-		if within(dir, config.DefaultDir("")) {
+		if err := private.CheckDir(dir); err != nil {
+			return err
+		}
+		if within(dir, settings) {
 			return fmt.Errorf("%s has the settings in it, which the server must not change; "+
 				"choose another directory for data_dir, audit.file and log.file, such as %s", dir, config.DefaultDir("logs"))
 		}
+	}
+	if d.Role == Server {
+		if err := private.CheckDir(filepath.Dir(LogFile(Server))); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func install(ctx context.Context, d Definition) error {
+	if err := validateInstallDirs(d); err != nil {
+		return err
 	}
 	programs := os.Getenv("ProgramFiles")
 	program, err := place(filepath.Join(programs, "Runherd"), "runherd.exe", func(path string) bool {
@@ -134,11 +150,17 @@ func install(ctx context.Context, d Definition) error {
 // files in the directory for settings. Files elsewhere stay as they are.
 func letUse(ctx context.Context, account string, d Definition) error {
 	settings := config.DefaultDir("")
+	dirs := append([]string{filepath.Dir(LogFile(Server))}, d.Writable...)
+	for _, dir := range dirs {
+		if err := private.CheckDir(dir); err != nil {
+			return err
+		}
+	}
 	icacls := func(path string, args ...string) error {
 		_, err := output(ctx, "icacls", append([]string{path}, args...)...)
 		return err
 	}
-	for _, dir := range append([]string{filepath.Dir(LogFile(Server))}, d.Writable...) {
+	for _, dir := range dirs {
 		if err := private.Dir(dir); err != nil {
 			return err
 		}

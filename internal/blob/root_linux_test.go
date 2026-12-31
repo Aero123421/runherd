@@ -55,6 +55,40 @@ func mount(t *testing.T, disk string) (dir string) {
 	return dir
 }
 
+// mountDirect mounts a file system image through a loop device with direct I/O.
+// On Linux 6.8, buffered loop reads past a truncated backing file are zero-filled
+// instead of failing with EIO.
+func mountDirect(t *testing.T, disk string) (dir string) {
+	t.Helper()
+	dir = t.TempDir()
+	f, err := os.OpenFile(disk, os.O_RDONLY|unix.O_DIRECT, 0)
+	if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EOPNOTSUPP) {
+		t.Skip("the temporary file system does not support direct I/O")
+	}
+	check(t, err)
+	check(t, f.Close())
+	out, err := exec.Command("losetup", "--find", "--show", "--direct-io=on", disk).Output()
+	if err != nil {
+		t.Fatalf("set up a direct I/O loop device for %s: %v", disk, err)
+	}
+	loop := strings.TrimSpace(string(out))
+	mountOut, mountErr := exec.CommandContext(t.Context(), "mount", loop, dir).CombinedOutput()
+	// Autoclear releases the loop device when the last mount detaches, including
+	// when mounting fails or another mount namespace holds a copy.
+	if detachOut, detachErr := exec.Command("losetup", "-d", loop).CombinedOutput(); detachErr != nil {
+		t.Errorf("losetup -d %s: %v\n%s", loop, detachErr, detachOut)
+	}
+	if mountErr != nil {
+		t.Fatalf("mount %s %s: %v\n%s", loop, dir, mountErr, mountOut)
+	}
+	t.Cleanup(func() {
+		if err := unix.Unmount(dir, unix.MNT_DETACH); err != nil {
+			t.Errorf("unmount %s: %v", dir, err)
+		}
+	})
+	return dir
+}
+
 var ext4 = []string{"mkfs.ext4", "-q", "-m", "0", "-e", "remount-ro"}
 
 func TestFullDisk(t *testing.T) {
@@ -136,7 +170,7 @@ func TestReadOnlyDisk(t *testing.T) {
 func TestReadErrors(t *testing.T) {
 	for _, sendfile := range []bool{false, true} {
 		disk := newDisk(t, t.TempDir(), 64*mib, ext4...)
-		dir := mount(t, disk)
+		dir := mountDirect(t, disk)
 		var log bytes.Buffer
 		s, stop := open(t, logTo(&log), ssd(dir, 100*mib))
 		b := content(1, 10*mib)

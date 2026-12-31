@@ -64,6 +64,37 @@ func TestLetUse(t *testing.T) {
 	}
 }
 
+func TestValidateInstallDirsAndLetUseRejectBadPaths(t *testing.T) {
+	t.Setenv("ProgramData", t.TempDir())
+	base := t.TempDir()
+	good := filepath.Join(base, "data")
+	missing := filepath.Join(base, "never-created")
+	if err := validateInstallDirs(Definition{Role: Server, Writable: []string{good}}); err != nil {
+		t.Fatalf("valid dir rejected: %v", err)
+	}
+	badPaths := []string{
+		`D:\`,
+		`D:\foo\..`,
+		`\\server\share\`,
+		`\\?\C:\`,
+		`\\?\UNC\server\share\`,
+		`C:\a\b\..`,
+		filepath.Join(base, "child") + `\..`,
+	}
+	for _, bad := range badPaths {
+		d := Definition{Role: Server, Writable: []string{missing, bad}}
+		if err := validateInstallDirs(d); err == nil {
+			t.Errorf("validateInstallDirs(%q) succeeded, want error", bad)
+		}
+		if err := letUse(t.Context(), `NT AUTHORITY\LOCAL SERVICE`, d); err == nil {
+			t.Errorf("letUse(%q) succeeded, want error", bad)
+		}
+		if _, err := os.Stat(missing); !os.IsNotExist(err) {
+			t.Errorf("letUse(%q) had side effect creating %s: %v", bad, missing, err)
+		}
+	}
+}
+
 func TestWithin(t *testing.T) {
 	const settings = `C:\ProgramData\Runherd`
 	for dir, want := range map[string]bool{

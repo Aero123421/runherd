@@ -10,7 +10,6 @@ import (
 
 	"github.com/Aero123421/runherd/internal/api"
 	"github.com/Aero123421/runherd/internal/auth"
-	"github.com/Aero123421/runherd/internal/fleet"
 	"github.com/Aero123421/runherd/internal/store"
 	"github.com/Aero123421/runherd/internal/version"
 )
@@ -232,53 +231,6 @@ func adminFew(lines []string) string {
 		lines = append(slices.Clone(lines[:most]), fmt.Sprintf("and %d more", n))
 	}
 	return strings.Join(lines, "; ")
-}
-
-// watch looks at all VMs whenever something has changed, for the metrics. What
-// happened before this server started does not count.
-func (p *adminPart) watch(ctx context.Context, s *Server) {
-	seen := map[string]store.Instance{}
-	for first := true; ; first = false {
-		changed := s.fleet.Changed("")
-		live := map[string]store.Instance{}
-		for _, i := range s.fleet.Instances(nil) {
-			live[i.ID] = i
-			if !first {
-				p.compare(ctx, s, seen[i.ID], i)
-			}
-		}
-		seen = live
-		select {
-		case <-ctx.Done():
-			return
-		case <-changed:
-		}
-		// Changes come in bursts. An ended VM stays with the fleet until its
-		// machine confirms, so nothing is missed.
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(50 * time.Millisecond):
-		}
-	}
-}
-
-// compare takes note of what has happened to a VM. was is empty for a new one.
-func (p *adminPart) compare(ctx context.Context, s *Server, was, is store.Instance) {
-	if was.ReadyAt.IsZero() && !is.ReadyAt.IsZero() {
-		p.metrics.boot.WithLabelValues(is.Size).Observe(fleet.BootTime(&is).Seconds())
-	}
-	if was.StartedAt.IsZero() && !is.StartedAt.IsZero() && is.JobID != "" {
-		j, err := s.db.Job(ctx, is.JobID)
-		if err != nil {
-			if ctx.Err() == nil {
-				s.log.Warn("could not find out how long a job has waited", "job", is.JobID, "error", err)
-			}
-			return
-		}
-		// The queue is on GitHub's clock.
-		p.metrics.wait.WithLabelValues(is.Size).Observe(max(0, is.StartedAt.Sub(j.QueuedAt).Seconds()))
-	}
 }
 
 // machineProblems tells which machines need help. Machines that people work on

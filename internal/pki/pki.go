@@ -39,8 +39,8 @@ const (
 
 	caLife     = 10 * 365 * 24 * time.Hour
 	serverLife = 30 * 24 * time.Hour
-	// AgentLife is short: agents check each other's certificates without asking
-	// the server, so this is how long a removed machine can go on doing so.
+	// AgentLife bounds certificate lifetime. Peer reads also check the
+	// requesting machine's current enrollment with the server.
 	AgentLife = 48 * time.Hour
 	// agentGrace is how long after that the server still knows a machine, so that
 	// one that was switched off for a while can renew its certificate.
@@ -83,7 +83,6 @@ func Exists(ctx context.Context, s *store.Store, box *secrets.Box) (bool, error)
 
 // Open loads the CA from the database, or makes it on first start.
 func Open(ctx context.Context, s *store.Store, box *secrets.Box) (*CA, error) {
-	ca := &CA{}
 	der, err := loadOrMake(ctx, s, box, keyCA, func() ([]byte, error) {
 		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
@@ -112,18 +111,10 @@ func Open(ctx context.Context, s *store.Store, box *secrets.Box) (*CA, error) {
 	if err != nil {
 		return nil, err
 	}
-	var parts [2][]byte
-	if err := json.Unmarshal(der, &parts); err != nil {
-		return nil, err
-	}
-	if ca.cert, err = x509.ParseCertificate(parts[0]); err != nil {
-		return nil, err
-	}
-	key, err := x509.ParsePKCS8PrivateKey(parts[1])
+	ca, err := parseCA(der)
 	if err != nil {
 		return nil, err
 	}
-	ca.key = key.(crypto.Signer)
 
 	seed, err := loadOrMake(ctx, s, box, keySigning, func() ([]byte, error) {
 		_, key, err := ed25519.GenerateKey(rand.Reader)
@@ -132,8 +123,46 @@ func Open(ctx context.Context, s *store.Store, box *secrets.Box) (*CA, error) {
 	if err != nil {
 		return nil, err
 	}
-	ca.signing = ed25519.NewKeyFromSeed(seed)
+	if err := ca.setSigningSeed(seed); err != nil {
+		return nil, err
+	}
 	return ca, nil
+}
+
+func parseCA(der []byte) (*CA, error) {
+	var parts [2][]byte
+	if err := json.Unmarshal(der, &parts); err != nil {
+		return nil, fmt.Errorf("database %s is invalid: %w", keyCA, err)
+	}
+	cert, err := x509.ParseCertificate(parts[0])
+	if err != nil {
+		return nil, fmt.Errorf("database %s certificate is invalid: %w", keyCA, err)
+	}
+	key, err := x509.ParsePKCS8PrivateKey(parts[1])
+	if err != nil {
+		return nil, fmt.Errorf("database %s private key is invalid: %w", keyCA, err)
+	}
+	signer, ok := key.(crypto.Signer)
+	if !ok {
+		return nil, fmt.Errorf("database %s private key cannot sign certificates", keyCA)
+	}
+
+	if !cert.IsCA || !cert.BasicConstraintsValid || cert.KeyUsage&x509.KeyUsageCertSign == 0 {
+		return nil, fmt.Errorf("database %s certificate is not a signing CA", keyCA)
+	}
+	pub, ok := cert.PublicKey.(interface{ Equal(crypto.PublicKey) bool })
+	if !ok || !pub.Equal(signer.Public()) {
+		return nil, fmt.Errorf("database %s certificate and private key do not match", keyCA)
+	}
+	return &CA{cert: cert, key: signer}, nil
+}
+
+func (ca *CA) setSigningSeed(seed []byte) error {
+	if len(seed) != ed25519.SeedSize {
+		return fmt.Errorf("database %s has invalid seed length %d (expected %d)", keySigning, len(seed), ed25519.SeedSize)
+	}
+	ca.signing = ed25519.NewKeyFromSeed(seed)
+	return nil
 }
 
 func loadOrMake(ctx context.Context, s *store.Store, box *secrets.Box, name string, create func() ([]byte, error)) ([]byte, error) {
@@ -301,6 +330,35 @@ func Verify(publicKey string, message []byte, signature string) error {
 	return nil
 }
 
+// agentIdentity extracts the agent ID and hex serial number from an agent
+// certificate, rejecting missing, non-positive, empty, or ambiguous identities.
+func agentIdentity(leaf *x509.Certificate) (agentID, serialNumber string) {
+	if leaf == nil || leaf.SerialNumber == nil || leaf.SerialNumber.Sign() <= 0 {
+		return "", ""
+	}
+	for _, u := range leaf.URIs {
+		if u.Scheme == agentScheme && u.Opaque != "" {
+			if agentID != "" {
+				return "", ""
+			}
+			agentID = u.Opaque
+		}
+	}
+	if agentID == "" {
+		return "", ""
+	}
+	return agentID, leaf.SerialNumber.Text(16)
+}
+
+// PeerIdentity returns the agent ID and certificate serial number from a
+// connection state already verified by PeerTLS.
+func PeerIdentity(state *tls.ConnectionState) (agentID, serialNumber string) {
+	if state == nil || len(state.PeerCertificates) == 0 {
+		return "", ""
+	}
+	return agentIdentity(state.PeerCertificates[0])
+}
+
 // Agent returns which agent a connection to the server belongs to, or "". Callers
 // must compare the serial number with their records.
 func (ca *CA) Agent(state *tls.ConnectionState) (agentID, serialNumber string) {
@@ -311,12 +369,7 @@ func (ca *CA) Agent(state *tls.ConnectionState) (agentID, serialNumber string) {
 	if time.Now().After(leaf.NotAfter.Add(agentGrace)) || leaf.CheckSignatureFrom(ca.cert) != nil {
 		return "", ""
 	}
-	for _, u := range leaf.URIs {
-		if u.Scheme == agentScheme && u.Opaque != "" {
-			return u.Opaque, leaf.SerialNumber.Text(16)
-		}
-	}
-	return "", ""
+	return agentIdentity(leaf)
 }
 
 // NewKey makes an agent's key and the request to have it certified.
@@ -394,7 +447,7 @@ func PeerTLS(caPEM string, getCert func() (*tls.Certificate, error)) (*tls.Confi
 		if _, err := leaf.Verify(x509.VerifyOptions{Roots: pool, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
 			return err
 		}
-		if len(leaf.URIs) == 0 || leaf.URIs[0].Scheme != agentScheme {
+		if id, _ := agentIdentity(leaf); id == "" {
 			return errors.New("the peer is not an agent")
 		}
 		return nil

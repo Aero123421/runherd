@@ -38,14 +38,32 @@ const asService = "service"
 
 func (c *cli) serverCommand() *cobra.Command {
 	var file string
-	var managed bool
+	var managed, recovery bool
 	cmd := command("server", "Run the server in the foreground", cobra.NoArgs, func(ctx context.Context, _ []string) error {
 		cfg, err := config.LoadServer(file)
 		if err != nil {
 			return refuse(ctx, service.Server, managed, err)
 		}
+		if recovery && managed {
+			return refuse(ctx, service.Server, managed, errors.New("--recovery is for foreground recovery only and cannot be used with --service"))
+		}
+		if recovery {
+			// The inventory and recovery instructions are the output of this command.
+			var level slog.Level
+			if level.UnmarshalText([]byte(cfg.Log.Level)) == nil && level > slog.LevelInfo {
+				cfg.Log.Level = "info"
+			}
+		}
 		return run(ctx, service.Server, cfg.Log, managed, func(ctx context.Context, log *slog.Logger) error {
-			s, err := server.New(ctx, cfg, log)
+			var (
+				s   *server.Server
+				err error
+			)
+			if recovery {
+				s, err = server.NewRecovery(ctx, cfg, log)
+			} else {
+				s, err = server.New(ctx, cfg, log)
+			}
 			if err != nil {
 				return err
 			}
@@ -53,6 +71,7 @@ func (c *cli) serverCommand() *cobra.Command {
 		})
 	})
 	runFlags(cmd, service.Server, &file, &managed)
+	cmd.Flags().BoolVar(&recovery, "recovery", false, "observe agent inventories without scheduling or removing VMs after a restore")
 	return cmd
 }
 

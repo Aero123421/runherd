@@ -22,20 +22,35 @@ import (
 // memory there for a long time, so jobs are not named, and repositories only
 // where the configuration lists them.
 type metricsPart struct {
-	registry *prometheus.Registry
-	wait     *prometheus.HistogramVec // by size
-	boot     *prometheus.HistogramVec // by size
-	github   *prometheus.CounterVec   // by code
+	registry      *prometheus.Registry
+	wait          *prometheus.HistogramVec // by size
+	boot          *prometheus.HistogramVec // by size
+	place         *prometheus.HistogramVec // by size, purpose
+	assignToStart *prometheus.HistogramVec // by size
+	execution     *prometheus.HistogramVec // by size
+	github        *prometheus.CounterVec   // by code
 }
 
 func (m *metricsPart) open() {
 	m.wait = prometheus.NewHistogramVec(prometheus.HistogramOpts{
-		Name: "runherd_job_wait_seconds", Help: "Time that GitHub jobs spent in the queue until a VM started to work on them.",
+		Name: "runherd_job_wait_seconds", Help: "Time that GitHub jobs spent in the queue until runner assignment, using GitHub's timestamps when available.",
 		Buckets: []float64{1, 2, 5, 10, 20, 30, 60, 120, 300, 600, 1800, 3600, 7200},
 	}, []string{"size"})
 	m.boot = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name: "runherd_vm_boot_seconds", Help: "Time from choosing a machine for a VM until the VM was ready.",
 		Buckets: []float64{1, 2, 3, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 300},
+	}, []string{"size"})
+	m.place = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name: "runherd_vm_place_seconds", Help: "Time from creating a VM record until it was placed on a machine (scheduler wait), on the server clock. Warm preboot VMs use purpose=warm.",
+		Buckets: []float64{0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600, 1800, 3600},
+	}, []string{"size", "purpose"})
+	m.assignToStart = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name: "runherd_vm_assign_to_start_seconds", Help: "Time from persisting a GitHub VM assignment (JIT runner config) until the server first observed job start (non-refused agent job report or GitHub job-started message) for that VM, on the server clock. Excludes warm-pool idle time.",
+		Buckets: []float64{1, 2, 3, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 300, 600},
+	}, []string{"size"})
+	m.execution = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name: "runherd_vm_execution_seconds", Help: "Time from observed job start until the server recorded runner exit or GitHub job completion for a GitHub VM, on the server clock.",
+		Buckets: []float64{1, 5, 10, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200, 14400, 21600},
 	}, []string{"size"})
 	m.github = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "runherd_github_requests_total", Help: "Requests to GitHub by the class of the answer's status code, or error when there was no answer.",
@@ -44,7 +59,42 @@ func (m *metricsPart) open() {
 		m.github.WithLabelValues(code) // so that the first one is seen as a change
 	}
 	m.registry = prometheus.NewRegistry()
-	m.registry.MustRegister(m.wait, m.boot, m.github, collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	m.registry.MustRegister(m.wait, m.boot, m.place, m.assignToStart, m.execution, m.github, collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+}
+
+// observeDuration records end-start when both timestamps are set and not inverted.
+func observeDuration(h *prometheus.HistogramVec, start, end time.Time, size string) {
+	if start.IsZero() || end.IsZero() || end.Before(start) {
+		return
+	}
+	h.WithLabelValues(size).Observe(end.Sub(start).Seconds())
+}
+
+func (m *metricsPart) observeJobWait(size string, wait time.Duration) {
+	m.wait.WithLabelValues(size).Observe(max(0, wait).Seconds())
+}
+
+// observeInstance records VM stage durations from synchronous fleet save
+// transitions. It runs under the fleet's lock, so it must not mutate prev or
+// next, do I/O, or call back into the fleet.
+//
+// No registration metric (ReadyAt to AssignedAt) is emitted because claimed
+// warm VMs retain their preboot ReadyAt and have no persisted ClaimedAt.
+func (m *metricsPart) observeInstance(prev, next store.Instance) {
+	if prev.PlacedAt.IsZero() && !next.PlacedAt.IsZero() && next.Purpose != "" {
+		if !next.CreatedAt.IsZero() && !next.PlacedAt.Before(next.CreatedAt) {
+			m.place.WithLabelValues(next.Size, string(next.Purpose)).Observe(next.PlacedAt.Sub(next.CreatedAt).Seconds())
+		}
+	}
+	if prev.ReadyAt.IsZero() && !next.ReadyAt.IsZero() {
+		observeDuration(m.boot, next.PlacedAt, next.ReadyAt, next.Size)
+	}
+	if prev.StartedAt.IsZero() && !next.StartedAt.IsZero() && next.Purpose == api.PurposeGitHub {
+		observeDuration(m.assignToStart, next.AssignedAt, next.StartedAt, next.Size)
+	}
+	if prev.FinishedAt.IsZero() && !next.FinishedAt.IsZero() && next.Purpose == api.PurposeGitHub && (next.Result != nil || next.RunnerDone) && next.Reason == "" {
+		observeDuration(m.execution, next.StartedAt, next.FinishedAt, next.Size)
+	}
 }
 
 // run answers Prometheus. There is no sign-in, so only Prometheus should be able

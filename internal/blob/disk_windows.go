@@ -2,7 +2,10 @@ package blob
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"unsafe"
 
@@ -90,4 +93,40 @@ func rotates(_ context.Context, dir string) (bool, error) {
 	err = windows.DeviceIoControl(h, ioctlStorageQueryProperty, (*byte)(unsafe.Pointer(&query)), uint32(unsafe.Sizeof(query)),
 		(*byte)(unsafe.Pointer(&answer)), uint32(unsafe.Sizeof(answer)), &n, nil)
 	return answer.penalty, err
+}
+
+// diskID returns the volume GUID path for dir (or its nearest existing parent).
+// Returns ok=false when the identity cannot be determined reliably.
+func diskID(dir string) (string, bool) {
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", false
+	}
+	for {
+		_, err := os.Stat(dir)
+		if err == nil {
+			break
+		}
+		parent := filepath.Dir(dir)
+		if !errors.Is(err, fs.ErrNotExist) || parent == dir {
+			return "", false
+		}
+		dir = parent
+	}
+	path, err := windows.UTF16PtrFromString(dir)
+	if err != nil {
+		return "", false
+	}
+	mount, volume := make([]uint16, max(len(dir)+2, windows.MAX_PATH+1)), make([]uint16, 64)
+	if err := windows.GetVolumePathName(path, &mount[0], uint32(len(mount))); err != nil {
+		return "", false
+	}
+	if err := windows.GetVolumeNameForVolumeMountPoint(&mount[0], &volume[0], uint32(len(volume))); err != nil {
+		return "", false
+	}
+	vol := strings.ToLower(strings.TrimSuffix(windows.UTF16ToString(volume), `\`))
+	if vol == "" {
+		return "", false
+	}
+	return "vol:" + vol, true
 }

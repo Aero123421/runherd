@@ -37,12 +37,13 @@ const icmp = "1"
 
 // policy is what all guests may reach.
 type policy struct {
-	subnet netip.Prefix // of the guests and the host
-	host   netip.Addr
-	port   int // the guest port of the host
-	dns    []netip.Addr
-	reach  api.Reach
-	own    []netip.Prefix // addresses of this machine that are public or allowed, with their networks
+	subnet   netip.Prefix // of the guests and the host
+	host     netip.Addr
+	port     int // the guest port of the host
+	localDNS bool
+	dns      []netip.Addr
+	reach    api.Reach
+	own      []netip.Prefix // addresses of this machine that are public or allowed, with their networks
 }
 
 // rules returns the port ACLs of the guest with the given address. A guest whose
@@ -66,10 +67,18 @@ func (p policy) rules(guest netip.Addr, dhcp bool) []rule {
 		add(rule{Direction: outbound, Action: allow, Protocol: "UDP", LocalPort: "68", RemoteIPAddress: host, RemotePort: "67"})
 		add(rule{Direction: inbound, Action: allow, Protocol: "UDP", LocalPort: "68", RemoteIPAddress: host, RemotePort: "67"})
 	}
-	for _, server := range p.dns {
+	if p.localDNS {
 		for _, protocol := range []string{"UDP", "TCP"} {
 			for _, direction := range []int{outbound, inbound} {
-				add(rule{Direction: direction, Action: allow, Protocol: protocol, LocalIPAddress: self, RemoteIPAddress: server.String(), RemotePort: "53"})
+				add(rule{Direction: direction, Action: allow, Protocol: protocol, LocalIPAddress: self, RemoteIPAddress: host, RemotePort: "53"})
+			}
+		}
+	} else {
+		for _, server := range p.dns {
+			for _, protocol := range []string{"UDP", "TCP"} {
+				for _, direction := range []int{outbound, inbound} {
+					add(rule{Direction: direction, Action: allow, Protocol: protocol, LocalIPAddress: self, RemoteIPAddress: server.String(), RemotePort: "53"})
+				}
 			}
 		}
 	}
@@ -84,6 +93,13 @@ func (p policy) rules(guest netip.Addr, dhcp bool) []rule {
 		if alone := netip.PrefixFrom(a.Addr(), a.Addr().BitLen()); !slices.Contains(p.reach.Allow, alone) {
 			add(rule{Direction: outbound, Action: deny, RemoteIPAddress: text(alone)})
 		}
+	}
+	// The host and guest subnet denials above take precedence. The switch
+	// admits replies only for connections opened by this guest.
+	if ap := p.reach.AllowProxy; vm.ProxyEndpoint(ap, p.reach.Block) {
+		add(rule{Direction: outbound, Action: allow, Protocol: "TCP", LocalIPAddress: self,
+			RemoteIPAddress: ap.Addr().String(), RemotePort: strconv.Itoa(int(ap.Port())),
+			Stateful: true, IdleSessionTimeout: 3600})
 	}
 	for _, network := range p.reach.Allow {
 		for _, direction := range []int{outbound, inbound} {

@@ -3,11 +3,15 @@ package github
 import (
 	"cmp"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"log/slog"
 	"math"
 	"math/rand/v2"
+	"net"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -49,8 +53,9 @@ const (
 	// scale set at GitHub, or deleted its runner group.
 	checkEvery = 10 * time.Minute
 	// creating stands in for a scale set's number from just before it is made at
-	// GitHub until GitHub's answer is safe. If a crash comes in between, a scale
-	// set of our name is ours.
+	// GitHub until GitHub's answer is safe. Because GitHub's scale set API has
+	// no reliable owner field, a matching remote set found while creating is
+	// left untouched for explicit resolution.
 	creating = -1
 )
 
@@ -90,12 +95,23 @@ type worker struct {
 	troubles     [2]string // of the connection and of the upkeep
 }
 
+type pendingKey struct{ target, label string }
+
 // run keeps the scale set going until ctx ends or, when it is to be left, until
 // it is deleted.
 func (w *worker) run(ctx context.Context) {
 	// GitHub's client may repeat a request once. More would only delay our own
 	// repetitions, which know what the request was for.
 	ctx, cancel := context.WithCancel(scaleset.WithRequestRetry(ctx, func(c *scaleset.RetryConfig) { c.Max = 1 }))
+	// Register before the first database refresh so an operator resolving the
+	// group between connect and the retry delay cannot be missed.
+	var resolved chan struct{}
+	if w.set.RemoteID == creating && w.set.Group == "" {
+		key := pendingKey{w.target.ID, w.label}
+		resolved = make(chan struct{})
+		w.c.pendingWake.Store(key, resolved)
+		defer w.c.pendingWake.CompareAndDelete(key, resolved)
+	}
 	var upkeep sync.WaitGroup
 	defer upkeep.Wait()
 	defer cancel()
@@ -117,8 +133,13 @@ func (w *worker) run(ctx context.Context) {
 			wait = 20*time.Second + rand.N(20*time.Second)
 		}
 		w.trouble(ctx, 0, err)
-		if sleep(ctx, wait) != nil {
+		select {
+		case <-ctx.Done():
 			return
+		case <-resolved:
+			resolved = nil
+			retry = backoff{}
+		case <-time.After(wait):
 		}
 	}
 }
@@ -134,14 +155,23 @@ func (w *worker) enter(ctx context.Context) error {
 
 func (w *worker) exit() { <-w.lock }
 
-// save changes the record of the scale set.
-func (w *worker) save(ctx context.Context, change func(*store.ScaleSet)) error {
+// saveRemote publishes the remote identity only after the database accepts it.
+// A failed write of the creation marker must not change the next reconciliation.
+func (w *worker) saveRemote(ctx context.Context, remoteID int, group string) error {
 	if err := w.enter(ctx); err != nil {
 		return err
 	}
 	defer w.exit()
-	change(w.set)
-	return w.put(ctx)
+	if w.gone {
+		return nil
+	}
+	next := *w.set
+	next.RemoteID, next.Group = remoteID, group
+	if err := w.c.DB.PutScaleSet(ctx, &next); err != nil {
+		return err
+	}
+	w.set.RemoteID, w.set.Group = remoteID, group
+	return nil
 }
 
 func (w *worker) put(ctx context.Context) error {
@@ -149,6 +179,18 @@ func (w *worker) put(ctx context.Context) error {
 		return nil
 	}
 	return w.c.DB.PutScaleSet(ctx, w.set)
+}
+
+func (w *worker) putSet(ctx context.Context, next *store.ScaleSet) error {
+	if w.gone {
+		return nil
+	}
+	if err := w.c.DB.PutScaleSet(ctx, next); err != nil {
+		return err
+	}
+	// Do not overwrite immutable identity fields (e.g. ID) read without w.lock.
+	w.set.Assigned, w.set.Available, w.set.LastMessageID, w.set.SeenAt = next.Assigned, next.Available, next.LastMessageID, next.SeenAt
+	return nil
 }
 
 // trouble keeps what is wrong for people to see. The connection (0) and the
@@ -168,12 +210,22 @@ func (w *worker) trouble(ctx context.Context, who int, cause error) {
 	text = cmp.Or(w.troubles[0], w.troubles[1])
 	changed := text != w.set.Error
 	var err error
-	if changed {
-		w.set.Error, w.set.ErrorAt = text, time.Time{}
+	if changed && !w.gone {
+		errAt := time.Time{}
 		if text != "" {
-			w.set.ErrorAt = time.Now().UTC()
+			errAt = time.Now().UTC()
 		}
-		err = w.put(ctx)
+		var updated *store.ScaleSet
+		updated, err = w.c.DB.UpdateScaleSet(ctx, w.set.ID, func(cur *store.ScaleSet) error {
+			cur.Error, cur.ErrorAt = text, errAt
+			return nil
+		})
+		if errors.Is(err, store.ErrNotFound) {
+			w.set.Error, w.set.ErrorAt = text, errAt
+			err = w.put(ctx)
+		} else if err == nil {
+			w.set.RemoteID, w.set.Group, w.set.Error, w.set.ErrorAt = updated.RemoteID, updated.Group, updated.Error, updated.ErrorAt
+		}
 	}
 	w.exit()
 	if changed && err == nil {
@@ -182,6 +234,22 @@ func (w *worker) trouble(ctx context.Context, who int, cause error) {
 	if err != nil && ctx.Err() == nil {
 		w.log.Error("could not store an error", "error", err)
 	}
+}
+
+// syncPendingFromDB refreshes RemoteID and Group when this worker holds a
+// legacy pending record (RemoteID == -1, Group == "") so it picks up
+// admin-confirmed recovery and never overwrites Group back to empty.
+// Caller holds w.lock.
+func (w *worker) syncPendingFromDB(ctx context.Context) error {
+	if w.gone || w.set.RemoteID != creating || w.set.Group != "" {
+		return nil
+	}
+	cur, err := w.c.DB.ScaleSet(ctx, w.target.ID, w.label)
+	if err != nil {
+		return err
+	}
+	w.set.RemoteID, w.set.Group = cur.RemoteID, cur.Group
+	return nil
 }
 
 // connect opens a session and listens until something breaks. It returns nil
@@ -220,6 +288,28 @@ func (w *worker) connect(ctx context.Context) error {
 	return err
 }
 
+// remote returns the in-memory remote identity under w.lock.
+func (w *worker) remote(ctx context.Context) (remoteID int, group string, err error) {
+	if err := w.enter(ctx); err != nil {
+		return 0, "", err
+	}
+	defer w.exit()
+	return w.set.RemoteID, w.set.Group, nil
+}
+
+// syncRemote refreshes a legacy pending record (RemoteID == -1, Group == "")
+// from the database and returns the snapshot of RemoteID and Group under w.lock.
+func (w *worker) syncRemote(ctx context.Context) (remoteID int, group string, err error) {
+	if err := w.enter(ctx); err != nil {
+		return 0, "", err
+	}
+	defer w.exit()
+	if err := w.syncPendingFromDB(ctx); err != nil {
+		return 0, "", err
+	}
+	return w.set.RemoteID, w.set.Group, nil
+}
+
 // open makes sure that the scale set is there and opens a session. It returns
 // nothing when the scale set is to be left and is gone already.
 func (w *worker) open(ctx context.Context) (*scaleset.MessageSessionClient, error) {
@@ -236,12 +326,16 @@ func (w *worker) open(ctx context.Context) (*scaleset.MessageSessionClient, erro
 	if err != nil || !exists {
 		return nil, err
 	}
+	remoteID, _, err := w.remote(ctx)
+	if err != nil {
+		return nil, err
+	}
 	// Whoever stops us now still waits a moment for GitHub's answer, so that the
 	// session can be closed. Otherwise nobody else gets one for minutes.
 	asking, cancel := context.WithTimeout(context.WithoutCancel(ctx), setupFor)
 	defer cancel()
 	defer context.AfterFunc(ctx, func() { time.AfterFunc(5*time.Second, cancel) })()
-	session, err := w.client.MessageSessionClient(asking, w.set.RemoteID, w.c.owner)
+	session, err := w.client.MessageSessionClient(asking, remoteID, w.c.owner)
 	if errors.Is(err, scaleset.ConflictError) {
 		return nil, errHeld
 	}
@@ -252,17 +346,35 @@ func (w *worker) open(ctx context.Context) (*scaleset.MessageSessionClient, erro
 // is one, which there need not be when it is to be left.
 //
 // It never touches a scale set that this server did not make: ours is the one
-// with the number on record, whatever its name.
+// with the number on record, whatever its name. Because the scaleset API
+// exposes no reliable owner identity on RunnerScaleSet, an ambiguous prior
+// creation never adopts, updates, or deletes an existing remote scale set.
 func (w *worker) ensure(ctx context.Context) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, setupFor)
 	defer cancel()
-	group, err := w.group(ctx)
+	remoteID, recordedGroup, err := w.syncRemote(ctx)
+	if err != nil {
+		return false, err
+	}
+	wasCreating := remoteID == creating
+	if wasCreating {
+		if recordedGroup == "" {
+			return false, w.pendingUnknownGroup()
+		}
+		recorded := w.normGroup(recordedGroup)
+		target := w.normGroup(w.groupName(remoteID, recordedGroup))
+		if !w.leave && recorded != target {
+			w.log.Warn("a pending scale set creation in another runner group was left unresolved", "recorded_group", recorded, "group", target)
+			return false, w.pendingOtherGroup(recorded, target)
+		}
+	}
+	group, err := w.group(ctx, remoteID, recordedGroup)
 	if err != nil {
 		return false, err
 	}
 	var have *scaleset.RunnerScaleSet
-	if w.set.RemoteID > 0 {
-		have, err = w.client.GetRunnerScaleSetByID(ctx, w.set.RemoteID)
+	if remoteID > 0 {
+		have, err = w.client.GetRunnerScaleSetByID(ctx, remoteID)
 		if err != nil && !errors.Is(err, scaleset.NotFoundError) {
 			return false, err
 		}
@@ -273,14 +385,20 @@ func (w *worker) ensure(ctx context.Context) (bool, error) {
 		if have, err = w.client.GetRunnerScaleSet(ctx, group, w.label); err != nil {
 			return false, err
 		}
-		ours := have != nil && (have.ID == w.set.RemoteID || w.set.RemoteID == creating)
-		if !ours && w.set.RemoteID != 0 {
-			if w.set.RemoteID > 0 && !w.leave {
+		if wasCreating && have != nil {
+			recorded := w.normGroup(recordedGroup)
+			w.log.Warn("leaving an existing scale set alone after an ambiguous creation", "remote_id", have.ID, "recorded_group", recorded)
+			return false, w.ambiguousCreate(have.ID, recorded)
+		}
+		ours := have != nil && remoteID > 0 && have.ID == remoteID
+		if !ours && remoteID > 0 {
+			if !w.leave {
 				w.log.Warn("somebody deleted the scale set at GitHub")
 			}
 			if err := w.lost(ctx); err != nil {
 				return false, err
 			}
+			remoteID, recordedGroup = 0, ""
 		}
 		if !ours && have != nil && !w.leave {
 			return false, w.foreign()
@@ -290,7 +408,7 @@ func (w *worker) ensure(ctx context.Context) (bool, error) {
 		}
 	}
 	if w.leave {
-		return true, w.save(ctx, func(s *store.ScaleSet) { s.RemoteID = have.ID })
+		return true, w.saveRemote(ctx, have.ID, cmp.Or(recordedGroup, w.normGroup(w.groupName(remoteID, recordedGroup))))
 	}
 	want := &scaleset.RunnerScaleSet{
 		Name: w.label, RunnerGroupID: group, Labels: []scaleset.Label{{Name: w.label}},
@@ -298,30 +416,100 @@ func (w *worker) ensure(ctx context.Context) (bool, error) {
 		// job would only cost time.
 		RunnerSetting: scaleset.RunnerSetting{DisableUpdate: true},
 	}
+	groupName := w.normGroup(w.groupName(remoteID, recordedGroup))
 	if have == nil {
-		if err := w.save(ctx, func(s *store.ScaleSet) { s.RemoteID = creating }); err != nil {
-			return false, err
+		if !wasCreating {
+			if err := w.saveRemote(ctx, creating, groupName); err != nil {
+				return false, err
+			}
+			remoteID, recordedGroup = creating, groupName
 		}
-		have, err = w.client.CreateRunnerScaleSet(ctx, want)
+		// Never let the SDK replay POST /runnerscalesets: after a lost response
+		// or 5xx on a committed create, a retry gets 409 Conflict and hides the
+		// ambiguous outcome.
+		createCtx := scaleset.WithRequestRetry(ctx, func(c *scaleset.RetryConfig) { c.Max = 0 })
+		have, err = w.client.CreateRunnerScaleSet(createCtx, want)
 		if err != nil {
-			if status, _ := said(err); status/100 == 4 { // GitHub made none
-				err = errors.Join(err, w.save(ctx, func(s *store.ScaleSet) { s.RemoteID = 0 }))
+			if wasCreating {
+				if isConflict(err) {
+					return false, w.ambiguousCreate(0, w.normGroup(recordedGroup))
+				}
+				return false, err
+			}
+			if definiteNoCreate(err) {
+				saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				err = errors.Join(err, w.saveRemote(saveCtx, 0, ""))
+				cancel()
 			}
 			return false, err
 		}
+		if have == nil || have.ID <= 0 {
+			return false, errors.New("GitHub created a scale set without returning its ID")
+		}
+		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		err = w.saveRemote(saveCtx, have.ID, groupName)
+		cancel()
+		return err == nil, err
 	} else if have.RunnerGroupID != group || !have.RunnerSetting.DisableUpdate || len(have.Labels) != 1 || have.Labels[0].Name != w.label {
 		if have, err = w.client.UpdateRunnerScaleSet(ctx, have.ID, want); err != nil {
 			return false, err
 		}
 	}
-	return true, w.save(ctx, func(s *store.ScaleSet) { s.RemoteID, s.Group = have.ID, w.source.policy.RunnerGroup })
+	return true, w.saveRemote(ctx, have.ID, groupName)
+}
+
+func (w *worker) groupName(remoteID int, recordedGroup string) string {
+	if w.leave && remoteID == creating && recordedGroup != "" {
+		return recordedGroup
+	}
+	return w.source.policy.RunnerGroup
+}
+
+func (w *worker) normGroup(name string) string {
+	if isRepo(w.target.Name) || name == "" {
+		return scaleset.DefaultRunnerGroup
+	}
+	return name
+}
+
+func isConflict(err error) bool {
+	status, _ := said(err)
+	return status == http.StatusConflict || errors.Is(err, scaleset.ConflictError)
+}
+
+// definiteNoCreate reports whether an error from an unretried
+// CreateRunnerScaleSet call either proves no scale set was created or is a
+// conflict that must be honored instead of adopting a potentially unrelated one.
+func definiteNoCreate(err error) bool {
+	if strings.Contains(err.Error(), "failed to create new actions service request:") ||
+		strings.Contains(err.Error(), "validating runner scale set:") ||
+		strings.Contains(err.Error(), "failed to marshal runner scale set:") {
+		return true
+	}
+	status, _ := said(err)
+	if status/100 == 4 && status != http.StatusRequestTimeout {
+		return true
+	}
+	if errors.Is(err, scaleset.BadRequestError) || errors.Is(err, scaleset.UnauthorizedError) ||
+		errors.Is(err, scaleset.NotFoundError) || errors.Is(err, scaleset.ConflictError) {
+		return true
+	}
+	if opErr, ok := errors.AsType[*net.OpError](err); ok && opErr.Op == "dial" {
+		return true
+	}
+	var verifyErr *tls.CertificateVerificationError
+	var unknownAuthErr x509.UnknownAuthorityError
+	var hostnameErr x509.HostnameError
+	var invalidErr x509.CertificateInvalidError
+	return errors.As(err, &verifyErr) || errors.As(err, &unknownAuthErr) ||
+		errors.As(err, &hostnameErr) || errors.As(err, &invalidErr)
 }
 
 // group returns GitHub's number for the runner group. The default one is 1, and
 // repositories have no other.
-func (w *worker) group(ctx context.Context) (int, error) {
-	name := w.source.policy.RunnerGroup
-	if w.leave && w.set.RemoteID != creating { // the number will do
+func (w *worker) group(ctx context.Context, remoteID int, recordedGroup string) (int, error) {
+	name := w.groupName(remoteID, recordedGroup)
+	if w.leave && remoteID != creating { // the number will do
 		name = ""
 	}
 	if name == "" || name == scaleset.DefaultRunnerGroup || isRepo(w.target.Name) {
@@ -340,6 +528,142 @@ func (w *worker) group(ctx context.Context) (int, error) {
 func (w *worker) foreign() error {
 	return problem(fmt.Sprintf("%s already has a scale set named %q that this server did not make, so it is left alone. Another Runherd server or Actions Runner Controller uses the name. Give your sizes other names, give this App a runner_group of its own, or delete the other one here if nobody needs it: %s",
 		w.target.Name, w.label, settings(&w.target, "/actions/runners")))
+}
+
+func (w *worker) ambiguousCreate(remoteID int, group string) error {
+	what, other := "Runherd will create a new one", "If it belongs to another server, give your sizes other names or use another runner_group."
+	if w.leave {
+		what, other = "Runherd will finish removing its record", "If it belongs to another server, leave it there."
+	}
+	if remoteID > 0 {
+		return problem(fmt.Sprintf("A previous attempt to create a scale set named %q in %s (runner group %q) had an unknown result, and a scale set with that name exists now (ID %d). Because GitHub's scale set API does not record which server created it, Runherd leaves it alone and will not adopt, update, or delete it. If it was left behind by this server, delete it here and %s: %s. %s",
+			w.label, w.target.Name, group, remoteID, what, settings(&w.target, "/actions/runners"), other))
+	}
+	return problem(fmt.Sprintf("A previous attempt to create a scale set named %q in %s (runner group %q) had an unknown result, and creating it again conflicted with an existing scale set. Because GitHub's scale set API does not record which server created it, Runherd will not adopt, update, or delete it. Check %s and delete it if it was left behind by this server. %s",
+		w.label, w.target.Name, group, settings(&w.target, "/actions/runners"), other))
+}
+
+var (
+	// ErrScaleSetNotPending reports that a scale set is not awaiting resolution
+	// of an interrupted creation (RemoteID != -1).
+	ErrScaleSetNotPending = errors.New("scale set is not pending creation")
+	// ErrScaleSetGroupConflict reports that a pending scale set already recorded
+	// a different runner group.
+	ErrScaleSetGroupConflict = errors.New("pending scale set already recorded a different runner group")
+	// ErrScaleSetInvalid reports invalid input for pending scale set recovery.
+	ErrScaleSetInvalid = errors.New("invalid pending scale set recovery request")
+)
+
+// PendingScaleSetOptions describes an administrator-confirmed recovery for a
+// scale set left with an unknown creation outcome (RemoteID == -1), such as a
+// legacy record whose runner group was not recorded.
+type PendingScaleSetOptions struct {
+	TargetID  string
+	Label     string
+	Group     string
+	Confirmed bool
+}
+
+// CheckPendingScaleSet validates opts against db and returns the target and
+// normalized runner group without modifying the store.
+func CheckPendingScaleSet(ctx context.Context, db *store.Store, opts PendingScaleSetOptions) (*store.Target, string, error) {
+	target, _, group, err := checkPendingScaleSet(ctx, db, opts)
+	return target, group, err
+}
+
+func validatePendingScaleSet(target *store.Target, set *store.ScaleSet, label, rawGroup string) (string, error) {
+	if set.RemoteID != creating {
+		return "", fmt.Errorf("%w: scale set %q in %s has remote_id=%d", ErrScaleSetNotPending, label, target.Name, set.RemoteID)
+	}
+	group := strings.TrimSpace(rawGroup)
+	if isRepo(target.Name) {
+		if group != "" && group != scaleset.DefaultRunnerGroup {
+			return "", fmt.Errorf("%w: repository %s only has runner group %q, not %q", ErrScaleSetInvalid, target.Name, scaleset.DefaultRunnerGroup, group)
+		}
+		group = scaleset.DefaultRunnerGroup
+	} else if group == "" {
+		return "", fmt.Errorf("%w: runner group is required to resolve pending scale set %q in %s", ErrScaleSetInvalid, label, target.Name)
+	}
+	if set.Group != "" {
+		existing := set.Group
+		if isRepo(target.Name) {
+			existing = scaleset.DefaultRunnerGroup
+		}
+		if existing != group {
+			return "", fmt.Errorf("%w: scale set %q in %s already recorded runner group %q, refusing to replace with %q", ErrScaleSetGroupConflict, label, target.Name, existing, group)
+		}
+	}
+	return group, nil
+}
+
+func checkPendingScaleSet(ctx context.Context, db *store.Store, opts PendingScaleSetOptions) (*store.Target, *store.ScaleSet, string, error) {
+	if !opts.Confirmed {
+		return nil, nil, "", fmt.Errorf("%w: pending scale set recovery requires explicit administrator confirmation", ErrScaleSetInvalid)
+	}
+	if opts.TargetID == "" || opts.Label == "" {
+		return nil, nil, "", fmt.Errorf("%w: target ID and label are required", ErrScaleSetInvalid)
+	}
+	target, err := db.Target(ctx, opts.TargetID)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	set, err := db.ScaleSet(ctx, opts.TargetID, opts.Label)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	group, err := validatePendingScaleSet(target, set, opts.Label, opts.Group)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	return target, set, group, nil
+}
+
+// ResolvePendingScaleSet records the administrator-verified runner group for a
+// pending scale set (RemoteID == -1) so reconciliation can check that group.
+// It keeps RemoteID at -1 and never adopts, updates, or deletes any remote
+// scale set; the next ensure will still refuse to proceed if a matching remote
+// scale set exists in that group.
+func ResolvePendingScaleSet(ctx context.Context, db *store.Store, opts PendingScaleSetOptions) error {
+	target, set, _, err := checkPendingScaleSet(ctx, db, opts)
+	if err != nil {
+		return err
+	}
+	_, err = db.UpdateScaleSet(ctx, set.ID, func(cur *store.ScaleSet) error {
+		group, err := validatePendingScaleSet(target, cur, opts.Label, opts.Group)
+		if err != nil {
+			return err
+		}
+		cur.Group = group
+		return nil
+	})
+	return err
+}
+
+// ResolvePendingScaleSet calls ResolvePendingScaleSet on the controller's store
+// and wakes reconciliation.
+func (c *Controller) ResolvePendingScaleSet(ctx context.Context, opts PendingScaleSetOptions) error {
+	if err := ResolvePendingScaleSet(ctx, c.DB, opts); err != nil {
+		return err
+	}
+	if wake, ok := c.pendingWake.LoadAndDelete(pendingKey{opts.TargetID, opts.Label}); ok {
+		close(wake.(chan struct{}))
+	}
+	c.Refresh()
+	return nil
+}
+
+func (w *worker) pendingUnknownGroup() error {
+	groupArg := " --group <RUNNER_GROUP>"
+	if isRepo(w.target.Name) {
+		groupArg = ""
+	}
+	return problem(fmt.Sprintf("A previous attempt to create a scale set named %q in %s had an unknown result, and its runner group was not recorded. Because GitHub's scale set API does not record which server created it, Runherd leaves any matching scale set alone and will not adopt, update, or delete it. Check %s (all runner groups for an organization) and remove any orphaned scale set named %q that belonged to this server and has no active jobs, then run: runherd github resolve-pending %s %s%s --confirm",
+		w.label, w.target.Name, settings(&w.target, "/actions/runners"), w.label, w.target.Name, w.label, groupArg))
+}
+
+func (w *worker) pendingOtherGroup(recorded, current string) error {
+	return problem(fmt.Sprintf("A previous attempt to create a scale set named %q in %s in runner group %q had an unknown result, and runner_group is now %q. Runherd will not abandon the pending creation or create a second scale set until it is resolved. Change runner_group back to %q to resolve it (deleting any orphaned scale set named %q there if needed): %s",
+		w.label, w.target.Name, recorded, current, recorded, w.label, settings(&w.target, "/actions/runner-groups")))
 }
 
 // lost makes a fresh start after GitHub has dropped the scale set, and with it
@@ -368,15 +692,15 @@ func (w *worker) lost(ctx context.Context) error {
 			return err
 		}
 	}
-	if err := w.closeJobs(ctx, api.JobQueued, api.JobAssigned, api.JobRunning); err != nil {
+	if err := w.closeJobs(ctx, true, api.JobQueued, api.JobAssigned, api.JobRunning); err != nil {
 		return err
 	}
-	w.set.RemoteID, w.set.Assigned, w.set.Available = 0, 0, 0
+	w.set.RemoteID, w.set.Group, w.set.LastMessageID, w.set.Assigned, w.set.Available = 0, "", 0, 0, 0
 	return w.put(ctx)
 }
 
 // closeJobs ends the records of jobs that GitHub no longer knows here.
-func (w *worker) closeJobs(ctx context.Context, states ...api.JobState) error {
+func (w *worker) closeJobs(ctx context.Context, resetMsg bool, states ...api.JobState) error {
 	for {
 		open, err := w.c.DB.Jobs(ctx, store.JobFilter{ScaleSetID: w.set.ID, States: states, Limit: 500})
 		if err != nil || len(open) == 0 {
@@ -385,6 +709,9 @@ func (w *worker) closeJobs(ctx context.Context, states ...api.JobState) error {
 		for _, j := range open {
 			advance(j, api.JobCompleted, time.Time{})
 			j.Result = "gone"
+			if resetMsg {
+				j.LastMsgID, j.LastMsgParts = 0, 0
+			}
 			if err := w.c.DB.PutJob(ctx, j); err != nil {
 				return err
 			}
@@ -396,7 +723,11 @@ func (w *worker) closeJobs(ctx context.Context, states ...api.JobState) error {
 func (w *worker) remove(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, setupFor)
 	defer cancel()
-	if err := w.client.DeleteRunnerScaleSet(ctx, w.set.RemoteID); err != nil && !errors.Is(err, scaleset.NotFoundError) {
+	remoteID, _, err := w.remote(ctx)
+	if err != nil {
+		return err
+	}
+	if err := w.client.DeleteRunnerScaleSet(ctx, remoteID); err != nil && !errors.Is(err, scaleset.NotFoundError) {
 		return err
 	}
 	if err := w.lost(ctx); err != nil {
@@ -432,11 +763,14 @@ func (w *worker) listen(ctx context.Context, session *scaleset.MessageSessionCli
 	for {
 		var err error
 		if !w.leave && time.Since(checked) > checkEvery {
-			id := w.set.RemoteID
-			if _, err = w.ensure(ctx); err == nil {
-				checked = time.Now()
-				if w.set.RemoteID != id {
-					return errReopen
+			var id int
+			if id, _, err = w.remote(ctx); err == nil {
+				if _, err = w.ensure(ctx); err == nil {
+					checked = time.Now()
+					var newID int
+					if newID, _, err = w.remote(ctx); err == nil && newID != id {
+						return errReopen
+					}
 				}
 			}
 		}
@@ -475,11 +809,33 @@ func (w *worker) done(ctx context.Context, session *scaleset.MessageSessionClien
 	return session.DeleteMessage(ctx, m.MessageID)
 }
 
+const (
+	jobMsgCompleted uint8 = 1 << iota
+	jobMsgAvailable
+	jobMsgAssigned
+	jobMsgStarted
+)
+
+const (
+	msgUnseen uint8 = iota
+	msgRunningNow
+	msgAlreadyDone
+)
+
+type jobMsgKey struct {
+	requestID int64
+	part      uint8
+}
+
 func (w *worker) record(ctx context.Context, m *scaleset.RunnerScaleSetMessage) error {
 	if err := w.enter(ctx); err != nil {
 		return err
 	}
 	defer w.exit()
+	if m.MessageID > 0 && m.MessageID == w.set.LastMessageID {
+		return nil
+	}
+	seen := map[jobMsgKey]uint8{}
 	// One message can tell a job's whole life. Offers come after completions,
 	// because GitHub takes a job back that no runner has picked up in time, and
 	// offers it again.
@@ -488,30 +844,62 @@ func (w *worker) record(ctx context.Context, m *scaleset.RunnerScaleSetMessage) 
 		if err != nil {
 			return err
 		}
-		if err := w.job(ctx, j.JobMessageBase, func(r *store.Job) {
+		var finishInstance bool
+		if err := w.jobMsg(ctx, m.MessageID, jobMsgCompleted, j.JobMessageBase, seen, func(r *store.Job, already bool) bool {
+			if already {
+				// Retry Fleet.Finished only if this completion is still the job's current state.
+				finishInstance = instance != "" && r.State == api.JobCompleted && r.InstanceID == instance
+				return false
+			}
+			if staleCompletion(r, j.FinishTime) {
+				// Retry Fleet.Finished only if this exact completion is still
+				// the job's current state (PutJob succeeded before Finished failed).
+				finishInstance = instance != "" && r.State == api.JobCompleted && r.InstanceID == instance && !j.FinishTime.IsZero() && r.LastFinishedAt.Equal(j.FinishTime)
+				return false
+			}
 			advance(r, api.JobCompleted, j.FinishTime)
+			if !j.FinishTime.IsZero() && j.FinishTime.After(r.LastFinishedAt) {
+				r.LastFinishedAt = j.FinishTime.UTC()
+			}
 			r.Result = strings.ToLower(j.Result)
 			r.InstanceID = cmp.Or(instance, r.InstanceID)
+			finishInstance = instance != ""
+			return true
 		}); err != nil {
 			return err
 		}
-		if instance != "" {
+		if finishInstance {
 			if err := w.c.Fleet.Finished(ctx, instance); err != nil && !errors.Is(err, store.ErrNotFound) {
 				return err
 			}
 		}
 	}
 	for _, j := range m.JobAvailableMessages {
-		if err := w.job(ctx, j.JobMessageBase, func(r *store.Job) {
-			if r.State == api.JobCompleted {
-				reopen(r)
+		if err := w.jobMsg(ctx, m.MessageID, jobMsgAvailable, j.JobMessageBase, seen, func(r *store.Job, already bool) bool {
+			if already {
+				return false
 			}
+			if r.State != api.JobCompleted {
+				return false
+			}
+			if !j.FinishTime.IsZero() && !r.LastFinishedAt.IsZero() && j.FinishTime.Before(r.LastFinishedAt) {
+				return false
+			}
+			reopen(r)
+			return true
 		}); err != nil {
 			return err
 		}
 	}
 	for _, j := range m.JobAssignedMessages {
-		if err := w.job(ctx, j.JobMessageBase, func(r *store.Job) { advance(r, api.JobAssigned, j.ScaleSetAssignTime) }); err != nil {
+		if err := w.jobMsg(ctx, m.MessageID, jobMsgAssigned, j.JobMessageBase, seen, func(r *store.Job, already bool) bool {
+			if already {
+				return false
+			}
+			prev := r.State
+			advance(r, api.JobAssigned, j.ScaleSetAssignTime)
+			return r.State != prev
+		}); err != nil {
 			return err
 		}
 	}
@@ -521,33 +909,65 @@ func (w *worker) record(ctx context.Context, m *scaleset.RunnerScaleSetMessage) 
 			return err
 		}
 		var jobID string
-		if err := w.job(ctx, j.JobMessageBase, func(r *store.Job) {
+		var startInstance bool
+		if err := w.jobMsg(ctx, m.MessageID, jobMsgStarted, j.JobMessageBase, seen, func(r *store.Job, already bool) bool {
+			jobID = r.ID
+			if already {
+				startInstance = instance != "" && r.State == api.JobRunning && r.InstanceID == instance
+				return false
+			}
+			prevState, prevInst := r.State, r.InstanceID
 			advance(r, api.JobRunning, j.RunnerAssignTime)
-			r.InstanceID, jobID = cmp.Or(instance, r.InstanceID), r.ID
+			if r.State == api.JobRunning && prevState != api.JobRunning || r.InstanceID == "" {
+				r.InstanceID = cmp.Or(instance, r.InstanceID)
+			}
+			startInstance = instance != ""
+			return r.State != prevState || r.InstanceID != prevInst
 		}); err != nil {
 			return err
 		}
-		if instance != "" {
+		if startInstance {
 			if err := w.c.Fleet.Started(ctx, instance, jobID); err != nil && !errors.Is(err, store.ErrNotFound) {
 				return err
 			}
 		}
 	}
+	next := *w.set
 	if s := m.Statistics; s != nil {
-		w.set.Assigned, w.set.Available, w.counted = s.TotalAssignedJobs, s.TotalAvailableJobs, true
+		next.Assigned, next.Available = s.TotalAssignedJobs, s.TotalAvailableJobs
 	}
-	w.set.SeenAt = time.Now().UTC()
+	if m.MessageID > 0 {
+		next.LastMessageID = m.MessageID
+	}
+	next.SeenAt = time.Now().UTC()
+	if err := w.putSet(ctx, &next); err != nil {
+		return err
+	}
+	if m.Statistics != nil {
+		w.counted = true
+	}
 	select {
 	case w.news <- struct{}{}:
 	default:
 	}
-	return w.put(ctx)
+	return nil
 }
 
-// job creates or changes the record of one job.
-func (w *worker) job(ctx context.Context, m scaleset.JobMessageBase, change func(*store.Job)) error {
+// staleCompletion reports whether a JobCompleted message belongs to an earlier
+// attempt than the latest GitHub completion timestamp already recorded.
+func staleCompletion(r *store.Job, finish time.Time) bool {
+	return !finish.IsZero() && !r.LastFinishedAt.IsZero() && !finish.After(r.LastFinishedAt)
+}
+
+// jobMsg creates or changes the record of one job, recording which phases of
+// msgID have already been persisted so a redelivery (including with zero
+// FinishTime after a PutScaleSet failure or restart) never replays them or
+// emits JobStarted twice.
+func (w *worker) jobMsg(ctx context.Context, msgID int, part uint8, m scaleset.JobMessageBase, seen map[jobMsgKey]uint8, change func(*store.Job, bool) bool) error {
+	created := false
 	r, err := w.c.DB.JobByRequest(ctx, w.set.ID, m.RunnerRequestID)
 	if errors.Is(err, store.ErrNotFound) {
+		created = true
 		r, err = &store.Job{
 			ID: id.New("job"), ScaleSetID: w.set.ID, TargetID: w.target.ID, RequestID: m.RunnerRequestID,
 			Label: w.label, Repo: m.OwnerName + "/" + m.RepositoryName, Name: m.JobDisplayName,
@@ -558,8 +978,40 @@ func (w *worker) job(ctx context.Context, m scaleset.JobMessageBase, change func
 	if err != nil {
 		return err
 	}
-	change(r)
-	return w.c.DB.PutJob(ctx, r)
+	key := jobMsgKey{requestID: m.RunnerRequestID, part: part}
+	firstForCall := seen[key] == msgUnseen
+	already := seen[key] == msgAlreadyDone
+	if firstForCall {
+		if !created && msgID > 0 && r.LastMsgID == msgID && r.LastMsgParts&part != 0 {
+			seen[key] = msgAlreadyDone
+			already = true
+		} else {
+			seen[key] = msgRunningNow
+		}
+	}
+	prevState := r.State
+	changed := change(r, already)
+	markMsg := false
+	if msgID > 0 && firstForCall && !already {
+		if r.LastMsgID != msgID {
+			r.LastMsgID, r.LastMsgParts = msgID, 0
+		}
+		if r.LastMsgParts&part == 0 {
+			r.LastMsgParts |= part
+			markMsg = true
+		}
+	}
+	if !created && !changed && !markMsg {
+		return nil
+	}
+	if err := w.c.DB.PutJob(ctx, r); err != nil {
+		return err
+	}
+	if !already && w.c.JobStarted != nil && prevState != api.JobRunning && r.State == api.JobRunning {
+		queued, started := cmp.Or(m.QueueTime, r.QueuedAt), cmp.Or(m.RunnerAssignTime, r.StartedAt)
+		w.c.JobStarted(w.label, max(0, started.Sub(queued)))
+	}
+	return nil
 }
 
 // at prefers GitHub's clock, so that a job's times fit together even when ours is
@@ -796,7 +1248,7 @@ func (w *worker) checkDrift(ctx context.Context) error {
 		return false
 	}
 	if over(&w.idleSince, w.set.Assigned == 0) {
-		if err := w.closeJobs(ctx, api.JobAssigned, api.JobRunning); err != nil {
+		if err := w.closeJobs(ctx, false, api.JobAssigned, api.JobRunning); err != nil {
 			return err
 		}
 	}
@@ -908,8 +1360,13 @@ func (w *worker) shrink(ctx context.Context, n int, waiting, ready, idle []store
 }
 
 // dismiss ends a VM whose runner waits for a job, unless GitHub says that it has
-// got one.
+// got one or its runner identity is missing (for example after restoring an
+// older record).
 func (w *worker) dismiss(ctx context.Context, i *store.Instance, end func() error) (gone bool, err error) {
+	if i.Runner == "" && i.RunnerID == 0 {
+		w.log.Warn("refusing to dismiss assigned VM with unknown runner identity", "instance", i.ID)
+		return false, nil
+	}
 	err = w.removeRunner(ctx, i)
 	if errors.Is(err, scaleset.JobStillRunningError) {
 		return false, nil
@@ -952,6 +1409,9 @@ func (w *worker) clean(ctx context.Context, left []*store.Instance) error {
 func (w *worker) removeRunner(ctx context.Context, i *store.Instance) error {
 	runner := i.RunnerID
 	if runner == 0 {
+		if i.Runner == "" {
+			return errors.New("cannot verify runner without a name or ID")
+		}
 		ref, err := w.client.GetRunnerByName(ctx, i.Runner)
 		if err != nil {
 			return err

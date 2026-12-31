@@ -3,6 +3,8 @@ package fleet
 import (
 	"cmp"
 	"context"
+	"errors"
+	"maps"
 	"slices"
 	"time"
 
@@ -16,7 +18,10 @@ import (
 func (f *Fleet) AddAgent(ctx context.Context, row *store.Agent) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if err := f.db.PutAgent(ctx, row); err != nil {
+	if f.uncertain != nil {
+		return f.uncertainErr()
+	}
+	if err := f.noteWriteError(f.db.PutAgent(ctx, row)); err != nil {
 		return err
 	}
 	f.agents[row.ID] = newAgent(row)
@@ -28,19 +33,24 @@ func (f *Fleet) AddAgent(ctx context.Context, row *store.Agent) error {
 func (f *Fleet) UpdateAgent(ctx context.Context, id string, change func(*store.Agent) error) (*store.Agent, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.uncertain != nil {
+		return nil, f.uncertainErr()
+	}
 	a := f.agents[id]
 	if a == nil {
 		return nil, store.ErrNotFound
 	}
 	row, err := f.db.UpdateAgent(ctx, id, change)
 	if err != nil {
-		return nil, err
+		return nil, f.noteWriteError(err)
 	}
 	row.Facts, row.State = a.row.Facts, a.row.State
 	a.row = row
 	a.poke()
 	f.touch()
-	return row, nil
+	cp := *row
+	cp.Labels = maps.Clone(row.Labels)
+	return &cp, nil
 }
 
 // Agent returns a machine's record, or nil.
@@ -59,17 +69,23 @@ func (f *Fleet) Agent(id string) *store.Agent {
 func (f *Fleet) RemoveAgent(ctx context.Context, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.uncertain != nil {
+		return f.uncertainErr()
+	}
 	a := f.agents[id]
 	if a == nil {
 		return store.ErrNotFound
 	}
-	if err := f.db.DeleteAgent(ctx, id); err != nil {
+	// A previous removal may have committed without a reply. Reconcile
+	// memory with the missing row but surface the mismatch to the caller.
+	err := f.noteWriteError(f.db.DeleteAgent(ctx, id))
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
 	a.poke()
 	delete(f.agents, id)
 	f.touch()
-	return nil
+	return err
 }
 
 // Machines describes all machines for people.
@@ -81,17 +97,15 @@ func (f *Fleet) Machines() []api.Machine {
 	for _, a := range f.agents {
 		m := api.Machine{
 			ID: a.row.ID, Name: a.row.Name, Labels: a.row.Labels,
-			Online: a.online(now), LastSeen: a.seen, Drained: a.row.Drained, DrainReason: a.row.DrainReason,
+			Online: (!a.unsynced || a.heard) && a.online(now), LastSeen: a.seen, Drained: a.row.Drained, DrainReason: a.row.DrainReason,
 			Facts: a.row.Facts, State: a.row.State, NoGitHubSince: a.noGitHub, Used: a.row.State.Building,
 		}
 		if now.Before(a.restUntil) {
 			m.RestingSince, m.RestingUntil, m.RestReason = a.failedAt, a.restUntil, a.failure
 		}
-		for _, i := range f.live {
-			if i.AgentID == a.row.ID {
-				m.Used = m.Used.Add(i.Resources)
-				m.Instances++
-			}
+		for _, i := range f.byAgent[a.row.ID] {
+			m.Used = m.Used.Add(i.Resources)
+			m.Instances++
 		}
 		out = append(out, m)
 	}

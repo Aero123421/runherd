@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,9 +18,27 @@ import (
 	"github.com/Aero123421/runherd/internal/vm"
 )
 
+// SyncSession numbers both startup probes and complete inventories in order.
+// The host passes the session to the agent after the hypervisor is ready.
+type SyncSession struct {
+	generation uint64
+	session    string
+	seq        uint64
+}
+
+// Stamp assigns the next sequence number before sending a report.
+func (s *SyncSession) Stamp(r *api.SyncRequest) {
+	if s.session == "" {
+		s.session = id.New("ses")
+	}
+	s.seq++
+	r.Generation, r.Session, r.Seq = s.generation, s.session, s.seq
+}
+
 // Options are the parts an agent is made of.
 type Options struct {
 	Link    *Link
+	Session SyncSession
 	VMDir   string // records of running VMs
 	Backend vm.Backend
 	// GuestBinary returns the runherd-guest program for a platform.
@@ -45,9 +64,11 @@ type Cache interface {
 	// ServeGuest answers a request below /guest/v1/cache/. The caller has
 	// checked which VM it is and has removed its token.
 	ServeGuest(w http.ResponseWriter, r *http.Request, instance string)
-	// Volume finds a cached volume and brings it onto this machine. The path is
-	// empty when there is none.
-	Volume(ctx context.Context, instance string, req api.AttachRequest) (resp api.AttachResponse, path string, err error)
+	// PrepareVolume finds a cached volume, brings it onto this machine, and pins
+	// it until finish is called. The path is empty when there is none. Passing
+	// true to finish keeps the pin until the VM ends and logs the restore once;
+	// passing false releases this caller's pin without logging.
+	PrepareVolume(ctx context.Context, instance string, req api.AttachRequest) (resp api.AttachResponse, path string, finish func(attached bool), err error)
 	// Ended is called once a VM is gone.
 	Ended(instance string)
 	// Lines are printed at the end of the VM's job.
@@ -99,6 +120,13 @@ func (a *Agent) VMs() (n int) {
 
 // Run works until ctx ends. VMs go on without it.
 func (a *Agent) Run(ctx context.Context) error {
+	if a.Session.generation == 0 {
+		session, err := a.Link.BeginSync()
+		if err != nil {
+			return err
+		}
+		a.Session = session
+	}
 	listener, address, err := a.Backend.Listen(ctx, api.GuestPort)
 	if err != nil {
 		return err
@@ -147,14 +175,13 @@ var ErrRemoved = errors.New("the server has removed this machine; add it again w
 // request and sends the new state; the server answers when something changes on
 // its side.
 func (a *Agent) sync(ctx context.Context) error {
-	session := id.New("ses")
 	pause, removed := time.Second, 0
-	for seq := uint64(1); ctx.Err() == nil; seq++ {
+	for ctx.Err() == nil {
 		req, err := a.request(ctx)
 		if err != nil {
 			return err
 		}
-		req.Session, req.Seq = session, seq
+		a.Session.Stamp(&req)
 		resp, err := a.poll(ctx, req)
 		switch {
 		case ctx.Err() != nil:
@@ -221,7 +248,12 @@ func (a *Agent) poll(ctx context.Context, req api.SyncRequest) (*api.SyncRespons
 		ctx, stop := context.WithTimeout(ctx, api.MaxPoll+20*time.Second)
 		defer stop()
 		resp := &api.SyncResponse{}
-		_, err := a.Link.Do(ctx, http.MethodPost, "/agent/v1/sync", req, resp)
+		_, err := a.Link.do(ctx, http.MethodPost, "/agent/v1/sync", req, resp, func(got bool) error {
+			if !got || strings.TrimSpace(resp.Revision) == "" || resp.Instances == nil {
+				return errors.New("the server gave an incomplete sync response")
+			}
+			return nil
+		})
 		done <- result{resp, err}
 	}()
 	select {
@@ -266,20 +298,44 @@ func (a *Agent) request(ctx context.Context) (api.SyncRequest, error) {
 
 // apply works towards what the server wants.
 func (a *Agent) apply(ctx context.Context, resp *api.SyncResponse) {
+	if resp == nil {
+		return
+	}
+	wanted := make(map[string]bool, len(resp.Instances))
+	for _, spec := range resp.Instances {
+		wanted[spec.ID] = true
+	}
+	// Apply cancellations immediately before network configuration or image work
+	// so removed VMs stop accepting requests and start tearing down right away.
+	a.mu.Lock()
+	a.wanted = wanted
+	a.sweep(ctx)
+	a.mu.Unlock()
+
 	a.reach = &resp.Settings.Reach
 	a.configure(ctx)
 	a.Backend.Images().Want(resp.Settings)
+
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.proxy = resp.Settings.Proxy
-	a.wanted = make(map[string]bool, len(resp.Instances))
 	for _, spec := range resp.Instances {
-		a.wanted[spec.ID] = true
 		i := a.instances[spec.ID]
 		if i == nil {
 			i = a.create(ctx, spec)
 		}
 		i.assign(spec.Assignment)
+		if i.Status.AssignmentReceived && i.assignment == nil && i.AssignmentID != "" &&
+			i.HandedAt.IsZero() && i.Status.Job == nil && i.Status.Phase != api.PhaseRunning &&
+			!i.gone && !i.Unwanted {
+			if i.set(api.PhaseFailed, "the assignment could not be restored") {
+				a.Log.Warn("a VM lost its assignment and cannot be restored", "instance", i.Spec.ID, "assignment", i.AssignmentID)
+				a.poke()
+			}
+		}
+		if !i.initPending && !i.destroyed && i.save != nil && i.seq > i.savedSeq {
+			a.schedulePersist(i)
+		}
 	}
 	a.sweep(ctx)
 	a.revision = resp.Revision

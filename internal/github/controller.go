@@ -55,6 +55,11 @@ type Controller struct {
 	// Watch gets between the controller and HTTP's transport, for somebody who
 	// wants to see the traffic. It may be nil.
 	Watch func(http.RoundTripper) http.RoundTripper
+	// JobStarted, when set, runs synchronously after the first successfully
+	// persisted transition of a GitHub job to running, with its size label and
+	// queue wait. It runs under the worker's lock, so it must not do I/O or call
+	// back into the controller or fleet.
+	JobStarted func(size string, wait time.Duration)
 
 	once  sync.Once
 	kick  chan struct{}
@@ -63,6 +68,9 @@ type Controller struct {
 	errorMu  sync.Mutex
 	problems map[string]string // what is wrong with a target as a whole, by ID
 	apps     map[string]status // by name
+
+	// Only workers restoring a legacy scale set need an administrative wake-up.
+	pendingWake sync.Map // pendingKey -> chan struct{}
 
 	// Only Run uses these.
 	sources []*source

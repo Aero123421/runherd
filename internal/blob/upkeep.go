@@ -119,10 +119,10 @@ func (s *Store) demoteOld(ctx context.Context, t *tier) {
 			old = append(old, p)
 		}
 	}
-	s.mu.Unlock()
 	slices.SortFunc(old, func(a, b *place) int {
 		return cmp.Or(cmp.Compare(b.b.size, a.b.size), cmp.Compare(a.b.digest, b.b.digest))
 	})
+	s.mu.Unlock()
 	s.evacuate(ctx, old, now, false)
 }
 
@@ -154,22 +154,68 @@ func (s *Store) evacuate(ctx context.Context, blobs []*place, since time.Time, f
 		b := p.b
 		unused := func() bool { return ctx.Err() == nil && b.pins == 0 && !b.used.After(since) }
 		s.mu.Lock()
-		goes, safe := unused(), !p.t.hdd && b.hdd != nil
+		goes, peer, pSize := unused(), b.hdd, p.size
+		if p.t.hdd {
+			peer = nil
+		}
+		safe := peer != nil
 		s.mu.Unlock()
-		if goes && !safe && !p.t.hdd && b.size >= demoteMin {
-			err := s.demote(ctx, p, force)
+		var checkPeer *place
+		if goes && peer != nil {
+			ok, err := s.verifyPeer(peer, p)
+			if err != nil {
+				goes, safe = false, false
+				if !isOneOf(err, diskBroken) {
+					failed = err
+				}
+			} else {
+				safe = ok
+				if safe {
+					checkPeer = peer
+				}
+			}
+		}
+		var err error
+		if goes && !safe && !p.t.hdd && pSize >= demoteMin {
+			err = s.demote(ctx, p, force)
 			safe = err == nil
 			if !safe && !errors.Is(err, ErrFull) && !isOneOf(err, diskBroken) {
 				failed = err
 			}
 		}
-		if goes && (safe || force) {
-			s.drop(p, unused)
+		canDrop := safe || (force && (err == nil || errors.Is(err, ErrFull) || isOneOf(err, diskBroken)))
+		if goes && canDrop {
+			requireHDD := !p.t.hdd && safe
+			s.drop(p, func() bool {
+				if !unused() {
+					return false
+				}
+				if checkPeer != nil {
+					return b.hdd == checkPeer && !checkPeer.t.failed.Load() && checkPeer.synced && checkPeer.verified
+				}
+				if requireHDD && !b.doomed {
+					return b.hdd != nil && !b.hdd.t.failed.Load() && b.hdd.synced && b.hdd.verified
+				}
+				return true
+			})
 		}
 	}
 	if failed != nil && ctx.Err() == nil {
 		s.log.Warn("could not move blobs to an HDD", "error", failed)
 	}
+}
+
+// verifyPeer hashes peer and confirms it is still durable on disk before
+// relying on it to drop p from the SSD.
+func (s *Store) verifyPeer(peer, _ *place) (safe bool, err error) {
+	intact, _, verifyErr := s.verifyPlace(peer)
+	if verifyErr != nil || !intact {
+		return false, verifyErr
+	}
+	s.mu.Lock()
+	safe = peer.b.on(peer.t) == peer && !peer.t.failed.Load() && peer.synced && peer.verified
+	s.mu.Unlock()
+	return safe, nil
 }
 
 // demote copies a blob from an SSD to an HDD. Only with force other blobs may have
@@ -183,7 +229,7 @@ func (s *Store) demote(ctx context.Context, p *place, force bool) error {
 		return err
 	}
 	defer r.Close()
-	w, err := s.demoted(p.b.size, force)
+	w, err := s.demoted(r.Size(), force)
 	if err != nil {
 		return err
 	}
@@ -210,10 +256,26 @@ func (s *Store) demote(ctx context.Context, p *place, force bool) error {
 		return err
 	}
 	if digest != p.b.digest {
-		s.corrupt(p)
-		return nil
+		intact, corrupt, verifyErr := s.verifyPlace(p)
+		if verifyErr != nil {
+			return verifyErr
+		}
+		if corrupt {
+			return nil
+		}
+		if !intact {
+			s.mu.Lock()
+			gone := p.b.on(p.t) != p
+			s.mu.Unlock()
+			if gone {
+				return nil
+			}
+			return ErrDigest
+		}
+		s.log.Warn("a copy to the hard disk did not match its digest, but the source copy is intact; leaving it on disk", "digest", p.b.digest, "path", p.t.path)
+		return ErrDigest
 	}
-	_, err = w.publish(digest, p.b.size, true)
+	_, err = w.publish(digest, w.end, true)
 	return err
 }
 

@@ -29,7 +29,8 @@ delete table arp runherd
 // Traffic from guests is checked twice, before anything else has seen it and again
 // when it is forwarded: a port forwarding of somebody else may lead from a private
 // address to a public one, or the other way round. The chain output keeps back what
-// services of this machine announce to all its neighbours.
+// services of this machine announce to all its neighbours. A reply can outlive
+// the guest route, in which case it must not follow the default route.
 var rules = template.Must(template.New("").Parse(noRules + `
 table inet runherd {
 	set guests {
@@ -44,6 +45,9 @@ table inet runherd {
 		type ipv4_addr
 		flags interval
 		auto-merge
+	}
+	set proxy {
+		type ipv4_addr . inet_service
 	}
 	set dns {
 		type ipv4_addr
@@ -74,10 +78,15 @@ table inet runherd {
 		iifname . ether saddr . ip saddr @guests goto checked_guest
 		drop
 	}
+	chain allow_closed {
+		ip daddr @allowed return
+		meta l4proto tcp ip daddr . tcp dport @proxy return
+		reject with icmp type admin-prohibited
+	}
 	chain checked_guest {
 		ip daddr {{.Host}} accept
 		fib daddr type != unicast reject with icmp type admin-prohibited
-		ip daddr @closed ip daddr != @allowed reject with icmp type admin-prohibited
+		ip daddr @closed jump allow_closed
 	}
 	chain dstnat {
 		type nat hook prerouting priority dstnat - 10; policy accept;
@@ -103,6 +112,7 @@ table inet runherd {
 	chain output {
 		type filter hook output priority filter; policy accept;
 		oifname "rh*" fib daddr type != unicast drop
+		ip saddr {{.Host}} ip daddr {{.Subnet}} oifname != "lo" oifname != "rh*" drop
 	}
 	chain forward {
 		type filter hook forward priority filter; policy accept;
@@ -113,7 +123,7 @@ table inet runherd {
 	}
 	chain outbound {
 		oifname "rh*" reject with icmp type admin-prohibited
-		ip daddr @closed ip daddr != @allowed reject with icmp type admin-prohibited
+		ip daddr @closed jump allow_closed
 		ct state invalid drop
 		ct state new add @to_internet { ip saddr ct count over 8192 } reject with icmp type admin-prohibited
 		tcp flags syn tcp option maxseg size set rt mtu
@@ -136,8 +146,22 @@ table arp runherd {
 }
 `))
 
+func (n *Network) allowedProxy() netip.AddrPort {
+	ap := n.reach.AllowProxy
+	if !vm.ProxyEndpoint(ap, n.reach.Block) || ap.Addr() == n.host || n.subnet.Contains(ap.Addr()) || slices.Contains(n.local, ap.Addr()) {
+		return netip.AddrPort{}
+	}
+	return *ap
+}
+
 // script is what nft has to do to set all rules.
 func (n *Network) script() (string, error) {
+	script, _, err := n.scriptWithProxy()
+	return script, err
+}
+
+func (n *Network) scriptWithProxy() (string, netip.AddrPort, error) {
+	proxy := n.allowedProxy()
 	var s strings.Builder
 	err := rules.Execute(&s, map[string]any{
 		"Subnet": n.subnet, "Host": n.host, "Ports": n.ports,
@@ -146,13 +170,14 @@ func (n *Network) script() (string, error) {
 	for number := range n.guests {
 		s.WriteString(n.element("add", number))
 	}
-	return s.String(), err
+	return s.String(), proxy, err
 }
 
 // load replaces all rules at once; nothing gets through in between.
 func (n *Network) load() error {
 	n.listing = ""
-	script, err := n.script()
+	n.loadedProxy = netip.AddrPort{}
+	script, proxy, err := n.scriptWithProxy()
 	if err != nil {
 		return err
 	}
@@ -162,6 +187,7 @@ func (n *Network) load() error {
 	if n.listing = list(); n.listing == "" {
 		return errors.New("cannot read the firewall rules for guests, although nft has just set them")
 	}
+	n.loadedProxy = proxy
 	return nil
 }
 
@@ -174,7 +200,18 @@ func (n *Network) change(script string) error {
 	return n.load()
 }
 
-// sets fills the sets of networks anew.
+// updateSets replaces the dynamic-free policy sets without recreating the table,
+// preserving dynamic rate-limit and connection-count sets.
+func (n *Network) updateSets() error {
+	proxy := n.allowedProxy()
+	if err := n.change(n.sets()); err != nil {
+		return err
+	}
+	n.loadedProxy = proxy
+	return nil
+}
+
+// sets fills the sets of networks and proxy anew.
 func (n *Network) sets() string {
 	fill := func(set string, networks []netip.Prefix) string {
 		script := "flush set inet runherd " + set + "\n"
@@ -187,7 +224,11 @@ func (n *Network) sets() string {
 		}
 		return script + "add element inet runherd " + set + " { " + strings.Join(list, ", ") + " }\n"
 	}
-	return fill("closed", n.closed()) + fill("allowed", n.reach.Allow)
+	proxy := "flush set inet runherd proxy\n"
+	if ap := n.allowedProxy(); ap.IsValid() {
+		proxy += fmt.Sprintf("add element inet runherd proxy { %s . %d }\n", ap.Addr(), ap.Port())
+	}
+	return fill("closed", n.closed()) + fill("allowed", n.reach.Allow) + proxy
 }
 
 // closed returns the networks that guests cannot reach unless they are allowed.

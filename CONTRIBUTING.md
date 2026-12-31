@@ -28,8 +28,23 @@ more when they can:
 | `RUNHERD_TEST_SLOW=1` | run GitLab's own test for plugins against ours, about 20 seconds |
 | `RUNHERD_TEST_ROOT=1` | as root, test the firewall, QEMU and the program inside VMs in namespaces of their own, and the cache on small disks that fill up, fail or lose power; needs nftables, iptables, QEMU, erofs-utils, node, `mkfs.ext4` and `mkfs.xfs` |
 
+`TestVolumes` and `TestVolumesInContainer` mount regular files as EROFS images. Use Linux 6.12 or newer with
+`CONFIG_EROFS_FS_BACKED_BY_FILE=y`. Set `TMPDIR` to a directory on a filesystem that supports these mounts.
+For example, use `TMPDIR=/var/tmp` when that directory is on ext4 and the default temporary directory gives
+a “block device required” error. Check the inner test output for skips when running the namespace tests.
+
 `test/e2e` runs a whole installation in one process, with a fake GitHub and VMs that are really processes. Start there
 when you change how things fit together.
+
+To measure one scheduling pass with a full fleet, run
+
+```bash
+go test -run '^$' -bench '^BenchmarkPlaceScale$' -benchmem -count=3 ./internal/fleet
+```
+
+Each case simulates 100, 500 or 1,000 machines with four running VMs and one pending request per machine. The queue
+mixes GitHub and GitLab jobs with machine labels. The two modes exercise default scheduling and minimum job counts.
+The benchmark measures placement in memory. It excludes database writes, network traffic and VM startup.
 
 ## Style
 

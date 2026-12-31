@@ -332,14 +332,53 @@ func (w *Writer) publish(digest string, size int64, copied bool) (api.BlobState,
 		}
 		return !t.hdd
 	}
+	checkExisting := func() *place {
+		b := s.blobs[digest]
+		if b == nil || (copied && b.doomed) {
+			return nil
+		}
+		if p := *b.slot(t); p != nil {
+			return p
+		}
+		if !copied && t.hdd {
+			return b.best()
+		}
+		return nil
+	}
 	synced := copied && t.hdd
 	file, rest := name(digest, synced), w.file
 
-	t.mu.Lock()
+	// A copy previously verified by this process may have changed on disk.
+	// Check the copy that would make us discard the new file, then confirm
+	// it is still the same place after reacquiring the locks.
+	var checked *place
+	var keep bool
+	for {
+		t.mu.Lock()
+		s.mu.Lock()
+		existing := checkExisting()
+		keep = needed()
+		s.mu.Unlock()
+		if existing == nil || existing == checked {
+			break
+		}
+		t.mu.Unlock()
+		intact, _, verifyErr := s.verifyPlace(existing)
+		if s.ctx.Err() != nil {
+			t.mu.Lock()
+			w.release(rest)
+			t.mu.Unlock()
+			return api.BlobState{}, context.Cause(s.ctx)
+		}
+		if verifyErr != nil {
+			if s.quarantinePlace(existing) {
+				s.log.Warn("could not check an existing blob before replacing it; quarantining it", "digest", digest, "path", existing.t.path, "error", verifyErr)
+			}
+		} else if intact {
+			checked = existing
+		}
+	}
 	defer t.mu.Unlock()
-	s.mu.Lock()
-	keep := needed()
-	s.mu.Unlock()
 	var err error
 	if keep {
 		if err = t.root.Mkdir(path.Dir(file), 0o700); err == nil || errors.Is(err, fs.ErrExist) {
@@ -356,8 +395,18 @@ func (w *Writer) publish(digest string, size int64, copied bool) (api.BlobState,
 	s.mu.Lock()
 	// Another disk may have got the blob meanwhile, or somebody deleted it.
 	var p *place
-	if keep && err == nil && needed() {
-		p = s.put(t, digest, size, used, synced)
+	if keep && err == nil {
+		// Rename replaced this path, even if a different disk won the race.
+		s.clearQuarantinedLocked(t, digest, synced)
+		if needed() {
+			p = s.put(t, digest, size, used, synced)
+			if p != nil {
+				p.verified = true
+				if p.b.best() == p {
+					p.b.size = size
+				}
+			}
+		}
 	}
 	b := s.blobs[digest]
 	if b != nil && !copied {
@@ -378,6 +427,7 @@ func (w *Writer) publish(digest string, size int64, copied bool) (api.BlobState,
 		delete(s.transfers, digest)
 	}
 	s.mu.Unlock()
+	s.saveQuarantine(t)
 	w.release(rest)
 	return state, s.check(t, err)
 }

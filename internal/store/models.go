@@ -2,6 +2,9 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -21,8 +24,13 @@ type Agent struct {
 	// from PrevSerial, which stays valid until the agent has used the new one.
 	CertSerial string
 	PrevSerial string
-	CreatedAt  time.Time
-	LastSeen   time.Time
+	// Persist the generation on every agent restart and checkpoint its
+	// sequence with LastSeen so a new leader can reject earlier reports.
+	SyncGeneration uint64 `json:",omitempty"`
+	SyncSession    string `json:",omitempty"`
+	SyncSeq        uint64 `json:",omitempty"`
+	CreatedAt      time.Time
+	LastSeen       time.Time
 }
 
 // JoinToken lets machines enroll.
@@ -53,37 +61,41 @@ type Target struct {
 
 // ScaleSet is GitHub's name for "all runners with this label".
 type ScaleSet struct {
-	ID        string
-	TargetID  string
-	Label     string
-	RemoteID  int
-	Group     string
-	Assigned  int // jobs GitHub counts as ours, running ones included
-	Available int // jobs GitHub still offers
-	SeenAt    time.Time
-	Error     string
-	ErrorAt   time.Time
+	ID            string
+	TargetID      string
+	Label         string
+	RemoteID      int
+	Group         string
+	LastMessageID int // last GitHub message fully persisted for this scale set
+	Assigned      int // jobs GitHub counts as ours, running ones included
+	Available     int // jobs GitHub still offers
+	SeenAt        time.Time
+	Error         string
+	ErrorAt       time.Time
 }
 
 // Job is one CI job.
 type Job struct {
-	ID         string
-	ScaleSetID string
-	TargetID   string
-	RequestID  int64
-	Label      string
-	Repo       string // owner/name
-	Name       string
-	Workflow   string // workflow file and ref
-	Event      string
-	RunID      int64
-	State      api.JobState
-	Result     string
-	InstanceID string
-	QueuedAt   time.Time
-	AssignedAt time.Time
-	StartedAt  time.Time
-	FinishedAt time.Time
+	ID             string
+	ScaleSetID     string
+	TargetID       string
+	RequestID      int64
+	Label          string
+	Repo           string // owner/name
+	Name           string
+	Workflow       string // workflow file and ref
+	Event          string
+	RunID          int64
+	State          api.JobState
+	Result         string
+	InstanceID     string
+	QueuedAt       time.Time
+	AssignedAt     time.Time
+	StartedAt      time.Time
+	FinishedAt     time.Time
+	LastFinishedAt time.Time // latest GitHub completion timestamp seen across attempts
+	LastMsgID      int       `json:",omitempty"` // GitHub message ID last applied to this job
+	LastMsgParts   uint8     `json:",omitempty"` // job message phases of LastMsgID already applied
 }
 
 // Instance is one VM.
@@ -121,7 +133,11 @@ type Instance struct {
 	JobID      string
 	Report     *api.JobReport
 	Result     *api.RunResult
-	Listening  bool // see api.InstanceStatus
+	// Listening is set once GitHub's runner waits for its job, or the SSH server
+	// for GitLab's.
+	Listening bool // see api.InstanceStatus
+	// Observed is set once the agent has reported this VM at least once.
+	Observed bool
 
 	CreatedAt  time.Time
 	PlacedAt   time.Time
@@ -174,11 +190,14 @@ func (s *Store) Get(ctx context.Context, key string) ([]byte, error) {
 
 // Set stores a value. A nil value deletes it.
 func (s *Store) Set(ctx context.Context, key string, value []byte) error {
+	if key == leadTokenKey {
+		return fmt.Errorf("key %q is reserved", leadTokenKey)
+	}
 	if value == nil {
-		_, err := s.db.ExecContext(ctx, s.sql("DELETE FROM kv WHERE id = ?"), key)
+		_, err := s.exec(ctx, s.sql("DELETE FROM kv WHERE id = ?"), key)
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, s.sql("INSERT INTO kv (id, value) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET value = excluded.value"), key, value)
+	_, err := s.exec(ctx, s.sql("INSERT INTO kv (id, value) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET value = excluded.value"), key, value)
 	return err
 }
 
@@ -189,6 +208,9 @@ func (s *Store) Agents(ctx context.Context) ([]*Agent, error) {
 }
 func (s *Store) Agent(ctx context.Context, id string) (*Agent, error) {
 	return agents.get(ctx, s, s.db, "id = ?", id)
+}
+func (s *Store) AgentByName(ctx context.Context, name string) (*Agent, error) {
+	return agents.get(ctx, s, s.db, "name = ?", name)
 }
 func (s *Store) PutAgent(ctx context.Context, a *Agent) error { return agents.put(ctx, s, s.db, a) }
 func (s *Store) UpdateAgent(ctx context.Context, id string, fn func(*Agent) error) (*Agent, error) {
@@ -215,6 +237,22 @@ func (s *Store) PutJoinToken(ctx context.Context, t *JoinToken) error {
 	return joinTokens.put(ctx, s, s.db, t)
 }
 
+// CheckJoinToken checks whether a token exists, is usable and passes check
+// without consuming a use.
+func (s *Store) CheckJoinToken(ctx context.Context, id string, check func(*JoinToken) error) (*JoinToken, error) {
+	t, err := joinTokens.get(ctx, s, s.db, "id = ?", id)
+	if err != nil {
+		return nil, err
+	}
+	if t.Uses < 1 || !s.now().Before(t.ExpiresAt) {
+		return nil, ErrNotFound
+	}
+	if err := check(t); err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
 // UseJoinToken takes one use of a token. check compares the secret.
 func (s *Store) UseJoinToken(ctx context.Context, id string, check func(*JoinToken) error) (*JoinToken, error) {
 	t, err := joinTokens.update(ctx, s, id, func(t *JoinToken) error {
@@ -228,6 +266,41 @@ func (s *Store) UseJoinToken(ctx context.Context, id string, check func(*JoinTok
 		return nil
 	})
 	return t, err
+}
+
+// UseJoinTokenForName takes one use of a token only if check succeeds and no
+// enrolled machine already has name. Running the uniqueness check inside the
+// same transaction avoids consuming the token on duplicate-name races.
+func (s *Store) UseJoinTokenForName(ctx context.Context, id, name string, check func(*JoinToken) error) (*JoinToken, error) {
+	var out *JoinToken
+	err := s.tx(ctx, func(q querier) error {
+		where := "id = ?"
+		if s.postgres {
+			where += " FOR UPDATE"
+		}
+		t, err := joinTokens.get(ctx, s, q, where, id)
+		if err != nil {
+			return err
+		}
+		if t.Uses < 1 || !s.now().Before(t.ExpiresAt) {
+			return ErrNotFound
+		}
+		if err := check(t); err != nil {
+			return err
+		}
+		var exists int
+		err = q.QueryRowContext(ctx, s.sql("SELECT 1 FROM agents WHERE name = ?"), name).Scan(&exists)
+		if err == nil {
+			return ErrExists
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return s.wrap(err)
+		}
+		t.Uses--
+		out = t
+		return joinTokens.put(ctx, s, q, t)
+	})
+	return out, err
 }
 
 // Targets and scale sets.
@@ -253,6 +326,9 @@ func (s *Store) ScaleSet(ctx context.Context, targetID, label string) (*ScaleSet
 }
 func (s *Store) PutScaleSet(ctx context.Context, v *ScaleSet) error {
 	return scaleSets.put(ctx, s, s.db, v)
+}
+func (s *Store) UpdateScaleSet(ctx context.Context, id string, fn func(*ScaleSet) error) (*ScaleSet, error) {
+	return scaleSets.update(ctx, s, id, fn)
 }
 func (s *Store) DeleteScaleSet(ctx context.Context, id string) error {
 	_, err := scaleSets.delete(ctx, s, s.db, "id = ?", id)
@@ -353,21 +429,57 @@ func (s *Store) Leftovers(ctx context.Context, scaleSetID string) ([]*Instance, 
 	return instances.list(ctx, s, s.db, "WHERE leftover = 1 AND scale_set_id = ? ORDER BY created_at, id", scaleSetID)
 }
 
+// pruneBatch bounds the rows removed per transaction so cleanup does not stall
+// other database work or lose all progress on cancellation.
+const pruneBatch = 500
+
 // Prune drops finished jobs and instances older than before, and what has expired.
 func (s *Store) Prune(ctx context.Context, before time.Time) error {
-	return s.tx(ctx, func(q querier) error {
-		// The index has no finished_at, but whatever was finished was queued before.
-		if _, err := jobs.delete(ctx, s, q, "state = ? AND queued_at < ? AND finished_at < ?", string(api.JobCompleted), ms(before), ms(before)); err != nil {
-			return err
-		}
-		if _, err := instances.delete(ctx, s, q, "state = ? AND created_at < ?", string(api.InstanceGone), ms(before)); err != nil {
-			return err
-		}
-		now := ms(s.now())
-		if _, err := joinTokens.delete(ctx, s, q, "expires_at < ?", now); err != nil {
-			return err
-		}
-		_, err := sessions.delete(ctx, s, q, "expires_at < ?", now)
+	// The index has no finished_at, but whatever was finished was queued before.
+	if err := s.pruneTable(ctx, jobs.name, "state = ? AND queued_at < ? AND finished_at < ?", string(api.JobCompleted), ms(before), ms(before)); err != nil {
 		return err
-	})
+	}
+	// The worker still needs the runner name until GitHub confirms removal.
+	if err := s.pruneTable(ctx, instances.name, "state = ? AND leftover = 0 AND created_at < ?", string(api.InstanceGone), ms(before)); err != nil {
+		return err
+	}
+	now := ms(s.now())
+	if err := s.pruneTable(ctx, joinTokens.name, "expires_at < ?", now); err != nil {
+		return err
+	}
+	return s.pruneTable(ctx, sessions.name, "expires_at < ?", now)
+}
+
+func (s *Store) pruneTable(ctx context.Context, name, where string, args ...any) error {
+	batch := "SELECT id FROM " + name + " WHERE " + where + " LIMIT ?"
+	if s.postgres {
+		// Lock as we select so rows that changed while we waited do not
+		// fill an entire batch and make the delete look finished.
+		batch += " FOR UPDATE"
+	}
+	query := s.sql("DELETE FROM " + name + " WHERE id IN (" + batch + ") AND " + where)
+	batchArgs := make([]any, 0, len(args)*2+1)
+	batchArgs = append(batchArgs, args...)
+	batchArgs = append(batchArgs, pruneBatch)
+	batchArgs = append(batchArgs, args...)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var n int64
+		err := s.tx(ctx, func(q querier) error {
+			res, err := q.ExecContext(ctx, query, batchArgs...)
+			if err != nil {
+				return s.wrap(err)
+			}
+			n, err = res.RowsAffected()
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return nil
+		}
+	}
 }

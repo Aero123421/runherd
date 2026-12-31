@@ -132,6 +132,8 @@ func TestInVM(t *testing.T) {
 	}
 
 	// A CD with everything the VM needs, and one that makes cloud-init start it.
+	// Mask serial-getty@ttyS0 before opening /dev/ttyS0: its Type=idle start runs
+	// TTYVHangup=yes and revokes an already-open console mid-run.
 	cd, seed := filepath.Join(dir, "cd"), filepath.Join(dir, "seed")
 	newRunner(t, filepath.Join(cd, "runner"))
 	const mac = "52:54:00:12:34:56"
@@ -144,7 +146,7 @@ func TestInVM(t *testing.T) {
 		filepath.Join(cd, "bootstrap.json"):   string(boot),
 		filepath.Join(seed, "meta-data"):      "instance-id: test\n",
 		filepath.Join(seed, "user-data"): "#cloud-config\ngrowpart: {mode: 'off'}\nresize_rootfs: false\nruncmd:\n" +
-			" - mount -o ro LABEL=RUNHERD /mnt\n - bash /mnt/test.sh > /dev/ttyS0 2>&1\n",
+			" - systemctl mask --runtime --now serial-getty@ttyS0.service\n - mount -o ro LABEL=RUNHERD /mnt\n - bash /mnt/test.sh > /dev/ttyS0 2>&1\n",
 	} {
 		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
 			t.Fatal(err)

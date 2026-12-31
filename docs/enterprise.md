@@ -95,8 +95,9 @@ signature. See [configuration.md](configuration.md#github).
 
 ## Standby servers
 
-Several servers with the same PostgreSQL database stand by for each other. One leads. When it ends, another takes over
-within seconds; when its computer loses power, within half a minute. Running jobs of GitHub go on meanwhile.
+Several servers can share a PostgreSQL database. One leads while the others stand by. After a clean shutdown,
+another server usually takes over within seconds. Running GitHub jobs continue meanwhile. See [failover and
+recovery](ha.md) for the effects of connection loss, long transactions and upgrades.
 
 ```yaml
 # server.yaml, the same on all of them
@@ -148,13 +149,16 @@ that run VMs do not work in containers.
   `runherd status` says when the VMs of a machine do not get through to GitHub.
 - **Machines** need the server, and each other on port 7444 for copies of cached data; see the
   [table of ports](install.md#ports).
-- **Proxies**: if only a proxy leads to the internet, name it for the server (`proxy` in `server.yaml`), for jobs and
-  image builds (`network.proxy`, also there), and for what each machine downloads (`proxy` in its `agent.yaml`). If its
-  address is private or in the network of your machines, it must be in `network.allow_private` too, or no VM reaches
-  it. Jobs then get wherever the proxy lets them, so it should not lead back into your network, and they can read a
-  password in its address. Docker in a VM pulls images through the proxy. Containers that a job starts by itself need
-  [Docker's own setting](https://docs.docker.com/engine/cli/proxy/), and all jobs of GitLab need `environment` in
-  `config.toml`, with `cache.runherd.internal` in `no_proxy`. The script for Windows images cannot use a proxy.
+- **Proxies** can be configured separately for server requests (`proxy` in `server.yaml`), machine downloads
+  (`proxy` in `agent.yaml`) and jobs and image builds (`network.proxy` in `server.yaml`). For a private proxy
+  give its IPv4 address and enable [`network.allow_proxy`](configuration.md#jobs-and-network) to open just
+  its TCP port. Check existing `allow_private` rules for wider access. Enforce destination restrictions on the
+  proxy itself. Jobs can read the proxy URL and any embedded credentials.
+- **Guest applications** receive proxy variables including bypasses for the agent, loopback and
+  `cache.runherd.internal`. Check the environment of the actual GitLab SSH session. If your shell or image
+  overrides it, set `environment` in `config.toml` and keep those bypasses. Docker pulls in the VM use the
+  configured proxy. Containers a job starts may need [Docker's own setting](https://docs.docker.com/engine/cli/proxy/).
+  The Windows image build script cannot use a proxy.
 - **Own certificates**: the server and the Linux images trust those in `ca_file` in `server.yaml`. Machines need them in
   the system's own list, and images for macOS and Windows in your own script.
 
@@ -187,6 +191,9 @@ so bind it to an address that only your monitoring reaches.
 |---|---|
 | `runherd_jobs{state,target,size}` | jobs that wait or run |
 | `runherd_job_wait_seconds{size}`, `runherd_vm_boot_seconds{size}` | how long jobs waited, and VMs took to start |
+| `runherd_vm_place_seconds{size,purpose}` | time from a VM request to placement, grouped by GitHub, GitLab or warm pool |
+| `runherd_vm_assign_to_start_seconds{size}` | time from assigning a GitHub runner to seeing the job start, excluding idle time in the warm pool |
+| `runherd_vm_execution_seconds{size}` | time from seeing a GitHub job start to runner exit or job completion |
 | `runherd_machine_online{machine}` | 1 or 0 |
 | `runherd_machine_room_…{machine}`, `runherd_machine_used_…{machine}` | with `cpus`, `memory_bytes` and `disk_bytes`: what VMs may take, and what they have |
 | `runherd_cache_entries`, `runherd_cache_bytes` | size of the cache |
@@ -194,5 +201,28 @@ so bind it to an address that only your monitoring reaches.
 | `runherd_image_created_timestamp_seconds{image}` | when the image in use was built |
 | `runherd_github_requests_total{code}` | answers of GitHub |
 | `runherd_database_up` | 1 or 0 |
+
+Runherd measures VM stages on the server clock as it saves each change, starting a GitHub job on the first
+non-refused agent job report or GitHub job-started event (never the agent clock). Restarting the server does not
+replay earlier changes. The execution histogram omits stopped and timed-out VMs, missing or reversed timestamps,
+and jobs with neither a non-refused agent report nor a GitHub start before finishing (for example when GitHub
+sends completion before start in one poll).
+
+`runherd_job_wait_seconds` is recorded when a GitHub job's start transition is first saved, with no replay on
+restart or duplicate messages. It uses GitHub's queue and runner-assign timestamps when both are present (falling
+back to the server clock for a missing timestamp, clamped to 0 if negative) and omits jobs whose completion was
+saved before their start, including in the same poll.
+
+These queries give the 95th percentile over the last 15 minutes for each size.
+
+```promql
+histogram_quantile(0.95, sum by (le, size) (rate(runherd_vm_place_seconds_bucket{purpose="github"}[15m])))
+histogram_quantile(0.95, sum by (le, size) (rate(runherd_vm_assign_to_start_seconds_bucket[15m])))
+histogram_quantile(0.95, sum by (le, size) (rate(runherd_vm_execution_seconds_bucket[15m])))
+```
+
+To check a single run, compare the changes in `_sum` and `_count` at `/metrics` with `runherd job list`,
+`runherd job show <id>` and the Actions timeline. A warm VM may have booted before the job was queued.
+Assignment to start includes runner registration, GitHub dispatch and the time until Runherd hears about it.
 
 Worth an alert: `runherd_machine_online == 0`, a `runherd_job_wait_seconds` that grows, an image older than two weeks.

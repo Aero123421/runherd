@@ -185,7 +185,10 @@ func (m *Manager) store(ctx context.Context, file string) (b api.BlobState, rele
 		return b, nil, explain(err)
 	}
 	_, release, err = m.o.Blobs.Pin(ctx, b.Digest)
-	return b, release, err
+	if err != nil {
+		return b, nil, err
+	}
+	return b, release, nil
 }
 
 // reader stops when its context ends.

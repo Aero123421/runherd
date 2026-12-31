@@ -1,10 +1,11 @@
 package store
 
 import (
+	"cmp"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
-	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -59,6 +60,21 @@ const (
 	// maxTries is how many entries a lookup tries for a key. One is enough unless
 	// machines are off.
 	maxTries = 100
+	// sqliteInventoryUpsertBatch bounds multi-row VALUES upserts (4 params/row ->
+	// 4,000 params, well below SQLite's 32,766 variable limit).
+	sqliteInventoryUpsertBatch = 1000
+	// sqliteInventoryDeleteBatch bounds IN (...) deletes (1 + 1,000 = 1,001 params).
+	sqliteInventoryDeleteBatch = 1000
+	// pgInventoryBatch bounds array size per UNNEST/ANY statement so memory and
+	// cancellation latency stay bounded (2-4 params per statement).
+	pgInventoryBatch = 5000
+	// inventoryCancelCheckEvery controls how often diffInventory polls ctx.Err()
+	// while scanning existing rows. Must be a power of two.
+	inventoryCancelCheckEvery = 1024
+	// lockCacheExpire serializes concurrent ExpireCache transactions on PostgreSQL
+	// so lost-entry deletion (ORDER BY id) and capacity eviction cannot deadlock
+	// each other. It shares the "rher" prefix with lockLead, lockMigrate, and lockAudit.
+	lockCacheExpire = 0x7268657200000004
 )
 
 // CacheScope is a place entries can be read from: what one ref of one
@@ -205,7 +221,7 @@ func (s *Store) UseCache(ctx context.Context, e *api.CacheEntry) error {
 	if now.Sub(e.UsedAt).Abs() < time.Hour {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, s.sql("UPDATE cache_entries SET used_at = ? WHERE id = ?"), ms(now), e.ID)
+	_, err := s.exec(ctx, s.sql("UPDATE cache_entries SET used_at = ? WHERE id = ?"), ms(now), e.ID)
 	return err
 }
 
@@ -277,6 +293,20 @@ func (s *Store) CommitCache(ctx context.Context, upload, instance, agent, digest
 		}
 		e.CreatedAt = s.now().Truncate(time.Millisecond)
 		e.UsedAt = e.CreatedAt
+		if s.postgres {
+			// Lock both lost entries sharing this digest and any existing entry
+			// for this key together in id order, matching expireCachePG's ORDER BY id
+			// locking so concurrent commits and expiry cannot deadlock.
+			if _, err := q.ExecContext(ctx,
+				`SELECT id FROM cache_entries
+					WHERE (digest = $1 AND lost_since > 0)
+						OR (kind = $2 AND repo_id = $3 AND scope = $4 AND version = $5 AND key = $6)
+					ORDER BY id
+					FOR NO KEY UPDATE`,
+				digest, string(e.Kind), repoID, e.Scope, e.Version, e.Key); err != nil {
+				return err
+			}
+		}
 		if err := q.QueryRowContext(ctx, s.sql(`INSERT INTO cache_entries (kind, repo_id, scope, key, version, repo, shared, digest, size, meta, created_at, used_at, lost_since) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
 			ON CONFLICT (kind, repo_id, scope, version, key) DO UPDATE SET repo = excluded.repo, shared = excluded.shared, digest = excluded.digest,
 				size = excluded.size, meta = excluded.meta, created_at = excluded.created_at, used_at = excluded.used_at, lost_since = 0
@@ -297,72 +327,348 @@ func (s *Store) CommitCache(ctx context.Context, upload, instance, agent, digest
 
 // AbortCache gives a reservation back.
 func (s *Store) AbortCache(ctx context.Context, upload, instance, agent string) error {
-	_, err := s.db.ExecContext(ctx, s.sql("DELETE FROM cache_uploads WHERE id = ? AND instance_id = ? AND agent_id = ?"), upload, instance, agent)
+	_, err := s.exec(ctx, s.sql("DELETE FROM cache_uploads WHERE id = ? AND instance_id = ? AND agent_id = ?"), upload, instance, agent)
 	return err
 }
 
 // AbortUploads drops the reservations of an instance that is gone.
 func (s *Store) AbortUploads(ctx context.Context, instance string) error {
-	_, err := s.db.ExecContext(ctx, s.sql("DELETE FROM cache_uploads WHERE instance_id = ?"), instance)
+	_, err := s.exec(ctx, s.sql("DELETE FROM cache_uploads WHERE instance_id = ?"), instance)
 	return err
 }
 
-// PutInventory records which blobs an agent has.
-func (s *Store) PutInventory(ctx context.Context, agent string, in api.InventoryRequest) error {
-	return s.tx(ctx, func(q querier) error {
-		blobs, removed := in.Blobs, in.Removed
-		if in.Full {
-			known, err := s.blobs(ctx, q, agent, in.From, in.To)
-			if err != nil {
-				return err
-			}
-			// Agents repeat themselves. Writing only what is new keeps the
-			// database free for others.
-			var changed []api.BlobState
-			for _, b := range blobs {
-				if known[b.Digest] != b {
-					changed = append(changed, b)
-				}
-				delete(known, b.Digest)
-			}
-			blobs, removed = changed, slices.Collect(maps.Keys(known))
-		}
-		for _, b := range blobs {
-			if _, err := q.ExecContext(ctx, s.sql(`INSERT INTO cache_blobs (digest, agent_id, tier, size, unused_since) VALUES (?, ?, ?, ?, 0)
-				ON CONFLICT (digest, agent_id) DO UPDATE SET tier = excluded.tier, size = excluded.size`), b.Digest, agent, b.Tier, b.Size); err != nil {
-				return err
-			}
-		}
-		for _, d := range removed {
-			if _, err := q.ExecContext(ctx, s.sql("DELETE FROM cache_blobs WHERE digest = ? AND agent_id = ?"), d, agent); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+type preparer interface {
+	PrepareContext(ctx context.Context, query string) (*sql.Stmt, error)
 }
 
-// blobs returns what an agent is believed to have, by digest. In hexadecimal
-// digits every database has the same order.
-func (s *Store) blobs(ctx context.Context, q querier, agent, from, to string) (map[string]api.BlobState, error) {
+func compareBlobDigest(a, b api.BlobState) int {
+	return cmp.Compare(a.Digest, b.Digest)
+}
+
+// blobRange returns the WHERE predicate and arguments for an agent's digest
+// range [from, to). In hexadecimal digits every database has the same order.
+func blobRange(agent, from, to string) (string, []any) {
 	where, args := "agent_id = ? AND digest >= ?", []any{agent, from}
 	if to != "" {
 		where, args = where+" AND digest < ?", append(args, to)
 	}
+	return where, args
+}
+
+// PutInventory records which blobs an agent has.
+func (s *Store) PutInventory(ctx context.Context, agent string, in api.InventoryRequest) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if in.Full {
+		if len(in.Blobs) == 0 {
+			return s.tx(ctx, func(q querier) error {
+				where, args := blobRange(agent, in.From, in.To)
+				_, err := q.ExecContext(ctx, s.sql("DELETE FROM cache_blobs WHERE "+where), args...)
+				return err
+			})
+		}
+		// Deduplicate outside the transaction so the write lock and PostgreSQL
+		// leader fence are not held while building the target map. Last entry wins.
+		want := make(map[string]api.BlobState, len(in.Blobs))
+		for _, b := range in.Blobs {
+			want[b.Digest] = b
+		}
+		return s.tx(ctx, func(q querier) error {
+			changed, removed, err := s.diffInventory(ctx, q, agent, in.From, in.To, want)
+			if err != nil {
+				return err
+			}
+			if len(changed) == 0 && len(removed) == 0 {
+				return nil
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if len(changed) > 1 {
+				slices.SortFunc(changed, compareBlobDigest)
+			}
+			if len(removed) > 1 {
+				slices.Sort(removed)
+			}
+			if err := s.upsertBlobs(ctx, q, agent, changed); err != nil {
+				return err
+			}
+			return s.deleteBlobs(ctx, q, agent, removed)
+		})
+	}
+	blobs, removed := normalizeInventoryDelta(in.Blobs, in.Removed)
+	return s.tx(ctx, func(q querier) error {
+		if len(blobs) == 0 && len(removed) == 0 {
+			return nil
+		}
+		if err := s.upsertBlobs(ctx, q, agent, blobs); err != nil {
+			return err
+		}
+		return s.deleteBlobs(ctx, q, agent, removed)
+	})
+}
+
+// diffInventory streams an agent's current blobs in [from, to) and computes the
+// minimal upsert and delete sets against want, consuming want in place.
+func (s *Store) diffInventory(ctx context.Context, q querier, agent, from, to string, want map[string]api.BlobState) (changed []api.BlobState, removed []string, err error) {
+	where, args := blobRange(agent, from, to)
 	rows, err := q.QueryContext(ctx, s.sql("SELECT digest, tier, size FROM cache_blobs WHERE "+where), args...)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	defer rows.Close()
-	out := map[string]api.BlobState{}
-	for rows.Next() {
+	for i := 0; rows.Next(); i++ {
+		if i&(inventoryCancelCheckEvery-1) == 0 {
+			if err := ctx.Err(); err != nil {
+				rows.Close()
+				return nil, nil, err
+			}
+		}
 		var b api.BlobState
 		if err := rows.Scan(&b.Digest, &b.Tier, &b.Size); err != nil {
-			return nil, err
+			rows.Close()
+			return nil, nil, err
 		}
-		out[b.Digest] = b
+		if w, ok := want[b.Digest]; ok {
+			delete(want, b.Digest)
+			if w != b {
+				changed = append(changed, w)
+			}
+		} else {
+			removed = append(removed, b.Digest)
+		}
 	}
-	return out, rows.Err()
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, w := range want {
+		// Match previous known[b.Digest] != b behavior for an absent zero entry.
+		if w != (api.BlobState{}) {
+			changed = append(changed, w)
+		}
+	}
+	return changed, removed, nil
+}
+
+// normalizeInventoryDelta deduplicates and sorts incremental inventory changes
+// without mutating the caller's slices. Because deletes apply after upserts,
+// digests present in both sets are only deleted; for duplicate blobs the last
+// entry wins.
+func normalizeInventoryDelta(inBlobs []api.BlobState, inRemoved []string) ([]api.BlobState, []string) {
+	if len(inBlobs) == 0 && len(inRemoved) == 0 {
+		return nil, nil
+	}
+	var removed []string
+	var drop map[string]struct{}
+	switch len(inRemoved) {
+	case 0:
+	case 1:
+		removed = inRemoved
+	default:
+		drop = make(map[string]struct{}, len(inRemoved))
+		removed = make([]string, 0, len(inRemoved))
+		for _, d := range inRemoved {
+			if _, dup := drop[d]; dup {
+				continue
+			}
+			drop[d] = struct{}{}
+			removed = append(removed, d)
+		}
+		if len(removed) > 1 {
+			slices.Sort(removed)
+		}
+	}
+	isRemoved := func(d string) bool {
+		if len(removed) == 1 {
+			return removed[0] == d
+		}
+		if drop != nil {
+			_, ok := drop[d]
+			return ok
+		}
+		return false
+	}
+	var blobs []api.BlobState
+	switch len(inBlobs) {
+	case 0:
+	case 1:
+		if !isRemoved(inBlobs[0].Digest) {
+			blobs = inBlobs
+		}
+	default:
+		byDigest := make(map[string]api.BlobState, len(inBlobs))
+		for _, b := range inBlobs {
+			if isRemoved(b.Digest) {
+				continue
+			}
+			byDigest[b.Digest] = b
+		}
+		if len(byDigest) > 0 {
+			blobs = make([]api.BlobState, 0, len(byDigest))
+			for _, b := range byDigest {
+				blobs = append(blobs, b)
+			}
+			if len(blobs) > 1 {
+				slices.SortFunc(blobs, compareBlobDigest)
+			}
+		}
+	}
+	return blobs, removed
+}
+
+func (s *Store) upsertBlobs(ctx context.Context, q querier, agent string, blobs []api.BlobState) error {
+	if len(blobs) == 0 {
+		return nil
+	}
+	if s.postgres {
+		// Serialize blob revival against ExpireCache's lost-entry deletion on
+		// PostgreSQL before locking any cache_blobs row. FOR KEY SHARE does not
+		// block UseCache or CommitCache non-key updates.
+		allDigests := make([]string, len(blobs))
+		for i, b := range blobs {
+			allDigests[i] = b.Digest
+		}
+		if _, err := q.ExecContext(ctx,
+			"SELECT id FROM cache_entries WHERE digest = ANY($1::text[]) AND lost_since > 0 ORDER BY id FOR KEY SHARE",
+			allDigests); err != nil {
+			return err
+		}
+		const pgUpsert = `INSERT INTO cache_blobs (digest, agent_id, tier, size, unused_since)
+SELECT u.digest, $1, u.tier, u.size, 0
+FROM unnest($2::text[], $3::text[], $4::bigint[]) AS u(digest, tier, size)
+ON CONFLICT (digest, agent_id) DO UPDATE SET tier = excluded.tier, size = excluded.size
+WHERE cache_blobs.tier <> excluded.tier OR cache_blobs.size <> excluded.size`
+		capN := min(len(blobs), pgInventoryBatch)
+		digests := make([]string, 0, capN)
+		tiers := make([]string, 0, capN)
+		sizes := make([]int64, 0, capN)
+		for len(blobs) > 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			n := min(len(blobs), pgInventoryBatch)
+			chunk := blobs[:n]
+			blobs = blobs[n:]
+			digests, tiers, sizes = digests[:0], tiers[:0], sizes[:0]
+			for _, b := range chunk {
+				digests = append(digests, b.Digest)
+				tiers = append(tiers, b.Tier)
+				sizes = append(sizes, b.Size)
+			}
+			if _, err := q.ExecContext(ctx, pgUpsert, agent, digests, tiers, sizes); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	var stmt *sql.Stmt
+	if len(blobs) >= 2*sqliteInventoryUpsertBatch {
+		if p, ok := q.(preparer); ok {
+			var err error
+			stmt, err = p.PrepareContext(ctx, blobUpsertSQL(sqliteInventoryUpsertBatch))
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+		}
+	}
+	args := make([]any, 0, min(len(blobs), sqliteInventoryUpsertBatch)*4)
+	for len(blobs) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n := min(len(blobs), sqliteInventoryUpsertBatch)
+		chunk := blobs[:n]
+		blobs = blobs[n:]
+		args = args[:0]
+		for _, b := range chunk {
+			args = append(args, b.Digest, agent, b.Tier, b.Size)
+		}
+		var err error
+		if n == sqliteInventoryUpsertBatch && stmt != nil {
+			_, err = stmt.ExecContext(ctx, args...)
+		} else {
+			_, err = q.ExecContext(ctx, blobUpsertSQL(n), args...)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) deleteBlobs(ctx context.Context, q querier, agent string, removed []string) error {
+	if len(removed) == 0 {
+		return nil
+	}
+	if s.postgres {
+		const pgDelete = "DELETE FROM cache_blobs WHERE agent_id = $1 AND digest = ANY($2::text[])"
+		for len(removed) > 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			n := min(len(removed), pgInventoryBatch)
+			chunk := removed[:n]
+			removed = removed[n:]
+			if _, err := q.ExecContext(ctx, pgDelete, agent, chunk); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	var stmt *sql.Stmt
+	if len(removed) >= 2*sqliteInventoryDeleteBatch {
+		if p, ok := q.(preparer); ok {
+			var err error
+			stmt, err = p.PrepareContext(ctx, blobDeleteSQL(sqliteInventoryDeleteBatch))
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+		}
+	}
+	args := make([]any, 0, min(len(removed), sqliteInventoryDeleteBatch)+1)
+	for len(removed) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n := min(len(removed), sqliteInventoryDeleteBatch)
+		chunk := removed[:n]
+		removed = removed[n:]
+		args = append(args[:0], agent)
+		for _, d := range chunk {
+			args = append(args, d)
+		}
+		var err error
+		if n == sqliteInventoryDeleteBatch && stmt != nil {
+			_, err = stmt.ExecContext(ctx, args...)
+		} else {
+			_, err = q.ExecContext(ctx, blobDeleteSQL(n), args...)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func blobUpsertSQL(n int) string {
+	var b strings.Builder
+	b.WriteString("INSERT INTO cache_blobs (digest, agent_id, tier, size, unused_since) VALUES ")
+	for i := range n {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString("(?, ?, ?, ?, 0)")
+	}
+	b.WriteString(" ON CONFLICT (digest, agent_id) DO UPDATE SET tier = excluded.tier, size = excluded.size WHERE cache_blobs.tier <> excluded.tier OR cache_blobs.size <> excluded.size")
+	return b.String()
+}
+
+func blobDeleteSQL(n int) string {
+	return "DELETE FROM cache_blobs WHERE agent_id = ? AND digest IN (" + marks(n) + ")"
 }
 
 // BlobHolder is an agent that has a blob.
@@ -417,6 +723,10 @@ func (s *Store) UnusedBlobs(ctx context.Context, agent string, before time.Time)
 // unused.
 func (s *Store) ExpireCache(ctx context.Context, before time.Time, maxBytes, maxEntries int64) (dropped int64, err error) {
 	now := s.now()
+	if s.postgres {
+		return s.expireCachePG(ctx, now, before, maxBytes, maxEntries)
+	}
+	var total int64
 	err = s.tx(ctx, func(q querier) error {
 		for _, step := range []struct {
 			query string
@@ -426,7 +736,9 @@ func (s *Store) ExpireCache(ctx context.Context, before time.Time, maxBytes, max
 			// An agent that is away keeps its blobs here, so lost ones were deleted.
 			// Or their disk was not mounted when the agent looked: then they return.
 			{"UPDATE cache_entries SET lost_since = 0 WHERE lost_since > 0 AND EXISTS (SELECT 1 FROM cache_blobs b WHERE b.digest = cache_entries.digest)", nil},
-			{"DELETE FROM cache_entries WHERE lost_since > 0 AND lost_since <= ?", []any{ms(now.Add(-time.Hour))}},
+			// Re-check blob absence here so a blob revived after the UPDATE above
+			// cannot be deleted.
+			{"DELETE FROM cache_entries WHERE lost_since > 0 AND lost_since <= ? AND NOT EXISTS (SELECT 1 FROM cache_blobs b WHERE b.digest = cache_entries.digest)", []any{ms(now.Add(-time.Hour))}},
 			{"UPDATE cache_entries SET lost_since = ? WHERE lost_since = 0 AND NOT EXISTS (SELECT 1 FROM cache_blobs b WHERE b.digest = cache_entries.digest)", []any{ms(now)}},
 			{`DELETE FROM cache_entries WHERE id IN (SELECT id FROM (
 				SELECT id, SUM(size) OVER latest AS total, ROW_NUMBER() OVER latest AS n FROM cache_entries WINDOW latest AS (PARTITION BY repo_id ORDER BY used_at DESC, id DESC)
@@ -434,24 +746,260 @@ func (s *Store) ExpireCache(ctx context.Context, before time.Time, maxBytes, max
 			{"UPDATE cache_blobs SET unused_since = ? WHERE unused_since = 0 AND NOT EXISTS (SELECT 1 FROM cache_entries e WHERE e.digest = cache_blobs.digest)", []any{ms(now)}},
 			{"DELETE FROM cache_days WHERE day < ?", []any{now.Add(-90 * 24 * time.Hour).Format(time.DateOnly)}},
 		} {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			res, err := q.ExecContext(ctx, s.sql(step.query), step.args...)
 			if err != nil {
 				return err
 			}
 			if strings.HasPrefix(step.query, "DELETE FROM cache_entries") {
-				n, _ := res.RowsAffected()
-				dropped += n
+				n, err := res.RowsAffected()
+				if err != nil {
+					return err
+				}
+				total += n
 			}
 		}
 		return nil
 	})
-	return dropped, err
+	if err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
+type cacheEntryRow struct {
+	id     int64
+	repoID string
+	size   int64
+	usedAt int64
+}
+
+func pickEvictionIDs(entries []cacheEntryRow, maxBytes, maxEntries int64) []int64 {
+	slices.SortFunc(entries, func(a, b cacheEntryRow) int {
+		if c := cmp.Compare(b.usedAt, a.usedAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.id, a.id)
+	})
+	var totalBytes, count int64
+	over := maxBytes < 0
+	var victims []int64
+	for _, e := range entries {
+		count++
+		if !over {
+			if e.size > maxBytes-totalBytes {
+				over = true
+			} else {
+				totalBytes += e.size
+			}
+		}
+		if over || count > maxEntries {
+			victims = append(victims, e.id)
+		}
+	}
+	return victims
+}
+
+func queryInt64s(ctx context.Context, q querier, query string, args ...any) ([]int64, error) {
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var v int64
+		if err := rows.Scan(&v); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+func queryStrings(ctx context.Context, q querier, query string, args ...any) ([]string, error) {
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+// expireCachePG runs ExpireCache under PostgreSQL READ COMMITTED with row
+// serialization and fresh-snapshot revalidation so concurrent same-ID refreshes
+// or blob revivals cannot be lost.
+func (s *Store) expireCachePG(ctx context.Context, now, before time.Time, maxBytes, maxEntries int64) (int64, error) {
+	var total int64
+	err := s.txOpts(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(t querier) error {
+		if _, err := t.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1)", int64(lockCacheExpire)); err != nil {
+			return err
+		}
+		res, err := t.ExecContext(ctx, "DELETE FROM cache_entries WHERE used_at < $1", ms(before))
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		total += n
+
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, err := t.ExecContext(ctx, "UPDATE cache_entries SET lost_since = 0 WHERE lost_since > 0 AND EXISTS (SELECT 1 FROM cache_blobs b WHERE b.digest = cache_entries.digest)"); err != nil {
+			return err
+		}
+
+		// Lock lost candidates in id order, then delete in a separate READ COMMITTED
+		// statement so any blob revival or digest update committed before the lock
+		// was acquired is visible to NOT EXISTS.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		lostCutoff := ms(now.Add(-time.Hour))
+		locked, err := queryInt64s(ctx, t, `SELECT id FROM cache_entries
+		WHERE lost_since > 0 AND lost_since <= $1
+			AND NOT EXISTS (SELECT 1 FROM cache_blobs b WHERE b.digest = cache_entries.digest)
+		ORDER BY id
+		FOR UPDATE`, lostCutoff)
+		if err != nil {
+			return err
+		}
+		for len(locked) > 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			batch := min(len(locked), pgInventoryBatch)
+			chunk := locked[:batch]
+			locked = locked[batch:]
+			res, err := t.ExecContext(ctx, `DELETE FROM cache_entries
+			WHERE id = ANY($1::bigint[])
+				AND lost_since > 0 AND lost_since <= $2
+				AND NOT EXISTS (SELECT 1 FROM cache_blobs b WHERE b.digest = cache_entries.digest)`,
+				chunk, lostCutoff)
+			if err != nil {
+				return err
+			}
+			deleted, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			total += deleted
+			if deleted < int64(len(chunk)) {
+				if _, err := t.ExecContext(ctx, `UPDATE cache_entries SET lost_since = 0
+				WHERE id = ANY($1::bigint[])
+					AND lost_since > 0
+					AND EXISTS (SELECT 1 FROM cache_blobs b WHERE b.digest = cache_entries.digest)`,
+					chunk); err != nil {
+					return err
+				}
+			}
+		}
+
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, err := t.ExecContext(ctx, "UPDATE cache_entries SET lost_since = $1 WHERE lost_since = 0 AND NOT EXISTS (SELECT 1 FROM cache_blobs b WHERE b.digest = cache_entries.digest)", ms(now)); err != nil {
+			return err
+		}
+
+		// Find over-budget repositories, lock their rows in id order, and recompute
+		// eviction victims from the post-lock committed values so a concurrent
+		// same-ID refresh (UseCache/CommitCache) is never deleted using a stale rank.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		repos, err := queryStrings(ctx, t, `SELECT repo_id FROM cache_entries
+		GROUP BY repo_id
+		HAVING SUM(size) > $1 OR COUNT(*) > $2
+		ORDER BY repo_id`, maxBytes, maxEntries)
+		if err != nil {
+			return err
+		}
+		if len(repos) > 0 {
+			rows, err := t.QueryContext(ctx, `SELECT id, repo_id, size, used_at FROM cache_entries
+			WHERE repo_id = ANY($1::text[])
+			ORDER BY id
+			FOR UPDATE`, repos)
+			if err != nil {
+				return err
+			}
+			byRepo := make(map[string][]cacheEntryRow, len(repos))
+			for rows.Next() {
+				var e cacheEntryRow
+				if err := rows.Scan(&e.id, &e.repoID, &e.size, &e.usedAt); err != nil {
+					rows.Close()
+					return err
+				}
+				byRepo[e.repoID] = append(byRepo[e.repoID], e)
+			}
+			err = rows.Err()
+			rows.Close()
+			if err != nil {
+				return err
+			}
+			var victims []int64
+			for _, repoID := range repos {
+				victims = append(victims, pickEvictionIDs(byRepo[repoID], maxBytes, maxEntries)...)
+			}
+			if len(victims) > 1 {
+				slices.Sort(victims)
+			}
+			for len(victims) > 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				batch := min(len(victims), pgInventoryBatch)
+				chunk := victims[:batch]
+				victims = victims[batch:]
+				res, err := t.ExecContext(ctx, "DELETE FROM cache_entries WHERE id = ANY($1::bigint[])", chunk)
+				if err != nil {
+					return err
+				}
+				deleted, err := res.RowsAffected()
+				if err != nil {
+					return err
+				}
+				total += deleted
+			}
+		}
+
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, err := t.ExecContext(ctx, "UPDATE cache_blobs SET unused_since = $1 WHERE unused_since = 0 AND NOT EXISTS (SELECT 1 FROM cache_entries e WHERE e.digest = cache_blobs.digest)", ms(now)); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, err := t.ExecContext(ctx, "DELETE FROM cache_days WHERE day < $1", now.Add(-90*24*time.Hour).Format(time.DateOnly)); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return total, nil
 }
 
 // PurgeCache deletes entries of a repository, or of all if repo is empty, and of
 // one key prefix if given.
 func (s *Store) PurgeCache(ctx context.Context, repo, keyPrefix string) (int64, error) {
-	res, err := s.db.ExecContext(ctx, s.sql("DELETE FROM cache_entries WHERE (repo = ? OR ? = '') AND substr(key, 1, ?) = ?"), repo, repo, len([]rune(keyPrefix)), keyPrefix)
+	res, err := s.exec(ctx, s.sql("DELETE FROM cache_entries WHERE (repo = ? OR ? = '') AND substr(key, 1, ?) = ?"), repo, repo, len([]rune(keyPrefix)), keyPrefix)
 	if err != nil {
 		return 0, err
 	}

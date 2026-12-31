@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"slices"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"go.yaml.in/yaml/v3"
@@ -45,10 +47,20 @@ func (c *cli) configCommand() *cobra.Command {
 		c.line("%s is fine.", path)
 		return nil
 	})
-	all := command("show server|agent", "Print all options with the values that are in effect", cobra.ExactArgs(1), func(_ context.Context, args []string) error {
+	all := command("show server|agent", "Print effective options with database and proxy credentials hidden", cobra.ExactArgs(1), func(_ context.Context, args []string) error {
 		v, err := load(args[0], file)
 		if err != nil {
 			return err
+		}
+		switch cfg := v.(type) {
+		case config.Server:
+			cfg.Database = displayURL(cfg.Database)
+			cfg.Proxy = displayURL(cfg.Proxy)
+			cfg.Network.Proxy = displayURL(cfg.Network.Proxy)
+			v = cfg
+		case config.Agent:
+			cfg.Proxy = displayURL(cfg.Proxy)
+			v = cfg
 		}
 		text, err := yaml.Marshal(v)
 		if err != nil {
@@ -61,6 +73,33 @@ func (c *cli) configCommand() *cobra.Command {
 		cmd.Flags().StringVar(&file, "file", "", "a file somewhere else")
 	}
 	return group("config", "The configuration files on this machine", check, all)
+}
+
+// A database URL may contain credentials both before the host and in the query.
+// Do not echo an address we cannot parse.
+func displayURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" {
+		return "[redacted]"
+	}
+	if u.User != nil {
+		u.User = url.User("redacted")
+	}
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return "[redacted]"
+	}
+	for k := range q {
+		switch strings.ToLower(k) {
+		case "user", "password", "sslpassword":
+			q.Set(k, "redacted")
+		}
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 // doctorCommand looks for what keeps this machine from doing its work. The

@@ -40,6 +40,7 @@ func TestMetrics(t *testing.T) {
 		i.State, i.PlacedAt, i.ReadyAt = api.InstanceAssigned, now, now.Add(7*time.Second)
 	}))
 	adminCheck(t, s.fleet.Started(ctx, i.ID, "job_new"))
+	s.github.JobStarted("runherd-linux-small", 90*time.Second)
 
 	// GitHub answers well, badly and not at all.
 	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -167,5 +168,152 @@ func TestMetricsNow(t *testing.T) {
 	cancel()
 	if got := collect(gone); len(got) != 8 || !slices.Contains(got, "runherd_machine_online big") {
 		t.Errorf("without a database: %q", got)
+	}
+}
+
+func TestMetricsStages(t *testing.T) {
+	listen := adminAddress(t)
+	s := adminWorld(t, func(c *config.Server) { c.Metrics.Listen = listen })
+	ctx := t.Context()
+	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	// 1. Rapid final transition and immediate removal from live still records execution once.
+	gh, err := s.fleet.Launch(ctx, fleet.Launch{Purpose: api.PurposeGitHub, Size: "runherd-linux-small", TargetID: "tgt_acme", ScaleSetID: "set_acme"})
+	adminCheck(t, err)
+	adminCheck(t, s.fleet.Update(ctx, gh.ID, func(i *store.Instance) {
+		i.CreatedAt, i.PlacedAt, i.ReadyAt = base, base.Add(2*time.Second), base.Add(9*time.Second)
+	}))
+	adminCheck(t, s.fleet.Update(ctx, gh.ID, func(i *store.Instance) { // repeated save does not double-count
+		i.AssignedAt, i.StartedAt, i.JobID = base.Add(11*time.Second), base.Add(16*time.Second), "job_gh"
+	}))
+	// Failed save on a live VM must not invoke the metrics callback.
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := s.fleet.Update(canceled, gh.ID, func(i *store.Instance) {
+		i.FinishedAt, i.Result = base.Add(46*time.Second), &api.RunResult{}
+	}); err == nil {
+		t.Fatal("expected canceled update to fail")
+	}
+	adminCheck(t, s.fleet.Update(ctx, gh.ID, func(i *store.Instance) {
+		i.State, i.FinishedAt, i.Result = api.InstanceGone, base.Add(46*time.Second), &api.RunResult{}
+	}))
+	if _, ok := s.fleet.Instance(gh.ID); ok {
+		t.Fatal("expected rapidly finished VM to be removed from live")
+	}
+
+	// 2. Direct transition checks: warm claim, GitLab, RunnerDone, stops/reasons, repeats, zeros/inverted.
+	m := &s.admin.metrics
+	obs := m.observeInstance
+	w1 := store.Instance{ID: "w", Purpose: api.PurposeWarm, Size: "s", CreatedAt: base, PlacedAt: base.Add(3 * time.Second), ReadyAt: base.Add(10 * time.Second)}
+	obs(store.Instance{}, w1)
+	w2 := w1
+	w2.Purpose, w2.AssignedAt, w2.StartedAt, w2.JobID = api.PurposeGitHub, base.Add(time.Hour), base.Add(time.Hour+4*time.Second), "job_w"
+	obs(w1, w2)
+	w3 := w2
+	w3.FinishedAt, w3.RunnerDone = base.Add(time.Hour+24*time.Second), true
+	obs(w2, w3)
+	obs(w3, w3) // duplicate resync
+
+	gl := store.Instance{ID: "gl", Purpose: api.PurposeGitLab, Size: "s", CreatedAt: base, PlacedAt: base.Add(time.Second), ReadyAt: base.Add(5 * time.Second), AssignedAt: base, StartedAt: base.Add(2 * time.Second), FinishedAt: base.Add(9 * time.Second), Result: &api.RunResult{}}
+	obs(store.Instance{}, gl)
+
+	stopped := store.Instance{ID: "stop", Purpose: api.PurposeGitHub, Size: "stop", CreatedAt: base, PlacedAt: base, AssignedAt: base, StartedAt: base, FinishedAt: base.Add(12 * time.Second), JobID: "job_stop", Reason: "stopped by admin"}
+	obs(store.Instance{}, stopped)
+	stoppedDone := stopped
+	stoppedDone.RunnerDone = true
+	obs(stopped, stoppedDone)
+	failedWithResult := store.Instance{ID: "fail", Purpose: api.PurposeGitHub, Size: "fail", StartedAt: base, FinishedAt: base.Add(8 * time.Second), JobID: "job_fail", Result: &api.RunResult{}, Reason: "the job ran for too long"}
+	obs(store.Instance{}, failedWithResult)
+
+	bad := store.Instance{ID: "bad", Purpose: api.PurposeGitHub, Size: "bad", CreatedAt: base.Add(5 * time.Second), PlacedAt: base, ReadyAt: base.Add(-time.Second), AssignedAt: base.Add(5 * time.Second), StartedAt: base, FinishedAt: base.Add(-time.Second), JobID: "job_bad", RunnerDone: true}
+	obs(store.Instance{}, bad)
+	obs(store.Instance{}, store.Instance{ID: "z1", Purpose: api.PurposeGitHub, Size: "zero", PlacedAt: base, StartedAt: base, JobID: "j1"})                           // zero CreatedAt, AssignedAt
+	obs(store.Instance{}, store.Instance{ID: "z2", Purpose: api.PurposeGitHub, Size: "zero", ReadyAt: base, FinishedAt: base, JobID: "j2", Result: &api.RunResult{}}) // zero PlacedAt, StartedAt
+
+	// 3. Agent JobReport (no JobID, bogus agent clock) -> exit -> gone before late Fleet.Started.
+	// Use runherd-linux-large so Launch does not auto-place on big before Update sets the test size.
+	agentID := s.fleet.Machines()[0].ID
+	agentVM, err := s.fleet.Launch(ctx, fleet.Launch{Purpose: api.PurposeGitHub, Size: "runherd-linux-large", TargetID: "tgt_acme", ScaleSetID: "set_acme"})
+	adminCheck(t, err)
+	adminCheck(t, s.fleet.Update(ctx, agentVM.ID, func(i *store.Instance) {
+		i.Size, i.State, i.AgentID, i.PlacedAt, i.ReadyAt = "report-size", api.InstanceAssigned, agentID, base, base
+		i.AssignedAt = time.Now().Add(-5 * time.Second)
+	}))
+	syncAgent := func(seq uint64, instances ...api.InstanceStatus) {
+		t.Helper()
+		_, err := s.fleet.Sync(ctx, agentID, api.SyncRequest{Session: "metrics-test", Seq: seq, State: api.AgentState{Accepting: true}, Instances: instances})
+		adminCheck(t, err)
+	}
+	syncAgent(1, api.InstanceStatus{ID: agentVM.ID, Phase: api.PhaseRunning, Job: &api.JobReport{StartedAt: base.Add(-24 * time.Hour)}})
+	syncAgent(2, api.InstanceStatus{ID: agentVM.ID, Phase: api.PhaseRunning, Job: &api.JobReport{StartedAt: base.Add(-24 * time.Hour)}}) // duplicate
+	syncAgent(3, api.InstanceStatus{ID: agentVM.ID, Phase: api.PhaseExited, Result: &api.RunResult{ExitCode: 0}})
+	syncAgent(4) // torn down -> InstanceGone
+	if err := s.fleet.Started(ctx, agentVM.ID, "job_late"); err != store.ErrNotFound {
+		t.Fatalf("late Started err = %v, want ErrNotFound", err)
+	}
+
+	// 4. Refused agent JobReport -> exit -> gone records neither assignToStart nor execution.
+	refusedVM, err := s.fleet.Launch(ctx, fleet.Launch{Purpose: api.PurposeGitHub, Size: "runherd-linux-large", TargetID: "tgt_acme", ScaleSetID: "set_acme"})
+	adminCheck(t, err)
+	adminCheck(t, s.fleet.Update(ctx, refusedVM.ID, func(i *store.Instance) {
+		i.Size, i.State, i.AgentID, i.PlacedAt, i.ReadyAt = "refused-size", api.InstanceAssigned, agentID, base, base
+		i.AssignedAt = time.Now().Add(-5 * time.Second)
+	}))
+	syncAgent(5, api.InstanceStatus{ID: refusedVM.ID, Phase: api.PhaseRunning, Job: &api.JobReport{Refused: "forks may not run here", StartedAt: time.Now()}})
+	syncAgent(6, api.InstanceStatus{ID: refusedVM.ID, Phase: api.PhaseExited, Result: &api.RunResult{ExitCode: 1}})
+	syncAgent(7)
+
+	s.github.JobStarted("wait-clamp", -5*time.Second)
+
+	text := ""
+	eventually(t, "stage metrics over HTTP", func() bool {
+		resp, err := http.Get("http://" + listen + "/metrics")
+		if err != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		text = string(b)
+		return err == nil && resp.StatusCode == http.StatusOK && strings.Contains(text, `runherd_vm_execution_seconds_count{size="runherd-linux-small"}`)
+	})
+	for _, want := range []string{
+		`runherd_vm_place_seconds_count{purpose="github",size="runherd-linux-small"} 1`,
+		`runherd_vm_place_seconds_sum{purpose="github",size="runherd-linux-small"} 2`,
+		`runherd_vm_boot_seconds_count{size="runherd-linux-small"} 1`,
+		`runherd_vm_boot_seconds_sum{size="runherd-linux-small"} 7`,
+		`runherd_vm_assign_to_start_seconds_count{size="runherd-linux-small"} 1`,
+		`runherd_vm_assign_to_start_seconds_sum{size="runherd-linux-small"} 5`,
+		`runherd_vm_execution_seconds_count{size="runherd-linux-small"} 1`,
+		`runherd_vm_execution_seconds_sum{size="runherd-linux-small"} 30`,
+		`runherd_vm_place_seconds_count{purpose="warm",size="s"} 1`,
+		`runherd_vm_place_seconds_sum{purpose="warm",size="s"} 3`,
+		`runherd_vm_place_seconds_count{purpose="gitlab",size="s"} 1`,
+		`runherd_vm_place_seconds_sum{purpose="gitlab",size="s"} 1`,
+		`runherd_vm_boot_seconds_count{size="s"} 2`,
+		`runherd_vm_boot_seconds_sum{size="s"} 11`,
+		`runherd_vm_assign_to_start_seconds_count{size="s"} 1`,
+		`runherd_vm_assign_to_start_seconds_sum{size="s"} 4`,
+		`runherd_vm_execution_seconds_count{size="s"} 1`,
+		`runherd_vm_execution_seconds_sum{size="s"} 20`,
+		`runherd_vm_place_seconds_sum{purpose="github",size="stop"} 0`,
+		`runherd_vm_assign_to_start_seconds_sum{size="stop"} 0`,
+		`runherd_vm_assign_to_start_seconds_count{size="report-size"} 1`,
+		`runherd_vm_assign_to_start_seconds_bucket{size="report-size",le="10"} 1`,
+		`runherd_vm_execution_seconds_count{size="report-size"} 1`,
+		`runherd_vm_execution_seconds_bucket{size="report-size",le="5"} 1`,
+		`runherd_job_wait_seconds_count{size="wait-clamp"} 1`,
+		`runherd_job_wait_seconds_sum{size="wait-clamp"} 0`,
+	} {
+		if !strings.Contains(text, want+"\n") {
+			t.Errorf("missing %s", want)
+		}
+	}
+	for _, unexpected := range []string{`purpose="github",size="s"`, `size="bad"`, `size="zero"`, `size="fail"`, `runherd_vm_assign_to_start_seconds_count{size="refused-size"}`, `runherd_vm_execution_seconds_count{size="refused-size"}`, `runherd_vm_execution_seconds_count{size="stop"}`} {
+		if strings.Contains(text, unexpected) {
+			t.Errorf("unexpected metric containing %s", unexpected)
+		}
+	}
+	if problems, err := promlint.New(strings.NewReader(text)).Lint(); err != nil || len(problems) > 0 {
+		t.Errorf("lint: %v, %v", problems, err)
 	}
 }

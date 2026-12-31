@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"log/slog"
 	"path/filepath"
@@ -28,6 +29,12 @@ type pool struct {
 }
 
 func newPool(t testing.TB, cfg Config) *pool {
+	t.Helper()
+	return newPoolWithDB(t, cfg, storetest.Open(t))
+}
+
+func newPoolWithDB(t testing.TB, cfg Config, db *store.Store) *pool {
+	t.Helper()
 	box, err := secrets.Open(t.Context(), config.KeySource{File: filepath.Join(t.TempDir(), "key")}, true)
 	if err != nil {
 		t.Fatal(err)
@@ -38,7 +45,6 @@ func newPool(t testing.TB, cfg Config) *pool {
 			"large": {OS: api.Linux, Arch: api.X64, CPU: 8, Memory: 16 * config.GiB, Disk: 10 * config.GiB, Image: "linux"},
 		}
 	}
-	db := storetest.Open(t)
 	p := &pool{TB: t, clock: time.Now(), vms: map[string]map[string]api.InstanceStatus{}, state: map[string]*api.AgentState{}}
 	p.restart = func(cfg Config) {
 		cfg.Jobs.MaxDuration = config.Duration(6 * time.Hour)
@@ -533,6 +539,169 @@ func TestLimit(t *testing.T) {
 	}
 }
 
+// TestWarmSizeChangeRestart checks that restart preserves matching warm VMs and
+// retires stale ones across size changes, states, and removal.
+func TestWarmSizeChangeRestart(t *testing.T) {
+	cases := []struct {
+		name    string
+		change  func(*config.Size)
+		booting bool
+		remove  bool
+		purpose api.Purpose
+	}{
+		{name: "matching"},
+		{name: "cpu", change: func(s *config.Size) { s.CPU = 4 }},
+		{name: "memory", change: func(s *config.Size) { s.Memory = 8 * config.GiB }},
+		{name: "disk", change: func(s *config.Size) { s.Disk = 20 * config.GiB }},
+		{name: "image", change: func(s *config.Size) { s.Image = "linux-new" }, purpose: api.PurposeGitLab},
+		{name: "platform", change: func(s *config.Size) { s.Arch = api.ARM64 }},
+		{name: "booting", change: func(s *config.Size) { s.CPU, s.Image = 4, "linux-new" }, booting: true},
+		{name: "removed", remove: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newPool(t, Config{Warm: map[string]config.Warm{"small": {Count: 1}}})
+			p.add("m", 4, 8) // tight capacity: replacement only fits once stale VM retires
+			p.state["m"].Images = append(p.state["m"].Images, api.ImageState{Name: "linux-new", Phase: "ready"})
+			p.step(0)
+			p.step(time.Second)
+			oldID := p.warmOnes()[0].ID
+			if tc.booting {
+				if err := p.Update(t.Context(), oldID, func(i *store.Instance) { i.State, i.ReadyAt = api.InstanceBooting, time.Time{} }); err != nil {
+					t.Fatal(err)
+				}
+				p.says(oldID, func(s *api.InstanceStatus) { s.Phase = api.PhaseBooting })
+			}
+
+			nextSize := p.cfg.Sizes["small"]
+			nextCfg := Config{Sizes: map[string]config.Size{}, Warm: map[string]config.Warm{}}
+			if !tc.remove {
+				if tc.change != nil {
+					tc.change(&nextSize)
+				}
+				nextCfg.Sizes["small"], nextCfg.Warm["small"] = nextSize, config.Warm{Count: 1}
+			}
+			p.restart(nextCfg)
+
+			if tc.change == nil && !tc.remove {
+				if i, ok := p.Instance(oldID); !ok || i.State != api.InstanceReady {
+					t.Fatalf("matching warm VM = %+v (ok=%v), want ready", i, ok)
+				}
+				if got := p.warm(&store.Instance{
+					Size: "small", Platform: nextSize.Platform(), Resources: nextSize.Resources(), Image: nextSize.Image,
+				}); got != nil {
+					t.Fatalf("offered VM %s before its first heartbeat", got.ID)
+				}
+				p.sync("m")
+				if job := p.launch("small", "x"); job != oldID {
+					t.Fatalf("job got %s, want matching warm VM %s", job, oldID)
+				}
+				return
+			}
+			if i, ok := p.Instance(oldID); !ok || i.State != api.InstanceEnding {
+				t.Fatalf("stale warm VM = %+v (ok=%v), want ending", i, ok)
+			}
+			if !tc.remove {
+				job, err := p.Launch(t.Context(), Launch{Purpose: cmp.Or(tc.purpose, api.PurposeGitHub), Size: "small", Group: "g"})
+				if err != nil || job.ID == oldID || job.Platform != nextSize.Platform() || job.Resources != nextSize.Resources() || job.Image != nextSize.Image {
+					t.Fatalf("job = %+v (err=%v), want new VM with %v %+v %q", job, err, nextSize.Platform(), nextSize.Resources(), nextSize.Image)
+				}
+				p.end(job.ID)
+			}
+			p.step(time.Second)
+			p.step(time.Second)
+			if _, ok := p.Instance(oldID); ok {
+				t.Errorf("stale warm VM %s still live after sync", oldID)
+			}
+			w := p.warmOnes()
+			if tc.remove && len(w) != 0 {
+				t.Errorf("warmOnes after removal = %+v, want none", w)
+			} else if !tc.remove && (len(w) != 1 || w[0].ID == oldID || w[0].Platform != nextSize.Platform() || w[0].Resources != nextSize.Resources() || w[0].Image != nextSize.Image || (nextSize.Arch == api.X64 && w[0].State != api.InstanceReady)) {
+				t.Errorf("warm replacement = %+v, want %v %+v %q", w, nextSize.Platform(), nextSize.Resources(), nextSize.Image)
+			}
+		})
+	}
+}
+
+// TestWarmPolicyAndActiveJobs checks that policy-only restarts keep matching
+// warm VMs, an in-memory size change blocks claiming a stale warm VM before the
+// next tick, and active jobs survive a named size change with their original spec.
+func TestWarmPolicyAndActiveJobs(t *testing.T) {
+	hours, err := config.ParseHours("00:00-24:00")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := newPool(t, Config{Warm: map[string]config.Warm{"small": {Count: 1}}})
+	p.add("m", 8, 16)
+	p.state["m"].Images = append(p.state["m"].Images, api.ImageState{Name: "linux-new", Phase: "ready"})
+	p.step(0)
+	p.step(time.Second)
+	oldSize := p.cfg.Sizes["small"]
+	keepID := p.warmOnes()[0].ID
+
+	cfg := Config{
+		Sizes: map[string]config.Size{"small": oldSize},
+		Warm:  map[string]config.Warm{"small": {Count: 2, Hours: hours}},
+		Jobs:  config.Jobs{BootTimeout: config.Duration(10 * time.Minute)},
+	}
+	p.restart(cfg)
+	p.step(time.Second)
+	if w := p.warmOnes(); len(w) != 2 || !slices.ContainsFunc(w, func(i store.Instance) bool { return i.ID == keepID && i.State == api.InstanceReady }) {
+		t.Fatalf("after count increase: warmOnes = %+v, want %s kept plus one new", w, keepID)
+	}
+	cfg.Warm = map[string]config.Warm{"small": {Count: 1, Hours: hours}}
+	p.restart(cfg)
+	if err := p.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if w := p.warmOnes(); len(w) != 1 || w[0].ID != keepID {
+		t.Fatalf("after count decrease: warmOnes = %+v, want %s kept", w, keepID)
+	}
+
+	p.sync("m")
+	active := p.launch("small", "x")
+	if active != keepID {
+		t.Fatalf("after sync, claimed %s, want matching warm VM %s", active, keepID)
+	}
+	p.assign(active)
+	if err := p.Started(t.Context(), active, "job-1"); err != nil {
+		t.Fatal(err)
+	}
+	p.step(time.Second)
+	staleWarmID := p.warmOnes()[0].ID // idle warm VM created after active claimed keepID
+
+	newSize := oldSize
+	newSize.CPU, newSize.Image = 4, "linux-new"
+	p.cfg.Sizes["small"] = newSize // in-memory change before Tick
+	if job := p.launch("small", "y"); job == staleWarmID {
+		t.Fatalf("claimed stale warm VM %s before next tick", staleWarmID)
+	} else {
+		p.end(job)
+	}
+
+	cfg.Sizes["small"] = newSize
+	p.restart(cfg)
+	if i, ok := p.Instance(staleWarmID); !ok || i.State != api.InstanceEnding {
+		t.Fatalf("stale warm VM = %+v (ok=%v), want ending", i, ok)
+	}
+	checkActive := func(when string) {
+		t.Helper()
+		if i, ok := p.Instance(active); !ok || i.State != api.InstanceRunning || i.Resources != oldSize.Resources() || i.Image != oldSize.Image {
+			t.Errorf("active job %s = %+v (ok=%v), want running with old spec", when, i, ok)
+		}
+	}
+	checkActive("after restart")
+	p.step(time.Second)
+	p.step(time.Second)
+	if _, ok := p.Instance(staleWarmID); ok {
+		t.Errorf("stale warm VM %s still live after sync", staleWarmID)
+	}
+	checkActive("after sync")
+	if w := p.warmOnes(); len(w) != 1 || w[0].State != api.InstanceReady || w[0].Resources != newSize.Resources() || w[0].Image != newSize.Image {
+		t.Errorf("replacement warm VM = %+v, want ready %+v %q", w, newSize.Resources(), newSize.Image)
+	}
+}
+
 // TestRestart checks what a server makes of the VMs that it finds.
 func TestRestart(t *testing.T) {
 	size := config.Size{OS: api.Linux, Arch: api.X64, CPU: 2, Memory: 4 * config.GiB, Disk: 10 * config.GiB, Image: "wrong"}
@@ -673,6 +842,169 @@ func TestBackAgain(t *testing.T) {
 				t.Errorf("%+v", i)
 			}
 		})
+	}
+}
+
+func TestJobReportStart(t *testing.T) {
+	var saved []store.Instance
+	p := newPool(t, Config{Saved: func(prev, next store.Instance) {
+		if prev.StartedAt.IsZero() && !next.StartedAt.IsZero() {
+			saved = append(saved, next)
+		}
+	}})
+	p.add("m", 8, 16)
+	p.step(0)
+
+	// 1. report -> exit -> gone before late GitHub Started.
+	id := p.launch("small", "x")
+	p.step(0)
+	p.assign(id)
+	p.clock = p.clock.Add(5 * time.Second)
+	reportAt := p.clock
+	p.says(id, func(s *api.InstanceStatus) {
+		s.Phase, s.Job = api.PhaseRunning, &api.JobReport{StartedAt: reportAt.Add(-5 * time.Hour)}
+	})
+	p.sync("m")
+	i, ok := p.Instance(id)
+	if !ok || !i.StartedAt.Equal(reportAt) || i.State != api.InstanceAssigned || i.JobID != "" {
+		t.Fatalf("after report: %+v (ok=%v), want StartedAt=%v State=assigned JobID=\"\"", i, ok, reportAt)
+	}
+	p.clock = p.clock.Add(30 * time.Second)
+	exitAt := p.clock
+	p.says(id, func(s *api.InstanceStatus) {
+		s.Phase, s.Result = api.PhaseExited, &api.RunResult{ExitCode: 0}
+	})
+	p.sync("m")
+	delete(p.vms["m"], id)
+	p.sync("m")
+	if err := p.Started(t.Context(), id, "job_late"); err != store.ErrNotFound {
+		t.Fatalf("late Started err = %v, want ErrNotFound", err)
+	}
+	gone, err := p.db.Instance(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gone.State != api.InstanceGone || !gone.StartedAt.Equal(reportAt) || !gone.FinishedAt.Equal(exitAt) ||
+		gone.Report == nil || gone.Result == nil || gone.Reason != "" || gone.JobID != "" {
+		t.Fatalf("gone VM = %+v", gone)
+	}
+
+	// 2. Non-refused report followed by Started keeps the first server timestamp.
+	id2 := p.launch("small", "x")
+	p.step(0)
+	p.assign(id2)
+	first2 := p.clock
+	p.says(id2, func(s *api.InstanceStatus) {
+		s.Phase, s.Job = api.PhaseRunning, &api.JobReport{StartedAt: first2.Add(3 * time.Hour)}
+	})
+	p.sync("m")
+	p.clock = p.clock.Add(10 * time.Second)
+	if err := p.Started(t.Context(), id2, "job_2"); err != nil {
+		t.Fatal(err)
+	}
+	if i, _ := p.Instance(id2); !i.StartedAt.Equal(first2) || i.State != api.InstanceRunning || i.JobID != "job_2" {
+		t.Fatalf("report then Started = %+v, want StartedAt=%v State=running JobID=job_2", i, first2)
+	}
+
+	// 3. GitHub Started followed by non-refused report keeps the first server timestamp.
+	id3 := p.launch("small", "x")
+	p.step(0)
+	p.assign(id3)
+	first3 := p.clock
+	if err := p.Started(t.Context(), id3, "job_3"); err != nil {
+		t.Fatal(err)
+	}
+	p.clock = p.clock.Add(10 * time.Second)
+	p.says(id3, func(s *api.InstanceStatus) {
+		s.Phase, s.Job = api.PhaseRunning, &api.JobReport{StartedAt: first3.Add(-time.Hour)}
+	})
+	p.sync("m")
+	if i, _ := p.Instance(id3); !i.StartedAt.Equal(first3) {
+		t.Fatalf("Started then report = %+v, want StartedAt=%v", i, first3)
+	}
+
+	// 4. Refused JobReport does not set StartedAt.
+	id4 := p.launch("small", "x")
+	p.step(0)
+	p.assign(id4)
+	p.says(id4, func(s *api.InstanceStatus) {
+		s.Phase, s.Job = api.PhaseRunning, &api.JobReport{Refused: "forks may not run here", StartedAt: p.clock}
+	})
+	p.sync("m")
+	if i, _ := p.Instance(id4); !i.StartedAt.IsZero() || i.Report == nil || i.Report.Refused == "" {
+		t.Fatalf("refused report = %+v, want zero StartedAt", i)
+	}
+
+	// 5. Old live VM with Report != nil and zero StartedAt does not synthesize StartedAt on restart.
+	id5 := p.launch("small", "x")
+	p.step(0)
+	p.assign(id5)
+	if err := p.Update(t.Context(), id5, func(i *store.Instance) {
+		i.Report = &api.JobReport{Repository: "acme/site"}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p.says(id5, func(s *api.InstanceStatus) {
+		s.Phase, s.Job = api.PhaseRunning, &api.JobReport{Repository: "acme/site", StartedAt: p.clock}
+	})
+	p.clock = p.clock.Add(time.Minute)
+	p.restart(Config{})
+	p.sync("m")
+	if i, _ := p.Instance(id5); !i.StartedAt.IsZero() {
+		t.Fatalf("restarted old VM = %+v, want zero StartedAt", i)
+	}
+
+	if len(saved) != 3 {
+		t.Fatalf("StartedAt transitions = %d, want 3", len(saved))
+	}
+}
+
+func TestSavedCallback(t *testing.T) {
+	type event struct {
+		prev, next store.Instance
+	}
+	var got []event
+	p := newPool(t, Config{Saved: func(prev, next store.Instance) { got = append(got, event{prev, next}) }})
+	p.add("m", 4, 8)
+	p.step(0)
+
+	id := p.launch("small", "x")
+	p.step(0)
+	// Failed save (canceled ctx hits PutInstance) must not invoke Saved.
+	before := len(got)
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := p.Update(canceled, id, func(i *store.Instance) { i.Runner = "r1" }); err == nil {
+		t.Fatal("expected canceled update to fail")
+	}
+	if len(got) != before {
+		t.Fatalf("Saved called on failed save: got %d events, want %d", len(got), before)
+	}
+
+	// Transition directly to InstanceGone still delivers prev/next synchronously.
+	if err := p.Update(t.Context(), id, func(i *store.Instance) {
+		i.State, i.FinishedAt, i.Result = api.InstanceGone, p.now(), &api.RunResult{}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != before+1 || !got[len(got)-1].prev.FinishedAt.IsZero() || got[len(got)-1].next.State != api.InstanceGone {
+		t.Fatalf("unexpected final event: %+v", got[before:])
+	}
+
+	// Reopening with an existing running VM must not replay Saved.
+	now := p.now()
+	if err := p.db.PutInstance(t.Context(), &store.Instance{
+		ID: "ins_prior", Purpose: api.PurposeGitHub, Size: "small", State: api.InstanceRunning,
+		CreatedAt: now, PlacedAt: now, ReadyAt: now, AssignedAt: now, StartedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got = nil
+	if _, err := Open(t.Context(), p.db, p.box, Config{Saved: func(prev, next store.Instance) { got = append(got, event{prev, next}) }}, p.log); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("Saved replayed %d events on Open", len(got))
 	}
 }
 

@@ -64,7 +64,7 @@ func (t *transfer) started() bool {
 
 // promote starts to copy a blob from an HDD to an SSD. mu is held.
 func (s *Store) promote(p *place) *transfer {
-	t := &transfer{digest: p.b.digest, size: p.b.size, source: p}
+	t := &transfer{digest: p.b.digest, size: p.size, source: p}
 	return s.begin(t, func(context.Context) (io.ReadCloser, error) { return s.openPlace(p) })
 }
 
@@ -84,7 +84,21 @@ func (s *Store) begin(t *transfer, get func(ctx context.Context) (io.ReadCloser,
 		case err != nil && ctx.Err() != nil:
 			err = context.Cause(ctx)
 		case errors.Is(err, ErrDigest) && t.source != nil:
-			s.corrupt(t.source)
+			intact, corrupt, verifyErr := s.verifyPlace(t.source)
+			if s.ctx.Err() != nil || ctx.Err() != nil {
+				err = context.Cause(ctx)
+			} else if verifyErr != nil {
+				if s.quarantinePlace(t.source) {
+					s.log.Warn("could not check a blob after a failed copy; quarantining it", "digest", t.digest, "path", t.source.t.path, "error", verifyErr)
+				}
+				err = errors.Join(err, verifyErr)
+			} else if intact {
+				s.log.Warn("a copy from the hard disk did not match its digest, but the hard disk copy is intact; leaving it on disk", "digest", t.digest, "path", t.source.t.path)
+			} else if !corrupt {
+				if s.quarantinePlace(t.source) {
+					s.log.Warn("could not confirm a blob after a failed copy; quarantining it", "digest", t.digest, "path", t.source.t.path)
+				}
+			}
 		case errors.Is(err, ErrDigest):
 			s.log.Warn("another machine sent wrong content for a blob", "digest", t.digest)
 		}
@@ -160,7 +174,7 @@ func (s *Store) carry(ctx context.Context, t *transfer, get func(ctx context.Con
 	if digest != t.digest {
 		return ErrDigest
 	}
-	_, err = w.publish(digest, t.size, t.source != nil)
+	_, err = w.publish(digest, w.end, t.source != nil)
 	return err
 }
 
@@ -198,10 +212,4 @@ func (s *Store) leave(t *transfer) {
 	if over {
 		t.cancel(errors.New("nobody reads the blob any more"))
 	}
-}
-
-// corrupt drops a copy whose content is not what was written.
-func (s *Store) corrupt(p *place) {
-	s.log.Error("dropped a blob because its content has changed on the disk", "digest", p.b.digest, "path", p.t.path)
-	s.drop(p, func() bool { return true })
 }

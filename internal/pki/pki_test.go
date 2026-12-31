@@ -1,9 +1,15 @@
 package pki
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"math/big"
 	"net"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -167,6 +173,88 @@ func TestPeers(t *testing.T) {
 	}
 	if _, _, err := handshake(ca.ServerTLS(), b); err == nil {
 		t.Error("the server's certificate passes for an agent's")
+	}
+}
+
+func TestPeerIdentity(t *testing.T) {
+	ca := newCA(t)
+	cert, err := agentCert(t, ca, "agt-42")()
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, ser := PeerIdentity(&tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf}})
+	if id != "agt-42" || ser != leaf.SerialNumber.Text(16) {
+		t.Fatalf("PeerIdentity = (%q, %q), want (%q, %q)", id, ser, "agt-42", leaf.SerialNumber.Text(16))
+	}
+
+	for _, tc := range []struct {
+		name  string
+		state *tls.ConnectionState
+	}{
+		{name: "nil state", state: nil},
+		{name: "empty certs", state: &tls.ConnectionState{}},
+		{name: "nil serial", state: &tls.ConnectionState{PeerCertificates: []*x509.Certificate{{
+			URIs: []*url.URL{{Scheme: agentScheme, Opaque: "agt-1"}},
+		}}}},
+		{name: "zero serial", state: &tls.ConnectionState{PeerCertificates: []*x509.Certificate{{
+			SerialNumber: big.NewInt(0),
+			URIs:         []*url.URL{{Scheme: agentScheme, Opaque: "agt-1"}},
+		}}}},
+		{name: "empty opaque", state: &tls.ConnectionState{PeerCertificates: []*x509.Certificate{{
+			SerialNumber: big.NewInt(1),
+			URIs:         []*url.URL{{Scheme: agentScheme, Opaque: ""}},
+		}}}},
+		{name: "ambiguous URIs", state: &tls.ConnectionState{PeerCertificates: []*x509.Certificate{{
+			SerialNumber: big.NewInt(1),
+			URIs: []*url.URL{
+				{Scheme: agentScheme, Opaque: "agt-1"},
+				{Scheme: agentScheme, Opaque: "agt-2"},
+			},
+		}}}},
+	} {
+		if id, ser := PeerIdentity(tc.state); id != "" || ser != "" {
+			t.Errorf("%s: got (%q, %q), want empty", tc.name, id, ser)
+		}
+	}
+
+	// PeerTLS itself rejects malformed agent URIs even when signed by the same CA.
+	goodPeer, err := PeerTLS(ca.PEM(), agentCert(t, ca, "agt-server"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, uris := range [][]*url.URL{
+		{{Scheme: agentScheme, Opaque: ""}},
+		{{Scheme: agentScheme, Opaque: "agt-1"}, {Scheme: agentScheme, Opaque: "agt-2"}},
+	} {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber: serial(""),
+			Subject:      pkix.Name{CommonName: "bad"},
+			NotBefore:    always,
+			NotAfter:     time.Now().Add(AgentLife),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
+			URIs:         uris,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, key.Public(), ca.key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pair := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+		badPeer, err := PeerTLS(ca.PEM(), func() (*tls.Certificate, error) { return &pair, nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err1, err2 := handshake(goodPeer, badPeer); err1 == nil && err2 == nil {
+			t.Errorf("PeerTLS accepted malformed agent URIs %+v", uris)
+		}
 	}
 }
 

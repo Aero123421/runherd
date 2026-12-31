@@ -170,8 +170,13 @@ func TestLauncherRedirectsActions(t *testing.T) {
 	// Behind a proxy, neither the forwarder nor the agent may be asked for through it.
 	cmd := v.action("-p", "process.env.no_proxy === process.env.NO_PROXY && process.env.no_proxy")
 	cmd.Env = append(cmd.Env, "http_proxy=http://127.0.0.1:1", "no_proxy=a.example", "NO_PROXY=b.example")
-	if got, want := run(t, cmd), "a.example,127.0.0.1,127.0.0.1,cache.runherd.internal\n"; got != want {
+	if got, want := run(t, cmd), "a.example,b.example,127.0.0.1,cache.runherd.internal\n"; got != want {
 		t.Errorf("no_proxy is %q, want %q", got, want)
+	}
+	cmd = v.action("-p", "process.env.no_proxy === process.env.NO_PROXY && process.env.no_proxy")
+	cmd.Env = append(cmd.Env, "HTTPS_PROXY=http://127.0.0.1:1", "NO_PROXY=B.example, 127.0.0.1")
+	if got, want := run(t, cmd), "B.example,127.0.0.1,cache.runherd.internal\n"; got != want {
+		t.Errorf("NO_PROXY-only merge is %q, want %q", got, want)
 	}
 }
 
@@ -626,9 +631,108 @@ func TestHostsFile(t *testing.T) {
 	}
 }
 
+func TestGitLabSetupFailureReported(t *testing.T) {
+	var attempts atomic.Int32
+	agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/guest/v1/exited" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		var report api.RunnerExitedRequest
+		if err := json.NewDecoder(r.Body).Decode(&report); err != nil || report.ExitCode == 0 || !strings.Contains(report.Output, "exactly one key") {
+			t.Errorf("exit report = %+v, error = %v", report, err)
+		}
+		if attempts.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer agent.Close()
+	h := &Helper{agent: newClient(api.Bootstrap{AgentURL: agent.URL})}
+	defer h.agent.HTTP.CloseIdleConnections()
+	// An empty assignment is refused before touching the user's SSH files.
+	err := h.runGitLab(t.Context(), &api.GitLabAssignment{})
+	if err == nil || !strings.Contains(err.Error(), "exactly one key") || attempts.Load() != 2 {
+		t.Fatalf("setup error = %v, reports = %d", err, attempts.Load())
+	}
+}
+
+func TestGitLabListeningDoesNotReportFailure(t *testing.T) {
+	// Simulate completed SSH setup without modifying any account's SSH files.
+	setup := func(context.Context) error { return nil }
+
+	// A transient failure while reporting readiness must not end the VM.
+	t.Run("retries transient errors", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var listeningCalls, exitedCalls atomic.Int32
+		agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/guest/v1/listening":
+				if listeningCalls.Add(1) == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+				// Cancel after the handler returns so the client reads the 204 first.
+				time.AfterFunc(100*time.Millisecond, cancel)
+			case "/guest/v1/exited":
+				exitedCalls.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			}
+		}))
+		defer agent.Close()
+		h := &Helper{agent: newClient(api.Bootstrap{AgentURL: agent.URL})}
+		defer h.agent.HTTP.CloseIdleConnections()
+		err := h.runGitLabWith(ctx, setup)
+		if err != nil {
+			t.Fatalf("runGitLabWith error = %v", err)
+		}
+		if listeningCalls.Load() < 2 || exitedCalls.Load() != 0 {
+			t.Fatalf("listening=%d exited=%d; want >=2 and 0", listeningCalls.Load(), exitedCalls.Load())
+		}
+	})
+
+	// Even a permanent listening rejection must not trigger a false /exited report.
+	t.Run("permanent error does not post exited", func(t *testing.T) {
+		var exitedCalls atomic.Int32
+		agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/guest/v1/listening":
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(api.Error{Code: api.CodeConflict, Message: "gone"})
+			case "/guest/v1/exited":
+				exitedCalls.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			}
+		}))
+		defer agent.Close()
+		h := &Helper{agent: newClient(api.Bootstrap{AgentURL: agent.URL})}
+		defer h.agent.HTTP.CloseIdleConnections()
+		err := h.runGitLabWith(t.Context(), setup)
+		if err == nil || exitedCalls.Load() != 0 {
+			t.Fatalf("err=%v exited=%d; want error and 0 exited posts", err, exitedCalls.Load())
+		}
+	})
+}
+
 // TestHooks calls both hooks as GitHub's runner does, and with what the helper has
 // left for them.
 func TestHooks(t *testing.T) {
+	t.Setenv("GITHUB_REPOSITORY", "owner/repo")
+	t.Setenv("GITHUB_REPOSITORY_ID", "1")
+	t.Setenv("GITHUB_EVENT_NAME", "push")
+	t.Setenv("GITHUB_REF", "refs/heads/main")
+	t.Setenv("GITHUB_EVENT_PATH", "")
+	t.Setenv("GITHUB_RUN_ID", "100")
+	t.Setenv("GITHUB_RUN_ATTEMPT", "1")
+	t.Setenv("GITHUB_JOB", "test")
+	t.Setenv("GITHUB_WORKFLOW", "ci")
+
 	v := newVM(t)
 	allow, asked := true, 0
 	var peak api.JobCompletedRequest
@@ -672,21 +776,49 @@ func TestHooks(t *testing.T) {
 	if _, err := hook("started"); err == nil || err.Error() != "Not here." {
 		t.Errorf("a job that must not run gets the error %v", err)
 	}
-	for event, want := range map[string]string{
-		`{"repository": {"default_branch": "main"}}`:                                "",
-		`{"pull_request": {"head": {"repo": {"full_name": "someone/fork"}}}}`:       "someone/fork",
-		`{"pull_request": {"head": {"repo": null, "sha": "0123"}}, "number": 1234}`: "unknown", // deleted since
+	for _, tc := range []struct {
+		name      string
+		eventName string
+		ref       string
+		event     string
+		want      string
+	}{
+		{
+			name:      "push",
+			eventName: "push",
+			ref:       "refs/heads/main",
+			event:     `{"repository": {"default_branch": "main"}}`,
+			want:      "",
+		},
+		{
+			name:      "pull_request fork",
+			eventName: "pull_request",
+			ref:       "refs/pull/1234/merge",
+			event:     `{"pull_request": {"head": {"repo": {"full_name": "someone/fork"}}}}`,
+			want:      "someone/fork",
+		},
+		{
+			name:      "pull_request deleted fork",
+			eventName: "pull_request",
+			ref:       "refs/pull/1234/merge",
+			event:     `{"pull_request": {"head": {"repo": null, "sha": "0123"}}, "number": 1234}`,
+			want:      "unknown", // deleted since
+		},
 	} {
-		file := filepath.Join(t.TempDir(), "event.json")
-		if err := os.WriteFile(file, []byte(event), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		t.Setenv("GITHUB_EVENT_PATH", file)
-		started = api.JobReport{}
-		_, _ = hook("started")
-		if started.HeadRepository != want {
-			t.Errorf("%s comes from %q, not %q", event, started.HeadRepository, want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "event.json")
+			if err := os.WriteFile(file, []byte(tc.event), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("GITHUB_EVENT_NAME", tc.eventName)
+			t.Setenv("GITHUB_REF", tc.ref)
+			t.Setenv("GITHUB_EVENT_PATH", file)
+			started = api.JobReport{}
+			_, _ = hook("started")
+			if started.HeadRepository != tc.want {
+				t.Errorf("%s comes from %q, not %q", tc.event, started.HeadRepository, tc.want)
+			}
+		})
 	}
 	// Without an agent nobody can say whether a job may run, but one that has run is over.
 	v.agent.Close()

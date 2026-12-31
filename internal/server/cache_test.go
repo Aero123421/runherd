@@ -1038,6 +1038,7 @@ func TestCacheReachable(t *testing.T) {
 		{ID: "b", Online: true, Facts: api.Facts{PeerURL: "https://b:7444/"}},
 		{ID: "asleep", Facts: api.Facts{PeerURL: "https://c:7444"}},
 		{ID: "closed", Online: true},
+		{ID: "invalid", Online: true, Facts: api.Facts{PeerURL: "https://host/path?x=1"}},
 	}
 	source := func(id string) api.BlobSource {
 		return api.BlobSource{Agent: id, URL: "https://" + id + ":7444/peer/v1/blobs/d", Tier: "ssd"}
@@ -1046,25 +1047,96 @@ func TestCacheReachable(t *testing.T) {
 		holders string
 		asking  string
 		found   bool
+		local   bool
 		want    []api.BlobSource
 	}{
-		{"", "a", false, nil},
-		{"a", "a", true, nil},
-		{"b a", "a", true, []api.BlobSource{source("b")}},
-		{"b a", "closed", true, []api.BlobSource{source("b"), source("a")}},
-		{"asleep closed gone", "a", false, nil},
-		{"asleep a closed", "b", true, []api.BlobSource{source("a")}},
-		{"closed", "closed", true, nil},
+		{"", "a", false, false, nil},
+		{"a", "a", true, true, nil},
+		{"b a", "a", true, true, []api.BlobSource{source("b")}},
+		{"b a", "closed", true, false, []api.BlobSource{source("b"), source("a")}},
+		{"asleep closed gone", "a", false, false, nil},
+		{"invalid", "a", false, false, nil},
+		{"invalid b", "a", true, false, []api.BlobSource{source("b")}},
+		{"asleep a closed", "b", true, false, []api.BlobSource{source("a")}},
+		{"closed", "closed", true, true, nil},
 	} {
 		var holders []store.BlobHolder
 		for _, id := range strings.Fields(tt.holders) {
 			holders = append(holders, store.BlobHolder{Agent: id, Tier: "ssd"})
 		}
-		got, err := cacheReachable(machines, holders, tt.asking, "d")
-		if d := cmp.Diff(tt.want, got); d != "" || (err == nil) != tt.found {
-			t.Errorf("%s asks for something that %q have: %v %s", tt.asking, tt.holders, err, d)
+		got, local, err := cacheReachable(machines, holders, tt.asking, "d")
+		if d := cmp.Diff(tt.want, got); d != "" || (err == nil) != tt.found || local != tt.local {
+			t.Errorf("%s asks for something that %q have: local=%v (want %v) %v %s", tt.asking, tt.holders, local, tt.local, err, d)
 		}
 	}
+}
+
+func TestCacheHintSignals(t *testing.T) {
+	t.Parallel()
+	cacheTest(t, func(t *testing.T, s *cacheServer) {
+		ctx, token := t.Context(), s.github.Token(t, nil)
+		ms := []*cacheMachine{
+			s.cacheMachine("one", "https://192.0.2.1:7444"),
+			s.cacheMachine("two", "https://192.0.2.2:7444"),
+			s.cacheMachine("three", "https://192.0.2.3:7444"),
+		}
+		slices.SortFunc(ms, func(a, b *cacheMachine) int { return strings.Compare(a.id, b.id) })
+		_, writer, reader := ms[0], ms[1], ms[2] // ms[0] is the default tie-break winner.
+		push := cachePush("my-org/site", "1001")
+		endVM := func(m *cacheMachine, id string) {
+			t.Helper()
+			if err := s.fleet.End(ctx, id, "done"); err != nil {
+				t.Fatal(err)
+			}
+			m.state.Instances = slices.DeleteFunc(m.state.Instances, func(x api.InstanceStatus) bool { return x.ID == id })
+			m.sync()
+		}
+		coldPick := func(what, want string) {
+			t.Helper()
+			i, err := s.fleet.Launch(ctx, fleet.Launch{Purpose: api.PurposeGitHub, Size: "runherd-linux", ScaleSetID: "set"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if i.AgentID != want {
+				t.Errorf("%s: cold launch picked %q, want %q", what, i.AgentID, want)
+			}
+			if err := s.fleet.End(ctx, i.ID, "done"); err != nil {
+				t.Fatal(err)
+			}
+			for _, m := range ms {
+				m.sync()
+			}
+		}
+
+		// Commit records a hint for writer.
+		vm := writer.confirmed(push)
+		writer.save(vm, token, "deps", "data")
+		endVM(writer, vm)
+		coldPick("after commit", writer.id)
+
+		// Take writer offline for placement so the next checks distinguish reader
+		// from the default tie-break winner (ms[0]) since scheduler.Pick treats
+		// all hinted machines as equally preferred.
+		writer.state.State.Accepting = false
+		writer.sync()
+
+		// Miss and remote lookup on reader must not record a hint for reader.
+		vm = reader.confirmed(push)
+		reader.finds("miss", vm, token, "", "missing")
+		got, err := reader.lookup(vm, token, "deps")
+		if err != nil || got.Entry == nil || len(got.Sources) != 1 || got.Sources[0].Agent != writer.id {
+			t.Fatalf("remote lookup = %+v, %v", got, err)
+		}
+		endVM(reader, vm)
+		coldPick("after miss and remote lookup", ms[0].id)
+
+		// Confirmed local lookup on reader refreshes the hint to reader.
+		reader.inventory(api.InventoryRequest{Blobs: []api.BlobState{{Digest: cacheSum("data"), Size: 4, Tier: "ssd"}}})
+		vm = reader.confirmed(push)
+		reader.finds("local hit", vm, token, "data", "deps")
+		endVM(reader, vm)
+		coldPick("after local lookup", reader.id)
+	})
 }
 
 // TestCacheForGitLab shows an administrator what gitlab-runner needs.

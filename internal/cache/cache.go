@@ -41,7 +41,7 @@ const (
 	maxRequests = 64       // requests at a time, others wait
 	maxLookups  = 2        // of them that search the server's index, which all jobs share
 	maxHeld     = 64       // blobs kept ready
-	maxVolumes  = 16       // blobs that cannot be dropped as long as the VM runs
+	maxVolumes  = 12       // blobs that cannot be dropped as long as the VM runs; matches QEMU's hotplug ports
 	maxUploads  = 256      // unfinished uploads
 	maxBlocks   = 50_000   // blocks of one upload, as in Azure; twice that of all
 	maxMessage  = 64 << 10 // bytes of a request that is not a blob
@@ -98,16 +98,40 @@ type vm struct {
 	looks chan struct{} // one for each lookup in progress
 
 	mu      sync.Mutex
-	held    map[string]*held     // by digest
-	uploads map[string]*upload   // by number
-	made    int                  // the last upload's number
-	blocks  int                  // of all unfinished uploads
-	room    map[string]int64     // that they take on the disk, by what upload.from says
-	pins    map[string]func()    // by digest, volumes that the VM may have attached
-	entries []entry              // for the job's log, at most maxLines
-	count   int                  // of all entries
-	bytes   int64                // of all entries
-	logged  map[string]time.Time // when each kind of trouble was last logged
+	held    map[string]*held      // by digest
+	uploads map[string]*upload    // by number
+	made    int                   // the last upload's number
+	blocks  int                   // of all unfinished uploads
+	room    map[string]int64      // that they take on the disk, by what upload.from says
+	pins    map[string]*volumePin // by digest, volumes pinned for the VM
+	entries []entry               // for the job's log, at most maxLines
+	count   int                   // of all entries
+	bytes   int64                 // of all entries
+	logged  map[string]time.Time  // when each kind of trouble was last logged
+}
+
+type volumePin struct {
+	path     string // pinned blob path once installed
+	release  func() // nil while initial Pin is still in flight
+	pending  int    // in-flight PrepareVolume calls holding this pin
+	attached bool   // true once an attach succeeded; stays pinned until Ended
+	logged   bool   // true once the restored line was logged
+}
+
+func (v *vm) dropVolumePin(digest string, p *volumePin) {
+	var drop func()
+	v.mu.Lock()
+	if v.pins != nil && v.pins[digest] == p {
+		p.pending--
+		if !p.attached && p.pending == 0 {
+			delete(v.pins, digest)
+			drop = p.release
+		}
+	}
+	v.mu.Unlock()
+	if drop != nil {
+		drop()
+	}
 }
 
 func (c *Cache) vm(id string) *vm {
@@ -116,7 +140,7 @@ func (c *Cache) vm(id string) *vm {
 	v := c.vms[id]
 	if v == nil {
 		v = &vm{id: id, slots: make(chan struct{}, maxRequests), looks: make(chan struct{}, maxLookups), held: map[string]*held{},
-			uploads: map[string]*upload{}, room: map[string]int64{}, pins: map[string]func(){}, logged: map[string]time.Time{},
+			uploads: map[string]*upload{}, room: map[string]int64{}, pins: map[string]*volumePin{}, logged: map[string]time.Time{},
 			// A number that was given out before the agent restarted must not mean a new upload.
 			made: mathrand.IntN(1 << 30)}
 		v.ctx, v.end = context.WithCancel(context.Background())
@@ -156,8 +180,10 @@ func (c *Cache) Ended(instance string) {
 	uploads, pins := v.uploads, v.pins
 	v.held, v.uploads, v.pins = nil, nil, nil
 	v.mu.Unlock()
-	for _, release := range pins {
-		release()
+	for _, p := range pins {
+		if p.release != nil {
+			p.release()
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -208,11 +234,17 @@ func (c *Cache) ask(ctx context.Context, call string, in, out any) error {
 
 // find asks the server for an entry. Every failure is a miss.
 func (c *Cache) find(ctx context.Context, v *vm, in api.CacheLookupRequest) (*api.CacheEntry, []api.BlobSource) {
+	if ctx.Err() != nil {
+		return nil, nil
+	}
 	in.Instance = v.id
 	select {
 	case v.looks <- struct{}{}:
 		defer func() { <-v.looks }()
 	case <-ctx.Done():
+		return nil, nil
+	}
+	if ctx.Err() != nil {
 		return nil, nil
 	}
 	var out api.CacheLookupResponse
@@ -223,8 +255,22 @@ func (c *Cache) find(ctx context.Context, v *vm, in api.CacheLookupRequest) (*ap
 	return out.Entry, out.Sources
 }
 
-// Volume brings a volume here completely and keeps it until the VM is gone.
+// Volume brings a volume here completely, pins it until the VM is gone, and
+// logs the restore immediately. Callers that attach the disk should use
+// PrepareVolume instead.
 func (c *Cache) Volume(ctx context.Context, instance string, req api.AttachRequest) (api.AttachResponse, string, error) {
+	resp, path, finish, err := c.PrepareVolume(ctx, instance, req)
+	if finish != nil {
+		finish(true)
+	}
+	return resp, path, err
+}
+
+// PrepareVolume brings a volume here completely and pins it until finish is
+// called. Passing true to finish keeps it pinned until the VM ends and logs
+// the restore once; passing false releases this caller's pin when no other
+// caller holds it and nothing has attached it.
+func (c *Cache) PrepareVolume(ctx context.Context, instance string, req api.AttachRequest) (api.AttachResponse, string, func(attached bool), error) {
 	started, miss := time.Now(), api.AttachResponse{}
 	v := c.vm(instance)
 	ctx, cancel := context.WithCancel(ctx)
@@ -233,37 +279,86 @@ func (c *Cache) Volume(ctx context.Context, instance string, req api.AttachReque
 
 	e, sources := c.find(ctx, v, api.CacheLookupRequest{Kind: api.CacheVolume, RuntimeToken: req.RuntimeToken,
 		Keys: append([]string{req.Key}, req.RestoreKeys...), Version: req.Version})
-	if e == nil {
-		return miss, "", nil
+	if e == nil || ctx.Err() != nil {
+		return miss, "", nil, nil
 	}
+	// Reserve a volume slot before downloading so a 13th distinct volume is
+	// rejected immediately and concurrent calls cannot overshoot maxVolumes.
+	v.mu.Lock()
+	if v.ctx.Err() != nil || ctx.Err() != nil || v.pins == nil {
+		v.mu.Unlock()
+		return miss, "", nil, nil
+	}
+	p := v.pins[e.Digest]
+	if p != nil {
+		p.pending++
+	} else if len(v.pins) >= maxVolumes {
+		v.mu.Unlock()
+		return miss, "", nil, httpjson.Errorf(api.CodeUnsupported, "this VM has too many volumes")
+	} else {
+		p = &volumePin{pending: 1}
+		v.pins[e.Digest] = p
+	}
+	v.mu.Unlock()
+
 	from, err := c.bring(ctx, e.Digest, e.Size, sources)
 	if err != nil {
+		v.dropVolumePin(e.Digest, p)
 		c.trouble(v, "could not get a cached volume", err)
-		return miss, "", nil
+		return miss, "", nil, nil
 	}
 	path, release, err := c.o.Blobs.Pin(ctx, e.Digest)
 	if err != nil {
+		v.dropVolumePin(e.Digest, p)
 		c.trouble(v, "could not keep a cached volume", err)
-		return miss, "", nil
+		return miss, "", nil, nil
 	}
+	var dup func()
 	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.ctx.Err() != nil {
+	if v.ctx.Err() != nil || ctx.Err() != nil || v.pins == nil || v.pins[e.Digest] != p {
+		v.mu.Unlock()
 		release()
-		return miss, "", nil
+		v.dropVolumePin(e.Digest, p)
+		return miss, "", nil, nil
 	}
-	if _, again := v.pins[e.Digest]; again {
-		release()
-	} else if len(v.pins) == maxVolumes {
-		release()
-		return miss, "", httpjson.Errorf(api.CodeUnsupported, "this VM has too many volumes")
+	if p.release == nil {
+		p.path, p.release = path, release
 	} else {
-		v.pins[e.Digest] = release
+		path, dup = p.path, release
 	}
-	v.tell(entry{key: e.Key, size: e.Size, took: time.Since(started), from: from})
+	v.mu.Unlock()
+	if dup != nil {
+		dup()
+	}
+
+	var once sync.Once
+	finish := func(attached bool) {
+		once.Do(func() {
+			var drop func()
+			v.mu.Lock()
+			// If Ended ran, it cleared v.pins and already called p.release.
+			if v.pins != nil && v.pins[e.Digest] == p {
+				p.pending--
+				if attached {
+					p.attached = true
+					if !p.logged && v.ctx.Err() == nil {
+						p.logged = true
+						v.tell(entry{key: e.Key, size: e.Size, took: time.Since(started), from: from})
+					}
+				} else if !p.attached && p.pending == 0 {
+					delete(v.pins, e.Digest)
+					drop = p.release
+				}
+			}
+			v.mu.Unlock()
+			if drop != nil {
+				drop()
+			}
+		})
+	}
 	// Virtual disks have room for 20 characters.
 	serial := "rh" + strings.TrimPrefix(e.Digest, "sha256:")[:18]
-	return api.AttachResponse{Hit: true, MatchedKey: e.Key, Serial: serial, Size: e.Size}, path, nil
+	return api.AttachResponse{Hit: true, MatchedKey: e.Key, Serial: serial, Size: e.Size}, path, finish, nil
 }
 
 // Bring makes a blob local. It returns once all of it is here and checked.
@@ -298,7 +393,7 @@ func (c *Cache) bring(ctx context.Context, digest string, size int64, sources []
 // open returns a blob that is here, or one that is arriving from another machine,
 // and says which for the job's log. Its content is certain to come.
 func (c *Cache) open(ctx context.Context, digest string, size int64, sources []api.BlobSource) (f *blob.File, from string, err error) {
-	if f, err := c.o.Blobs.Open(digest); err == nil {
+	if f, err := c.o.Blobs.OpenContext(ctx, digest); err == nil {
 		switch f.Kind() {
 		case "ssd":
 			from = "this machine's SSD"
@@ -308,6 +403,9 @@ func (c *Cache) open(ctx context.Context, digest string, size int64, sources []a
 			from = "another machine"
 		}
 		return f, from, nil
+	}
+	if err := context.Cause(ctx); err != nil {
+		return nil, "", err
 	}
 	ctx, cancel := context.WithTimeout(ctx, startTimeout)
 	defer cancel()
