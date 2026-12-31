@@ -3,6 +3,7 @@ package blob
 import (
 	"bytes"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -276,6 +277,147 @@ func TestDemoteOldSkipsWhenNoHDDOrFull(t *testing.T) {
 		}
 		if !smallOnHDD {
 			t.Fatal("fitting blob was not demoted to HDD")
+		}
+	})
+}
+
+func TestRecheckOpenError(t *testing.T) {
+	t.Parallel()
+
+	newUnsynced := func(t *testing.T) (*Store, *place, string, string) {
+		t.Helper()
+		dir := t.TempDir()
+		data := []byte("blob behind stale permission error")
+		d := digestOf(data)
+		newName := name(d, false)
+		newPath := filepath.Join(dir, filepath.FromSlash(newName))
+		check(t, os.MkdirAll(filepath.Dir(newPath), 0o700))
+		check(t, os.WriteFile(newPath, data, 0o600))
+
+		s := newStore(Options{Space: plenty})
+		s.ctx = t.Context()
+		ssdTier := &tier{path: dir, max: 16 * mib, limit: 16 * mib, turns: make(chan struct{}, 2), checked: make(chan struct{})}
+		var err error
+		ssdTier.root, err = os.OpenRoot(dir)
+		check(t, err)
+		t.Cleanup(ssdTier.letGo)
+		s.tiers = append(s.tiers, ssdTier)
+
+		s.mu.Lock()
+		p := s.put(ssdTier, d, int64(len(data)), s.now(), false)
+		p.verified = true
+		s.mu.Unlock()
+		return s, p, d, newName
+	}
+
+	permErr := func(file string) error {
+		return &fs.PathError{Op: "openat", Path: file, Err: fs.ErrPermission}
+	}
+
+	t.Run("returns not exist after eviction", func(t *testing.T) {
+		t.Parallel()
+		s, p, _, staleName := newUnsynced(t)
+		s.mu.Lock()
+		s.take(p)
+		s.mu.Unlock()
+		check(t, p.t.root.Remove(staleName))
+
+		retry, err := s.recheckOpenError(p, staleName, permErr(staleName))
+		if retry || !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("got retry=%v err=%v, want retry=false fs.ErrNotExist", retry, err)
+		}
+	})
+
+	t.Run("returns not exist after eviction and replacement", func(t *testing.T) {
+		t.Parallel()
+		s, p, d, staleName := newUnsynced(t)
+		s.mu.Lock()
+		s.take(p)
+		replacement := s.put(p.t, d, p.size, s.now(), false)
+		s.mu.Unlock()
+
+		retry, err := s.recheckOpenError(p, staleName, permErr(staleName))
+		if retry || !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("got retry=%v err=%v, want retry=false fs.ErrNotExist", retry, err)
+		}
+		s.mu.Lock()
+		stillReplaced := s.blobs[d].on(p.t) == replacement
+		s.mu.Unlock()
+		if !stillReplaced {
+			t.Fatal("recheck disturbed replacement place")
+		}
+	})
+
+	t.Run("retries under current name after rename", func(t *testing.T) {
+		t.Parallel()
+		s, p, d, staleName := newUnsynced(t)
+		finalName := name(d, true)
+		check(t, p.t.root.Rename(staleName, finalName))
+		s.mu.Lock()
+		p.synced = true
+		s.mu.Unlock()
+
+		retry, err := s.recheckOpenError(p, staleName, permErr(staleName))
+		if !retry || err != nil {
+			t.Fatalf("got retry=%v err=%v, want retry=true nil", retry, err)
+		}
+	})
+
+	t.Run("returns not exist and drops place when renamed copy is missing", func(t *testing.T) {
+		t.Parallel()
+		s, p, d, staleName := newUnsynced(t)
+		check(t, p.t.root.Remove(staleName))
+		s.mu.Lock()
+		p.synced = true
+		s.mu.Unlock()
+
+		retry, err := s.recheckOpenError(p, staleName, permErr(staleName))
+		if retry || !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("got retry=%v err=%v, want retry=false fs.ErrNotExist", retry, err)
+		}
+		s.mu.Lock()
+		stillThere := s.blobs[d] != nil
+		s.mu.Unlock()
+		if stillThere {
+			t.Fatal("missing blob stayed in index")
+		}
+	})
+
+	t.Run("quarantines non-regular file at renamed path", func(t *testing.T) {
+		t.Parallel()
+		s, p, d, staleName := newUnsynced(t)
+		finalName := name(d, true)
+		check(t, p.t.root.Remove(staleName))
+		check(t, p.t.root.Mkdir(finalName, 0o700))
+		s.mu.Lock()
+		p.synced = true
+		s.mu.Unlock()
+
+		retry, err := s.recheckOpenError(p, staleName, permErr(staleName))
+		if retry || !errors.Is(err, errNotRegular) {
+			t.Fatalf("got retry=%v err=%v, want retry=false errNotRegular", retry, err)
+		}
+		s.mu.Lock()
+		stillThere := s.blobs[d] != nil
+		s.mu.Unlock()
+		if stillThere {
+			t.Fatal("non-regular blob stayed in index")
+		}
+	})
+
+	t.Run("preserves genuine permission error when live under same name", func(t *testing.T) {
+		t.Parallel()
+		s, p, d, staleName := newUnsynced(t)
+
+		retry, err := s.recheckOpenError(p, staleName, permErr(staleName))
+		if retry || !errors.Is(err, fs.ErrPermission) {
+			t.Fatalf("got retry=%v err=%v, want retry=false fs.ErrPermission", retry, err)
+		}
+		s.mu.Lock()
+		stillThere := s.blobs[d].on(p.t) == p
+		s.mu.Unlock()
+		if !stillThere {
+			t.Fatal("place was dropped on genuine permission error")
 		}
 	})
 }

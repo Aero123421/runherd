@@ -484,31 +484,52 @@ func (s *Store) openPlace(p *place) (*File, error) {
 			}
 			lerr = err
 		}
-		if !errors.Is(lerr, fs.ErrNotExist) {
-			return nil, s.check(p.t, lerr)
-		}
-		p.t.mu.Lock()
-		curName := p.name()
-		curInfo, curErr := p.t.root.Lstat(curName)
-		if errors.Is(curErr, fs.ErrNotExist) {
-			s.mu.Lock()
-			if p.b.on(p.t) == p {
-				s.take(p)
-			}
-			s.mu.Unlock()
-			p.t.mu.Unlock()
-			return nil, s.check(p.t, lerr)
-		}
-		p.t.mu.Unlock()
-		if curErr != nil {
-			return nil, s.check(p.t, curErr)
-		}
-		if !curInfo.Mode().IsRegular() {
-			s.quarantinePlace(p)
-			return nil, fmt.Errorf("blob %s is %w", curName, errNotRegular)
+		retry, err := s.recheckOpenError(p, file, lerr)
+		if !retry {
+			return nil, err
 		}
 	}
 	return nil, fmt.Errorf("blob %s kept changing while being opened", p.b.digest)
+}
+
+// recheckOpenError inspects p after Lstat or Open on file failed with lerr.
+// It returns retry=true only when openPlace should retry under p's current name.
+func (s *Store) recheckOpenError(p *place, file string, lerr error) (retry bool, err error) {
+	if !errors.Is(lerr, fs.ErrNotExist) && !errors.Is(lerr, fs.ErrPermission) {
+		return false, s.check(p.t, lerr)
+	}
+	p.t.mu.Lock()
+	s.mu.Lock()
+	if p.b.on(p.t) != p || p.t.failed.Load() {
+		s.mu.Unlock()
+		p.t.mu.Unlock()
+		return false, fs.ErrNotExist
+	}
+	curName := p.name()
+	s.mu.Unlock()
+	if errors.Is(lerr, fs.ErrPermission) && curName == file {
+		p.t.mu.Unlock()
+		return false, s.check(p.t, lerr)
+	}
+	curInfo, curErr := p.t.root.Lstat(curName)
+	if errors.Is(curErr, fs.ErrNotExist) {
+		s.mu.Lock()
+		if p.b.on(p.t) == p {
+			s.take(p)
+		}
+		s.mu.Unlock()
+		p.t.mu.Unlock()
+		return false, s.check(p.t, curErr)
+	}
+	p.t.mu.Unlock()
+	if curErr != nil {
+		return false, s.check(p.t, curErr)
+	}
+	if !curInfo.Mode().IsRegular() {
+		s.quarantinePlace(p)
+		return false, fmt.Errorf("blob %s is %w", curName, errNotRegular)
+	}
+	return true, nil
 }
 
 // missing says whether a blob's file is gone because somebody removed it by hand,
