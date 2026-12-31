@@ -22,13 +22,13 @@ type ConvertOptions struct {
 	// exceeds this many bytes.
 	MaxLogicalSize int64
 	// MaxWritten, if > 0, stops conversion once more than this many bytes
-	// would be written to dst (including VHDX BAT metadata).
+	// would be written to dst (including VHDX BAT and QCOW2 metadata).
 	MaxWritten int64
 	// CheckSpace, if non-nil, is called before writing large regions (such as
-	// the VHDX BAT), before the first data write, and periodically during
-	// conversion. written is the total bytes accounted so far and needed is the
-	// size of the next write. Returning an error stops conversion and removes
-	// dst.
+	// the VHDX BAT and QCOW2 finalizing metadata), before the first data write,
+	// and periodically during conversion. written is the total bytes accounted
+	// so far and needed is the size of the next write. Returning an error stops
+	// conversion and removes dst.
 	CheckSpace func(written, needed int64) error
 	// RejectBacking, if true, rejects images that reference a backing file
 	// without opening or stating that backing file.

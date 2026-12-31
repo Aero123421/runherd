@@ -880,3 +880,71 @@ func TestImagesPeerOrigin(t *testing.T) {
 		t.Errorf("peer URL = %q", got)
 	}
 }
+
+func TestImagesSourceDigest(t *testing.T) {
+	s := startServer(t)
+	one := s.imagesAgent("one", "qemu", imagesLinux)
+	sha512Sum := "sha512:" + strings.Repeat("ab", 64)
+	sha256Sum := "sha256:" + strings.Repeat("cd", 32)
+	for i, tc := range []struct {
+		name, digest string
+		wantErr      bool
+	}{
+		{"sha512", sha512Sum, false},
+		{"sha256", sha256Sum, false},
+		{"empty", "", false},
+		{"truncated", "sha512:" + strings.Repeat("ab", 40), true},
+		{"unknown-alg", "md5:" + strings.Repeat("ab", 16), true},
+		{"uppercase", "sha512:" + strings.Repeat("AB", 64), true},
+	} {
+		man := imagesManifest("linux-x64", imagesLinux, string('0'+byte(i)))
+		man.SourceDigest = tc.digest
+		got, err := one.report(api.ImageBuiltRequest{Manifest: man})
+		if tc.wantErr {
+			if !httpjson.IsCode(err, api.CodeBadRequest) {
+				t.Errorf("%s: got err=%v, want BadRequest", tc.name, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s: unexpected err: %v", tc.name, err)
+		}
+		s.images.mu.Lock()
+		rec := s.images.build(got.ID)
+		s.images.mu.Unlock()
+		if rec == nil {
+			t.Fatalf("%s: recorded image %s not found", tc.name, got.ID)
+		}
+		var saved api.ImageManifest
+		if err := json.Unmarshal([]byte(rec.Manifest), &saved); err != nil {
+			t.Fatalf("%s: unmarshal manifest: %v", tc.name, err)
+		}
+		if saved.SourceDigest != tc.digest {
+			t.Errorf("%s: saved SourceDigest = %q (len %d), want %q (len %d)", tc.name, saved.SourceDigest, len(saved.SourceDigest), tc.digest, len(tc.digest))
+		}
+	}
+}
+
+func TestImagesMacCA(t *testing.T) {
+	s := startServer(t)
+	mac := s.imagesAgent("mac", "tart", imagesMac)
+	const testCA = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+	s.images.mu.Lock()
+	s.images.ca = testCA
+	s.images.mu.Unlock()
+
+	build := s.images.instructions(s.Server, s.cfg.Images["macos-arm64"])
+	if build.CA != testCA {
+		t.Fatalf("macOS ImageBuild.CA = %q, want %q", build.CA, testCA)
+	}
+	baseBuild := build
+	baseBuild.CA = ""
+	if imagesRecipe(build) == imagesRecipe(baseBuild) {
+		t.Errorf("macOS recipe did not change when CA changed")
+	}
+	// Verify server propagates the CA into the agent's ImageSpec on sync.
+	s.step()
+	if got := mac.spec("macos-arm64").Build; got == nil || got.CA != testCA {
+		t.Fatalf("macOS agent received Build=%+v, want CA=%q", got, testCA)
+	}
+}

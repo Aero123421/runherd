@@ -875,7 +875,7 @@ func imagesBuilds(img config.Image) bool { return img.OS == api.Linux && img.Sou
 // build.
 func (p *imagesPart) instructions(s *Server, img config.Image) api.ImageBuild {
 	b := api.ImageBuild{Source: img.Source, Provision: img.Provision, Proxy: s.cfg.Network.GuestProxy()}
-	if img.OS == api.Linux {
+	if img.OS == api.Linux || img.OS == api.MacOS {
 		b.CA = p.ca
 	}
 	return b

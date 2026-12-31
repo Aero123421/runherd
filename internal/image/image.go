@@ -59,18 +59,19 @@ type Manager struct {
 	restored  bool
 	images    map[string]*image
 
-	building  string        // ID of the build that runs
-	size      api.Resources // of its VM
-	stopBuild context.CancelFunc
-	built     string               // ID of the last build that ended
-	importing bool                 // a file from Dir/import is being taken in
-	imported  map[string]fileStamp // files that were dealt with, by name and identity
-	reporting bool
-	unheard   int       // reports that failed in a row
-	report    time.Time // when to try the next
-	unsaved   bool      // kept changed, but the last save failed
-	saveFails int
-	saveRetry time.Time
+	building        string        // ID of the build that runs
+	size            api.Resources // of its VM
+	stopBuild       context.CancelFunc
+	built           string               // ID of the last build that ended
+	importing       bool                 // a file from Dir/import is being taken in
+	imported        map[string]fileStamp // files that were dealt with, by name and identity
+	pendingCleanups []importCleanup      // accepted import sources dropped before save succeeded
+	reporting       bool
+	unheard         int       // reports that failed in a row
+	report          time.Time // when to try the next
+	unsaved         bool      // kept changed, but the last save failed
+	saveFails       int
+	saveRetry       time.Time
 }
 
 // record is what a restarted agent goes on with, also when it cannot reach the
@@ -92,12 +93,13 @@ type result struct {
 	// yet another one is in use or a new one needs the room, see fit. While is the
 	// build that the server wants all that time, and Used says that it once was this
 	// one.
-	ID    string `json:"id,omitempty"`
-	While string `json:"while,omitempty"`
-	Used  bool   `json:"used,omitempty"`
+	ID     string        `json:"id,omitempty"`
+	While  string        `json:"while,omitempty"`
+	Used   bool          `json:"used,omitempty"`
+	Staged *stagedImport `json:"staged,omitempty"`
 
 	release      func()    // of the blob, if there is one
-	importFile   string    // kept when finish could not save the record
+	importFile   string    // held until the server accepts or refuses the import
 	importStamp  fileStamp // identity of importFile so cleanup skips replacements
 	importStaged bool      // importFile is still at its private staging path
 }
@@ -168,25 +170,28 @@ func load(dir string) (record, error) {
 	return r, nil
 }
 
-// save writes the record so that a crash leaves either the old or the new one.
-func (m *Manager) save() error {
-	err := func() error {
-		b, err := json.Marshal(m.kept)
-		if err != nil {
-			return err
-		}
-		tmp := filepath.Join(m.o.Dir, recordFile+".new")
-		f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-		if err != nil {
-			return err
-		}
-		_, err = f.Write(b)
-		if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
-			return err
-		}
-		return os.Rename(tmp, filepath.Join(m.o.Dir, recordFile))
-	}()
+// writeRecord writes the record so that a crash leaves either the old or the new one.
+func (m *Manager) writeRecord() error {
+	b, err := json.Marshal(m.kept)
 	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(m.o.Dir, recordFile+".new")
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(m.o.Dir, recordFile))
+}
+
+// save writes the record so that a crash leaves either the old or the new one.
+// Accepted import sources are removed only after the record is durably saved.
+func (m *Manager) save() error {
+	if err := m.writeRecord(); err != nil {
 		m.unsaved = true
 		m.saveFails++
 		delay := time.Second
@@ -195,28 +200,41 @@ func (m *Manager) save() error {
 		}
 		m.saveRetry = time.Now().Add(delay)
 		m.o.Log.Warn("cannot write down which images this machine has; after a restart it asks the server again", "error", err)
-	} else {
-		m.unsaved = false
-		m.saveFails = 0
-		m.saveRetry = time.Time{}
-		m.cleanAcceptedImportsLocked()
+		return err
 	}
-	return err
+	m.unsaved = false
+	m.saveFails = 0
+	m.saveRetry = time.Time{}
+	if m.cleanAcceptedImportsLocked() {
+		if err := m.writeRecord(); err != nil {
+			m.unsaved = true
+			m.saveFails++
+			m.saveRetry = time.Now().Add(time.Second)
+			m.o.Log.Warn("cannot clear cleaned import record; retrying later", "error", err)
+		}
+	}
+	return nil
 }
 
-func (m *Manager) cleanAcceptedImportsLocked() {
+func (m *Manager) cleanAcceptedImportsLocked() bool {
+	var changed bool
 	for _, r := range m.kept.Results {
 		if r.ID == "" || r.importFile == "" {
 			continue
 		}
-		path, info, staged := r.importFile, r.importStamp, r.importStaged
-		r.importFile, r.importStamp, r.importStaged = "", fileStamp{}, false
-		if staged {
-			m.removeStaged(path)
-		} else {
-			m.removeImport(path, info)
+		if m.removeImportFile(r.importFile, r.importStamp, r.importStaged) {
+			if r.Staged != nil {
+				changed = true
+			}
+			r.importFile, r.importStamp, r.importStaged, r.Staged = "", fileStamp{}, false, nil
 		}
 	}
+	if len(m.pendingCleanups) > 0 {
+		m.pendingCleanups = slices.DeleteFunc(m.pendingCleanups, func(c importCleanup) bool {
+			return m.removeImportFile(c.path, c.stamp, c.staged)
+		})
+	}
+	return changed
 }
 
 // SetBuilder says who can run the VM that prepares an image, and what VMs may use
@@ -314,7 +332,8 @@ func (m *Manager) tidy() {
 	})
 }
 
-// forget drops the results that match.
+// forget drops the results that match. Accepted results with pending import
+// source cleanup keep their cleanup queued until save succeeds.
 func (m *Manager) forget(match func(*result) bool) {
 	m.kept.Results = slices.DeleteFunc(m.kept.Results, func(r *result) bool {
 		if !match(r) {
@@ -322,6 +341,14 @@ func (m *Manager) forget(match func(*result) bool) {
 		}
 		if r.release != nil {
 			r.release()
+		}
+		if r.ID != "" && r.importFile != "" {
+			m.pendingCleanups = append(m.pendingCleanups, importCleanup{
+				path:   r.importFile,
+				stamp:  r.importStamp,
+				staged: r.importStaged,
+			})
+			r.importFile, r.importStamp, r.importStaged, r.Staged = "", fileStamp{}, false, nil
 		}
 		return true
 	})
@@ -618,6 +645,14 @@ func (m *Manager) restore(ctx context.Context, p pendingRestore) bool {
 		switch {
 		case errors.Is(err, blob.ErrNotFound):
 			m.o.Log.Warn("an image that was made here is gone", "image", r.Name)
+			if r.ID == "" && r.importStaged && r.importFile != "" {
+				if m.restoreStagedImport(r, "blob missing") {
+					if prev, ok := m.imported[r.Name]; ok && prev.same(r.importStamp) {
+						delete(m.imported, r.Name)
+					}
+				}
+				r.importFile, r.importStamp, r.importStaged, r.Staged = "", fileStamp{}, false, nil
+			}
 			m.forget(func(x *result) bool { return x == r })
 		case err != nil:
 			m.o.Log.Warn("cannot keep an image that was made here", "image", r.Name, "error", err)
@@ -785,7 +820,8 @@ func (m *Manager) finish(r *result) error {
 	return m.save()
 }
 
-// finishImport persists an imported result; on save failure it restores the
+// finishImport retains the staged source until the server accepts the result.
+// If saving the result fails, it restores the
 // staged file back to orig under m.mu without overwriting a replacement so
 // tell cannot race with restoration.
 func (m *Manager) finishImport(r *result, orig string) error {
@@ -799,7 +835,7 @@ func (m *Manager) finishImport(r *result, orig string) error {
 			staged := r.importFile
 			restored, rErr := m.restoreImport(staged, orig)
 			if restored {
-				r.importFile, r.importStaged = orig, false
+				r.importFile, r.importStaged, r.Staged = orig, false, nil
 			} else if rErr != nil && !errors.Is(rErr, fs.ErrExist) {
 				m.o.Log.Warn("keeping the imported file at staging path because it could not be restored", "image", r.Name, "staged", staged, "error", rErr)
 			} else if errors.Is(rErr, fs.ErrExist) {
@@ -808,7 +844,6 @@ func (m *Manager) finishImport(r *result, orig string) error {
 		}
 		return err
 	}
-	r.importFile, r.importStamp, r.importStaged = "", fileStamp{}, false
 	return nil
 }
 
@@ -830,11 +865,6 @@ func (m *Manager) tell(ctx context.Context, r *result) {
 		return // the agent says often enough that the server is away
 	}
 	m.unheard = 0
-	var (
-		removeImport string
-		removeInfo   fileStamp
-		removeStaged bool
-	)
 	if refused || r.Report.Error != "" {
 		if refused { // for good, so asking again changes nothing
 			m.o.Log.Warn("the server does not take an image from here", "image", r.Name, "error", err)
@@ -843,13 +873,9 @@ func (m *Manager) tell(ctx context.Context, r *result) {
 			}
 		}
 		if r.importFile != "" && r.importStaged {
-			orig := filepath.Join(m.o.Dir, importDir, r.Name)
-			restored, rErr := m.restoreImport(r.importFile, orig)
-			if !restored {
-				m.o.Log.Warn("kept the refused import file at staging path", "image", r.Name, "staged", r.importFile, "error", rErr)
-			}
+			m.restoreStagedImport(r, "import refused")
 		}
-		r.importFile, r.importStamp, r.importStaged = "", fileStamp{}, false
+		r.importFile, r.importStamp, r.importStaged, r.Staged = "", fileStamp{}, false, nil
 		m.forget(func(x *result) bool { return x == r })
 	} else {
 		// Of several that wait for their activation only the last is worth its space.
@@ -858,17 +884,9 @@ func (m *Manager) tell(ctx context.Context, r *result) {
 		if spec := m.wanted(r.Name); spec != nil {
 			r.While = spec.Digest
 		}
-		removeImport, removeInfo, removeStaged = r.importFile, r.importStamp, r.importStaged
 		m.o.Log.Info("the server has the new image", "image", r.Name, "id", r.ID, "active", got.Active)
 		m.tidy()
 		poke(m.changed)
 	}
-	if m.save() == nil && removeImport != "" && r.importFile != "" {
-		r.importFile, r.importStamp, r.importStaged = "", fileStamp{}, false
-		if removeStaged {
-			m.removeStaged(removeImport)
-		} else {
-			m.removeImport(removeImport, removeInfo)
-		}
-	}
+	_ = m.save()
 }

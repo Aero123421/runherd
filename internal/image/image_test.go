@@ -1559,14 +1559,12 @@ func TestImportPreservesSourceOnFailuresAndRetriesAfterRestart(t *testing.T) {
 		x.start(nil)
 		x.want(api.ImageSpec{Name: "linux", Platform: linuxX64})
 		x.eventually("retry import after restart", func() bool {
-			return len(x.reported()) == 1 && x.reported()[0].Manifest != nil
+			if len(x.reported()) != 1 || x.reported()[0].Manifest == nil {
+				return false
+			}
+			_, err := os.Stat(src)
+			return errors.Is(err, os.ErrNotExist) && len(findStagedImports(t, x.dir)) == 0
 		})
-		if _, err := os.Stat(src); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("expected source to be removed after successful retry, got %v", err)
-		}
-		if staged := findStagedImports(t, x.dir); len(staged) != 0 {
-			t.Fatalf("unexpected staging files after retry: %v", staged)
-		}
 	})
 
 	t.Run("conversion failure overlay", func(t *testing.T) {
@@ -1774,13 +1772,19 @@ func TestImportClaimProtectsConcurrentReplacement(t *testing.T) {
 		if err != nil || !bytes.Equal(got, newer) {
 			t.Fatalf("replacement corrupted or deleted: err=%v got=%q want=%q", err, got, newer)
 		}
-		if staged := findStagedImports(t, x.dir); len(staged) != 0 {
-			t.Fatalf("staged file was not removed after success: %v", staged)
+		if staged := findStagedImports(t, x.dir); len(staged) != 1 {
+			t.Fatalf("staged file should remain until server accepts: %v", staged)
 		}
 		if len(x.kept.Results) != 1 {
 			t.Fatalf("expected one pending import, got %d", len(x.kept.Results))
 		}
 		x.tell(t.Context(), x.kept.Results[0])
+		if staged := findStagedImports(t, x.dir); len(staged) != 0 {
+			t.Fatalf("staged file was not removed after server accepted: %v", staged)
+		}
+		if got, err := os.ReadFile(src); err != nil || !bytes.Equal(got, newer) {
+			t.Fatalf("replacement corrupted or deleted after server accepted: err=%v got=%q want=%q", err, got, newer)
+		}
 		if r := x.reported(); len(r) != 1 || r[0].Manifest == nil {
 			t.Fatalf("expected report for original import, got %+v", r)
 		}
@@ -1873,6 +1877,97 @@ func TestImportClaimProtectsConcurrentReplacement(t *testing.T) {
 	})
 }
 
+func TestImportPreservesSourceUntilServerAccepts(t *testing.T) {
+	t.Parallel()
+
+	t.Run("permanent refusal restores source without looping", func(t *testing.T) {
+		t.Parallel()
+		for _, code := range []string{api.CodeNotFound, api.CodeForbidden, api.CodeBadRequest, api.CodeConflict} {
+			t.Run(code, func(t *testing.T) {
+				t.Parallel()
+				x := newMachine(t)
+				x.cloud("")
+				x.initManager()
+				prepareImportDirs(t, x.dir)
+				x.want(api.ImageSpec{Name: "linux", Platform: linuxX64})
+				src := filepath.Join(x.dir, importDir, "linux")
+				data := x.files["/noble/cloud.img"]
+				past := time.Now().Add(-time.Minute)
+				if err := errors.Join(os.WriteFile(src, data, 0o600), os.Chtimes(src, past, past)); err != nil {
+					t.Fatal(err)
+				}
+				x.set(func() { x.answer = httpjson.Errorf(code, "refused %s", code) })
+
+				x.take(t.Context(), "linux")
+				if _, err := os.Stat(src); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("expected original path moved to staging until tell: %v", err)
+				}
+				if staged := findStagedImports(t, x.dir); len(staged) != 1 {
+					t.Fatalf("expected staged import retained before tell, got %v", staged)
+				}
+				if len(x.kept.Results) != 1 {
+					t.Fatalf("expected one pending import, got %d", len(x.kept.Results))
+				}
+
+				x.tell(t.Context(), x.kept.Results[0])
+				if s := x.state("linux"); s.Phase != "failed" || !strings.Contains(s.Message, "refused "+code) {
+					t.Fatalf("state = %+v, want failed with refused %s", s, code)
+				}
+				if staged := findStagedImports(t, x.dir); len(staged) != 0 {
+					t.Fatalf("expected staged file restored on refusal, left %v", staged)
+				}
+				got, err := os.ReadFile(src)
+				if err != nil || !bytes.Equal(got, data) {
+					t.Fatalf("refused import source not restored intact: err=%v got=%d want=%d", err, len(got), len(data))
+				}
+				x.Manager.mu.Lock()
+				next := x.Manager.nextImport(time.Now().Add(time.Minute))
+				x.Manager.mu.Unlock()
+				if next == "linux" {
+					t.Fatalf("nextImport looped on refused import")
+				}
+			})
+		}
+	})
+
+	t.Run("transient failure retains staged source until accepted", func(t *testing.T) {
+		t.Parallel()
+		x := newMachine(t)
+		x.cloud("")
+		x.initManager()
+		prepareImportDirs(t, x.dir)
+		x.want(api.ImageSpec{Name: "linux", Platform: linuxX64})
+		src := filepath.Join(x.dir, importDir, "linux")
+		data := x.files["/noble/cloud.img"]
+		if err := os.WriteFile(src, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		x.set(func() { x.answer = errors.New("temporary outage") })
+
+		x.take(t.Context(), "linux")
+		if len(x.kept.Results) != 1 {
+			t.Fatalf("expected one pending import, got %d", len(x.kept.Results))
+		}
+		x.tell(t.Context(), x.kept.Results[0])
+		if staged := findStagedImports(t, x.dir); len(staged) != 1 {
+			t.Fatalf("expected staged file kept after transient error, got %v", staged)
+		}
+
+		x.set(func() { x.answer = nil })
+		x.tell(t.Context(), x.kept.Results[0])
+		if staged := findStagedImports(t, x.dir); len(staged) != 0 {
+			t.Fatalf("expected staged file removed after acceptance, got %v", staged)
+		}
+		if _, err := os.Stat(src); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected original path gone after acceptance, got %v", err)
+		}
+		rec, err := load(x.dir)
+		if err != nil || len(rec.Results) != 1 || rec.Results[0].ID != "img-imported" {
+			t.Fatalf("expected accepted import persisted, err=%v rec=%+v", err, rec)
+		}
+	})
+}
+
 func TestImportRecoverOnRestart(t *testing.T) {
 	t.Parallel()
 	for _, bad := range []string{
@@ -1916,11 +2011,8 @@ func TestImportRecoverOnRestart(t *testing.T) {
 	stop := x.start(nil)
 	x.want(api.ImageSpec{Name: "linux", Platform: linuxX64})
 	x.eventually("recovered import report", func() bool {
-		return len(x.reported()) == 1 && x.reported()[0].Manifest != nil
+		return len(x.reported()) == 1 && x.reported()[0].Manifest != nil && len(findStagedImports(t, x.dir)) == 0
 	})
-	if left := findStagedImports(t, x.dir); len(left) != 0 {
-		t.Fatalf("staged file left behind after recovery: %v", left)
-	}
 	stop()
 
 	// Case 2: orphan staged file does not overwrite a newer file at orig.
@@ -2147,5 +2239,524 @@ func TestCleanupRecognizesRestoredImportAfterRename(t *testing.T) {
 	m.removeImport(path, stamp)
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("accepted file still present: %v", err)
+	}
+}
+
+func TestImportRestartRecoversPendingStagedWithoutDuplicate(t *testing.T) {
+	t.Parallel()
+
+	t.Run("pending staged import accepted after restart", func(t *testing.T) {
+		t.Parallel()
+		x := newMachine(t)
+		x.cloud("")
+		x.initManager()
+		prepareImportDirs(t, x.dir)
+		x.want(api.ImageSpec{Name: "linux", Platform: linuxX64})
+		src := filepath.Join(x.dir, importDir, "linux")
+		data := x.files["/noble/cloud.img"]
+		if err := os.WriteFile(src, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		x.take(t.Context(), "linux")
+		staged := findStagedImports(t, x.dir)
+		if len(staged) != 1 {
+			t.Fatalf("expected 1 staged import before restart, got %v", staged)
+		}
+		recBefore, err := load(x.dir)
+		if err != nil || len(recBefore.Results) != 1 || recBefore.Results[0].Staged == nil {
+			t.Fatalf("expected persisted staged metadata, err=%v rec=%+v", err, recBefore)
+		}
+		origDigest := recBefore.Results[0].digest()
+
+		// Simulate restart with a new Manager sharing the same state dir and blobs.
+		x.initManager()
+		x.Manager.recoverImports()
+		if _, err := os.Lstat(src); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("recoverImports moved pending staged file back to orig: %v", err)
+		}
+		if gotStaged := findStagedImports(t, x.dir); len(gotStaged) != 1 || gotStaged[0] != staged[0] {
+			t.Fatalf("staged imports after recovery = %v, want [%s]", gotStaged, staged[0])
+		}
+		if len(x.kept.Results) != 1 || !x.kept.Results[0].importStaged || x.kept.Results[0].importFile != staged[0] {
+			t.Fatalf("pending import association not restored: %+v", x.kept.Results)
+		}
+
+		stop := x.start(nil)
+		defer stop()
+		x.want(api.ImageSpec{Name: "linux", Platform: linuxX64})
+		x.eventually("accepted recovered import", func() bool {
+			rec, err := load(x.dir)
+			return err == nil && len(rec.Results) == 1 && rec.Results[0].ID == "img-imported" && rec.Results[0].Staged == nil && len(findStagedImports(t, x.dir)) == 0
+		})
+		if r := x.reported(); len(r) != 1 || r[0].Manifest == nil || r[0].Manifest.Digest != origDigest {
+			t.Fatalf("expected single report with original digest %s, got %+v", origDigest, r)
+		}
+	})
+
+	t.Run("pending staged import keeps replacement at orig untouched", func(t *testing.T) {
+		t.Parallel()
+		x := newMachine(t)
+		x.cloud("")
+		x.initManager()
+		prepareImportDirs(t, x.dir)
+		x.want(api.ImageSpec{Name: "linux", Platform: linuxX64})
+		src := filepath.Join(x.dir, importDir, "linux")
+		data := x.files["/noble/cloud.img"]
+		if err := os.WriteFile(src, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		x.take(t.Context(), "linux")
+		staged := findStagedImports(t, x.dir)
+		if len(staged) != 1 {
+			t.Fatalf("expected 1 staged import, got %v", staged)
+		}
+		newer := []byte("unrelated replacement image")
+		if err := os.WriteFile(src, newer, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		x.initManager()
+		x.Manager.recoverImports()
+		if got, err := os.ReadFile(src); err != nil || !bytes.Equal(got, newer) {
+			t.Fatalf("replacement at orig changed on recovery: err=%v got=%q", err, got)
+		}
+		if len(x.kept.Results) != 1 || x.kept.Results[0].importFile != staged[0] || !x.kept.Results[0].importStaged {
+			t.Fatalf("pending association not restored: %+v", x.kept.Results)
+		}
+
+		x.tell(t.Context(), x.kept.Results[0])
+		if left := findStagedImports(t, x.dir); len(left) != 0 {
+			t.Fatalf("staged file left after acceptance: %v", left)
+		}
+		if got, err := os.ReadFile(src); err != nil || !bytes.Equal(got, newer) {
+			t.Fatalf("replacement at orig damaged after acceptance: err=%v got=%q", err, got)
+		}
+		rec, err := load(x.dir)
+		if err != nil || len(rec.Results) != 1 || rec.Results[0].ID != "img-imported" || rec.Results[0].Staged != nil {
+			t.Fatalf("unexpected persisted record: err=%v rec=%+v", err, rec)
+		}
+	})
+
+	t.Run("pending staged import refused after restart restores without looping", func(t *testing.T) {
+		t.Parallel()
+		x := newMachine(t)
+		x.cloud("")
+		x.initManager()
+		prepareImportDirs(t, x.dir)
+		x.want(api.ImageSpec{Name: "linux", Platform: linuxX64})
+		src := filepath.Join(x.dir, importDir, "linux")
+		data := x.files["/noble/cloud.img"]
+		past := time.Now().Add(-time.Minute)
+		if err := errors.Join(os.WriteFile(src, data, 0o600), os.Chtimes(src, past, past)); err != nil {
+			t.Fatal(err)
+		}
+
+		x.take(t.Context(), "linux")
+		x.set(func() { x.answer = httpjson.Errorf(api.CodeForbidden, "denied after restart") })
+		x.initManager()
+		x.Manager.recoverImports()
+		if len(x.kept.Results) != 1 || !x.kept.Results[0].importStaged {
+			t.Fatalf("expected restored pending staged import, got %+v", x.kept.Results)
+		}
+		x.tell(t.Context(), x.kept.Results[0])
+		if left := findStagedImports(t, x.dir); len(left) != 0 {
+			t.Fatalf("expected staged file restored on refusal, left %v", left)
+		}
+		if got, err := os.ReadFile(src); err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("refused import source not restored intact: err=%v got=%d want=%d", err, len(got), len(data))
+		}
+		x.Manager.mu.Lock()
+		next := x.Manager.nextImport(time.Now().Add(time.Minute))
+		x.Manager.mu.Unlock()
+		if next == "linux" {
+			t.Fatalf("nextImport looped on refused import after restart")
+		}
+	})
+
+	t.Run("accepted leftover staged import cleaned on restart", func(t *testing.T) {
+		t.Parallel()
+		x := newMachine(t)
+		x.cloud("")
+		x.initManager()
+		prepareImportDirs(t, x.dir)
+		x.want(api.ImageSpec{Name: "linux", Platform: linuxX64})
+		src := filepath.Join(x.dir, importDir, "linux")
+		if err := os.WriteFile(src, x.files["/noble/cloud.img"], 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		x.take(t.Context(), "linux")
+		// Simulate crash right after durable acceptance save but before file removal.
+		x.Manager.mu.Lock()
+		x.kept.Results[0].ID = "img-already-accepted"
+		if err := x.Manager.writeRecord(); err != nil {
+			x.Manager.mu.Unlock()
+			t.Fatal(err)
+		}
+		x.Manager.mu.Unlock()
+		if left := findStagedImports(t, x.dir); len(left) != 1 {
+			t.Fatalf("expected leftover staged file before restart, got %v", left)
+		}
+
+		x.initManager()
+		x.Manager.recoverImports()
+		if left := findStagedImports(t, x.dir); len(left) != 0 {
+			t.Fatalf("accepted leftover staged file not removed on recovery: %v", left)
+		}
+		if _, err := os.Lstat(src); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("accepted leftover should not have been restored to orig: %v", err)
+		}
+		rec, err := load(x.dir)
+		if err != nil || len(rec.Results) != 1 || rec.Results[0].ID != "img-already-accepted" || rec.Results[0].Staged != nil {
+			t.Fatalf("expected accepted record with cleared staged metadata, err=%v rec=%+v", err, rec)
+		}
+	})
+
+	t.Run("invalid or tampered staged metadata and replacements are safe", func(t *testing.T) {
+		t.Parallel()
+		x := newMachine(t)
+		x.cloud("")
+		prepareImportDirs(t, x.dir)
+		impDir := filepath.Join(x.dir, importDir)
+		canary := filepath.Join(x.dir, "canary")
+		if err := os.WriteFile(canary, []byte("do not touch"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		otherClaim, err := newClaimName("other")
+		if err != nil {
+			t.Fatal(err)
+		}
+		otherPath := filepath.Join(impDir, otherClaim)
+		if err := os.WriteFile(otherPath, []byte("other staged"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		replacedClaim, err := newClaimName("linux")
+		if err != nil {
+			t.Fatal(err)
+		}
+		replacedPath := filepath.Join(impDir, replacedClaim)
+		if err := os.WriteFile(replacedPath, []byte("old"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		oldInfo, err := os.Lstat(replacedPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldStamp, ok := stampFile(replacedPath, oldInfo)
+		if !ok {
+			t.Fatal("missing stamp")
+		}
+		if err := os.WriteFile(replacedPath+".new", []byte("replacement"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(replacedPath+".new", replacedPath); err != nil {
+			t.Fatal(err)
+		}
+		symClaim, err := newClaimName("linux")
+		if err != nil {
+			t.Fatal(err)
+		}
+		symPath := filepath.Join(impDir, symClaim)
+		if err := os.Symlink(canary, symPath); err != nil {
+			t.Fatal(err)
+		}
+		sharedClaim, err := newClaimName("linux")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sharedPath := filepath.Join(impDir, sharedClaim)
+		if err := os.WriteFile(sharedPath, []byte("shared pending"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sharedInfo, err := os.Lstat(sharedPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sharedStamp, ok := stampFile(sharedPath, sharedInfo)
+		if !ok {
+			t.Fatal("missing shared stamp")
+		}
+
+		man := &api.ImageManifest{Name: "linux", Platform: linuxX64, Digest: "sha256:00", Size: 1}
+		rec := record{
+			Results: []*result{
+				{Name: "linux", Report: api.ImageBuiltRequest{Manifest: man}, Staged: &stagedImport{File: "../canary", ID: json.RawMessage(`{"dev":1,"ino":2}`), ModTime: time.Now(), Size: 12}},
+				{Name: "linux", Report: api.ImageBuiltRequest{Manifest: man}, Staged: &stagedImport{File: canary, ID: json.RawMessage(`{"dev":1,"ino":2}`), ModTime: time.Now(), Size: 12}},
+				{Name: "linux", Report: api.ImageBuiltRequest{Manifest: man}, Staged: &stagedImport{File: otherClaim, ID: json.RawMessage(`{"dev":1,"ino":2}`), ModTime: time.Now(), Size: 12}},
+				{Name: "linux", Report: api.ImageBuiltRequest{Manifest: man}, Staged: &stagedImport{File: replacedClaim, ID: json.RawMessage(`{}`), ModTime: time.Now(), Size: 3}},
+				{Name: "linux", Report: api.ImageBuiltRequest{Manifest: man}, Staged: &stagedImport{File: replacedClaim, ID: json.RawMessage(`{"vol":1,"idx_hi":2,"idx_lo":3}`), ModTime: time.Now(), Size: 3}},
+				{Name: "linux", Report: api.ImageBuiltRequest{Manifest: man}, Staged: &stagedImport{File: replacedClaim, ID: json.RawMessage(`{"dev":1,"ino":2}`), Size: 3}},
+				{Name: "linux", Report: api.ImageBuiltRequest{Manifest: man}, Staged: &stagedImport{File: replacedClaim, ID: json.RawMessage(`{"dev":1,"ino":2}`), ModTime: time.Now(), Size: -1}},
+				{Name: "linux", ID: "img-wrong-stamp", Report: api.ImageBuiltRequest{Manifest: man}, Staged: newStagedImport(replacedClaim, oldStamp)},
+				{Name: "linux", ID: "img-symlink", Report: api.ImageBuiltRequest{Manifest: man}, Staged: newStagedImport(symClaim, oldStamp)},
+				{Name: "linux", Report: api.ImageBuiltRequest{Build: "b-1", Manifest: man}, Staged: newStagedImport(sharedClaim, sharedStamp)},
+				{Name: "linux", ID: "img-shared-accepted", Report: api.ImageBuiltRequest{Manifest: man}, Staged: newStagedImport(sharedClaim, sharedStamp)},
+				{Name: "linux", Report: api.ImageBuiltRequest{Manifest: man}, Staged: newStagedImport(sharedClaim, sharedStamp)},
+			},
+		}
+		raw, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(x.dir, recordFile), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		x.initManager()
+		x.Manager.recoverImports()
+
+		if got, err := os.ReadFile(canary); err != nil || string(got) != "do not touch" {
+			t.Fatalf("canary damaged: err=%v got=%q", err, got)
+		}
+		if got, err := os.ReadFile(replacedPath); err != nil || string(got) != "replacement" {
+			t.Fatalf("replacement at staged path damaged: err=%v got=%q", err, got)
+		}
+		if fi, err := os.Lstat(symPath); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("symlink damaged: fi=%v err=%v", fi, err)
+		}
+		if got, err := os.ReadFile(sharedPath); err != nil || string(got) != "shared pending" {
+			t.Fatalf("shared pending file was deleted or damaged: err=%v got=%q", err, got)
+		}
+		loaded, err := load(x.dir)
+		if err != nil {
+			t.Fatalf("images.json failed to load after recovery: %v", err)
+		}
+		if len(loaded.Results) != len(rec.Results) {
+			t.Fatalf("loaded results len = %d, want %d", len(loaded.Results), len(rec.Results))
+		}
+		for i, r := range loaded.Results {
+			wantSet := i == len(loaded.Results)-1
+			if (r.Staged != nil) != wantSet {
+				t.Errorf("result[%d] Staged present = %v, want %v", i, r.Staged != nil, wantSet)
+			}
+		}
+	})
+
+	t.Run("older images.json without staged field stays safe", func(t *testing.T) {
+		t.Parallel()
+		x := newMachine(t)
+		x.cloud("")
+		prepareImportDirs(t, x.dir)
+		impDir := filepath.Join(x.dir, importDir)
+		raw := `{"wanted":[],"signing_key":"","ready":{},"results":[{"name":"linux","report":{"manifest":{"name":"linux","platform":{"os":"linux","arch":"amd64"},"digest":"sha256:aa","size":1}}}]}`
+		if err := os.WriteFile(filepath.Join(x.dir, recordFile), []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		orphanClaim, err := newClaimName("linux")
+		if err != nil {
+			t.Fatal(err)
+		}
+		orphanPath := filepath.Join(impDir, orphanClaim)
+		origPath := filepath.Join(impDir, "linux")
+		if err := errors.Join(os.WriteFile(orphanPath, []byte("old orphan"), 0o600), os.WriteFile(origPath, []byte("new file"), 0o600)); err != nil {
+			t.Fatal(err)
+		}
+		x.initManager()
+		x.Manager.recoverImports()
+		if got, err := os.ReadFile(origPath); err != nil || string(got) != "new file" {
+			t.Fatalf("orig damaged: err=%v got=%q", err, got)
+		}
+		if got, err := os.ReadFile(orphanPath); err != nil || string(got) != "old orphan" {
+			t.Fatalf("orphan lost: err=%v got=%q", err, got)
+		}
+	})
+}
+
+func TestImportAcceptedCleanupAfterSaveFailureAndForget(t *testing.T) {
+	t.Parallel()
+
+	t.Run("forgotten by tidy during tell while save fails", func(t *testing.T) {
+		t.Parallel()
+		x := newMachine(t)
+		x.cloud("")
+		x.initManager()
+		prepareImportDirs(t, x.dir)
+		x.want(api.ImageSpec{Name: "linux", Platform: linuxX64})
+		src := filepath.Join(x.dir, importDir, "linux")
+		if err := os.WriteFile(src, x.files["/noble/cloud.img"], 0o600); err != nil {
+			t.Fatal(err)
+		}
+		x.take(t.Context(), "linux")
+		newer := []byte("replacement at orig")
+		if err := os.WriteFile(src, newer, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Drop the image from Wanted so tell's tidy forgets r immediately.
+		x.want()
+		blocker := filepath.Join(x.dir, recordFile+".new")
+		if err := os.Mkdir(blocker, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		x.tell(t.Context(), x.kept.Results[0])
+		if len(x.kept.Results) != 0 {
+			t.Fatalf("expected result forgotten by tidy, got %+v", x.kept.Results)
+		}
+		if staged := findStagedImports(t, x.dir); len(staged) != 1 {
+			t.Fatalf("expected staged file retained while save fails, got %v", staged)
+		}
+
+		if err := os.Remove(blocker); err != nil {
+			t.Fatal(err)
+		}
+		x.Manager.mu.Lock()
+		err := x.Manager.save()
+		x.Manager.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if staged := findStagedImports(t, x.dir); len(staged) != 0 {
+			t.Fatalf("accepted staged file was not cleaned after delayed save: %v", staged)
+		}
+		if got, err := os.ReadFile(src); err != nil || !bytes.Equal(got, newer) {
+			t.Fatalf("replacement at orig damaged: err=%v got=%q", err, got)
+		}
+	})
+
+	t.Run("accepted save fails then Want drops result while save still failing", func(t *testing.T) {
+		t.Parallel()
+		x := newMachine(t)
+		x.cloud("")
+		x.initManager()
+		prepareImportDirs(t, x.dir)
+		x.want(api.ImageSpec{Name: "linux", Platform: linuxX64})
+		src := filepath.Join(x.dir, importDir, "linux")
+		if err := os.WriteFile(src, x.files["/noble/cloud.img"], 0o600); err != nil {
+			t.Fatal(err)
+		}
+		x.take(t.Context(), "linux")
+		newer := []byte("replacement at orig")
+		if err := os.WriteFile(src, newer, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		blocker := filepath.Join(x.dir, recordFile+".new")
+		if err := os.Mkdir(blocker, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		x.tell(t.Context(), x.kept.Results[0])
+		if len(x.kept.Results) != 1 || x.kept.Results[0].ID == "" {
+			t.Fatalf("expected accepted result kept until save succeeds, got %+v", x.kept.Results)
+		}
+		if staged := findStagedImports(t, x.dir); len(staged) != 1 {
+			t.Fatalf("expected staged file retained while save fails, got %v", staged)
+		}
+		// Want drops the accepted result while saving is still blocked.
+		x.want()
+		if len(x.kept.Results) != 0 {
+			t.Fatalf("expected result forgotten by Want/tidy, got %+v", x.kept.Results)
+		}
+		if staged := findStagedImports(t, x.dir); len(staged) != 1 {
+			t.Fatalf("expected staged file retained while save is still blocked, got %v", staged)
+		}
+
+		if err := os.Remove(blocker); err != nil {
+			t.Fatal(err)
+		}
+		x.Manager.mu.Lock()
+		err := x.Manager.save()
+		x.Manager.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if staged := findStagedImports(t, x.dir); len(staged) != 0 {
+			t.Fatalf("accepted staged file leaked after forget + delayed save: %v", staged)
+		}
+		if got, err := os.ReadFile(src); err != nil || !bytes.Equal(got, newer) {
+			t.Fatalf("replacement at orig damaged: err=%v got=%q", err, got)
+		}
+	})
+
+	t.Run("restored orig forgotten after save failure cleans matching and preserves replacement", func(t *testing.T) {
+		t.Parallel()
+		for _, replace := range []bool{false, true} {
+			name := "matching removed"
+			if replace {
+				name = "replacement preserved"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				x := newMachine(t)
+				x.cloud("")
+				x.initManager()
+				prepareImportDirs(t, x.dir)
+				x.want(api.ImageSpec{Name: "linux", Platform: linuxX64})
+				src := filepath.Join(x.dir, importDir, "linux")
+				if err := os.WriteFile(src, x.files["/noble/cloud.img"], 0o600); err != nil {
+					t.Fatal(err)
+				}
+				blocker := filepath.Join(x.dir, recordFile+".new")
+				if err := os.Mkdir(blocker, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				x.take(t.Context(), "linux")
+				if len(x.kept.Results) != 1 || x.kept.Results[0].importStaged {
+					t.Fatalf("expected restored orig result after save failure, got %+v", x.kept.Results)
+				}
+				x.want()
+				x.tell(t.Context(), x.kept.Results[0])
+				if len(x.kept.Results) != 0 {
+					t.Fatalf("expected result forgotten, got %+v", x.kept.Results)
+				}
+				newer := []byte("newer replacement")
+				if replace {
+					tmp := src + ".new"
+					if err := errors.Join(os.WriteFile(tmp, newer, 0o600), os.Rename(tmp, src)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.Remove(blocker); err != nil {
+					t.Fatal(err)
+				}
+				x.Manager.mu.Lock()
+				err := x.Manager.save()
+				x.Manager.mu.Unlock()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if replace {
+					if got, err := os.ReadFile(src); err != nil || !bytes.Equal(got, newer) {
+						t.Fatalf("replacement damaged: err=%v got=%q", err, got)
+					}
+				} else {
+					if _, err := os.Lstat(src); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("matching orig was not removed after forget + save: %v", err)
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestImportConcurrentTellWantSaveCleanupRace(t *testing.T) {
+	t.Parallel()
+	x := newMachine(t)
+	x.cloud("")
+	prepareImportDirs(t, x.dir)
+	src := filepath.Join(x.dir, importDir, "linux")
+	if err := os.WriteFile(src, x.files["/noble/cloud.img"], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Claim the import before withdrawing the request. Otherwise the
+	// scanner can legitimately skip a file that nobody asked for.
+	x.initManager()
+	spec := api.ImageSpec{Name: "linux", Platform: linuxX64}
+	x.want(spec)
+	x.take(t.Context(), spec.Name)
+	if len(x.kept.Results) != 1 || !x.kept.Results[0].importStaged {
+		t.Fatal("expected one staged import awaiting acknowledgement")
+	}
+	r := x.kept.Results[0]
+	var wg sync.WaitGroup
+	wg.Go(func() { x.tell(t.Context(), r) })
+	for range 5 {
+		x.want()
+		x.want(spec)
+	}
+	wg.Wait()
+	if len(x.reported()) != 1 || len(findStagedImports(t, x.dir)) != 0 {
+		t.Fatal("import must be reported once and its staged file cleaned up")
 	}
 }

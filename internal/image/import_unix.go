@@ -3,6 +3,7 @@
 package image
 
 import (
+	"encoding/json"
 	"io/fs"
 	"os"
 	"syscall"
@@ -10,6 +11,29 @@ import (
 
 type fileID struct {
 	dev, ino uint64
+}
+
+type persistedUnixFileID struct {
+	Dev *uint64 `json:"dev"`
+	Ino *uint64 `json:"ino"`
+}
+
+func marshalFileID(id fileID) (json.RawMessage, error) {
+	return json.Marshal(struct {
+		Dev uint64 `json:"dev"`
+		Ino uint64 `json:"ino"`
+	}{Dev: id.dev, Ino: id.ino})
+}
+
+func unmarshalFileID(raw json.RawMessage) (fileID, bool) {
+	if len(raw) == 0 {
+		return fileID{}, false
+	}
+	var v persistedUnixFileID
+	if err := json.Unmarshal(raw, &v); err != nil || v.Dev == nil || v.Ino == nil {
+		return fileID{}, false
+	}
+	return fileID{dev: *v.Dev, ino: *v.Ino}, true
 }
 
 var linkFile = os.Link

@@ -113,7 +113,10 @@ func (p *imagesPart) imported(ctx context.Context, s *Server, a *store.Agent, m 
 	return imagesDescribe(b), p.update(ctx, s)
 }
 
-var imagesDigest = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+var (
+	imagesDigest       = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	imagesSourceDigest = regexp.MustCompile(`^(?:sha256:[0-9a-f]{64}|sha512:[0-9a-f]{128})$`)
+)
 
 // record signs what a machine says about a build and keeps it.
 func (p *imagesPart) record(ctx context.Context, s *Server, a *store.Agent, name, id, recipe string, m *api.ImageManifest) (*store.Image, error) {
@@ -121,13 +124,16 @@ func (p *imagesPart) record(ctx context.Context, s *Server, a *store.Agent, name
 	if m == nil || m.Name != name || m.Platform != platform || !imagesDigest.MatchString(m.Digest) || m.Size <= 0 || m.DiskGiB <= 0 {
 		return nil, httpjson.Errorf(api.CodeBadRequest, "the manifest does not describe a build of %s for %s", name, platform)
 	}
+	if m.SourceDigest != "" && !imagesSourceDigest.MatchString(m.SourceDigest) {
+		return nil, httpjson.Errorf(api.CodeBadRequest, "the manifest does not describe a valid source digest for %s", name)
+	}
 	b := &store.Image{
 		ID: id, Name: name, Platform: platform, Digest: m.Digest, Size: m.Size, Recipe: recipe,
 		BuiltOn: a.Name, CreatedAt: time.Now().UTC(),
 	}
 	doc, err := json.Marshal(api.ImageManifest{
 		Name: name, Platform: platform, Digest: m.Digest, Size: m.Size, DiskGiB: m.DiskGiB,
-		RunnerVersion: imagesCut(m.RunnerVersion, 100), Source: imagesCut(m.Source, 1000), SourceDigest: imagesCut(m.SourceDigest, 100),
+		RunnerVersion: imagesCut(m.RunnerVersion, 100), Source: imagesCut(m.Source, 1000), SourceDigest: m.SourceDigest,
 		BuiltAt: b.CreatedAt, // the machine's clock may be off
 	})
 	if err != nil {

@@ -3,6 +3,7 @@
 package image
 
 import (
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -13,6 +14,31 @@ import (
 
 type fileID struct {
 	vol, idxHi, idxLo uint32
+}
+
+type persistedWindowsFileID struct {
+	Vol   *uint32 `json:"vol"`
+	IdxHi *uint32 `json:"idx_hi"`
+	IdxLo *uint32 `json:"idx_lo"`
+}
+
+func marshalFileID(id fileID) (json.RawMessage, error) {
+	return json.Marshal(struct {
+		Vol   uint32 `json:"vol"`
+		IdxHi uint32 `json:"idx_hi"`
+		IdxLo uint32 `json:"idx_lo"`
+	}{Vol: id.vol, IdxHi: id.idxHi, IdxLo: id.idxLo})
+}
+
+func unmarshalFileID(raw json.RawMessage) (fileID, bool) {
+	if len(raw) == 0 {
+		return fileID{}, false
+	}
+	var v persistedWindowsFileID
+	if err := json.Unmarshal(raw, &v); err != nil || v.Vol == nil || v.IdxHi == nil || v.IdxLo == nil {
+		return fileID{}, false
+	}
+	return fileID{vol: *v.Vol, idxHi: *v.IdxHi, idxLo: *v.IdxLo}, true
 }
 
 func stampFile(path string, info fs.FileInfo) (fileStamp, bool) {

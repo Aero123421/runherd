@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -118,6 +119,56 @@ type fileStamp struct {
 
 func (a fileStamp) same(b fileStamp) bool {
 	return a.id == b.id && a.modTime.Equal(b.modTime) && a.size == b.size
+}
+
+// stagedImport records the validated staging basename and file identity of an
+// imported source file so restart recovery can reattach pending imports and
+// remove accepted leftovers without trusting arbitrary paths from JSON.
+type stagedImport struct {
+	File    string          `json:"file"`
+	ID      json.RawMessage `json:"id"`
+	ModTime time.Time       `json:"mod_time"`
+	Size    int64           `json:"size"`
+}
+
+func newStagedImport(base string, stamp fileStamp) *stagedImport {
+	if _, ok := parseClaimName(base); !ok {
+		return nil
+	}
+	id, err := marshalFileID(stamp.id)
+	if err != nil {
+		return nil
+	}
+	return &stagedImport{
+		File:    base,
+		ID:      id,
+		ModTime: stamp.modTime,
+		Size:    stamp.size,
+	}
+}
+
+func (s *stagedImport) validate(resultName string) (base string, stamp fileStamp, ok bool) {
+	if s == nil || s.File == "" || s.Size < 0 || s.ModTime.IsZero() {
+		return "", fileStamp{}, false
+	}
+	if filepath.Base(s.File) != s.File || strings.ContainsAny(s.File, `/\`) {
+		return "", fileStamp{}, false
+	}
+	claimName, ok := parseClaimName(s.File)
+	if !ok || claimName != resultName {
+		return "", fileStamp{}, false
+	}
+	id, ok := unmarshalFileID(s.ID)
+	if !ok {
+		return "", fileStamp{}, false
+	}
+	return s.File, fileStamp{id: id, modTime: s.ModTime, size: s.Size}, true
+}
+
+type importCleanup struct {
+	path   string
+	stamp  fileStamp
+	staged bool
 }
 
 // nextImport returns the name of an image that somebody has put into Dir/import.
@@ -277,10 +328,140 @@ func (m *Manager) restoreImport(staged, orig string) (bool, error) {
 	return false, err
 }
 
-// recoverImports restores any orphaned staged import files left behind by an
-// earlier process without overwriting newer files at the original paths.
+// restoreStagedImport restores a privately staged import file back to its
+// original import path only if its filename and identity still match r.
+func (m *Manager) restoreStagedImport(r *result, why string) bool {
+	if !r.importStaged || r.importFile == "" {
+		return false
+	}
+	base := filepath.Base(r.importFile)
+	origName, ok := parseClaimName(base)
+	if !ok || origName != r.Name || filepath.Clean(r.importFile) != filepath.Join(m.o.Dir, importDir, base) {
+		m.o.Log.Warn("ignoring invalid staged import path", "image", r.Name, "reason", why, "staged", r.importFile)
+		return false
+	}
+	info, err := os.Lstat(r.importFile)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			m.o.Log.Warn("cannot inspect staged import file before restoring", "image", r.Name, "reason", why, "staged", r.importFile, "error", err)
+		}
+		return false
+	}
+	curStamp, ok := stampFile(r.importFile, info)
+	if !ok || !r.importStamp.same(curStamp) {
+		m.o.Log.Warn("kept modified staged import file without restoring", "image", r.Name, "reason", why, "staged", r.importFile)
+		return false
+	}
+	orig := filepath.Join(m.o.Dir, importDir, origName)
+	restored, rErr := m.restoreImport(r.importFile, orig)
+	switch {
+	case restored:
+		return true
+	case errors.Is(rErr, fs.ErrExist):
+		m.o.Log.Warn("kept the import file at staging path because a replacement exists", "image", r.Name, "reason", why, "staged", r.importFile)
+	default:
+		m.o.Log.Warn("kept the import file at staging path because it could not be restored", "image", r.Name, "reason", why, "staged", r.importFile, "error", rErr)
+	}
+	return false
+}
+
+// recoverImports reattaches pending staged imports, cleans accepted leftover
+// staged files, and restores any remaining orphaned staged import files left
+// behind by an earlier process without overwriting newer files at the original
+// paths.
 func (m *Manager) recoverImports() {
 	dir := filepath.Join(m.o.Dir, importDir)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	claimed := map[string]bool{}
+	pending := map[string]bool{}
+	var dirty bool
+
+	// Pass 1: validate persisted staged metadata and reattach pending imports.
+	for _, r := range m.kept.Results {
+		if r.Staged == nil {
+			continue
+		}
+		if r.Report.Build != "" || r.Report.Error != "" || r.Report.Manifest == nil {
+			m.o.Log.Warn("ignoring staged import metadata on non-import result", "image", r.Name)
+			r.Staged = nil
+			dirty = true
+			continue
+		}
+		base, stamp, ok := r.Staged.validate(r.Name)
+		if !ok {
+			m.o.Log.Warn("ignoring invalid staged import metadata", "image", r.Name)
+			r.Staged = nil
+			dirty = true
+			continue
+		}
+		if r.ID != "" {
+			continue
+		}
+		if pending[base] {
+			m.o.Log.Warn("ignoring duplicate pending staged import metadata", "image", r.Name, "staged", base)
+			r.Staged = nil
+			dirty = true
+			continue
+		}
+		stagedPath := filepath.Join(dir, base)
+		info, err := os.Lstat(stagedPath)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			r.Staged = nil
+			dirty = true
+		case err != nil:
+			claimed[base] = true
+			m.o.Log.Warn("cannot inspect pending staged import file", "image", r.Name, "staged", stagedPath, "error", err)
+		default:
+			curStamp, sOK := stampFile(stagedPath, info)
+			if !sOK || !stamp.same(curStamp) {
+				claimed[base] = true
+				r.Staged = nil
+				dirty = true
+				m.o.Log.Warn("ignoring pending staged import file whose identity changed", "image", r.Name, "staged", stagedPath)
+				continue
+			}
+			r.importFile = stagedPath
+			r.importStamp = stamp
+			r.importStaged = true
+			m.imported[r.Name] = stamp
+			claimed[base] = true
+			pending[base] = true
+		}
+	}
+
+	// Pass 2: clean accepted leftover staged files not claimed by a pending result.
+	for _, r := range m.kept.Results {
+		if r.Staged == nil || r.ID == "" {
+			continue
+		}
+		base, stamp, ok := r.Staged.validate(r.Name)
+		if !ok {
+			r.Staged = nil
+			dirty = true
+			continue
+		}
+		if pending[base] {
+			m.o.Log.Warn("not removing staged import file claimed by a pending result", "image", r.Name, "staged", base)
+			r.Staged = nil
+			dirty = true
+			continue
+		}
+		claimed[base] = true
+		stagedPath := filepath.Join(dir, base)
+		if m.removeImportFile(stagedPath, stamp, true) {
+			r.importFile, r.importStamp, r.importStaged, r.Staged = "", fileStamp{}, false, nil
+			dirty = true
+		}
+	}
+
+	if dirty {
+		_ = m.save()
+	}
+
+	// Pass 3: restore any orphaned staged import files.
 	files, err := os.ReadDir(dir)
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
@@ -289,6 +470,9 @@ func (m *Manager) recoverImports() {
 		return
 	}
 	for _, f := range files {
+		if claimed[f.Name()] {
+			continue
+		}
 		name, ok := parseClaimName(f.Name())
 		if !ok {
 			continue
@@ -311,60 +495,78 @@ func (m *Manager) recoverImports() {
 	}
 }
 
-// removeStaged removes a privately staged import file that nobody else names.
-func (m *Manager) removeStaged(path string) {
-	if path == "" {
-		return
-	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		m.o.Log.Warn("cannot remove a staged imported file", "error", err)
-	}
-}
-
 // removeImport removes an imported source file only if it is still the exact
 // regular file that was processed. It atomically claims the path into a
 // private staging name before removing it so a concurrent replacement at path
 // is never unlinked.
 func (m *Manager) removeImport(path string, expected fileStamp) {
+	_ = m.removeImportFile(path, expected, false)
+}
+
+// removeImportFile verifies identity and atomically claims path before
+// unlinking it. It returns true when path is removed, already gone, or no
+// longer matches expected (so callers stop tracking unrelated replacements).
+// It returns false on transient filesystem errors so cleanup can be retried.
+func (m *Manager) removeImportFile(path string, expected fileStamp, staged bool) bool {
 	if path == "" {
-		return
+		return true
+	}
+	base := filepath.Base(path)
+	claimBase := base
+	if staged {
+		origName, ok := parseClaimName(base)
+		if !ok || filepath.Clean(path) != filepath.Join(m.o.Dir, importDir, base) {
+			m.o.Log.Warn("ignoring invalid staged import path during cleanup", "staged", path)
+			return true
+		}
+		claimBase = origName
 	}
 	cur, err := os.Lstat(path)
 	if err != nil {
-		if !errors.Is(err, fs.ErrNotExist) {
-			m.o.Log.Warn("cannot remove an imported file", "error", err)
+		if errors.Is(err, fs.ErrNotExist) {
+			return true
 		}
-		return
+		m.o.Log.Warn("cannot remove an imported file", "error", err)
+		return false
 	}
 	if stamp, ok := stampFile(path, cur); !ok || !expected.same(stamp) {
-		return
+		return true
 	}
-	claim, err := newClaimName(filepath.Base(path))
+	claim, err := newClaimName(claimBase)
 	if err != nil {
 		m.o.Log.Warn("cannot remove an imported file", "error", err)
-		return
+		return false
 	}
 	claimPath := filepath.Join(filepath.Dir(path), claim)
 	if err := os.Rename(path, claimPath); err != nil {
-		if !errors.Is(err, fs.ErrNotExist) {
-			m.o.Log.Warn("cannot remove an imported file", "error", err)
+		if errors.Is(err, fs.ErrNotExist) {
+			return true
 		}
-		return
+		m.o.Log.Warn("cannot remove an imported file", "error", err)
+		return false
 	}
 	got, err := os.Lstat(claimPath)
 	if err != nil {
-		if !errors.Is(err, fs.ErrNotExist) {
-			m.o.Log.Warn("cannot inspect a claimed imported file", "error", err)
+		if errors.Is(err, fs.ErrNotExist) {
+			return true
 		}
-		return
+		m.o.Log.Warn("cannot inspect a claimed imported file", "error", err)
+		return false
 	}
 	if stamp, ok := stampFile(claimPath, got); !ok || !expected.same(stamp) {
 		if restored, rErr := m.restoreImport(claimPath, path); !restored {
 			m.o.Log.Warn("kept replaced import file at staging path", "staged", claimPath, "path", path, "error", rErr)
 		}
-		return
+		return true
 	}
-	m.removeStaged(claimPath)
+	if err := os.Remove(claimPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		m.o.Log.Warn("cannot remove a staged imported file", "error", err)
+		if restored, rErr := m.restoreImport(claimPath, path); !restored {
+			m.o.Log.Warn("cannot restore staged imported file after failed remove", "staged", claimPath, "path", path, "error", rErr)
+		}
+		return false
+	}
+	return true
 }
 
 // take turns a file from Dir/import into a blob and keeps the result for the
@@ -415,12 +617,19 @@ func (m *Manager) take(ctx context.Context, name string) {
 		restore("import failed")
 		return
 	default:
-		r := &result{Name: name, Report: api.ImageBuiltRequest{Manifest: man}, release: release, importFile: staged, importStamp: stamp, importStaged: true}
+		r := &result{
+			Name:         name,
+			Report:       api.ImageBuiltRequest{Manifest: man},
+			Staged:       newStagedImport(filepath.Base(staged), stamp),
+			release:      release,
+			importFile:   staged,
+			importStamp:  stamp,
+			importStaged: true,
+		}
 		if err := m.finishImport(r, orig); err != nil {
 			m.o.Log.Warn("keeping the imported file because the image record could not be saved", "image", name, "error", err)
 			return
 		}
-		m.removeStaged(staged)
 	}
 }
 

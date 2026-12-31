@@ -1195,3 +1195,227 @@ func TestGrowQCOW2DirtyAndRefTable(t *testing.T) {
 		t.Fatalf("RefTableAt=0: got %v", err)
 	}
 }
+
+type countingReaderAt struct {
+	r     io.ReaderAt
+	reads []int64
+}
+
+func (c *countingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	c.reads = append(c.reads, off)
+	return c.r.ReadAt(p, off)
+}
+
+func TestQCOW2MetadataBudget(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	// Zero-data image still writes QCOW2 metadata (L1, refcount block, refcount
+	// table, header). CheckSpace must be called and MaxWritten must bound it.
+	zeroRaw := filepath.Join(dir, "zero.raw")
+	if err := os.WriteFile(zeroRaw, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(zeroRaw, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := errors.New("no space for metadata")
+	var zeroCalls [][2]int64
+	dst := filepath.Join(dir, "zero-space.qcow2")
+	if err := ConvertWithOptions(t.Context(), dst, QCOW2, zeroRaw, ConvertOptions{
+		CheckSpace: func(written, needed int64) error {
+			zeroCalls = append(zeroCalls, [2]int64{written, needed})
+			return sentinel
+		},
+	}); !errors.Is(err, sentinel) {
+		t.Fatalf("zero QCOW2 CheckSpace: want sentinel, got %v", err)
+	}
+	if len(zeroCalls) != 1 || zeroCalls[0][0] != 0 || zeroCalls[0][1] != 3*pieceSize+qcow2Length {
+		t.Fatalf("zero QCOW2 CheckSpace calls = %v, want [[0 %d]]", zeroCalls, 3*pieceSize+qcow2Length)
+	}
+	if _, err := os.Lstat(dst); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("zero QCOW2 CheckSpace left dst behind: %v", err)
+	}
+
+	dst = filepath.Join(dir, "zero-limit.qcow2")
+	if err := ConvertWithOptions(t.Context(), dst, QCOW2, zeroRaw, ConvertOptions{
+		MaxWritten: 3*pieceSize + qcow2Length - 1,
+	}); !errors.Is(err, ErrWriteLimit) {
+		t.Fatalf("zero QCOW2 MaxWritten: want ErrWriteLimit, got %v", err)
+	}
+	if _, err := os.Lstat(dst); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("zero QCOW2 MaxWritten left dst behind: %v", err)
+	}
+
+	dst = filepath.Join(dir, "zero-ok.qcow2")
+	if err := ConvertWithOptions(t.Context(), dst, QCOW2, zeroRaw, ConvertOptions{
+		MaxWritten: 3*pieceSize + qcow2Length,
+		CheckSpace: func(written, needed int64) error { return nil },
+	}); err != nil {
+		t.Fatalf("zero QCOW2 exact budget failed: %v", err)
+	}
+	if err := Validate(t.Context(), dst); err != nil {
+		t.Fatalf("Validate zero QCOW2: %v", err)
+	}
+
+	// Dense 1 MiB image: MaxWritten equal to data alone (1 MiB) must fail
+	// because L2, L1, refcount block, refcount table, and header are counted.
+	fullRaw := filepath.Join(dir, "full.raw")
+	full := bytes.Repeat([]byte{0xab}, 1<<20)
+	if err := os.WriteFile(fullRaw, full, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dst = filepath.Join(dir, "data-only-limit.qcow2")
+	if err := ConvertWithOptions(t.Context(), dst, QCOW2, fullRaw, ConvertOptions{
+		MaxWritten: 1 << 20,
+	}); !errors.Is(err, ErrWriteLimit) {
+		t.Fatalf("dense QCOW2 data-only MaxWritten: want ErrWriteLimit, got %v", err)
+	}
+	if _, err := os.Lstat(dst); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("dense QCOW2 left dst behind: %v", err)
+	}
+
+	// Exact budget = 1 MiB data + 1 L2 + 1 L1 + 1 refblock + 1 reftable + header.
+	exact := int64(1<<20) + 4*pieceSize + qcow2Length
+	dst = filepath.Join(dir, "dense-exact-minus1.qcow2")
+	if err := ConvertWithOptions(t.Context(), dst, QCOW2, fullRaw, ConvertOptions{
+		MaxWritten: exact - 1,
+	}); !errors.Is(err, ErrWriteLimit) {
+		t.Fatalf("dense QCOW2 exact-1 MaxWritten: want ErrWriteLimit, got %v", err)
+	}
+	dst = filepath.Join(dir, "dense-exact.qcow2")
+	var denseCalls [][2]int64
+	if err := ConvertWithOptions(t.Context(), dst, QCOW2, fullRaw, ConvertOptions{
+		MaxWritten: exact,
+		CheckSpace: func(written, needed int64) error {
+			denseCalls = append(denseCalls, [2]int64{written, needed})
+			return nil
+		},
+	}); err != nil {
+		t.Fatalf("dense QCOW2 exact budget (%d) failed: %v", exact, err)
+	}
+	if len(denseCalls) < 2 {
+		t.Fatalf("dense QCOW2 CheckSpace calls = %v, want at least 2 (data + finish)", denseCalls)
+	}
+	if !bytes.Equal(content(t, dst), full) {
+		t.Fatal("dense QCOW2 exact budget changed content")
+	}
+}
+
+func TestVHDXCheckSpaceBeforeFirstDataWrite(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	raw, want := newDisk(t, 1<<20, 9)
+
+	var calls [][2]int64
+	dst := filepath.Join(dir, "ok.vhdx")
+	if err := ConvertWithOptions(t.Context(), dst, VHDX, raw, ConvertOptions{
+		CheckSpace: func(written, needed int64) error {
+			calls = append(calls, [2]int64{written, needed})
+			return nil
+		},
+	}); err != nil {
+		t.Fatalf("VHDX conversion failed: %v", err)
+	}
+	if len(calls) < 2 {
+		t.Fatalf("VHDX CheckSpace called %d times, want >= 2: %v", len(calls), calls)
+	}
+	if calls[0] != [2]int64{0, mib} {
+		t.Fatalf("call 0 = %v, want [0 %d] (BAT reservation)", calls[0], mib)
+	}
+	if calls[1][0] != mib || calls[1][1] <= 0 {
+		t.Fatalf("call 1 = %v, want written=%d needed>0 (first data write)", calls[1], mib)
+	}
+	if !bytes.Equal(content(t, dst), want) {
+		t.Fatal("VHDX conversion changed content")
+	}
+
+	// Failing CheckSpace on the first data write (after BAT reservation) must
+	// stop conversion and remove dst.
+	sentinel := errors.New("no space for first data write")
+	dst = filepath.Join(dir, "fail-data.vhdx")
+	n := 0
+	if err := ConvertWithOptions(t.Context(), dst, VHDX, raw, ConvertOptions{
+		CheckSpace: func(written, needed int64) error {
+			n++
+			if n == 2 {
+				return sentinel
+			}
+			return nil
+		},
+	}); !errors.Is(err, sentinel) {
+		t.Fatalf("VHDX CheckSpace on first data write: want sentinel, got %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("CheckSpace called %d times, want 2", n)
+	}
+	if _, err := os.Lstat(dst); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("VHDX left dst behind: %v", err)
+	}
+}
+
+func TestQCOW2ValidateSeenL2Limit(t *testing.T) {
+	t.Parallel()
+	makeQCOW2 := func(l1Entries []uint64) []byte {
+		b := make([]byte, 5*pieceSize)
+		head, err := binary.Append(nil, binary.BigEndian, qcow2Header{
+			Magic: [4]byte{'Q', 'F', 'I', 0xfb}, Version: 3, Length: qcow2Length, ClusterBits: 16,
+			Size: uint64(len(l1Entries)) * l2Span, L1Size: uint32(len(l1Entries)), L1At: pieceSize,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		copy(b, head)
+		for i, e := range l1Entries {
+			binary.BigEndian.PutUint64(b[pieceSize+i*8:], e)
+		}
+		return b
+	}
+	const (
+		t1 = 2 * pieceSize
+		t2 = 3 * pieceSize
+		t3 = 4 * pieceSize
+	)
+
+	// 3 distinct L2 tables: allowed at limit 3, rejected at limit 2 without reading t3.
+	raw3 := makeQCOW2([]uint64{t1, t2, t3})
+	cr := &countingReaderAt{r: bytes.NewReader(raw3)}
+	q, err := readQCOW2(io.NewSectionReader(cr, 0, int64(len(raw3))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.validateWithLimit(t.Context(), 3); err != nil {
+		t.Fatalf("validateWithLimit(3) on 3 distinct L2 tables: %v", err)
+	}
+	cr.reads = nil
+	if err := q.validateWithLimit(t.Context(), 2); err == nil || !strings.Contains(err.Error(), "validation limit") {
+		t.Fatalf("validateWithLimit(2) on 3 distinct L2 tables: got %v", err)
+	}
+	for _, off := range cr.reads {
+		if off == t3 {
+			t.Fatalf("validateWithLimit(2) read third L2 table at %d after hitting limit", t3)
+		}
+	}
+
+	// Repeated references to already-seen L2 tables after hitting limit pass
+	// without re-reading any L2 table.
+	rawDup := makeQCOW2([]uint64{t1, t2, t1, t2, t1, t2, t1})
+	crDup := &countingReaderAt{r: bytes.NewReader(rawDup)}
+	qDup, err := readQCOW2(io.NewSectionReader(crDup, 0, int64(len(rawDup))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	crDup.reads = nil
+	if err := qDup.validateWithLimit(t.Context(), 2); err != nil {
+		t.Fatalf("validateWithLimit(2) with duplicates after limit: %v", err)
+	}
+	var l2Reads int
+	for _, off := range crDup.reads {
+		if off == t1 || off == t2 {
+			l2Reads++
+		}
+	}
+	if l2Reads != 2 {
+		t.Fatalf("L2 reads = %d, want 2 (one per distinct table)", l2Reads)
+	}
+}

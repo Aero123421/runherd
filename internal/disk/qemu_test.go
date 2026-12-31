@@ -2,6 +2,7 @@ package disk
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -306,5 +307,155 @@ func TestRealImage(t *testing.T) {
 		dst := convert(t, format, src)
 		t.Logf("%s took %v", format, time.Since(start))
 		sameForQEMU(t, format, dst, from.Format, src)
+	}
+}
+
+func TestGrowQCOW2V2CrashSafety(t *testing.T) {
+	t.Parallel()
+	raw, want := newDisk(t, 3<<20, 11)
+
+	for _, tc := range []struct {
+		name      string
+		options   string
+		newSize   int64
+		wantFirst headerWrite
+		wantSteps int
+		move      bool
+	}{
+		{
+			name:      "in-place L1 growth",
+			options:   "compat=0.10,cluster_size=2M",
+			newSize:   1 << 40,
+			wantFirst: headerWrite{qcow2OffL1Size, qcow2EndL1Size},
+			wantSteps: 2,
+			move:      false,
+		},
+		{
+			name:      "table relocation growth",
+			options:   "compat=0.10,cluster_size=512",
+			newSize:   64 << 20,
+			wantFirst: headerWrite{qcow2OffRefTableAt, qcow2EndRefTableAt},
+			wantSteps: 4,
+			move:      true,
+		},
+		{
+			name:      "refcount table expansion growth",
+			options:   "compat=0.10,cluster_size=512",
+			newSize:   40 << 30,
+			wantFirst: headerWrite{qcow2OffRefTableAt, qcow2EndRefTable},
+			wantSteps: 4,
+			move:      true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "v2.qcow2")
+			qemu(t, "qemu-img", "convert", "-f", "raw", "-O", "qcow2", "-o", tc.options, raw, path)
+
+			f, err := os.OpenFile(path, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+
+			q := header(t, f)
+			if q.Version != 2 {
+				t.Fatalf("version = %d, want 2", q.Version)
+			}
+			old := q.qcow2Header
+			entries := q.entriesFor(tc.newSize)
+			if entries <= int64(old.L1Size) {
+				t.Fatalf("test setup error: entries %d <= old L1Size %d", entries, old.L1Size)
+			}
+			q.Size = uint64(tc.newSize)
+			q.L1Size = uint32(entries)
+
+			var free func() error
+			headEnd := qcow2EndL1Size
+			used, space := int64(old.L1Size)*8, roundUp(int64(old.L1Size)*8, q.cluster)
+			if tc.move {
+				if entries*8 <= space {
+					t.Fatalf("test setup error: expected moveTables (entries*8=%d <= space=%d)", entries*8, space)
+				}
+				headEnd = qcow2EndRefTable
+				free, err = q.moveTables(f, old)
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if entries*8 > space {
+					t.Fatalf("test setup error: expected in-place L1 growth (entries*8=%d > space=%d)", entries*8, space)
+				}
+				if _, err := f.WriteAt(make([]byte, space-used), int64(old.L1At)+used); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := f.Sync(); err != nil {
+				t.Fatal(err)
+			}
+			head, err := binary.Append(nil, binary.BigEndian, q.qcow2Header)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			steps := v2GrowSteps(old, q.qcow2Header, headEnd)
+			if len(steps) != tc.wantSteps || steps[0] != tc.wantFirst {
+				t.Fatalf("steps = %+v, want len=%d first=%+v", steps, tc.wantSteps, tc.wantFirst)
+			}
+			seenSteps := 0
+			err = writeQCOW2Header(f, old, q.qcow2Header, head, headEnd, func(step int) error {
+				seenSteps++
+				if err := Validate(t.Context(), path); err != nil {
+					return fmt.Errorf("step %d Validate failed: %w", step, err)
+				}
+				info, err := Stat(path)
+				if err != nil {
+					return fmt.Errorf("step %d Stat failed: %w", step, err)
+				}
+				wantLen := int64(old.Size)
+				if step == len(steps)-1 {
+					wantLen = tc.newSize
+				}
+				if info.Size != wantLen {
+					return fmt.Errorf("step %d size = %d, want %d", step, info.Size, wantLen)
+				}
+				img, err := open(path)
+				if err != nil {
+					return fmt.Errorf("step %d open failed: %w", step, err)
+				}
+				defer img.close()
+				got := make([]byte, len(want))
+				if err := img.read(got, 0); err != nil {
+					return fmt.Errorf("step %d read failed: %w", step, err)
+				}
+				if !bytes.Equal(got, want) {
+					return fmt.Errorf("step %d content corrupted", step)
+				}
+				if info.Size > int64(len(want)) {
+					if err := checkZero(img, int64(len(want)), info.Size); err != nil {
+						return fmt.Errorf("step %d grown tail not zero: %w", step, err)
+					}
+				}
+				out, qErr := exec.Command("qemu-img", "check", path).CombinedOutput()
+				if strings.Contains(string(out), "ERROR") {
+					return fmt.Errorf("step %d qemu-img check reported ERROR: %v\n%s", step, qErr, out)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if seenSteps != len(steps) {
+				t.Fatalf("seenSteps = %d, want %d", seenSteps, len(steps))
+			}
+			if free != nil {
+				if err := free(); err != nil {
+					t.Fatal(err)
+				}
+				if err := f.Sync(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			qemu(t, "qemu-img", "check", "-q", path)
+		})
 	}
 }

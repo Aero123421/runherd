@@ -286,6 +286,10 @@ const maxValidateSeenL2 = 262144 // bounds memory used to deduplicate L2 table s
 // validate verifies the L1 table and every referenced L2 table and cluster
 // range without materializing sparse contents.
 func (q *qcow2) validate(ctx context.Context) error {
+	return q.validateWithLimit(ctx, maxValidateSeenL2)
+}
+
+func (q *qcow2) validateWithLimit(ctx context.Context, maxSeenL2 int) error {
 	l1Bytes := int64(q.L1Size) * 8
 	if l1Bytes == 0 {
 		return nil
@@ -319,9 +323,10 @@ func (q *qcow2) validate(ctx context.Context) error {
 				if _, ok := seen[table]; ok {
 					continue
 				}
-				if len(seen) < maxValidateSeenL2 {
-					seen[table] = struct{}{}
+				if len(seen) >= maxSeenL2 {
+					return fmt.Errorf("the image has more than %d distinct L2 tables, which exceeds the validation limit; %s", maxSeenL2, makeCopy)
 				}
+				seen[table] = struct{}{}
 			}
 			if err := ctx.Err(); err != nil {
 				return err

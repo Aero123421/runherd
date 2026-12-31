@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"runtime"
 	"sync"
@@ -48,19 +49,47 @@ type writeBudget struct {
 	maxWritten int64
 	checkSpace func(written, needed int64) error
 	written    int64
+	pending    int64
 	sinceCheck int64
 	checked    bool
 }
 
-func (b *writeBudget) check(needed int64) error {
+func (b *writeBudget) checkLimit(needed int64) (int64, error) {
 	if needed < 0 {
-		return errors.New("negative write size")
+		return 0, errors.New("negative write size")
 	}
-	if b.maxWritten > 0 && (needed > b.maxWritten || b.written > b.maxWritten-needed) {
-		return fmt.Errorf("%w: would write more than %d bytes", ErrWriteLimit, b.maxWritten)
+	if b.pending > math.MaxInt64-needed || b.written > math.MaxInt64-(b.pending+needed) {
+		return 0, errors.New("write size overflow")
 	}
-	if b.checkSpace != nil && (!b.checked || b.sinceCheck+needed >= checkSpaceSize) {
-		if err := b.checkSpace(b.written, needed); err != nil {
+	totalNeeded := b.pending + needed
+	if b.maxWritten > 0 && (totalNeeded > b.maxWritten || b.written > b.maxWritten-totalNeeded) {
+		return 0, fmt.Errorf("%w: would write more than %d bytes", ErrWriteLimit, b.maxWritten)
+	}
+	return totalNeeded, nil
+}
+
+func (b *writeBudget) check(needed int64) error {
+	totalNeeded, err := b.checkLimit(needed)
+	if err != nil {
+		return err
+	}
+	if b.checkSpace != nil && (!b.checked || b.sinceCheck >= checkSpaceSize-totalNeeded) {
+		if err := b.checkSpace(b.written, totalNeeded); err != nil {
+			return err
+		}
+		b.checked = true
+		b.sinceCheck = 0
+	}
+	return nil
+}
+
+func (b *writeBudget) checkNow(needed int64) error {
+	totalNeeded, err := b.checkLimit(needed)
+	if err != nil {
+		return err
+	}
+	if b.checkSpace != nil {
+		if err := b.checkSpace(b.written, totalNeeded); err != nil {
 			return err
 		}
 		b.checked = true
@@ -78,16 +107,12 @@ func (b *writeBudget) reserve(needed int64) error {
 	if needed <= 0 {
 		return nil
 	}
-	if b.maxWritten > 0 && (needed > b.maxWritten || b.written > b.maxWritten-needed) {
-		return fmt.Errorf("%w: would write more than %d bytes", ErrWriteLimit, b.maxWritten)
+	if err := b.checkNow(needed); err != nil {
+		return err
 	}
-	if b.checkSpace != nil {
-		if err := b.checkSpace(b.written, needed); err != nil {
-			return err
-		}
-		b.checked = true
-		b.sinceCheck = 0
-	}
+	// Require CheckSpace again before the first data write.
+	b.checked = false
+	b.sinceCheck = 0
 	b.written += needed
 	return nil
 }
@@ -96,12 +121,15 @@ func (b *writeBudget) reserve(needed int64) error {
 // read and unpack it, but they write one after the other, so that the file grows
 // from its beginning to its end.
 func copyData(ctx context.Context, f *os.File, to layout, from image, opts ConvertOptions) error {
-	budget := writeBudget{maxWritten: opts.MaxWritten, checkSpace: opts.CheckSpace}
-	if v, ok := to.(*vhdxLayout); ok {
-		v.ctx = ctx
-		if err := budget.reserve(v.batLen); err != nil {
+	budget := &writeBudget{maxWritten: opts.MaxWritten, checkSpace: opts.CheckSpace}
+	switch t := to.(type) {
+	case *vhdxLayout:
+		t.ctx = ctx
+		if err := budget.reserve(t.batLen); err != nil {
 			return err
 		}
+	case *qcow2Layout:
+		t.budget = budget
 	}
 	g, ctx := errgroup.WithContext(ctx)
 	w := writer{ctx: ctx, f: f, to: to, budget: budget}
@@ -171,7 +199,7 @@ type writer struct {
 	ctx    context.Context
 	f      *os.File
 	to     layout
-	budget writeBudget
+	budget *writeBudget
 	dirty  int64 // written since the last flush
 	flush  sync.WaitGroup
 	err    error // of the flush
@@ -194,6 +222,8 @@ func (w *writer) write(p []byte, off int64, used []bool) error {
 	if err := w.budget.check(toWrite); err != nil {
 		return err
 	}
+	w.budget.pending = toWrite
+	defer func() { w.budget.pending = 0 }()
 	// p[start:end] goes to at, together with what follows it in both places.
 	var start, end int
 	var at int64
@@ -221,6 +251,7 @@ func (w *writer) write(p []byte, off int64, used []bool) error {
 	if _, err := w.f.WriteAt(p[start:end], at); err != nil {
 		return err
 	}
+	w.budget.pending = 0
 	w.budget.add(toWrite)
 	if w.dirty < flushSize {
 		return nil

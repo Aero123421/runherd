@@ -129,6 +129,14 @@ func (m *Manager) make(ctx context.Context, spec api.ImageSpec) (man *api.ImageM
 	if info.Size <= 0 || info.Size > diskGiB<<30 {
 		return nil, nil, fmt.Errorf("%s: the disk image is %s, which must be positive and at most %d GiB", spec.Build.Source, config.Bytes(info.Size), diskGiB)
 	}
+	if info.Format != disk.Raw {
+		validateCtx, cancel := context.WithTimeout(ctx, importConvertTimeout)
+		err := disk.Validate(validateCtx, source)
+		cancel()
+		if err != nil {
+			return nil, nil, fmt.Errorf("%s: %w", spec.Build.Source, err)
+		}
+	}
 	srcInfo, err := os.Stat(source)
 	if err != nil {
 		return nil, nil, err
@@ -136,7 +144,18 @@ func (m *Manager) make(ctx context.Context, spec api.ImageSpec) (man *api.ImageM
 	if err := checkSpace(srcInfo.Size() + spaceOverhead); err != nil {
 		return nil, nil, err
 	}
-	if err := disk.Convert(ctx, root, disk.QCOW2, source); err != nil {
+	convertOpts := disk.ConvertOptions{
+		MaxLogicalSize: diskGiB << 30,
+		MaxWritten:     (diskGiB << 30) + spaceOverhead,
+		RejectBacking:  true,
+		CheckSpace: func(written, needed int64) error {
+			return m.fit(func() error { return enoughForWrite(m.o.Blobs.Space, m.o.Dir, written, needed) })
+		},
+	}
+	convertCtx, cancel := context.WithTimeout(ctx, importConvertTimeout)
+	err = disk.ConvertWithOptions(convertCtx, root, disk.QCOW2, source, convertOpts)
+	cancel()
+	if err != nil {
 		return nil, nil, err
 	}
 	if err := disk.Grow(root, diskGiB<<30); err != nil {
@@ -172,7 +191,10 @@ func (m *Manager) make(ctx context.Context, spec api.ImageSpec) (man *api.ImageM
 		return nil, nil, err
 	}
 	packed := filepath.Join(dir, "packed.qcow2")
-	if err := disk.Convert(ctx, packed, disk.QCOW2, root); err != nil {
+	packCtx, cancel := context.WithTimeout(ctx, importConvertTimeout)
+	err = disk.ConvertWithOptions(packCtx, packed, disk.QCOW2, root, convertOpts)
+	cancel()
+	if err != nil {
 		return nil, nil, err
 	}
 	_ = os.Remove(root)

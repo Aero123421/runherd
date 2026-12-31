@@ -308,3 +308,181 @@ func TestBuildRejectsInvalidID(t *testing.T) {
 		t.Fatalf("expected invalid ID error, got: %v", err)
 	}
 }
+
+func TestBuildValidatesAndBoundsConversion(t *testing.T) {
+	t.Parallel()
+	const total = int64(1 << 40)
+	reserve := hostinfo.DiskReserve(total)
+
+	makeCompressedQCOW2 := func(t *testing.T, sizeBytes int64) []byte {
+		t.Helper()
+		tmp := t.TempDir()
+		raw := filepath.Join(tmp, "rep.raw")
+		// Repeating non-zero bytes compress tightly while expanding to sizeBytes.
+		buf := make([]byte, sizeBytes)
+		for i := 0; i < len(buf); i += 64 << 10 {
+			buf[i] = byte(i>>16) + 1
+			buf[i+1] = 0x55
+		}
+		if err := os.WriteFile(raw, buf, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		qcow := filepath.Join(tmp, "comp.qcow2")
+		if err := disk.Convert(t.Context(), qcow, disk.QCOW2, raw); err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile(qcow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	t.Run("rejects corrupt standalone QCOW2 via Validate", func(t *testing.T) {
+		t.Parallel()
+		x := newMachine(t)
+		if err := os.MkdirAll(filepath.Join(x.dir, workDir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		tmp := t.TempDir()
+		raw := filepath.Join(tmp, "disk.raw")
+		data := make([]byte, 1<<20)
+		data[0], data[510], data[511] = 1, 0x55, 0xaa
+		if err := os.WriteFile(raw, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		qcow := filepath.Join(tmp, "good.qcow2")
+		if err := disk.Convert(t.Context(), qcow, disk.QCOW2, raw); err != nil {
+			t.Fatal(err)
+		}
+		qb, err := os.ReadFile(qcow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const pieceSize = 64 << 10
+		l2At := int(uint64(qb[pieceSize])<<56|uint64(qb[pieceSize+1])<<48|uint64(qb[pieceSize+2])<<40|uint64(qb[pieceSize+3])<<32|
+			uint64(qb[pieceSize+4])<<24|uint64(qb[pieceSize+5])<<16|uint64(qb[pieceSize+6])<<8|uint64(qb[pieceSize+7])) & 0x00fffffffffffe00
+		bad := append([]byte(nil), qb[:l2At+pieceSize]...)
+		// Point L2 entry 0 past EOF.
+		past := uint64(len(qb))
+		bad[l2At+0] = byte(past >> 56)
+		bad[l2At+1] = byte(past >> 48)
+		bad[l2At+2] = byte(past >> 40)
+		bad[l2At+3] = byte(past >> 32)
+		bad[l2At+4] = byte(past >> 24)
+		bad[l2At+5] = byte(past >> 16)
+		bad[l2At+6] = byte(past >> 8)
+		bad[l2At+7] = byte(past)
+
+		x.files["/debian/bad.qcow2"] = bad
+		x.files["/debian/SHA256SUMS"] = fmt.Appendf(nil, "%x *bad.qcow2\n", sha256.Sum256(bad))
+		x.initManager()
+		x.SetBuilder(builder(func(context.Context, vm.Build) error {
+			t.Error("builder should not run for corrupt QCOW2")
+			return nil
+		}), func() api.Resources { return x.room })
+
+		order := api.ImageSpec{
+			Name: "linux", Platform: linuxX64,
+			Build: &api.ImageBuild{ID: "img-bad", Source: x.web.URL + "/debian/bad.qcow2"},
+		}
+		_, _, err = x.make(t.Context(), order)
+		if err == nil || !strings.Contains(err.Error(), "ends too early") {
+			t.Fatalf("expected Validate error, got: %v", err)
+		}
+	})
+
+	t.Run("stops source conversion via CheckSpace", func(t *testing.T) {
+		t.Parallel()
+		x := newMachine(t)
+		if err := os.MkdirAll(filepath.Join(x.dir, workDir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// Raw disk (2 MiB) converts to QCOW2 (2 MiB + metadata).
+		// Drop free space right after the pre-convert check (which only saw
+		// srcInfo.Size()+64MiB on a 1 TiB disk) using a custom Space func.
+		src := make([]byte, 2<<20)
+		for i := range src {
+			src[i] = byte(i*13 + 7)
+		}
+		x.files["/debian/src.raw"] = src
+		x.files["/debian/SHA256SUMS"] = fmt.Appendf(nil, "%x *src.raw\n", sha256.Sum256(src))
+		var checks atomic.Int32
+		blobs, err := blob.Open(t.Context(), blob.Options{
+			Tiers: []config.Tier{{Path: t.TempDir()}}, Log: slog.New(slog.DiscardHandler),
+			Space: func(string) (hostinfo.Disk, error) {
+				n := checks.Add(1)
+				if n >= 3 { // 1: workSpace, 2: pre-convert, 3: ConvertWithOptions CheckSpace
+					return hostinfo.Disk{Total: total, Free: reserve + (1 << 20)}, nil
+				}
+				return hostinfo.Disk{Total: total, Free: total}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { <-blobs.Done() })
+		x.blobs = blobs
+		x.initManager()
+		x.SetBuilder(builder(func(context.Context, vm.Build) error {
+			t.Error("builder should not run when conversion hits CheckSpace")
+			return nil
+		}), func() api.Resources { return x.room })
+
+		order := api.ImageSpec{
+			Name: "linux", Platform: linuxX64,
+			Build: &api.ImageBuild{ID: "img-full-src", Source: x.web.URL + "/debian/src.raw"},
+		}
+		_, _, err = x.make(t.Context(), order)
+		if !errors.Is(err, blob.ErrFull) {
+			t.Fatalf("expected ErrFull from ConvertWithOptions CheckSpace, got: %v", err)
+		}
+	})
+
+	t.Run("stops packing conversion via CheckSpace", func(t *testing.T) {
+		t.Parallel()
+		x := newMachine(t)
+		if err := os.MkdirAll(filepath.Join(x.dir, workDir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		qcow := makeCompressedQCOW2(t, 2<<20)
+		x.files["/debian/good.qcow2"] = qcow
+		x.files["/debian/SHA256SUMS"] = fmt.Appendf(nil, "%x *good.qcow2\n", sha256.Sum256(qcow))
+		var packing atomic.Bool
+		var packChecks atomic.Int32
+		blobs, err := blob.Open(t.Context(), blob.Options{
+			Tiers: []config.Tier{{Path: t.TempDir()}}, Log: slog.New(slog.DiscardHandler),
+			Space: func(string) (hostinfo.Disk, error) {
+				if packing.Load() {
+					n := packChecks.Add(1)
+					if n >= 2 { // 1: pre-repack, 2: packing ConvertWithOptions CheckSpace
+						return hostinfo.Disk{Total: total, Free: reserve + (1 << 20)}, nil
+					}
+				}
+				return hostinfo.Disk{Total: total, Free: total}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { <-blobs.Done() })
+		x.blobs = blobs
+		x.initManager()
+		x.SetBuilder(builder(func(_ context.Context, b vm.Build) error {
+			if err := installs(b); err != nil {
+				return err
+			}
+			packing.Store(true)
+			return nil
+		}), func() api.Resources { return x.room })
+
+		order := api.ImageSpec{
+			Name: "linux", Platform: linuxX64,
+			Build: &api.ImageBuild{ID: "img-full-pack", Source: x.web.URL + "/debian/good.qcow2"},
+		}
+		_, _, err = x.make(t.Context(), order)
+		if !errors.Is(err, blob.ErrFull) {
+			t.Fatalf("expected ErrFull from packing ConvertWithOptions CheckSpace, got: %v", err)
+		}
+	})
+}

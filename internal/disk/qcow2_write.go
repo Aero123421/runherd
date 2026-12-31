@@ -17,6 +17,7 @@ type qcow2Layout struct {
 	f       *os.File
 	size    int64
 	backing string
+	budget  *writeBudget
 	next    int64  // position of the next cluster
 	entries int64  // in l1, which has full clusters
 	l1, l2  []byte // l2 is the table that is being filled
@@ -48,11 +49,27 @@ func (q *qcow2Layout) place(off int64) (int64, error) {
 	return at, nil
 }
 
+func (q *qcow2Layout) writeAt(p []byte, off int64) error {
+	n := int64(len(p))
+	if q.budget != nil {
+		if err := q.budget.check(n); err != nil {
+			return err
+		}
+	}
+	if _, err := q.f.WriteAt(p, off); err != nil {
+		return err
+	}
+	if q.budget != nil {
+		q.budget.add(n)
+	}
+	return nil
+}
+
 func (q *qcow2Layout) writeL2() error {
 	if q.index < 0 {
 		return nil
 	}
-	if _, err := q.f.WriteAt(q.l2, q.next); err != nil {
+	if err := q.writeAt(q.l2, q.next); err != nil {
 		return err
 	}
 	clear(q.l2)
@@ -63,9 +80,6 @@ func (q *qcow2Layout) writeL2() error {
 
 func (q *qcow2Layout) finish() ([]byte, error) {
 	if err := q.writeL2(); err != nil {
-		return nil, err
-	}
-	if _, err := q.f.WriteAt(q.l1, pieceSize); err != nil {
 		return nil, err
 	}
 
@@ -79,19 +93,44 @@ func (q *qcow2Layout) finish() ([]byte, error) {
 		blocks = (first + n + perBlock - 1) / perBlock
 		table = roundUp(blocks*8, pieceSize) / pieceSize
 	}
+
+	var extensions []byte
+	if q.backing != "" {
+		extensions = binary.BigEndian.AppendUint32(extensions, extFormat)
+		extensions = binary.BigEndian.AppendUint32(extensions, uint32(len(QCOW2)))
+		extensions = append(extensions, QCOW2+"\x00\x00\x00"...) // filled up to 8 bytes
+		extensions = append(extensions, make([]byte, 8)...)      // extEnd
+	}
+	headBytes := int64(qcow2Length + len(extensions) + len(q.backing))
+	if q.budget != nil {
+		remaining := int64(len(q.l1)) + (blocks+table)*pieceSize + headBytes
+		if err := q.budget.checkNow(remaining); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := q.writeAt(q.l1, pieceSize); err != nil {
+		return nil, err
+	}
 	counts := bytes.Repeat([]byte{0, 1}, perBlock)
 	positions := make([]byte, table*pieceSize)
 	for i := range blocks {
 		left := first + blocks + table - i*perBlock
 		clear(counts[2*min(left, perBlock):])
-		if _, err := q.f.WriteAt(counts, q.next); err != nil {
+		if err := q.writeAt(counts, q.next); err != nil {
 			return nil, err
 		}
 		binary.BigEndian.PutUint64(positions[i*8:], uint64(q.next))
 		q.next += pieceSize
 	}
-	if _, err := q.f.WriteAt(positions, q.next); err != nil {
+	if err := q.writeAt(positions, q.next); err != nil {
 		return nil, err
+	}
+	if q.budget != nil {
+		if err := q.budget.check(headBytes); err != nil {
+			return nil, err
+		}
+		q.budget.add(headBytes)
 	}
 
 	h := qcow2Header{
@@ -100,12 +139,7 @@ func (q *qcow2Layout) finish() ([]byte, error) {
 		L1Size: uint32(q.entries), L1At: pieceSize,
 		RefTableAt: uint64(q.next), RefTableClusters: uint32(table), RefcountOrder: 4,
 	}
-	var extensions []byte
 	if q.backing != "" {
-		extensions = binary.BigEndian.AppendUint32(extensions, extFormat)
-		extensions = binary.BigEndian.AppendUint32(extensions, uint32(len(QCOW2)))
-		extensions = append(extensions, QCOW2+"\x00\x00\x00"...) // filled up to 8 bytes
-		extensions = append(extensions, make([]byte, 8)...)      // extEnd
 		h.BackingAt = uint64(qcow2Length + len(extensions))
 		h.BackingSize = uint32(len(q.backing))
 	}
@@ -115,8 +149,10 @@ func (q *qcow2Layout) finish() ([]byte, error) {
 
 // growQCOW2 updates the disk size and, when needed, relocates tables. For v3
 // images where multiple header fields change, the dirty bit guards the header
-// update against partial writes. Errors from freeing old tables, syncing, and
-// closing are all returned.
+// update against partial writes. For v2 images (which lack a dirty bit),
+// changed header fields are written and synced in an order where every
+// intermediate state remains valid (at most leaving leaked clusters). Errors
+// from freeing old tables, syncing, and closing are all returned.
 func growQCOW2(path string, size int64) (err error) {
 	img, err := open(path)
 	if err != nil {
@@ -150,16 +186,7 @@ func growQCOW2(path string, size int64) (err error) {
 	old := q.qcow2Header
 	q.Size = uint64(size)
 	var free func() error
-	// Write only the contiguous slice of header fields that actually changed:
-	// Size is [24:32], L1Size is [36:40], L1At..RefTableClusters is [40:60].
-	const (
-		offSize     = 24
-		endSize     = 32
-		endL1Size   = 40
-		endRefTable = 60
-		offIncompat = 72
-	)
-	headEnd := endSize
+	headEnd := qcow2EndSize
 	if entries := q.entriesFor(size); entries > int64(old.L1Size) {
 		if entries*8 > maxL1 {
 			return errors.New("its clusters are too small for a disk of that size; " + makeCopy)
@@ -167,10 +194,10 @@ func growQCOW2(path string, size int64) (err error) {
 		q.L1Size = uint32(entries)
 		used, space := int64(old.L1Size)*8, roundUp(int64(old.L1Size)*8, q.cluster)
 		if entries*8 <= space {
-			headEnd = endL1Size
+			headEnd = qcow2EndL1Size
 			_, err = f.WriteAt(make([]byte, space-used), int64(old.L1At)+used)
 		} else {
-			headEnd = endRefTable
+			headEnd = qcow2EndRefTable
 			free, err = q.moveTables(f, old)
 		}
 		if err != nil {
@@ -184,32 +211,8 @@ func growQCOW2(path string, size int64) (err error) {
 	if err != nil {
 		return err
 	}
-	guardDirty := q.Version == 3 && headEnd > endSize
-	if guardDirty {
-		var dirty [8]byte
-		binary.BigEndian.PutUint64(dirty[:], old.Incompatible|1)
-		if _, err := f.WriteAt(dirty[:], offIncompat); err != nil {
-			return err
-		}
-		if err := f.Sync(); err != nil {
-			return err
-		}
-	}
-	if _, err := f.WriteAt(head[offSize:headEnd], offSize); err != nil {
+	if err := writeQCOW2Header(f, old, q.qcow2Header, head, headEnd, nil); err != nil {
 		return err
-	}
-	if err := f.Sync(); err != nil {
-		return err
-	}
-	if guardDirty {
-		var clean [8]byte
-		binary.BigEndian.PutUint64(clean[:], old.Incompatible)
-		if _, err := f.WriteAt(clean[:], offIncompat); err != nil {
-			return err
-		}
-		if err := f.Sync(); err != nil {
-			return err
-		}
 	}
 	if free != nil {
 		if err := free(); err != nil {
@@ -217,6 +220,97 @@ func growQCOW2(path string, size int64) (err error) {
 		}
 		if err := f.Sync(); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// Header field byte ranges in big-endian QCOW2 headers.
+const (
+	qcow2OffSize       = 24
+	qcow2EndSize       = 32
+	qcow2OffL1Size     = 36
+	qcow2EndL1Size     = 40
+	qcow2OffL1At       = 40
+	qcow2EndL1At       = 48
+	qcow2OffRefTableAt = 48
+	qcow2EndRefTableAt = 56
+	qcow2EndRefTable   = 60
+	qcow2OffIncompat   = 72
+)
+
+type headerWrite struct {
+	off, end int
+}
+
+// v2GrowSteps returns header writes ordered so every intermediate state of a
+// QCOW2 v2 Grow stays valid (at most leaving leaked clusters). When
+// RefTableClusters grows, RefTableAt and RefTableClusters are updated together
+// (bytes [48:60] in sector 0) so the active refcount table always covers its
+// own clusters.
+func v2GrowSteps(old, next qcow2Header, headEnd int) []headerWrite {
+	var steps []headerWrite
+	if headEnd >= qcow2EndRefTable {
+		if next.RefTableClusters != old.RefTableClusters {
+			steps = append(steps, headerWrite{qcow2OffRefTableAt, qcow2EndRefTable})
+		} else if next.RefTableAt != old.RefTableAt {
+			steps = append(steps, headerWrite{qcow2OffRefTableAt, qcow2EndRefTableAt})
+		}
+		if next.L1At != old.L1At {
+			steps = append(steps, headerWrite{qcow2OffL1At, qcow2EndL1At})
+		}
+	}
+	if headEnd >= qcow2EndL1Size && next.L1Size != old.L1Size {
+		steps = append(steps, headerWrite{qcow2OffL1Size, qcow2EndL1Size})
+	}
+	steps = append(steps, headerWrite{qcow2OffSize, qcow2EndSize})
+	return steps
+}
+
+// writeQCOW2Header writes the changed header fields. afterStep, if non-nil, is
+// invoked after each durable step (used by fault-injection tests).
+func writeQCOW2Header(f *os.File, old, next qcow2Header, head []byte, headEnd int, afterStep func(step int) error) error {
+	if next.Version == 3 {
+		guardDirty := headEnd > qcow2EndSize
+		if guardDirty {
+			var dirty [8]byte
+			binary.BigEndian.PutUint64(dirty[:], old.Incompatible|1)
+			if _, err := f.WriteAt(dirty[:], qcow2OffIncompat); err != nil {
+				return err
+			}
+			if err := f.Sync(); err != nil {
+				return err
+			}
+		}
+		if _, err := f.WriteAt(head[qcow2OffSize:headEnd], qcow2OffSize); err != nil {
+			return err
+		}
+		if err := f.Sync(); err != nil {
+			return err
+		}
+		if guardDirty {
+			var clean [8]byte
+			binary.BigEndian.PutUint64(clean[:], old.Incompatible)
+			if _, err := f.WriteAt(clean[:], qcow2OffIncompat); err != nil {
+				return err
+			}
+			if err := f.Sync(); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for i, s := range v2GrowSteps(old, next, headEnd) {
+		if _, err := f.WriteAt(head[s.off:s.end], int64(s.off)); err != nil {
+			return err
+		}
+		if err := f.Sync(); err != nil {
+			return err
+		}
+		if afterStep != nil {
+			if err := afterStep(i); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
