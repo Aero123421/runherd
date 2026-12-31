@@ -115,8 +115,9 @@ func redirect(file string) error {
 }
 
 // installLauncher puts this program in the place of every node that GitHub's
-// runner brings along, and returns the path of the copy it made for that. It
-// may be repeated, and whenever it is interrupted, node works.
+// runner brings along, and returns a separate path outside externals/ for
+// runner hooks (or "" to keep the helper's own executable path). It may be
+// repeated, and whenever it is interrupted, node works.
 func (h *Helper) installLauncher(f forwarding) (string, error) {
 	externals := filepath.Join(h.RunnerDir, "externals")
 	nodes, err := filepath.Glob(filepath.Join(externals, "node*", "bin", exe("node")))
@@ -134,7 +135,8 @@ func (h *Helper) installLauncher(f forwarding) (string, error) {
 	if err := replaceFile(filepath.Join(externals, forwardingFile), b, 0o644); err != nil {
 		return "", err
 	}
-	// Every launcher is a link to this one copy.
+	// Every launcher is a link to this one copy inside externals/, which is all
+	// job containers mount. Never use this copy for hooks.
 	program := filepath.Join(externals, exe("runherd-guest"))
 	if err := copyProgram(self, program); err != nil {
 		return "", err
@@ -150,7 +152,35 @@ func (h *Helper) installLauncher(f forwarding) (string, error) {
 			return "", err
 		}
 	}
-	return program, nil
+	if h.account == nil || h.StateDir == "" {
+		return "", nil
+	}
+	return h.installHookProgram(self)
+}
+
+// installHookProgram copies self into a dedicated directory under StateDir so
+// job hooks never execute the copy stored inside the container-writable
+// externals/ directory.
+func (h *Helper) installHookProgram(self string) (string, error) {
+	hookDir := filepath.Join(h.StateDir, "bin")
+	if err := os.MkdirAll(hookDir, 0o755); err != nil {
+		return "", err
+	}
+	info, err := os.Lstat(hookDir)
+	if err != nil {
+		return "", err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return "", fmt.Errorf("%s is not a regular directory", hookDir)
+	}
+	if err := os.Chmod(hookDir, 0o755); err != nil {
+		return "", err
+	}
+	hookProgram := filepath.Join(hookDir, exe("runherd-guest"))
+	if err := copyProgram(self, hookProgram); err != nil {
+		return "", err
+	}
+	return hookProgram, nil
 }
 
 // replaceLink atomically replaces path with a new hard link to target without

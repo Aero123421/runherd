@@ -92,10 +92,36 @@ func (a *account) setEnvironmentWithRestore(ctx context.Context, env []string) (
 func writeEnvironmentFile(path string, data []byte, mode fs.FileMode) error {
 	err := replaceFile(path, data, mode)
 	if errors.Is(err, syscall.EBUSY) {
-		// Bind-mounted /etc/environment (such as in isolated tests) cannot be renamed over.
-		return os.WriteFile(path, data, mode)
+		return writeBoundEnvironmentFile(path, data, mode)
 	}
 	return err
+}
+
+// writeBoundEnvironmentFile updates a bind-mounted /etc/environment in place
+// without following symlinks or overwriting non-regular files.
+func writeBoundEnvironmentFile(path string, data []byte, mode fs.FileMode) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", path)
+	}
+	if err := f.Truncate(0); err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		return err
+	}
+	if err := f.Chmod(mode); err != nil {
+		return err
+	}
+	return f.Close()
 }
 
 func hasSystemd() bool {

@@ -141,6 +141,11 @@ func (h *Helper) Run(ctx context.Context) error {
 	}
 	switch {
 	case a.Assignment.GitHub != nil:
+		if forwarder != nil {
+			if err := forwarder.setAssignment(a.Assignment.GitHub.ServerURL, a.Proxy); err != nil {
+				h.problem("set the cache forwarder's upstream", err)
+			}
+		}
 		go h.watchMemory(ctx)
 		out := &runnerOutput{listening: func() { go h.listening(ctx) }}
 		code := h.runGitHub(ctx, a.Assignment.GitHub.JITConfig, out)

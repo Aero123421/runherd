@@ -51,7 +51,7 @@ echo "resolved: $(resolvectl dns | tr '\n' ' ')"
 echo "containers: $(grep nameserver /run/systemd/resolve/resolv.conf)"
 export GITHUB_WORKSPACE=$PWD/_work/repo/repo RUNNER_TEMP=$PWD/_work/_temp GITHUB_REF=refs/heads/main
 export GITHUB_SERVER_URL=https://github.com ACTIONS_CACHE_SERVICE_V2=True ACTIONS_RUNTIME_TOKEN=` + jobToken + `
-export ACTIONS_RESULTS_URL=https://results.example/ GITHUB_STATE=$RUNNER_TEMP/state INPUT_PATH=node_modules INPUT_KEY=k
+export ACTIONS_RESULTS_URL=` + testResultsURL + ` GITHUB_STATE=$RUNNER_TEMP/state INPUT_PATH=node_modules INPUT_KEY=k
 mkdir -p "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
 node=$PWD/externals/node24/bin/node action=$PWD/_work/_actions/cache/dist
 cd "$GITHUB_WORKSPACE"
@@ -100,7 +100,7 @@ func TestInVM(t *testing.T) {
 	run(t, exec.Command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key))
 	public, _ := os.ReadFile(key + ".pub")
 	assignments := make(chan api.Assignment, 2)
-	assignments <- api.Assignment{GitHub: &api.GitHubAssignment{JITConfig: "x"}}
+	assignments <- api.Assignment{GitHub: &api.GitHubAssignment{JITConfig: "x", ServerURL: testServerURL}}
 	assignments <- api.Assignment{GitLab: &api.GitLabAssignment{AuthorizedKey: string(public)}}
 	exited, listening := make(chan api.RunnerExitedRequest, 1), make(chan bool, 1)
 	for route, answer := range map[string]func(*http.Request) any{

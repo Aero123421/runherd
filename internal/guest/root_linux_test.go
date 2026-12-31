@@ -115,13 +115,13 @@ func TestJobUser(t *testing.T) {
 	build.Env = append(os.Environ(), "CGO_ENABLED=0")
 	run(t, build)
 
-	agent, github := newFakeAgent(t), newGitHub(t)
+	agent := newFakeAgent(t)
 	reports := map[string][]byte{}
 	for route, answer := range map[string]any{
 		"POST /guest/v1/hello":     nil,
 		"POST /guest/v1/listening": nil,
 		"GET /guest/v1/assignment": api.GuestAssignment{
-			Assignment: api.Assignment{GitHub: &api.GitHubAssignment{JITConfig: "the-jit-config"}},
+			Assignment: api.Assignment{GitHub: &api.GitHubAssignment{JITConfig: "the-jit-config", ServerURL: testServerURL}},
 			Proxy:      &api.Proxy{URL: "http://proxy.lan:3128"},
 		},
 		"POST /guest/v1/job-started":   api.JobStartedResponse{Allow: true, Lines: []string{"Welcome."}},
@@ -145,7 +145,7 @@ echo "2026-12-30 14:00:00Z: Listening for Jobs"
 "$ACTIONS_RUNNER_HOOK_JOB_STARTED" || exit 1
 echo "I am $(id -un) of $(id -Gn) in $PWD"
 env
-ACTIONS_RESULTS_URL=` + github.URL + `/ externals/node24/bin/node -p '"The action sees " + process.env.RUNHERD_URL'
+ACTIONS_RESULTS_URL=` + testResultsURL + ` externals/node24/bin/node -p '"The action sees " + process.env.RUNHERD_URL'
 sleep 1.2 # so that there is time to look at the memory
 "$ACTIONS_RUNNER_HOOK_JOB_COMPLETED"
 exit 7

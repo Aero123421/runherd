@@ -38,6 +38,11 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+const (
+	testServerURL  = "https://github.com"
+	testResultsURL = "https://results-receiver.actions.githubusercontent.com/"
+)
+
 // vm is a helper with a forwarder and a directory like that of GitHub's runner,
 // in which the launcher stands in for the real node of this machine.
 type vm struct {
@@ -61,6 +66,32 @@ func (v *vm) path(path string) string {
 	return path
 }
 
+func redirectForwarderToTestServer(f *forwarder, targetURL string, srv *httptest.Server) {
+	target, err := url.Parse(targetURL)
+	if err != nil {
+		panic(err)
+	}
+	port, err := effectivePort(target)
+	if err != nil {
+		panic(err)
+	}
+	wantAddr := net.JoinHostPort(canonicalHost(target.Hostname()), port)
+	tr := f.toGitHub.Transport.(*http.Transport)
+	if srv.TLS != nil {
+		cfg := srv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+		cfg.ServerName = "127.0.0.1"
+		tr.TLSClientConfig = cfg
+	}
+	baseDial := (&net.Dialer{Timeout: 5 * time.Second}).DialContext
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		h, p, err := net.SplitHostPort(addr)
+		if err == nil && net.JoinHostPort(canonicalHost(h), p) == wantAddr {
+			return baseDial(ctx, network, srv.Listener.Addr().String())
+		}
+		return nil, fmt.Errorf("unexpected test dial target %q", addr)
+	}
+}
+
 func newVM(t *testing.T) *vm {
 	v := &vm{t: t, agent: newFakeAgent(t), github: newGitHub(t)}
 	dir, err := filepath.EvalSymlinks(t.TempDir()) // GitHub's client compares paths, and a Mac has a link there
@@ -80,6 +111,10 @@ func newVM(t *testing.T) *vm {
 	if v.forwarder, err = v.startForwarder(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	if err := v.forwarder.setAssignment(testServerURL, nil); err != nil {
+		t.Fatal(err)
+	}
+	redirectForwarderToTestServer(v.forwarder, testResultsURL, v.github)
 	if _, err := v.installLauncher(v.forwarder.forwarding); err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +124,7 @@ func newVM(t *testing.T) *vm {
 }
 
 func newGitHub(t *testing.T) *httptest.Server {
-	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		fmt.Fprintf(w, "GitHub got %s %s from %q: %s", r.Method, r.RequestURI, r.Header.Get("User-Agent"), body)
 	}))
@@ -138,7 +173,7 @@ func (v *vm) action(args ...string) *exec.Cmd {
 		"PATH=" + os.Getenv("PATH"), "HOME=" + v.path(temp), "RUNNER_TEMP=" + v.path(temp),
 		"GITHUB_WORKSPACE=" + v.path(v.workspace()), "GITHUB_REF=refs/heads/main", "GITHUB_SERVER_URL=https://github.com",
 		"ACTIONS_CACHE_SERVICE_V2=True", "ACTIONS_RUNTIME_TOKEN=" + jobToken,
-		"ACTIONS_RESULTS_URL=" + v.github.URL + "/", "ACTIONS_CACHE_URL=" + v.github.URL + "/cache/",
+		"ACTIONS_RESULTS_URL=" + testResultsURL, "ACTIONS_CACHE_URL=" + testResultsURL + "cache/",
 	}
 	return cmd
 }
@@ -173,6 +208,9 @@ func TestLauncherRedirectsActions(t *testing.T) {
 	if got, want := run(t, cmd), "a.example,b.example,127.0.0.1,cache.runherd.internal\n"; got != want {
 		t.Errorf("no_proxy is %q, want %q", got, want)
 	}
+	if err := v.forwarder.setAssignment(testServerURL, &api.Proxy{URL: "http://127.0.0.1:1"}); err != nil {
+		t.Fatal(err)
+	}
 	cmd = v.action("-p", "process.env.no_proxy === process.env.NO_PROXY && process.env.no_proxy")
 	cmd.Env = append(cmd.Env, "HTTPS_PROXY=http://127.0.0.1:1", "NO_PROXY=B.example, 127.0.0.1")
 	if got, want := run(t, cmd), "B.example,127.0.0.1,cache.runherd.internal\n"; got != want {
@@ -206,7 +244,7 @@ func TestLauncherLeavesTheRestAlone(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := run(t, v.action("-e", script))
-		if !strings.HasSuffix(got, "\n"+v.github.URL+"/ undefined\n") || !strings.HasPrefix(got, "Runherd's cache is not available") {
+		if !strings.HasSuffix(got, "\n"+testResultsURL+" undefined\n") || !strings.HasPrefix(got, "Runherd's cache is not available") {
 			t.Errorf("%s: %q", what, got)
 		}
 	}
@@ -490,7 +528,8 @@ func TestMissInProtobuf(t *testing.T) {
 func TestUpstreamNeedsTheKey(t *testing.T) {
 	v := newVM(t)
 	for body, want := range map[string]int{
-		`{"results_url":"https://results.example/"}`: 204,
+		`{"results_url":"` + testResultsURL + `"}`:   204,
+		`{"results_url":"https://results.example/"}`: 400,
 		`{}`:                            204,
 		`{"results_url":"nonsense"}`:    400,
 		`{"results_url":"file:///etc"}`: 400,
@@ -547,6 +586,12 @@ func TestForwarderStreams(t *testing.T) {
 	github.StartTLS()
 	defer github.Close()
 
+	proxyTarget := func(host string) string {
+		if canonicalHost(strings.Split(host, ":")[0]) == "results-receiver.actions.githubusercontent.com" {
+			return github.Listener.Addr().String()
+		}
+		return host
+	}
 	var proxied atomic.Bool
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodConnect || r.Header.Get("Proxy-Authorization") == "" {
@@ -554,7 +599,7 @@ func TestForwarderStreams(t *testing.T) {
 			return
 		}
 		proxied.Store(true)
-		to, err := net.Dial("tcp", r.Host)
+		to, err := net.Dial("tcp", proxyTarget(r.Host))
 		if err != nil {
 			t.Error(err)
 			return
@@ -569,10 +614,29 @@ func TestForwarderStreams(t *testing.T) {
 
 	for _, via := range []string{"", strings.Replace(proxy.URL, "http://", "http://user:secret@", 1)} {
 		f := newForwarder(&url.URL{Scheme: "http", Host: "127.0.0.1:1"}, vmToken, forwarding{URL: "http://self", Key: "key"}, "", slog.New(slog.DiscardHandler))
-		f.toGitHub.Transport.(*http.Transport).TLSClientConfig = github.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+		var p *api.Proxy
+		if via != "" {
+			p = &api.Proxy{URL: via}
+		}
+		if err := f.setAssignment(testServerURL, p); err != nil {
+			t.Fatal(err)
+		}
+		redirectForwarderToTestServer(f, testResultsURL, github)
+		if via != "" {
+			tr := f.toGitHub.Transport.(*http.Transport)
+			resultsDial := tr.DialContext
+			baseDial := (&net.Dialer{Timeout: 5 * time.Second}).DialContext
+			proxyAddr := proxy.Listener.Addr().String()
+			tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if addr == proxyAddr {
+					return baseDial(ctx, network, addr)
+				}
+				return resultsDial(ctx, network, addr)
+			}
+		}
 		front := httptest.NewServer(f)
 		defer front.Close()
-		r, _ := http.NewRequest("POST", front.URL+"/_runherd/upstream", strings.NewReader(`{"results_url":"`+github.URL+`/","proxy":"`+via+`"}`))
+		r, _ := http.NewRequest("POST", front.URL+"/_runherd/upstream", strings.NewReader(`{"results_url":"`+testResultsURL+`","proxy":"`+via+`"}`))
 		r.Header.Set("Authorization", "Bearer key")
 		if resp, err := http.DefaultClient.Do(r); err != nil || resp.StatusCode != 204 {
 			t.Fatal(resp, err)
@@ -882,5 +946,89 @@ func TestWaitForSSH(t *testing.T) {
 	cancel()
 	if err := waitForSSH(ctx, "127.0.0.1:1"); err == nil {
 		t.Error("nobody listens, and yet there is a server")
+	}
+}
+
+func TestHelperRunWiresForwarderAssignment(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses shell script runner")
+	}
+	for _, name := range proxyVarNames {
+		t.Setenv(name, "")
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	newRunner(t, dir)
+	agent := newFakeAgent(t)
+	var exited api.RunnerExitedRequest
+	for route, answer := range map[string]any{
+		"POST /guest/v1/hello":     nil,
+		"POST /guest/v1/listening": nil,
+		"GET /guest/v1/assignment": api.GuestAssignment{
+			Assignment: api.Assignment{GitHub: &api.GitHubAssignment{
+				JITConfig: "jit",
+				ServerURL: testServerURL,
+			}},
+			Proxy: &api.Proxy{URL: "http://proxy.lan:3128"},
+		},
+		"POST /guest/v1/job-started":   api.JobStartedResponse{Allow: true},
+		"POST /guest/v1/job-completed": api.JobCompletedResponse{},
+		"POST /guest/v1/exited":        nil,
+	} {
+		agent.mux.HandleFunc(route, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/guest/v1/exited" {
+				_ = json.NewDecoder(r.Body).Decode(&exited)
+			}
+			if answer == nil {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(answer)
+		})
+	}
+	script := `#!/bin/sh
+set -eu
+echo "2026-12-30 14:00:00Z: Listening for Jobs"
+echo "hook_started=$ACTIONS_RUNNER_HOOK_JOB_STARTED"
+echo "hook_completed=$ACTIONS_RUNNER_HOOK_JOB_COMPLETED"
+echo "proxy=$https_proxy"
+echo "allowed=$(ACTIONS_RESULTS_URL=` + testResultsURL + ` externals/node24/bin/node -p 'process.env.RUNHERD_URL || "none"')"
+echo "denied=$(ACTIONS_RESULTS_URL=https://evil.example/ externals/node24/bin/node -p 'process.env.RUNHERD_URL || "none"')"
+`
+	if err := os.WriteFile(filepath.Join(dir, "run.sh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h := &Helper{
+		Boot:      api.Bootstrap{Version: 1, Instance: "i", AgentURL: agent.URL, Token: vmToken},
+		RunnerDir: dir,
+		StateDir:  filepath.Join(dir, "state"),
+		Log:       slog.New(slog.NewTextHandler(t.Output(), nil)),
+	}
+	if err := h.Run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if exited.ExitCode != 0 {
+		t.Fatalf("exited = %+v", exited)
+	}
+	if !strings.Contains(exited.Output, "proxy=http://proxy.lan:3128") {
+		t.Errorf("proxy env missing: %q", exited.Output)
+	}
+	if !strings.Contains(exited.Output, "allowed=http://127.0.0.1:") {
+		t.Errorf("allowed results URL was not redirected: %q", exited.Output)
+	}
+	if !strings.Contains(exited.Output, "denied=none") {
+		t.Errorf("untrusted results URL was redirected: %q", exited.Output)
+	}
+	if strings.Contains(exited.Output, "Runherd could not") {
+		t.Errorf("unexpected helper problem in job output: %q", exited.Output)
+	}
+	hookBody, err := os.ReadFile(filepath.Join(h.StateDir, "started.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(hookBody), filepath.Join(dir, "externals")) {
+		t.Errorf("started hook references externals: %s", hookBody)
 	}
 }
