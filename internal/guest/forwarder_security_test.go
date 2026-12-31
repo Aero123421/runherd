@@ -644,8 +644,9 @@ func TestUpstreamAndThrowAwayClearDeadlines(t *testing.T) {
 }
 
 func TestApplyGitHubAssignmentEmptyServerURLAndNoProxy(t *testing.T) {
-	t.Setenv("NO_PROXY", "ghes.corp.internal")
+	// Environment names are case insensitive on Windows. Set the desired value last.
 	t.Setenv("no_proxy", "")
+	t.Setenv("NO_PROXY", "ghes.corp.internal")
 	t.Setenv("HTTP_PROXY", "")
 	t.Setenv("HTTPS_PROXY", "")
 	t.Setenv("http_proxy", "")

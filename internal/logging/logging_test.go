@@ -109,7 +109,7 @@ func TestFileStaysSmallWhenRenameFailsAndRecovers(t *testing.T) {
 
 func TestFileRecoversAfterReopenFailure(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "a.log")
-	f, err := openFile(path, 100)
+	f, err := openFile(path+".initial", 100)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,15 +117,13 @@ func TestFileRecoversAfterReopenFailure(t *testing.T) {
 	if _, err := f.Write([]byte(strings.Repeat("a", 90))); err != nil {
 		t.Fatal(err)
 	}
-	// Replace the log file with a directory and block rename with a non-empty .old directory
-	// so both rename and reopen fail.
+	// Rotate into a blocked path. Windows cannot unlink the open log, so
+	// keep its handle live and give rotation a different destination.
+	f.path = path
 	if err := os.Mkdir(path+".old", 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(path+".old", "keep"), []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Mkdir(path, 0o700); err != nil {

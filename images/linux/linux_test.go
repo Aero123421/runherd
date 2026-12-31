@@ -155,48 +155,35 @@ func TestProvisionFunctions(t *testing.T) {
 		return ""
 	}
 	dir := t.TempDir()
-	// Verify download rejects invalid/missing checksums without calling fetch.
+	// Run in the fixture directory. Native Windows paths and PATH separators
+	// cannot be embedded in a Bash command on all platforms.
 	script := "set -euo pipefail\n" +
 		"fetch() { echo FETCH_CALLED >&2; return 99; }\n" +
 		extractFunc("download") + "\n" +
-		"download https://example.invalid/f '' " + filepath.Join(dir, "out") + "\n"
-	if out, err := exec.Command("bash", "-c", script).CombinedOutput(); err == nil || strings.Contains(string(out), "FETCH_CALLED") || !strings.Contains(string(out), "no valid SHA-256 checksum") {
-		t.Errorf("download should reject empty checksum before fetch: err=%v out=%s", err, out)
-	}
-	script = "set -euo pipefail\n" +
-		"fetch() { echo FETCH_CALLED >&2; return 99; }\n" +
-		extractFunc("download") + "\n" +
-		"download https://example.invalid/f " + strings.Repeat("z", 64) + " " + filepath.Join(dir, "out") + "\n"
-	if out, err := exec.Command("bash", "-c", script).CombinedOutput(); err == nil || strings.Contains(string(out), "FETCH_CALLED") || !strings.Contains(string(out), "no valid SHA-256 checksum") {
-		t.Errorf("download should reject non-hex checksum before fetch: err=%v out=%s", err, out)
+		"download https://example.invalid/f \"$1\" out\n"
+	for _, sum := range []string{"", strings.Repeat("z", 64)} {
+		cmd := exec.Command("bash", "-c", script, "--", sum)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err == nil || strings.Contains(string(out), "FETCH_CALLED") || !strings.Contains(string(out), "no valid SHA-256 checksum") {
+			t.Errorf("download should reject checksum %q before fetch: err=%v out=%s", sum, err, out)
+		}
 	}
 
-	// Verify verify_key logic with a stub gpg outputting --with-colons lines.
-	fakeBin := filepath.Join(dir, "bin")
-	if err := os.MkdirAll(fakeBin, 0o700); err != nil {
-		t.Fatal(err)
-	}
 	const (
 		good1 = "9DC858229FC7DD38854AE2D88D81803C0EBFCD88"
 		good2 = "7F38BBB59D064DBCB3D84D725612B36462313325"
 		sub1  = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 		evil  = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
 	)
-	fakeGPG := filepath.Join(fakeBin, "gpg")
-	// gpg is called as `gpg --batch --no-options --show-keys --with-colons "$file"`, so file is $5.
-	if err := os.WriteFile(fakeGPG, []byte("#!/bin/sh\ncat \"$5\"\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
 	verify := func(colons string, allow ...string) (string, error) {
-		f := filepath.Join(dir, "keys")
-		if err := os.WriteFile(f, []byte(colons), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "keys"), []byte(colons), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		args := []string{f}
-		args = append(args, allow...)
-		cmd := exec.Command("bash", "-c", "set -euo pipefail\n"+extractFunc("verify_key")+"\nverify_key \"$@\"", "--")
-		cmd.Args = append(cmd.Args, args...)
-		cmd.Env = append(os.Environ(), "PATH="+fakeBin+":"+os.Getenv("PATH"))
+		script := "set -euo pipefail\ngpg() { cat \"$5\"; }\n" + extractFunc("verify_key") + "\nverify_key keys \"$@\""
+		cmd := exec.Command("bash", "-c", script, "--")
+		cmd.Dir = dir
+		cmd.Args = append(cmd.Args, allow...)
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
