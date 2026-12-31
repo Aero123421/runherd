@@ -1,6 +1,7 @@
 package gitlab
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -284,13 +285,295 @@ func TestShutdownAttemptsAllVMsAfterDeleteFailure(t *testing.T) {
 func TestShutdownStopsOnCanceledContext(t *testing.T) {
 	t.Parallel()
 	f := newFake(t, 1)
-	g := f.plugin(provider.Settings{})
-	f.increases(g, 3, 3)
 
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	err := g.Shutdown(ctx)
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("Shutdown(canceled) = %v, want context.Canceled", err)
+	var mu sync.Mutex
+	var deletes []string
+	var cancelMid context.CancelFunc
+
+	orig := f.handler(0)
+	mux := http.NewServeMux()
+	const path = "/api/v1/gitlab/instances"
+	mux.HandleFunc("GET "+path, orig.ServeHTTP)
+	mux.HandleFunc("POST "+path, orig.ServeHTTP)
+	mux.HandleFunc("DELETE "+path+"/{id}", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		deletes = append(deletes, r.PathValue("id"))
+		cancel := cancelMid
+		mu.Unlock()
+		orig.ServeHTTP(w, r)
+		if cancel != nil {
+			cancel()
+		}
+	})
+	f.servers[0].Config.Handler = mux
+
+	t.Run("pre-canceled skips all DELETEs", func(t *testing.T) {
+		mu.Lock()
+		deletes = nil
+		cancelMid = nil
+		mu.Unlock()
+
+		g := f.plugin(provider.Settings{})
+		f.increases(g, 3, 3)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		err := g.Shutdown(ctx)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Shutdown(canceled) = %v, want context.Canceled", err)
+		}
+		mu.Lock()
+		got := slices.Clone(deletes)
+		mu.Unlock()
+		if len(got) != 0 {
+			t.Fatalf("Shutdown(canceled) issued DELETEs %v, want none", got)
+		}
+	})
+
+	t.Run("canceled after successful DELETE stops before next VM", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		mu.Lock()
+		deletes = nil
+		cancelMid = cancel
+		mu.Unlock()
+
+		g := f.plugin(provider.Settings{})
+		f.increases(g, 3, 3)
+
+		err := g.Shutdown(ctx)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Shutdown(mid-canceled) = %v, want context.Canceled", err)
+		}
+		mu.Lock()
+		got := slices.Clone(deletes)
+		mu.Unlock()
+		if len(got) != 1 {
+			t.Fatalf("Shutdown(mid-canceled) issued DELETEs %v, want only 1", got)
+		}
+	})
+}
+
+func TestEstablishedTunnelClosedWhenVMEndsOrDisappears(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		mutate func(f *fake)
+	}{
+		{
+			name: "ending",
+			mutate: func(f *fake) {
+				f.vms["vm1"].State = api.InstanceEnding
+				f.vms["vm1"].Usable = false
+			},
+		},
+		{
+			name: "disappeared",
+			mutate: func(f *fake) {
+				delete(f.vms, "vm1")
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFake(t, 1)
+			release := make(chan struct{})
+			defer close(release)
+			serverJoined := make(chan struct{})
+
+			orig := f.handler(0)
+			mux := http.NewServeMux()
+			const path = "/api/v1/gitlab/instances"
+			mux.HandleFunc("GET "+path, orig.ServeHTTP)
+			mux.HandleFunc("POST "+path, orig.ServeHTTP)
+			mux.HandleFunc("DELETE "+path+"/{id}", orig.ServeHTTP)
+			mux.HandleFunc("GET "+path+"/{id}/ssh", func(w http.ResponseWriter, r *http.Request) {
+				c, _, err := http.NewResponseController(w).Hijack()
+				if err != nil {
+					return
+				}
+				_ = c.SetDeadline(time.Time{})
+				defer c.Close()
+				_, _ = io.WriteString(c, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: "+api.TunnelProtocol+"\r\n\r\n")
+				close(serverJoined)
+				<-release
+			})
+			f.servers[0].Config.Handler = mux
+
+			g := f.plugin(provider.Settings{})
+			f.increases(g, 1, 1)
+			info, err := g.ConnectInfo(t.Context(), "vm1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn, err := net.Dial("tcp", info.InternalAddr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+
+			select {
+			case <-serverJoined:
+			case <-time.After(3 * time.Second):
+				t.Fatal("tunnel did not establish")
+			}
+
+			f.change(func() { tc.mutate(f) })
+			f.sees(g, "vm1 deleting")
+
+			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+				t.Fatalf("established tunnel remained open after VM %s: %v", tc.name, err)
+			}
+		})
 	}
+}
+
+func tcpPair(t *testing.T) (*net.TCPConn, *net.TCPConn) {
+	t.Helper()
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan *net.TCPConn, 1)
+	go func() {
+		c, err := ln.AcceptTCP()
+		if err == nil {
+			accepted <- c
+		}
+	}()
+	c, err := net.DialTCP("tcp4", nil, ln.Addr().(*net.TCPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := <-accepted
+	t.Cleanup(func() { c.Close(); s.Close() })
+	return c, s
+}
+
+func TestJoinPreservesHalfClose(t *testing.T) {
+	t.Parallel()
+
+	t.Run("TCP", func(t *testing.T) {
+		aClient, aServer := tcpPair(t)
+		bClient, bServer := tcpPair(t)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			Join(t.Context(), aServer, bClient)
+		}()
+
+		if _, err := io.WriteString(aClient, "req"); err != nil {
+			t.Fatal(err)
+		}
+		if err := aClient.CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+
+		_ = bServer.SetDeadline(time.Now().Add(3 * time.Second))
+		gotReq, err := io.ReadAll(bServer)
+		if err != nil || string(gotReq) != "req" {
+			t.Fatalf("server got (%q, %v), want (\"req\", nil)", gotReq, err)
+		}
+		time.Sleep(30 * time.Millisecond)
+		if _, err := io.WriteString(bServer, "resp"); err != nil {
+			t.Fatalf("reverse write failed after client half-close: %v", err)
+		}
+		if err := bServer.CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+
+		_ = aClient.SetDeadline(time.Now().Add(3 * time.Second))
+		gotResp, err := io.ReadAll(aClient)
+		if err != nil || string(gotResp) != "resp" {
+			t.Fatalf("client got (%q, %v), want (\"resp\", nil)", gotResp, err)
+		}
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("Join did not exit after both halves closed")
+		}
+	})
+
+	t.Run("readAhead over TLS", func(t *testing.T) {
+		f := newFake(t, 1)
+		var serverSawEOF atomic.Bool
+		orig := f.handler(0)
+		mux := http.NewServeMux()
+		const path = "/api/v1/gitlab/instances"
+		mux.HandleFunc("GET "+path, orig.ServeHTTP)
+		mux.HandleFunc("POST "+path, orig.ServeHTTP)
+		mux.HandleFunc("DELETE "+path+"/{id}", orig.ServeHTTP)
+		mux.HandleFunc("GET "+path+"/{id}/ssh", func(w http.ResponseWriter, r *http.Request) {
+			c, rw, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				return
+			}
+			_ = c.SetDeadline(time.Time{})
+			defer c.Close()
+			_, _ = io.WriteString(c, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: "+api.TunnelProtocol+"\r\n\r\n")
+			b, err := io.ReadAll(rw)
+			if err != nil {
+				return
+			}
+			serverSawEOF.Store(true)
+			time.Sleep(30 * time.Millisecond)
+			_, _ = io.WriteString(c, "echo:"+string(b))
+		})
+		f.servers[0].Config.Handler = mux
+
+		g := f.plugin(provider.Settings{})
+		f.increases(g, 1, 1)
+		info, err := g.ConnectInfo(t.Context(), "vm1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := net.Dial("tcp", info.InternalAddr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		tc := c.(*net.TCPConn)
+		_ = tc.SetDeadline(time.Now().Add(3 * time.Second))
+		if _, err := io.WriteString(tc, "ping"); err != nil {
+			t.Fatal(err)
+		}
+		if err := tc.CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(tc)
+		if err != nil || string(got) != "echo:ping" {
+			t.Fatalf("got (%q, %v), want (\"echo:ping\", nil)", got, err)
+		}
+		if !serverSawEOF.Load() {
+			t.Fatal("server did not observe client EOF before writing response")
+		}
+	})
+
+	t.Run("non-half-close pipe closes cleanly", func(t *testing.T) {
+		a1, a2 := net.Pipe()
+		b1, b2 := net.Pipe()
+		defer a1.Close()
+		defer b2.Close()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			Join(t.Context(), &readAhead{Conn: a2, r: bufio.NewReader(a2)}, &readAhead{Conn: b1, r: bufio.NewReader(b1)})
+		}()
+
+		// Confirm readAhead returns ErrUnsupported when underlying conn lacks CloseWrite.
+		ra := &readAhead{Conn: a1, r: bufio.NewReader(a1)}
+		if err := ra.CloseWrite(); !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("readAhead(pipe).CloseWrite() = %v, want ErrUnsupported", err)
+		}
+		if err := b2.Close(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Join hung on non-half-close pipes")
+		}
+	})
 }

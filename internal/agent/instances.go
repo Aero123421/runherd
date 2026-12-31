@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -36,6 +37,8 @@ type instance struct {
 	destroyPending bool            // destroy waits for an in-flight attach to finish
 	destroyCtx     context.Context
 	started        time.Time // when this process had started it
+	lastPoll       time.Time // last /hello transition to Ready or /assignment poll arrival (monotonic)
+	pollsInFlight  int       // active /assignment long polls
 	gone           bool      // the VM has been destroyed
 	destroyed      bool      // and so has the record (or none was written)
 
@@ -56,6 +59,7 @@ type instance struct {
 type record struct {
 	Spec         api.InstanceSpec   `json:"spec"` // without the assignment
 	TokenHash    string             `json:"token_hash"`
+	GuestIP      string             `json:"guest_ip,omitempty"` // canonical IP bound on first /hello
 	AssignmentID string             `json:"assignment_id,omitempty"`
 	Status       api.InstanceStatus `json:"status"`
 	// Limits count from these three. They are not in UTC, because that would drop the
@@ -309,6 +313,14 @@ func (a *Agent) adopt(ctx context.Context) error {
 		if !r.Status.AssignmentReceived && (!r.HandedAt.IsZero() || r.Status.Job != nil || r.Status.Phase == api.PhaseRunning || r.MaxSeconds > 0 || r.GitLab) {
 			r.Status.AssignmentReceived = true
 		}
+		if r.GuestIP != "" {
+			if addr, err := netip.ParseAddr(r.GuestIP); err == nil {
+				r.GuestIP = addr.Unmap().String()
+			} else {
+				// Keep invalid non-empty value so caller() fails closed instead of weakening binding.
+				a.Log.Warn("invalid guest IP in VM record; requests will be rejected", "instance", r.Spec.ID, "guest_ip", r.GuestIP)
+			}
+		}
 		i := a.newInstance(r)
 		i.unwantedPersisted = r.Unwanted
 		if !running[r.Spec.ID] && i.set(api.PhaseFailed, "the VM was gone when the agent started") {
@@ -553,6 +565,12 @@ func (a *Agent) destroy(ctx context.Context, i *instance) {
 // runner is told to stop.
 const refusedFor = time.Minute
 
+// readyPollTimeout is how long a Ready VM without an assignment handed out may
+// go without an active assignment long poll before its helper is considered
+// stalled. Spanning three poll cycles exceeds the guest client's 2*MaxPoll
+// timeout and retry backoff across an agent restart.
+const readyPollTimeout = 3 * api.MaxPoll
+
 // watch notices what nobody reports: VMs that stopped, starts that hang, jobs
 // that never end or fill the disk.
 func (a *Agent) watch(ctx context.Context) {
@@ -608,6 +626,14 @@ func (a *Agent) watch(ctx context.Context) {
 				fail(i, "the VM stopped by itself")
 			case i.Status.Phase == api.PhaseBooting && now.Sub(i.CreatedAt) > time.Duration(i.Spec.BootSeconds)*time.Second:
 				fail(i, silent)
+			case i.Status.Phase == api.PhaseReady && i.HandedAt.IsZero() && i.pollsInFlight == 0:
+				since := i.lastPoll
+				if since.IsZero() {
+					since = i.CreatedAt
+				}
+				if !since.IsZero() && now.Sub(since) > readyPollTimeout {
+					fail(i, "the guest helper stopped polling for work")
+				}
 			case !i.HandedAt.IsZero() && i.MaxSeconds > 0 && now.Sub(i.HandedAt) > time.Duration(i.MaxSeconds)*time.Second:
 				fail(i, "the job ran for longer than allowed")
 			case !i.RefusedAt.IsZero() && now.Sub(i.RefusedAt) > refusedFor:

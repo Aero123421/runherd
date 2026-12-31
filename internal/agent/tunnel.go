@@ -18,9 +18,10 @@ import (
 )
 
 const (
-	tunnelDialBudget = 20 * time.Second
-	tunnelAttemptMax = 20 * time.Second
-	tunnelConnectMax = 10 * time.Second
+	tunnelDialBudget   = 20 * time.Second
+	tunnelAttemptMax   = 20 * time.Second
+	tunnelConnectMax   = 10 * time.Second
+	tunnelGuestDialMax = 10 * time.Second
 )
 
 // dialTunnel opens /agent/v1/tunnels/{id} and returns the raw connection behind
@@ -141,3 +142,10 @@ type bufferedConn struct {
 }
 
 func (c *bufferedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
+
+func (c *bufferedConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return errors.ErrUnsupported
+}

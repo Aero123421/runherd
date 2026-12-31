@@ -4,11 +4,13 @@
 package guestbin
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -36,10 +38,11 @@ func extract(files fs.FS, dir string, p api.Platform) (string, error) {
 		return "", err
 	}
 	// The digest in the name tells versions apart and finds half-written files,
-	// because the name appears only after the content.
+	// because the name appears only after the content. Verify the full digest
+	// before reusing an existing file so same-size corruption cannot persist.
 	sum := sha256.Sum256(data)
 	path := filepath.Join(dir, name(p)+"-"+hex.EncodeToString(sum[:8]))
-	if st, err := os.Stat(path); err == nil && st.Size() == int64(len(data)) {
+	if matchesDigest(path, sum, int64(len(data))) {
 		return path, nil
 	}
 	if err := private.Dir(dir); err != nil {
@@ -55,4 +58,25 @@ func extract(files fs.FS, dir string, p api.Platform) (string, error) {
 		}
 	}
 	return path, nil
+}
+
+func matchesDigest(path string, want [sha256.Size]byte, wantSize int64) bool {
+	st, err := os.Lstat(path)
+	if err != nil || !st.Mode().IsRegular() || st.Size() != wantSize {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	fst, err := f.Stat()
+	if err != nil || !os.SameFile(st, fst) || !fst.Mode().IsRegular() || fst.Size() != wantSize {
+		return false
+	}
+	h := sha256.New()
+	if n, err := io.Copy(h, f); err != nil || n != wantSize {
+		return false
+	}
+	return bytes.Equal(h.Sum(nil), want[:])
 }

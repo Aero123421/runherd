@@ -27,6 +27,10 @@ const tunnelTimeout = 20 * time.Second
 // Dial connects to a port of a guest. Agents cannot be dialed, so the agent is
 // asked to call back.
 func (f *Fleet) Dial(ctx context.Context, instance string, port int) (io.ReadWriteCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, tunnelTimeout)
 	defer cancel()
 	f.mu.Lock()
@@ -55,6 +59,9 @@ func (f *Fleet) Dial(ctx context.Context, instance string, port int) (io.ReadWri
 	f.mu.Unlock()
 	if taken { // the agent was a moment too late
 		(<-t.conn).Close()
+	}
+	if err := parent.Err(); err != nil {
+		return nil, err
 	}
 	return nil, errors.New("the machine did not open the connection in time")
 }

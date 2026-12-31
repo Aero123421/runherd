@@ -83,13 +83,14 @@ type Agent struct {
 	wake  chan struct{} // capacity 1
 	reach *api.Reach    // of the last response, nil before the first; only sync uses it
 
-	mu        sync.Mutex
-	instances map[string]*instance
-	revision  string          // of the last response that was applied
-	wanted    map[string]bool // instances in it; nil before the first
-	proxy     *api.Proxy      // for guests
-	tunnels   map[string]bool // being opened
-	guestURL  string
+	mu             sync.Mutex
+	instances      map[string]*instance
+	revision       string          // of the last response that was applied
+	wanted         map[string]bool // instances in it; nil before the first
+	lastSigningKey string          // signing key of the last image update applied with active backends
+	proxy          *api.Proxy      // for guests
+	tunnels        map[string]bool // being opened
+	guestURL       string
 }
 
 // New adopts VMs that a previous process left running.
@@ -108,14 +109,23 @@ func (a *Agent) poke() {
 
 // VMs returns how many VMs there are.
 func (a *Agent) VMs() (n int) {
+	_, n = a.Usage()
+	return n
+}
+
+// Usage returns the resources reserved by all non-destroyed VMs and their count.
+func (a *Agent) Usage() (api.Resources, int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	var used api.Resources
+	var n int
 	for _, i := range a.instances {
 		if !i.gone {
+			used = used.Add(i.Spec.Resources)
 			n++
 		}
 	}
-	return n
+	return used, n
 }
 
 // Run works until ctx ends. VMs go on without it.
@@ -190,7 +200,7 @@ func (a *Agent) sync(ctx context.Context) error {
 			continue
 		case err == nil:
 			pause, removed = time.Second, 0
-			a.apply(ctx, resp)
+			a.applyWith(ctx, resp, len(req.Facts.Backends) > 0)
 			continue
 		case !httpjson.IsCode(err, api.CodeRemoved):
 			removed = 0 // other refusals may pass, for example when a clock is set right
@@ -298,6 +308,10 @@ func (a *Agent) request(ctx context.Context) (api.SyncRequest, error) {
 
 // apply works towards what the server wants.
 func (a *Agent) apply(ctx context.Context, resp *api.SyncResponse) {
+	a.applyWith(ctx, resp, true)
+}
+
+func (a *Agent) applyWith(ctx context.Context, resp *api.SyncResponse, withBackends bool) {
 	if resp == nil {
 		return
 	}
@@ -314,7 +328,11 @@ func (a *Agent) apply(ctx context.Context, resp *api.SyncResponse) {
 
 	a.reach = &resp.Settings.Reach
 	a.configure(ctx)
-	a.Backend.Images().Want(resp.Settings)
+	if a.shouldUpdateImages(resp.Settings, withBackends) {
+		a.Backend.Images().Want(resp.Settings)
+	} else if a.Log != nil {
+		a.Log.Debug("keeping current images while no hypervisor backend is available")
+	}
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -345,6 +363,23 @@ func (a *Agent) apply(ctx context.Context, resp *api.SyncResponse) {
 			go a.openTunnel(ctx, t)
 		}
 	}
+}
+
+// shouldUpdateImages avoids replacing the image set when a temporary probe
+// failure (for example, a locked macOS keychain) caused the agent to report no
+// backends, because the server filters Settings.Images by offered backends.
+func (a *Agent) shouldUpdateImages(s api.AgentSettings, withBackends bool) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if withBackends {
+		a.lastSigningKey = s.SigningKey
+		return true
+	}
+	if a.lastSigningKey != "" && s.SigningKey != a.lastSigningKey {
+		a.lastSigningKey = s.SigningKey
+		return true
+	}
+	return false
 }
 
 func (a *Agent) configure(ctx context.Context) {

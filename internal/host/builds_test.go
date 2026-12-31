@@ -1,0 +1,459 @@
+package host
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/hostinfo"
+	"github.com/Aero123421/runherd/internal/vm"
+)
+
+type fakeBuildBackend struct {
+	vm.Backend
+	name       string
+	buildFn    func(context.Context, vm.Build) error
+	destroyFn  func(context.Context, string) error
+	buildCalls atomic.Int32
+	destroys   atomic.Int32
+}
+
+func (f *fakeBuildBackend) Name() string {
+	if f.name != "" {
+		return f.name
+	}
+	return "fake"
+}
+
+func (f *fakeBuildBackend) Build(ctx context.Context, b vm.Build) error {
+	f.buildCalls.Add(1)
+	if f.buildFn != nil {
+		return f.buildFn(ctx, b)
+	}
+	return nil
+}
+
+func (f *fakeBuildBackend) Destroy(ctx context.Context, id string) error {
+	f.destroys.Add(1)
+	if f.destroyFn != nil {
+		return f.destroyFn(ctx, id)
+	}
+	return nil
+}
+
+type fakeCleanBuildBackend struct {
+	fakeBuildBackend
+	destroyBuildFn func(context.Context, string) error
+	buildDestroys  atomic.Int32
+}
+
+func (f *fakeCleanBuildBackend) DestroyBuild(ctx context.Context, id string) error {
+	f.buildDestroys.Add(1)
+	if f.destroyBuildFn != nil {
+		return f.destroyBuildFn(ctx, id)
+	}
+	return nil
+}
+
+type fakePreparer struct {
+	mu       sync.Mutex
+	building api.Resources
+	runFn    func(context.Context, func() api.Resources) error
+	runs     atomic.Int32
+	active   atomic.Int32
+}
+
+func (p *fakePreparer) Run(ctx context.Context, room func() api.Resources) error {
+	p.runs.Add(1)
+	p.active.Add(1)
+	defer p.active.Add(-1)
+	if p.runFn != nil {
+		return p.runFn(ctx, room)
+	}
+	<-ctx.Done()
+	return nil
+}
+
+func (p *fakePreparer) Changed() <-chan struct{} { return nil }
+
+func (p *fakePreparer) Building() api.Resources {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.building
+}
+
+func (p *fakePreparer) setBuilding(r api.Resources) {
+	p.mu.Lock()
+	p.building = r
+	p.mu.Unlock()
+}
+
+func waitUntil(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if ok() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+func roomyDisk() (hostinfo.Disk, error) {
+	return hostinfo.Disk{Total: 500 << 30, Free: 200 << 30}, nil
+}
+
+func TestBuildCoordinatorRespectsGuestUsageAndMaxVMs(t *testing.T) {
+	var (
+		state = api.AgentState{
+			Accepting: true,
+			Room:      api.Resources{CPU: 8, MemoryMiB: 16 << 10, DiskGiB: 200},
+			CPURatio:  2,
+			MaxVMs:    2,
+		}
+		used  api.Resources
+		count int
+	)
+	b := &fakeBuildBackend{}
+	c := newBuildCoordinator(buildOptions{
+		backend: b,
+		state:   func() api.AgentState { return state },
+		usage:   func() (api.Resources, int) { return used, count },
+		vmDir:   "/vms",
+		vmSpace: roomyDisk,
+	})
+
+	// Guest uses 10 virtual CPUs (out of 8*2=16) and 13 GiB memory (out of 16 GiB).
+	used = api.Resources{CPU: 10, MemoryMiB: 13 << 10, DiskGiB: 64}
+	count = 1
+	if got := c.linuxRoom(); got != (api.Resources{CPU: 6, MemoryMiB: 3 << 10, DiskGiB: 136}) {
+		t.Fatalf("linuxRoom() = %+v, want {CPU:6 MemoryMiB:3072 DiskGiB:136}", got)
+	}
+	if got := c.macOSRoom(); got != (api.Resources{CPU: 6, MemoryMiB: 3 << 10, DiskGiB: 136}) {
+		t.Fatalf("macOSRoom() = %+v, want {CPU:6 MemoryMiB:3072 DiskGiB:136}", got)
+	}
+	if c.canStartMacOS() {
+		t.Fatal("canStartMacOS() = true with only 3 GiB memory free, want false")
+	}
+
+	// Linux build requesting 4 GiB must be rejected against the 3 GiB remaining.
+	err := c.Build(t.Context(), vm.Build{ID: "bld_mem", Resources: api.Resources{CPU: 2, MemoryMiB: 4 << 10, DiskGiB: 64}})
+	if err == nil || !strings.Contains(err.Error(), "memory") {
+		t.Fatalf("Build() err = %v, want insufficient memory error", err)
+	}
+	if b.buildCalls.Load() != 0 {
+		t.Fatal("backend.Build should not run when memory is insufficient")
+	}
+
+	// CPU cap never exceeds Room.CPU even when CPURatio > 1 and host is idle.
+	used, count = api.Resources{}, 0
+	if got := c.linuxRoom(); got.CPU != 8 {
+		t.Fatalf("linuxRoom().CPU = %d, want 8 (capped at Room.CPU)", got.CPU)
+	}
+
+	// Reaching MaxVMs blocks both Linux and macOS builds.
+	count = 2
+	if got := c.linuxRoom(); got != (api.Resources{}) {
+		t.Fatalf("linuxRoom() at MaxVMs = %+v, want zero", got)
+	}
+	if got := c.macOSRoom(); got != (api.Resources{}) {
+		t.Fatalf("macOSRoom() at MaxVMs = %+v, want zero", got)
+	}
+	err = c.Build(t.Context(), vm.Build{ID: "bld_max", Resources: api.Resources{CPU: 2, MemoryMiB: 2 << 10, DiskGiB: 64}})
+	if err == nil || !strings.Contains(err.Error(), "limit is 2") {
+		t.Fatalf("Build() at MaxVMs err = %v, want MaxVMs error", err)
+	}
+}
+
+func TestBuildCoordinatorSerializesLinuxAndMacOS(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		imgBuild api.Resources
+	)
+	getImgBuild := func() api.Resources {
+		mu.Lock()
+		defer mu.Unlock()
+		return imgBuild
+	}
+	setImgBuild := func(r api.Resources) {
+		mu.Lock()
+		imgBuild = r
+		mu.Unlock()
+	}
+
+	state := api.AgentState{
+		Accepting: true,
+		Room:      api.Resources{CPU: 8, MemoryMiB: 16 << 10, DiskGiB: 200},
+		CPURatio:  1,
+	}
+	prep := &fakePreparer{}
+	b := &fakeBuildBackend{}
+	c := newBuildCoordinator(buildOptions{
+		backend:        b,
+		own:            prep,
+		state:          func() api.AgentState { return state },
+		vmDir:          "/vms",
+		vmSpace:        roomyDisk,
+		imagesBuilding: getImgBuild,
+		pollEvery:      10 * time.Millisecond,
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	prepDone := make(chan error, 1)
+	go func() { prepDone <- c.runPreparer(ctx) }()
+
+	waitUntil(t, "preparer running", func() bool { return prep.active.Load() == 1 })
+
+	// While macOS build VM holds its reservation, Linux build is blocked and preparer keeps running.
+	macSize := api.Resources{CPU: 4, MemoryMiB: 8 << 10, DiskGiB: 100}
+	prep.setBuilding(macSize)
+	if got := c.linuxRoom(); got != (api.Resources{}) {
+		t.Fatalf("linuxRoom() during macOS build = %+v, want zero", got)
+	}
+	err := c.Build(ctx, vm.Build{ID: "bld_lin", Resources: api.Resources{CPU: 2, MemoryMiB: 2 << 10, DiskGiB: 64}})
+	if err == nil || !strings.Contains(err.Error(), "macOS image build") {
+		t.Fatalf("Build() during macOS build err = %v, want conflict", err)
+	}
+	if b.buildCalls.Load() != 0 || prep.active.Load() != 1 {
+		t.Fatalf("expected Linux build blocked and macOS preparer untouched: calls=%d active=%d", b.buildCalls.Load(), prep.active.Load())
+	}
+
+	// Once macOS build VM finishes (preparer idle/fetching), Linux build pauses preparer before running.
+	prep.setBuilding(api.Resources{})
+	linSize := api.Resources{CPU: 4, MemoryMiB: 4 << 10, DiskGiB: 64}
+	setImgBuild(linSize)
+	b.buildFn = func(context.Context, vm.Build) error {
+		if prep.active.Load() != 0 {
+			t.Error("macOS preparer was still running during Linux build")
+		}
+		// reported() must not double-count active Build and imagesBuilding.
+		if got := c.reported(linSize, api.Resources{}); got != linSize {
+			t.Errorf("reported() = %+v, want %+v (no double count)", got, linSize)
+		}
+		return nil
+	}
+	if err := c.Build(ctx, vm.Build{ID: "bld_lin2", Resources: linSize}); err != nil {
+		t.Fatalf("Build() = %v, want nil", err)
+	}
+	setImgBuild(api.Resources{})
+
+	// After Linux build finishes, preparer starts again.
+	waitUntil(t, "preparer restarted", func() bool { return prep.runs.Load() >= 2 && prep.active.Load() == 1 })
+	cancel()
+	if err := <-prepDone; err != nil {
+		t.Fatalf("runPreparer() = %v, want nil", err)
+	}
+}
+
+func TestBuildCoordinatorRetainsLeakedReservation(t *testing.T) {
+	destroyErr := errors.New("QEMU does not end")
+	var poked atomic.Int32
+	b := &fakeBuildBackend{
+		buildFn: func(context.Context, vm.Build) error {
+			return errors.New("guest failed")
+		},
+		destroyFn: func(context.Context, string) error {
+			return destroyErr
+		},
+	}
+	c := newBuildCoordinator(buildOptions{
+		backend: b,
+		state: func() api.AgentState {
+			return api.AgentState{
+				Accepting: true,
+				Room:      api.Resources{CPU: 8, MemoryMiB: 16 << 10, DiskGiB: 200},
+				CPURatio:  1,
+			}
+		},
+		vmDir:   "/vms",
+		vmSpace: roomyDisk,
+		poke:    func() { poked.Add(1) },
+	})
+
+	size := api.Resources{CPU: 4, MemoryMiB: 4 << 10, DiskGiB: 64}
+	err := c.Build(t.Context(), vm.Build{ID: "bld_stuck", Resources: size})
+	if err == nil || !strings.Contains(err.Error(), "could not be removed") {
+		t.Fatalf("Build() err = %v, want cleanup retention error", err)
+	}
+	if got := c.reported(api.Resources{}, api.Resources{}); got != size {
+		t.Fatalf("reported() after failed destroy = %+v, want %+v", got, size)
+	}
+	if got := c.linuxRoom(); got != (api.Resources{}) {
+		t.Fatalf("linuxRoom() with leaked build = %+v, want zero", got)
+	}
+	if got := c.macOSRoom(); got != (api.Resources{}) {
+		t.Fatalf("macOSRoom() with leaked build = %+v, want zero", got)
+	}
+
+	// Next build retries cleanup and stays blocked while Destroy keeps failing.
+	if err := c.Build(t.Context(), vm.Build{ID: "bld_next", Resources: size}); err == nil {
+		t.Fatal("Build() should remain blocked while previous build VM cannot be removed")
+	}
+	if b.buildCalls.Load() != 1 || b.destroys.Load() < 2 {
+		t.Fatalf("expected retry without starting new build: builds=%d destroys=%d", b.buildCalls.Load(), b.destroys.Load())
+	}
+
+	// Once Destroy succeeds, reapNow releases the reservation and notifies the server.
+	destroyErr = nil
+	poked.Store(0)
+	if err := c.reapNow(t.Context(), true); err != nil {
+		t.Fatalf("reapNow() = %v, want nil", err)
+	}
+	if got := c.reported(api.Resources{}, api.Resources{}); got != (api.Resources{}) {
+		t.Fatalf("reported() after reap = %+v, want zero", got)
+	}
+	if poked.Load() == 0 {
+		t.Fatal("expected poke after releasing leaked build reservation")
+	}
+	if got := c.linuxRoom(); got.CPU != 8 {
+		t.Fatalf("linuxRoom() after reap = %+v, want CPU 8", got)
+	}
+}
+
+func TestBuildCoordinatorUsesBuildCleanerAndSkipsTartGuestDestroy(t *testing.T) {
+	// Backend implementing DestroyBuild must use it instead of Destroy.
+	bc := &fakeCleanBuildBackend{}
+	bc.buildFn = func(context.Context, vm.Build) error { return errors.New("boom") }
+	bc.destroyBuildFn = func(context.Context, string) error { return errors.New("still running") }
+	c := newBuildCoordinator(buildOptions{
+		backend: bc,
+		state: func() api.AgentState {
+			return api.AgentState{Accepting: true, Room: api.Resources{CPU: 8, MemoryMiB: 16 << 10}}
+		},
+		vmDir:   "/vms",
+		vmSpace: roomyDisk,
+	})
+	size := api.Resources{CPU: 2, MemoryMiB: 2 << 10, DiskGiB: 64}
+	if err := c.Build(t.Context(), vm.Build{ID: "bld_1", Resources: size}); err == nil {
+		t.Fatal("expected error")
+	}
+	if bc.buildDestroys.Load() != 1 || bc.destroys.Load() != 0 {
+		t.Fatalf("DestroyBuild=%d Destroy=%d, want 1 and 0", bc.buildDestroys.Load(), bc.destroys.Load())
+	}
+	if got := c.reported(api.Resources{}, api.Resources{}); got != size {
+		t.Fatalf("reported() = %+v, want %+v", got, size)
+	}
+
+	// Plain tart backend without DestroyBuild must not call guest Destroy on build IDs.
+	tb := &fakeBuildBackend{
+		name:    "tart",
+		buildFn: func(context.Context, vm.Build) error { return errors.New("boom") },
+	}
+	tc := newBuildCoordinator(buildOptions{
+		backend: tb,
+		state: func() api.AgentState {
+			return api.AgentState{Accepting: true, Room: api.Resources{CPU: 8, MemoryMiB: 16 << 10}}
+		},
+		vmDir:   "/vms",
+		vmSpace: roomyDisk,
+	})
+	if err := tc.Build(t.Context(), vm.Build{ID: "bld_2", Resources: size}); err == nil {
+		t.Fatal("expected error")
+	}
+	if tb.destroys.Load() != 0 {
+		t.Fatalf("tart guest Destroy called %d times for build ID, want 0", tb.destroys.Load())
+	}
+}
+
+func TestBuildCoordinatorChecksVMSpace(t *testing.T) {
+	disk := hostinfo.Disk{Total: 100 << 30, Free: 15 << 30} // reserve = 5 GiB, free above reserve = 10 GiB (< 20 GiB)
+	b := &fakeBuildBackend{}
+	c := newBuildCoordinator(buildOptions{
+		backend: b,
+		state: func() api.AgentState {
+			return api.AgentState{Accepting: true, Room: api.Resources{CPU: 8, MemoryMiB: 16 << 10, DiskGiB: 200}}
+		},
+		vmDir:            "/separate-vms",
+		vmSpace:          func() (hostinfo.Disk, error) { return disk, nil },
+		buildDiskInVMDir: true,
+	})
+
+	if got := c.linuxRoom(); got != (api.Resources{}) {
+		t.Fatalf("linuxRoom() with insufficient vm_dir space = %+v, want zero", got)
+	}
+	if got := c.macOSRoom(); got != (api.Resources{}) {
+		t.Fatalf("macOSRoom() with insufficient vm_dir space = %+v, want zero", got)
+	}
+	err := c.Build(t.Context(), vm.Build{ID: "bld_space", Resources: api.Resources{CPU: 2, MemoryMiB: 2 << 10, DiskGiB: 64}})
+	if err == nil || !strings.Contains(err.Error(), "/separate-vms") {
+		t.Fatalf("Build() err = %v, want vm_dir space error", err)
+	}
+
+	// On Linux QEMU (buildDiskInVMDir=false), 10 GiB above reserve is allowed,
+	// while LowDisk (< reserve + 5 GiB) still blocks.
+	c.buildDiskInVMDir = false
+	if got := c.linuxRoom(); got.CPU != 8 {
+		t.Fatalf("linuxRoom() with buildDiskInVMDir=false = %+v, want CPU 8", got)
+	}
+	disk.Free = 8 << 30 // < 5 GiB reserve + 5 GiB LowDisk margin
+	if got := c.linuxRoom(); got != (api.Resources{}) {
+		t.Fatalf("linuxRoom() at LowDisk = %+v, want zero", got)
+	}
+	if err := c.Build(t.Context(), vm.Build{ID: "bld_low", Resources: api.Resources{CPU: 2, MemoryMiB: 2 << 10, DiskGiB: 64}}); err == nil || !strings.Contains(err.Error(), "/separate-vms") {
+		t.Fatalf("Build() at LowDisk err = %v, want vm_dir low disk error", err)
+	}
+}
+
+func TestRunPreparerRespectsAccepting(t *testing.T) {
+	var accepting atomic.Bool
+	prep := &fakePreparer{}
+	c := newBuildCoordinator(buildOptions{
+		backend: &fakeBuildBackend{name: "tart"},
+		own:     prep,
+		state: func() api.AgentState {
+			return api.AgentState{
+				Accepting: accepting.Load(),
+				Room:      api.Resources{CPU: 8, MemoryMiB: 16 << 10, DiskGiB: 200},
+				CPURatio:  1,
+			}
+		},
+		vmDir:     "/vms",
+		vmSpace:   roomyDisk,
+		pollEvery: 10 * time.Millisecond,
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- c.runPreparer(ctx) }()
+
+	// Must not start while Accepting is false.
+	time.Sleep(50 * time.Millisecond)
+	if prep.runs.Load() != 0 {
+		t.Fatalf("preparer started %d times while Accepting=false", prep.runs.Load())
+	}
+
+	// Starts once Accepting becomes true.
+	accepting.Store(true)
+	waitUntil(t, "preparer started", func() bool { return prep.active.Load() == 1 })
+
+	// While idle/downloading (Building is zero), Accepting=false pauses preparer.
+	accepting.Store(false)
+	waitUntil(t, "preparer paused", func() bool { return prep.active.Load() == 0 })
+
+	// Restarts when Accepting becomes true again.
+	accepting.Store(true)
+	waitUntil(t, "preparer resumed", func() bool { return prep.runs.Load() >= 2 && prep.active.Load() == 1 })
+
+	// Once a macOS build VM is reserved/running, Accepting=false lets it finish.
+	prep.setBuilding(api.Resources{CPU: 4, MemoryMiB: 8 << 10, DiskGiB: 100})
+	accepting.Store(false)
+	time.Sleep(50 * time.Millisecond)
+	if prep.active.Load() != 1 {
+		t.Fatal("preparer was canceled even though a macOS build VM was already running")
+	}
+
+	prep.setBuilding(api.Resources{})
+	waitUntil(t, "preparer paused after build VM ended", func() bool { return prep.active.Load() == 0 })
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("runPreparer() = %v, want nil", err)
+	}
+}

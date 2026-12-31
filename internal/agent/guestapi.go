@@ -9,8 +9,10 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Aero123421/runherd/internal/api"
@@ -22,20 +24,27 @@ import (
 // A job may do what it likes in its VM, so what it can ask of this machine has
 // limits.
 const (
-	guestConnections = 512 // at a time, for each VM
-	guestMessage     = 64 << 10
+	guestConnections  = 512 // at a time, for each VM
+	guestMessage      = 64 << 10
+	guestRPCTimeout   = 30 * time.Second
+	guestPollWrite    = api.MaxPoll + 30*time.Second
+	guestAttachWrite  = 10*time.Minute + 30*time.Second
+	guestStreamIdle   = 2 * time.Minute
+	guestProbeTimeout = 10 * time.Second
 )
+
+type connKey struct{}
 
 // crowd counts the connections of each VM and closes those that are too many.
 type crowd struct {
-	mu   sync.Mutex
-	open map[string]int // by address
+	mu      sync.Mutex
+	open    map[string]int // by address
+	tracker *guestConns    // optional; removes closed/hijacked conns from per-VM tracking
 }
 
 func (c *crowd) watch(conn net.Conn, state http.ConnState) {
 	from, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	switch state {
 	case http.StateNew:
 		if c.open[from]++; c.open[from] > guestConnections {
@@ -46,31 +55,308 @@ func (c *crowd) watch(conn net.Conn, state http.ConnState) {
 			delete(c.open, from)
 		}
 	}
+	c.mu.Unlock()
+	if (state == http.StateClosed || state == http.StateHijacked) && c.tracker != nil {
+		c.tracker.untrack(conn)
+	}
+}
+
+type vmConnSet struct {
+	conns map[net.Conn]struct{}
+	stop  chan struct{}
+}
+
+// guestConns tracks active HTTP connections per VM and closes them as soon as
+// the VM ends or is cancelled.
+type guestConns struct {
+	mu       sync.Mutex
+	byVM     map[string]*vmConnSet
+	byConn   map[net.Conn]string
+	stop     chan struct{}
+	stopOnce sync.Once
+}
+
+func newGuestConns() *guestConns {
+	return &guestConns{
+		byVM:   map[string]*vmConnSet{},
+		byConn: map[net.Conn]string{},
+		stop:   make(chan struct{}),
+	}
+}
+
+func (g *guestConns) shutdown() {
+	g.stopOnce.Do(func() { close(g.stop) })
+}
+
+func (g *guestConns) track(id string, done <-chan struct{}, conn net.Conn) {
+	if conn == nil {
+		return
+	}
+	select {
+	case <-done:
+		return
+	default:
+	}
+	g.mu.Lock()
+	if old, ok := g.byConn[conn]; ok && old != id {
+		g.removeLocked(conn, old)
+	}
+	set := g.byVM[id]
+	if set == nil {
+		set = &vmConnSet{conns: map[net.Conn]struct{}{}, stop: make(chan struct{})}
+		g.byVM[id] = set
+		go func(id string, done <-chan struct{}, stop <-chan struct{}) {
+			select {
+			case <-done:
+				g.closeVM(id)
+			case <-stop:
+			case <-g.stop:
+			}
+		}(id, done, set.stop)
+	}
+	set.conns[conn] = struct{}{}
+	g.byConn[conn] = id
+	g.mu.Unlock()
+}
+
+func (g *guestConns) untrack(conn net.Conn) {
+	if conn == nil {
+		return
+	}
+	g.mu.Lock()
+	if id, ok := g.byConn[conn]; ok {
+		g.removeLocked(conn, id)
+	}
+	g.mu.Unlock()
+}
+
+func (g *guestConns) removeLocked(conn net.Conn, id string) {
+	delete(g.byConn, conn)
+	set := g.byVM[id]
+	if set == nil {
+		return
+	}
+	delete(set.conns, conn)
+	if len(set.conns) == 0 {
+		delete(g.byVM, id)
+		close(set.stop)
+	}
+}
+
+func (g *guestConns) closeVM(id string) {
+	g.mu.Lock()
+	set := g.byVM[id]
+	if set == nil {
+		g.mu.Unlock()
+		return
+	}
+	delete(g.byVM, id)
+	close(set.stop)
+	toClose := make([]net.Conn, 0, len(set.conns))
+	for conn := range set.conns {
+		delete(g.byConn, conn)
+		toClose = append(toClose, conn)
+	}
+	g.mu.Unlock()
+	for _, conn := range toClose {
+		_ = conn.Close()
+	}
+}
+
+// attachCap caches whether the backend can attach disks to running guests.
+type attachCap struct {
+	mu        sync.Mutex
+	known     bool
+	supported bool
+	backend   vm.Backend
+}
+
+func (c *attachCap) supports(ctx context.Context) bool {
+	if c.backend == nil {
+		return true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.known {
+		return c.supported
+	}
+	pctx, cancel := context.WithTimeout(ctx, guestProbeTimeout)
+	defer cancel()
+	facts, err := c.backend.Probe(pctx)
+	if err != nil {
+		return false
+	}
+	c.known = true
+	c.supported = facts.AttachDisk
+	return c.supported
+}
+
+// streamDeadline enforces an idle deadline across streaming reads and writes
+// without capping total transfer duration for valid large cache entries.
+type streamDeadline struct {
+	rc          *http.ResponseController
+	idle        time.Duration
+	nextRefresh atomic.Int64
+}
+
+func newStreamDeadline(w http.ResponseWriter, idle time.Duration) *streamDeadline {
+	d := &streamDeadline{rc: http.NewResponseController(w), idle: idle}
+	d.bump()
+	return d
+}
+
+func (d *streamDeadline) bump() {
+	now := time.Now()
+	if now.UnixNano() < d.nextRefresh.Load() {
+		return
+	}
+	deadline := now.Add(d.idle)
+	d.nextRefresh.Store(now.Add(d.idle / 4).UnixNano())
+	_ = d.rc.SetReadDeadline(deadline)
+	_ = d.rc.SetWriteDeadline(deadline)
+}
+
+func (d *streamDeadline) clear() {
+	_ = d.rc.SetReadDeadline(time.Time{})
+	_ = d.rc.SetWriteDeadline(time.Time{})
+}
+
+type deadlineReadCloser struct {
+	io.ReadCloser
+	d *streamDeadline
+}
+
+func (r *deadlineReadCloser) Read(p []byte) (int, error) {
+	r.d.bump()
+	n, err := r.ReadCloser.Read(p)
+	if n > 0 {
+		r.d.bump()
+	}
+	return n, err
+}
+
+type deadlineResponseWriter struct {
+	http.ResponseWriter
+	d *streamDeadline
+}
+
+func (w *deadlineResponseWriter) WriteHeader(code int) {
+	w.d.bump()
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *deadlineResponseWriter) Write(p []byte) (int, error) {
+	w.d.bump()
+	n, err := w.ResponseWriter.Write(p)
+	if n > 0 {
+		w.d.bump()
+	}
+	return n, err
+}
+
+func (w *deadlineResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func withStreamIdle(next http.Handler, idle time.Duration) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		d := newStreamDeadline(w, idle)
+		defer d.clear()
+		if r.Body != nil {
+			r.Body = &deadlineReadCloser{ReadCloser: r.Body, d: d}
+		}
+		next.ServeHTTP(&deadlineResponseWriter{ResponseWriter: w, d: d}, r)
+	})
+}
+
+func isVolumeCachePath(path string) bool {
+	return path == "/guest/v1/cache/volume" || strings.HasPrefix(path, "/guest/v1/cache/volume/")
+}
+
+func remoteIP(r *http.Request) (netip.Addr, bool) {
+	if r == nil || r.RemoteAddr == "" {
+		return netip.Addr{}, false
+	}
+	if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil {
+		return ap.Addr().Unmap(), true
+	}
+	if addr, err := netip.ParseAddr(r.RemoteAddr); err == nil {
+		return addr.Unmap(), true
+	}
+	return netip.Addr{}, false
 }
 
 // serveGuests answers the VMs on this machine.
 func (a *Agent) serveGuests(ctx context.Context, l net.Listener) error {
+	tracker := newGuestConns()
+	defer tracker.shutdown()
+	attach := &attachCap{backend: a.Backend}
 	mux := http.NewServeMux()
-	handle := func(pattern string, fn func(r *http.Request, i *instance) (any, error)) {
-		mux.Handle(pattern, http.MaxBytesHandler(httpjson.Handle(a.Log, func(r *http.Request) (any, error) {
+	handle := func(pattern string, readTimeout, writeTimeout time.Duration, trackConn bool, fn func(r *http.Request, i *instance) (any, error)) {
+		mux.Handle(pattern, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rc := http.NewResponseController(w)
+			_ = rc.SetReadDeadline(time.Now().Add(readTimeout))
+			_ = rc.SetWriteDeadline(time.Now().Add(writeTimeout))
+			defer func() {
+				_ = rc.SetReadDeadline(time.Time{})
+				_ = rc.SetWriteDeadline(time.Time{})
+			}()
 			i, err := a.caller(r)
 			if err != nil {
-				return nil, err
+				httpjson.WriteError(a.Log, w, r, err)
+				return
 			}
-			return fn(r, i)
-		}), guestMessage))
+			conn, _ := r.Context().Value(connKey{}).(net.Conn)
+			if trackConn {
+				a.mu.Lock()
+				done, ending := i.done, i.doneClosed
+				id := i.Spec.ID
+				a.mu.Unlock()
+				if ending {
+					w.Header().Set("Connection", "close")
+				} else {
+					tracker.track(id, done, conn)
+				}
+			} else {
+				tracker.untrack(conn)
+				w.Header().Set("Connection", "close")
+			}
+			http.MaxBytesHandler(httpjson.Handle(a.Log, func(r *http.Request) (any, error) {
+				return fn(r, i)
+			}), guestMessage).ServeHTTP(w, r)
+		}))
 	}
-	handle("POST /guest/v1/hello", a.hello)
-	handle("GET /guest/v1/assignment", a.handOut)
-	handle("POST /guest/v1/listening", a.listening)
-	handle("POST /guest/v1/job-started", a.jobStarted)
-	handle("POST /guest/v1/job-completed", a.jobCompleted)
-	handle("POST /guest/v1/exited", a.exited)
-	handle("POST /guest/v1/attach", a.attach)
-	mux.HandleFunc("/guest/v1/cache/", func(w http.ResponseWriter, r *http.Request) {
+	handle("POST /guest/v1/hello", guestRPCTimeout, guestRPCTimeout, true, a.hello)
+	handle("GET /guest/v1/assignment", guestRPCTimeout, guestPollWrite, true, a.handOut)
+	handle("POST /guest/v1/listening", guestRPCTimeout, guestRPCTimeout, true, a.listening)
+	handle("POST /guest/v1/job-started", guestRPCTimeout, guestRPCTimeout, true, a.jobStarted)
+	handle("POST /guest/v1/job-completed", guestRPCTimeout, guestRPCTimeout, true, a.jobCompleted)
+	handle("POST /guest/v1/exited", guestRPCTimeout, guestRPCTimeout, false, a.exited)
+	handle("POST /guest/v1/attach", guestRPCTimeout, guestAttachWrite, true, func(r *http.Request, i *instance) (any, error) {
+		if a.Cache != nil && !attach.supports(ctx) {
+			return nil, httpjson.Errorf(api.CodeUnsupported, "this machine cannot attach cache volumes")
+		}
+		return a.attach(r, i)
+	})
+	mux.Handle("/guest/v1/cache/", withStreamIdle(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		i, err := a.caller(r)
+		if err == nil {
+			conn, _ := r.Context().Value(connKey{}).(net.Conn)
+			a.mu.Lock()
+			done, ending := i.done, i.doneClosed
+			id := i.Spec.ID
+			a.mu.Unlock()
+			if ending {
+				w.Header().Set("Connection", "close")
+			} else {
+				tracker.track(id, done, conn)
+			}
+		}
 		if err == nil && a.Cache == nil {
 			err = httpjson.Errorf(api.CodeNotFound, "this machine has no cache")
+		}
+		if err == nil && isVolumeCachePath(r.URL.Path) && !attach.supports(ctx) {
+			err = httpjson.Errorf(api.CodeNotFound, "this machine has no cache for volumes")
 		}
 		if err != nil {
 			httpjson.WriteError(a.Log, w, r, err)
@@ -78,13 +364,16 @@ func (a *Agent) serveGuests(ctx context.Context, l net.Listener) error {
 		}
 		r.Header.Del("X-Runherd-Token")
 		a.Cache.ServeGuest(w, r, i.Spec.ID)
-	})
+	}), guestStreamIdle))
 	if a.Cache != nil {
-		mux.Handle("/", a.Cache)
+		mux.Handle("/", withStreamIdle(a.Cache, guestStreamIdle))
 	}
 	s := &http.Server{
 		Handler: mux, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 5 * time.Minute, MaxHeaderBytes: guestMessage,
-		ConnState:   (&crowd{open: map[string]int{}}).watch,
+		ConnContext: func(cctx context.Context, c net.Conn) context.Context {
+			return context.WithValue(cctx, connKey{}, c)
+		},
+		ConnState:   (&crowd{open: map[string]int{}, tracker: tracker}).watch,
 		ErrorLog:    slog.NewLogLogger(a.Log.Handler(), slog.LevelDebug),
 		BaseContext: func(net.Listener) context.Context { return ctx },
 	}
@@ -92,6 +381,7 @@ func (a *Agent) serveGuests(ctx context.Context, l net.Listener) error {
 	go func() {
 		defer close(stopped)
 		<-ctx.Done()
+		tracker.shutdown()
 		stop, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 		_ = s.Shutdown(stop)
@@ -112,11 +402,18 @@ func (a *Agent) caller(r *http.Request) (*instance, error) {
 	if token == "" {
 		token, _ = strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	}
+	if token == "" {
+		return nil, httpjson.Errorf(api.CodeUnauthorized, "unknown VM")
+	}
 	hash := []byte(secrets.Hash(token))
+	src, hasSrc := remoteIP(r)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for _, i := range a.instances {
 		if !i.gone && subtle.ConstantTimeCompare(hash, []byte(i.TokenHash)) == 1 {
+			if i.GuestIP != "" && (!hasSrc || src.String() != i.GuestIP) {
+				return nil, httpjson.Errorf(api.CodeUnauthorized, "unknown VM")
+			}
 			return i, nil
 		}
 	}
@@ -129,14 +426,66 @@ func (a *Agent) hello(r *http.Request, i *instance) (any, error) {
 	if err := httpjson.Read(r, &in); err != nil {
 		return nil, err
 	}
+	src, hasSrc := remoteIP(r)
+	i.saveMu.Lock()
+	defer i.saveMu.Unlock()
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if i.Status.Phase == api.PhaseBooting && !i.gone && !i.Unwanted && !a.unwanted(i.Spec.ID) {
-		i.Status.ReadyAt, i.Status.Runner = time.Now().UTC(), in.RunnerVersion
+	if i.Status.Phase != api.PhaseBooting || i.gone || i.Unwanted || a.unwanted(i.Spec.ID) {
+		a.mu.Unlock()
+		return nil, nil
+	}
+	bindIP := ""
+	if i.GuestIP == "" && hasSrc && !i.Status.AssignmentReceived && i.HandedAt.IsZero() && i.Status.Job == nil {
+		bindIP = src.String()
+	}
+	now := time.Now()
+	readyAt := now.UTC()
+	if i.save == nil {
+		if bindIP != "" {
+			i.GuestIP = bindIP
+		}
+		i.Status.ReadyAt, i.Status.Runner, i.lastPoll = readyAt, in.RunnerVersion, now
 		i.set(api.PhaseReady, "")
-		a.schedulePersist(i)
+		a.poke()
+		a.mu.Unlock()
+		return nil, nil
+	}
+	if i.initPending {
+		a.mu.Unlock()
+		return nil, httpjson.Errorf(api.CodeUnavailable, "could not save the state of the VM")
+	}
+	cand := i.record
+	if bindIP != "" {
+		cand.GuestIP = bindIP
+	}
+	cand.Status.ReadyAt, cand.Status.Runner = readyAt, in.RunnerVersion
+	cand.Status.Phase, cand.Status.Message = api.PhaseReady, ""
+	snapSeq := i.seq
+	save := i.save
+	a.mu.Unlock()
+
+	if err := save(cand); err != nil {
+		return nil, httpjson.Errorf(api.CodeUnavailable, "could not save the state of the VM")
+	}
+
+	a.mu.Lock()
+	if i.Status.Phase == api.PhaseBooting && !i.gone && !i.Unwanted && !a.unwanted(i.Spec.ID) {
+		if i.GuestIP == "" && bindIP != "" && !i.Status.AssignmentReceived && i.HandedAt.IsZero() && i.Status.Job == nil {
+			i.GuestIP = bindIP
+		}
+		i.Status.ReadyAt, i.Status.Runner, i.lastPoll = readyAt, in.RunnerVersion, now
+		i.set(api.PhaseReady, "")
+		if i.seq == snapSeq+1 {
+			i.savedSeq = i.seq
+		} else {
+			if snapSeq > i.savedSeq {
+				i.savedSeq = snapSeq
+			}
+			a.schedulePersist(i)
+		}
 		a.poke()
 	}
+	a.mu.Unlock()
 	return nil, nil
 }
 
@@ -144,9 +493,21 @@ func (a *Agent) hello(r *http.Request, i *instance) (any, error) {
 // in case the answer got lost.
 func (a *Agent) handOut(r *http.Request, i *instance) (any, error) {
 	a.mu.Lock()
+	trackPoll := !i.gone && !i.Unwanted && !a.unwanted(i.Spec.ID) && !i.Status.Phase.Ended()
+	if trackPoll {
+		i.lastPoll = time.Now()
+		i.pollsInFlight++
+	}
 	assigned, done := i.assigned, i.done
 	lost := i.Status.AssignmentReceived && i.assignment == nil && i.AssignmentID == ""
 	a.mu.Unlock()
+	if trackPoll {
+		defer func() {
+			a.mu.Lock()
+			i.pollsInFlight--
+			a.mu.Unlock()
+		}()
+	}
 	if lost {
 		return nil, httpjson.Errorf(api.CodeConflict, "the assignment is used up")
 	}
@@ -549,28 +910,78 @@ func (a *Agent) openTunnel(ctx context.Context, t api.TunnelOffer) {
 		delete(a.tunnels, t.ID)
 		a.mu.Unlock()
 	}()
-	guest, err := a.Backend.Dial(ctx, t.Instance, t.Port)
+	a.mu.Lock()
+	i := a.instances[t.Instance]
+	if i == nil || i.gone || i.Unwanted || a.unwanted(t.Instance) || i.Status.Phase.Ended() {
+		a.mu.Unlock()
+		a.Log.Warn("ignoring tunnel for missing or ending guest", "instance", t.Instance, "port", t.Port)
+		return
+	}
+	done := i.done
+	a.mu.Unlock()
+
+	tunCtx, tunCancel := context.WithCancel(ctx)
+	defer tunCancel()
+	if done != nil {
+		select {
+		case <-done:
+			return
+		default:
+		}
+		go func() {
+			select {
+			case <-done:
+				tunCancel()
+			case <-tunCtx.Done():
+			}
+		}()
+	}
+
+	openCtx, openCancel := context.WithTimeout(tunCtx, tunnelDialBudget)
+	guestCtx, guestCancel := context.WithTimeout(openCtx, tunnelGuestDialMax)
+	guest, err := a.Backend.Dial(guestCtx, t.Instance, t.Port)
+	guestCancel()
 	if err != nil {
+		openCancel()
 		a.Log.Warn("could not connect to a guest", "instance", t.Instance, "port", t.Port, "error", err)
 		return
 	}
 	defer guest.Close()
-	server, err := a.Link.dialTunnel(ctx, t.ID)
+	server, err := a.Link.dialTunnel(openCtx, t.ID)
+	openCancel()
 	if err != nil {
 		a.Log.Warn("could not open a tunnel", "instance", t.Instance, "error", err)
 		return
 	}
 	defer server.Close()
-	splice(ctx, guest, server)
+	splice(tunCtx, guest, server)
 }
 
-// splice copies both ways until either side ends.
-func splice(ctx context.Context, x, y io.ReadWriteCloser) {
-	done := make(chan struct{}, 2)
-	go func() { _, _ = io.Copy(x, y); done <- struct{}{} }()
-	go func() { _, _ = io.Copy(y, x); done <- struct{}{} }()
-	select {
-	case <-done:
-	case <-ctx.Done():
+func spliceHalfClose(dst, src io.ReadWriteCloser, hangUp func()) {
+	_, err := io.Copy(dst, src)
+	if err != nil {
+		hangUp()
+		return
 	}
+	if cw, ok := dst.(interface{ CloseWrite() error }); ok {
+		if err := cw.CloseWrite(); err == nil {
+			return
+		}
+	}
+	hangUp()
+}
+
+// splice copies both ways, preserving half-close when supported, until both
+// sides finish, an error occurs, or ctx does, and closes both.
+func splice(ctx context.Context, x, y io.ReadWriteCloser) {
+	hangUp := sync.OnceFunc(func() { x.Close(); y.Close() })
+	defer context.AfterFunc(ctx, hangUp)()
+	other := make(chan struct{})
+	go func() {
+		defer close(other)
+		spliceHalfClose(x, y, hangUp)
+	}()
+	spliceHalfClose(y, x, hangUp)
+	<-other
+	hangUp()
 }

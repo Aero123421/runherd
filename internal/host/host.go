@@ -108,9 +108,20 @@ func Run(parent context.Context, cfg config.Agent, log *slog.Logger) error {
 		idle:  new(presence.Watcher).Idle,
 		space: func() (hostinfo.Disk, error) { return blobs.Space(cfg.VMDir) }, // the cache makes room when VMs need it
 	}
-	room := func() api.Resources { return m.currentState().Room }
-	images.SetBuilder(b, room)
 	own, _ := b.(preparer)
+	builds := newBuildCoordinator(buildOptions{
+		backend:          b,
+		own:              own,
+		state:            m.currentState,
+		vmDir:            cfg.VMDir,
+		vmSpace:          m.space,
+		imagesBuilding:   images.Building,
+		poke:             m.poke,
+		log:              log,
+		buildDiskInVMDir: runtime.GOOS == "darwin" || runtime.GOOS == "windows",
+	})
+	images.SetBuilder(builds, builds.linuxRoom)
+	m.onTick = builds.reap
 	if cfg.Mode == "shared" {
 		m.idle = presence.Watch(ctx, log).Idle
 	}
@@ -148,16 +159,18 @@ func Run(parent context.Context, cfg config.Agent, log *slog.Logger) error {
 		Facts:       m.currentFacts, Wake: m.wake, Space: m.space,
 		State: func() api.AgentState {
 			s := m.currentState()
-			s.Building = images.Building()
+			var ownBuilding api.Resources
 			if own != nil {
-				s.Building = s.Building.Add(own.Building())
+				ownBuilding = own.Building()
 			}
+			s.Building = builds.reported(images.Building(), ownBuilding)
 			return s
 		},
 	})
 	if err != nil {
 		return err
 	}
+	builds.setUsage(a.Usage)
 	// Acquire nonblocking holds for persisted images before starting guest
 	// uploads (a.Run), serving peers, blob upkeep, or cache GC, without blocking
 	// startup on slow verification or HDD-to-SSD promotion.
@@ -193,7 +206,7 @@ func Run(parent context.Context, cfg config.Agent, log *slog.Logger) error {
 	})
 	g.Go(func() error { m.pass(ctx, images.Changed()); return nil })
 	if own != nil {
-		g.Go(func() error { return own.Run(ctx, room) })
+		g.Go(func() error { return builds.runPreparer(ctx) })
 		g.Go(func() error { m.pass(ctx, own.Changed()); return nil })
 	}
 	g.Go(func() error { m.watch(ctx, a.VMs); return nil })
@@ -330,6 +343,7 @@ type machine struct {
 	idle      func() time.Duration          // since its owner has used it
 	stayAwake func(context.Context) error   // until the context ends
 	space     func() (hostinfo.Disk, error) // for the disks of VMs
+	onTick    func(context.Context)         // optional periodic host work
 
 	// Only look uses these.
 	battery bool // as of powerAt
@@ -580,6 +594,9 @@ func (m *machine) watch(ctx context.Context, vms func() int) {
 			probed = time.Now()
 		}
 		m.look()
+		if m.onTick != nil {
+			m.onTick(ctx)
+		}
 
 		// Jobs that still run when the owner comes back or outside of hours go on, but
 		// step aside.

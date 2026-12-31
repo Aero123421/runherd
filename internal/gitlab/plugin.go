@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"net"
@@ -61,7 +62,39 @@ type machine struct {
 	platform api.Platform
 	// found is set while gitlab-runner has not asked for the VM, as far as we know.
 	found    bool
+	ctx      context.Context
+	cancel   context.CancelFunc
 	listener net.Listener // from the first ConnectInfo on
+}
+
+func (g *InstanceGroup) newMachine(platform api.Platform, found bool) *machine {
+	ctx, cancel := context.WithCancel(g.ctx)
+	return &machine{platform: platform, found: found, ctx: ctx, cancel: cancel}
+}
+
+func (m *machine) close() {
+	if m.listener != nil {
+		m.listener.Close()
+	}
+	if m.cancel != nil {
+		m.cancel()
+	}
+}
+
+const maxAccessFileSize = 64 << 10
+
+func readBoundedAccess(f *os.File, path string, size int64) (string, error) {
+	if size > maxAccessFileSize {
+		return "", fmt.Errorf("%s is too large (%d bytes)", path, size)
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxAccessFileSize+1))
+	if err != nil {
+		return "", err
+	}
+	if len(b) > maxAccessFileSize {
+		return "", fmt.Errorf("%s is too large", path)
+	}
+	return string(b), nil
 }
 
 var _ provider.InstanceGroup = (*InstanceGroup)(nil)
@@ -73,11 +106,11 @@ func (g *InstanceGroup) Init(ctx context.Context, log hclog.Logger, settings pro
 	}
 	text := g.Access
 	if g.AccessFile != "" {
-		b, err := os.ReadFile(g.AccessFile)
+		var err error
+		text, err = readAccessFile(g.AccessFile)
 		if err != nil {
 			return none, fmt.Errorf("access_file: %w", err)
 		}
-		text = string(b)
 	}
 	access, err := pki.ParseAccess(text)
 	if err != nil {
@@ -127,7 +160,7 @@ func (g *InstanceGroup) Update(ctx context.Context, report func(id string, state
 			// about to ask again. Increase then counts this one. When it does not
 			// ask, the next Update offers it nevertheless.
 			if i.State != api.InstanceEnding {
-				g.vms[i.ID] = &machine{platform: i.Platform, found: true}
+				g.vms[i.ID] = g.newMachine(i.Platform, true)
 			}
 			continue
 		}
@@ -136,9 +169,7 @@ func (g *InstanceGroup) Update(ctx context.Context, report func(id string, state
 		case i.State == api.InstanceEnding:
 			// Report StateDeleting once, then drop the VM so the next Update
 			// omits it and fleeting prunes it even when no Decrease was sent.
-			if vm.listener != nil {
-				vm.listener.Close()
-			}
+			vm.close()
 			delete(g.vms, i.ID)
 			report(i.ID, provider.StateDeleting)
 		case i.Usable:
@@ -149,9 +180,7 @@ func (g *InstanceGroup) Update(ctx context.Context, report func(id string, state
 	}
 	for id, vm := range g.vms {
 		if !listed[id] {
-			if vm.listener != nil {
-				vm.listener.Close()
-			}
+			vm.close()
 			delete(g.vms, id)
 			// Not StateDeleted: gitlab-runner ignores that for a VM that it has
 			// not heard of yet, and would then wait for it forever. It strikes a
@@ -187,7 +216,7 @@ func (g *InstanceGroup) Increase(ctx context.Context, n int) (int, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for _, i := range list {
-		g.vms[i.ID] = &machine{platform: i.Platform}
+		g.vms[i.ID] = g.newMachine(i.Platform, false)
 	}
 	if got += len(list); got < n {
 		g.log.Warn("the server makes fewer VMs than asked for, see gitlab.max_vms in its configuration", "asked", n, "made", got)
@@ -224,7 +253,11 @@ func (g *InstanceGroup) ConnectInfo(ctx context.Context, id string) (provider.Co
 			return provider.ConnectInfo{}, err
 		}
 		vm.listener = l
-		g.wg.Go(func() { g.carry(l, id) })
+		vmCtx := vm.ctx
+		if vmCtx == nil {
+			vmCtx = g.ctx
+		}
+		g.wg.Go(func() { g.carry(vmCtx, l, id) })
 	}
 	address := vm.listener.Addr().String()
 	info := provider.ConnectInfo{ConnectorConfig: g.connector, ID: id, InternalAddr: address, ExternalAddr: address}
@@ -239,9 +272,9 @@ func (g *InstanceGroup) ConnectInfo(ctx context.Context, id string) (provider.Co
 	return info, nil
 }
 
-// carry takes connections for a VM until its listener is closed. One that does not
-// get through is closed, which makes gitlab-runner try again.
-func (g *InstanceGroup) carry(l net.Listener, id string) {
+// carry takes connections for a VM until its listener is closed or vmCtx ends.
+// One that does not get through is closed, which makes gitlab-runner try again.
+func (g *InstanceGroup) carry(vmCtx context.Context, l net.Listener, id string) {
 	for {
 		c, err := l.Accept()
 		if errors.Is(err, net.ErrClosed) {
@@ -249,23 +282,26 @@ func (g *InstanceGroup) carry(l net.Listener, id string) {
 		}
 		if err != nil { // such as too many open files
 			g.log.Error("cannot take connections for a VM", "vm", id, "error", err)
+			timer := time.NewTimer(time.Second)
 			select {
-			case <-time.After(time.Second):
-			case <-g.ctx.Done():
+			case <-timer.C:
+			case <-vmCtx.Done():
+				timer.Stop()
+				return
 			}
 			continue
 		}
 		g.wg.Go(func() {
 			defer c.Close()
 			timeout := time.Duration(max(len(g.server.access.Servers), 1)) * g.server.attemptTimeout()
-			ctx, cancel := context.WithTimeout(g.ctx, max(time.Minute, timeout))
+			ctx, cancel := context.WithTimeout(vmCtx, max(time.Minute, timeout))
 			defer cancel()
 			vm, err := g.server.dial(ctx, id)
 			if err != nil {
 				g.log.Error("cannot connect to a VM", "vm", id, "error", err)
 				return
 			}
-			Join(g.ctx, c, vm)
+			Join(vmCtx, c, vm)
 		})
 	}
 }
@@ -298,15 +334,17 @@ func (g *InstanceGroup) Shutdown(ctx context.Context) error {
 	g.mu.Lock()
 	ids := slices.Sorted(maps.Keys(g.vms))
 	for _, vm := range g.vms {
-		if vm.listener != nil {
-			vm.listener.Close()
-		}
+		vm.close()
 	}
 	clear(g.vms)
 	g.mu.Unlock()
 	g.wg.Wait()
 	var errs []error
 	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
 		if err := g.server.end(ctx, id); err != nil {
 			errs = append(errs, fmt.Errorf("end VM %s: %w", id, err))
 			if ctx.Err() != nil {

@@ -196,18 +196,38 @@ type readAhead struct {
 
 func (c *readAhead) Read(p []byte) (int, error) { return c.r.Read(p) }
 
-// Join copies both ways between two connections until one side ends or ctx does,
-// and closes both.
+func (c *readAhead) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return errors.ErrUnsupported
+}
+
+func copyHalfClose(dst, src io.ReadWriteCloser, hangUp func()) {
+	_, err := io.Copy(dst, src)
+	if err != nil {
+		hangUp()
+		return
+	}
+	if cw, ok := dst.(interface{ CloseWrite() error }); ok {
+		if err := cw.CloseWrite(); err == nil {
+			return
+		}
+	}
+	hangUp()
+}
+
+// Join copies both ways between two connections, preserving half-close when
+// supported, until both sides finish, an error occurs, or ctx does, and closes both.
 func Join(ctx context.Context, a, b io.ReadWriteCloser) {
 	hangUp := sync.OnceFunc(func() { a.Close(); b.Close() })
 	defer context.AfterFunc(ctx, hangUp)()
 	other := make(chan struct{})
 	go func() {
 		defer close(other)
-		_, _ = io.Copy(a, b)
-		hangUp()
+		copyHalfClose(a, b, hangUp)
 	}()
-	_, _ = io.Copy(b, a)
-	hangUp()
+	copyHalfClose(b, a, hangUp)
 	<-other
+	hangUp()
 }

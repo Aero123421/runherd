@@ -208,3 +208,47 @@ func TestFailedUpgradeReoffersTunnel(t *testing.T) {
 	cancel()
 	<-dialErr
 }
+
+func TestDialCanceledReturnsContextError(t *testing.T) {
+	p := newPool(t, Config{})
+	p.add("a", 8, 16)
+	p.rawSync("a", "ses-t", 1, "")
+	id := p.launch("small", "ss-1")
+	p.rawSync("a", "ses-t", 2, "", api.InstanceStatus{ID: id, Phase: api.PhaseReady})
+
+	preCanceled, preCancel := context.WithCancel(t.Context())
+	preCancel()
+	if _, err := p.Dial(preCanceled, id, 22); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-canceled Dial: got %v, want context.Canceled", err)
+	}
+	if x, _, err := p.desired("a"); err != nil || len(x.Tunnels) != 0 {
+		t.Fatalf("pre-canceled Dial offered tunnel: %v, %v", x.Tunnels, err)
+	}
+
+	dialCtx, cancel := context.WithCancel(t.Context())
+	errCh := make(chan error, 1)
+	go func() {
+		conn, err := p.Dial(dialCtx, id, 22)
+		if conn != nil {
+			conn.Close()
+		}
+		errCh <- err
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for seq := uint64(3); time.Now().Before(deadline); seq++ {
+		resp := p.rawSync("a", "ses-t", seq, "", api.InstanceStatus{ID: id, Phase: api.PhaseReady})
+		if len(resp.Tunnels) == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled Dial: got %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled Dial did not return promptly")
+	}
+}

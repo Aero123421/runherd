@@ -2,6 +2,7 @@ package guestbin
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 	"testing/fstest"
 
@@ -20,6 +21,39 @@ func TestExtract(t *testing.T) {
 	}
 	if again, err := extract(build("one"), dir, linux); err != nil || again != first {
 		t.Errorf("got %s, %v; want %s", again, err, first)
+	}
+	// Same-size corruption must be detected by full digest and repaired.
+	if err := os.WriteFile(first, []byte("bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if repaired, err := extract(build("one"), dir, linux); err != nil || repaired != first {
+		t.Fatalf("repair failed: %s, %v", repaired, err)
+	}
+	if b, _ := os.ReadFile(first); string(b) != "one" {
+		t.Errorf("corrupted file was reused: got %q, want %q", b, "one")
+	}
+	// Symlink to a same-size wrong file must be replaced with a regular file.
+	other := filepath.Join(t.TempDir(), "wrong")
+	if err := os.WriteFile(other, []byte("bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(first); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, first); err != nil {
+		t.Fatal(err)
+	}
+	if repaired, err := extract(build("one"), dir, linux); err != nil || repaired != first {
+		t.Fatalf("symlink repair failed: %s, %v", repaired, err)
+	}
+	if st, err := os.Lstat(first); err != nil || !st.Mode().IsRegular() {
+		t.Fatalf("expected regular file after symlink repair, got st=%v err=%v", st, err)
+	}
+	if b, _ := os.ReadFile(first); string(b) != "one" {
+		t.Errorf("symlink target content persisted: got %q, want %q", b, "one")
+	}
+	if b, _ := os.ReadFile(other); string(b) != "bad" {
+		t.Errorf("symlink target was modified: got %q", b)
 	}
 	second, err := extract(build("two"), dir, linux)
 	if err != nil {
