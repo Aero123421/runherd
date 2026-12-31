@@ -231,7 +231,8 @@ type UpdateMachineRequest struct {
 
 // UpdateTargetRequest changes what is set.
 type UpdateTargetRequest struct {
-	Paused *bool `json:"paused,omitempty"`
+	Paused *bool  `json:"paused,omitempty"`
+	Reason string `json:"reason,omitempty"`
 }
 
 // ResolvePendingScaleSetRequest records the administrator-verified runner group

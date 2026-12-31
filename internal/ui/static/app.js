@@ -33,33 +33,79 @@ const t = (text, ...args) => fill(language === 'ja' ? texts[text] ?? text : text
 /** some is a number of things. */
 const some = (n, one, many) => t(n === 1 ? one : many, n);
 
+const fixedSubjects = new Set(['machines', 'targets', 'audit log', 'clock', 'web interface']);
+const subjectJa = new Map(answers.filter(([text]) => fixedSubjects.has(text)));
+// Only placeholders that hold another server message or duration are translated.
+const nestedArgs = new Map([
+  ["1 job waits for {0}, which no machine can run: {1}", { 1: 'said' }],
+  ["{0} jobs wait for {1}, which no machine can run: {2}", { 2: 'said' }],
+  ["VMs fail there before they get a job: {0}", { 0: 'said' }],
+  ["The clock of this server is {0} ahead of GitHub's.", { 0: 'duration' }],
+  ["The clock of this server is {0} behind of GitHub's.", { 0: 'duration' }],
+  ["GitHub: {0}", { 0: 'said' }],
+  ["Image {0}: {1}", { 1: 'said' }],
+  ["somebody used it in the last {0}", { 0: 'duration' }],
+  ["{0} somebody used it in the last {1}", { 1: 'duration' }],
+]);
+
 const escape = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 // The server joins reasons with “; ”, so only what follows a colon may have more than one.
-const known = answers.map(([text, ja]) => [new RegExp(`^${text.split(/(\{\d\})/).map((s, i, all) =>
-  i % 2 ? all[i - 1].endsWith(': ') ? '(.+?)' : '([^;]+?)' : escape(s)).join('')}$`, 's'), ja]);
+const known = answers.filter(([text]) => !fixedSubjects.has(text)).map(([text, ja]) => [
+  new RegExp(`^${text.split(/(\{\d\})/).map((s, i, all) =>
+    i % 2 ? all[i - 1].endsWith(': ') ? '(.+?)' : '([^;]+?)' : escape(s)).join('')}$`, 's'),
+  text,
+  ja,
+  nestedArgs.get(text) ?? null,
+]);
 
-/**
- * said translates what the server says, with its names and numbers. What it says
- * can have parts that are texts of their own. Unknown ones stay as they are.
- */
-function said(text) {
-  if (!text) return text;
+function saidDuration(text) {
   text = text.replace(/\b(\d+h)0m0s\b|\b(\d+m)0s\b/g, '$1$2'); // as Go writes a duration
   if (language !== 'ja') return text;
   const time = text.match(/^(\d+)([hms])$/);
-  if (time) return t({ h: '{0} h', m: '{0} min', s: '{0} s' }[time[2]], time[1]);
-  for (const [pattern, ja] of known) {
+  return time ? t({ h: '{0} h', m: '{0} min', s: '{0} s' }[time[2]], time[1]) : text;
+}
+
+/**
+ * said translates what the server says, leaving names, commands, IDs and free-form
+ * reasons untouched. Unknown parts stay as they are.
+ */
+function said(text) {
+  if (!text) return text;
+  for (const [pattern, en, ja, nested] of known) {
     const m = text.match(pattern);
-    if (m) return fill(ja, m.slice(1).map(said));
+    if (!m) continue;
+    const args = m.slice(1).map((arg, i) => {
+      const kind = nested?.[i];
+      if (kind === 'duration') return saidDuration(arg);
+      if (kind === 'said') return language === 'ja' ? said(arg) : arg;
+      return arg;
+    });
+    return fill(language === 'ja' ? ja : en, args);
   }
+  if (language !== 'ja') return text;
   const parts = text.split('; ');
   const spoken = parts.length > 1 ? parts.map(said) : parts;
   return spoken.some((part, i) => part !== parts[i]) ? spoken.join('、') : text;
 }
 
+/** subjectText only translates built-in problem subjects, not machines with those names. */
+function subjectText(p) {
+  if (language !== 'ja' || !fixedSubjects.has(p.subject)) return p.subject;
+  const msg = p.message ?? '';
+  const isFixed =
+    (p.subject === 'machines' && msg === 'There is no machine yet, so nothing can run.') ||
+    (p.subject === 'targets' && msg === 'Nothing sends jobs here yet.') ||
+    (p.subject === 'audit log' && !msg.startsWith('The machine ') && !msg.startsWith('VMs ') && !msg.startsWith('Image ')) ||
+    (p.subject === 'clock' && msg.startsWith('The clock of this server is ')) ||
+    (p.subject === 'web interface' && (msg.startsWith('The certificate ') || msg.startsWith('It does not work: ')));
+  return isFixed ? (subjectJa.get(p.subject) ?? p.subject) : p.subject;
+}
+
 function speak(to) {
   language = to;
   document.cookie = `runherd-lang=${to}; path=/; max-age=31536000; samesite=lax${location.protocol === 'https:' ? '; secure' : ''}`;
+  stopTimers();
+  started = false;
   shown = null;
   start();
 }
@@ -75,14 +121,20 @@ class Failure extends Error {
 let used = Date.now();
 for (const kind of ['pointerdown', 'keydown']) addEventListener(kind, () => { used = Date.now(); }, true);
 
-async function api(method, path, body) {
+async function api(method, path, body, options = {}) {
   const headers = {};
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   if (Date.now() - used > 60_000) headers['X-Runherd-Background'] = '1';
   let resp;
   try {
-    resp = await fetch('/api/v1/' + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
-  } catch {
+    resp = await fetch('/api/v1/' + path, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: options.signal,
+    });
+  } catch (err) {
+    if (options.signal?.aborted || err?.name === 'AbortError') throw err;
     throw new Failure(0, t('The server does not answer.'));
   }
   if (resp.status === 204) return null;
@@ -91,7 +143,8 @@ async function api(method, path, body) {
   return answer;
 }
 
-const get = path => api('GET', path);
+const get = (path, options) => api('GET', path, undefined, options);
+const withReason = (body, reason) => reason ? { ...body, reason } : body;
 const part = encodeURIComponent;
 
 // ---- showing things
@@ -125,7 +178,12 @@ function size(bytes) {
   return `${unit && bytes < 100 ? bytes.toFixed(1) : Math.round(bytes)} ${['B', 'KiB', 'MiB', 'GiB', 'TiB'][unit]}`;
 }
 
-const gib = mib => Math.round(mib / 1024);
+function gib(mib) {
+  const v = mib / 1024;
+  if (!v || Number.isInteger(v)) return String(v);
+  if (v < 0.1) return v.toFixed(2);
+  return v < 100 ? v.toFixed(1).replace(/\.0$/, '') : String(Math.round(v));
+}
 
 /** prose shows `commands` in a text of the server as such. */
 const prose = text => said(text).split('`').map((s, i) => i % 2 ? h('code', null, s) : s);
@@ -159,8 +217,16 @@ const below = (list, to, text, ...buttons) => h('div', { class: 'title' },
 const facts = rows => h('dl', { class: 'facts' }, rows.filter(([, v]) => v).flatMap(([k, v]) => [h('dt', null, k), h('dd', null, v)]));
 
 // Only addresses of web pages become links, whatever the API says.
-const isWeb = url => /^https?:\/\//.test(url ?? '');
-const link = (url, text) => isWeb(url) ? h('a', { href: url, rel: 'noreferrer', target: '_blank' }, text) : text;
+function isWeb(url) {
+  if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return false;
+  try {
+    const u = new URL(url);
+    return (u.protocol === 'https:' || u.protocol === 'http:') && u.hostname !== '' && !u.username && !u.password;
+  } catch {
+    return false;
+  }
+}
+const link = (url, text) => isWeb(url) ? h('a', { href: url, rel: 'noopener noreferrer', target: '_blank' }, text) : text;
 
 // ---- doing things
 
@@ -205,7 +271,7 @@ function say(text, ...more) {
 
 // ---- pages
 
-const jobStates = { queued: ['warn', () => t('Waiting')], assigned: ['warn', () => t('Starting')], running: ['busy', () => t('Running')] };
+const jobStates = { queued: ['warn', () => t('Waiting')], assigned: ['warn', () => t('Starting')], running: ['busy', () => t('Running')], ending: ['busy', () => t('Ending')] };
 const results = {
   succeeded: ['good', () => t('Succeeded')], success: ['good', () => t('Succeeded')],
   failed: ['bad', () => t('Failed')], failure: ['bad', () => t('Failed')],
@@ -265,51 +331,54 @@ const rate = c => c.hits + c.misses ? `${Math.round(c.hits / (c.hits + c.misses)
 const numbers = rows => h('dl', { class: 'panel numbers' }, rows.filter(Boolean).map(([k, v, more]) => h('div', null, h('dt', null, k), h('dd', null, String(v), more && h('small', null, more)))));
 
 const pages = {
-  async overview() {
-    const [o, jobs] = await Promise.all([get('overview'), get('jobs?limit=15')]);
+  async overview(_arg, signal) {
+    const [o, jobs] = await Promise.all([get('overview', { signal }), get('jobs?limit=15', { signal })]);
     const on = o.machines.filter(m => m.online), sum = of => on.reduce((n, m) => n + of(m), 0);
-    return [
-      title(t('Overview'),
-        mayAll('operator') && !o.paused && action(t('Pause everything'), t('Pause everything?'), t('Running jobs go on, but nothing new starts until somebody resumes.'), reason => api('POST', 'pause', { reason }))),
-      numbers([
-        [t('Running jobs'), o.running],
-        [t('Waiting jobs'), o.queued],
-        mayAll('viewer') && [t('Machines online'), on.length, `/ ${o.machines.length}`],
-        mayAll('viewer') && [t('CPUs in use'), sum(m => m.used.cpu), `/ ${sum(cpus)}`],
-        [t('Cache'), size(o.cache.bytes)],
-        [t('Cache hits'), rate(o.cache)],
-      ]),
-      o.problems?.length ? panel(t('Needs attention'), some(o.problems.length, '{0} entry', '{0} entries'), h('ul', { class: 'problems' }, o.problems.map(p =>
-        h('li', null, h('strong', null, said(p.subject)), h('p', null, prose(p.message)), p.fix && h('p', { class: 'soft' }, prose(p.fix)))))) : null,
-      panel(t('Latest jobs'), h('a', { href: '#/jobs' }, t('Show all')), jobTable(jobs, t('No jobs yet.'))),
-      mayAll('viewer') && panel(t('Machines'), null, machineTable(o.machines)),
-      panel(t('Sources of jobs'), null, table([
-        [t('Name'), s => link(s.url, s.name), 'wide'],
-        [t('State'), s => s.paused ? state('warn', t('Paused')) : s.error ? state('bad', prose(s.error)) : state('good', t('Ready')), 'wide'],
-        [t('Running'), s => String(s.running), 'number'],
-        [t('Waiting'), s => String(s.queued), 'number'],
-        [t('Use it with'), s => s.labels?.map(l => h('div', null, h('code', null, `runs-on: ${l}`)))],
-        ['', s => may('operator') && (s.paused
-          ? action(t('Resume'), t('Take jobs from {0} again?', s.name), t('Jobs that wait at GitHub start right away.'), () => api('PATCH', `targets/${part(s.id)}`, { paused: false }))
-          : action(t('Pause'), t('Pause {0}?', s.name), t('Running jobs go on, and the others wait at GitHub for up to a day.'), () => api('PATCH', `targets/${part(s.id)}`, { paused: true }))), 'actions'],
-      ], o.targets, t('GitHub is not connected yet. Run “runherd github connect”.'))),
-    ];
+    return {
+      overview: o,
+      content: [
+        title(t('Overview'),
+          mayAll('operator') && !o.paused && action(t('Pause everything'), t('Pause everything?'), t('Running jobs go on, but nothing new starts until somebody resumes.'), reason => api('POST', 'pause', withReason({}, reason)))),
+        numbers([
+          [t('Running jobs'), o.running],
+          [t('Waiting jobs'), o.queued],
+          mayAll('viewer') && [t('Machines online'), on.length, `/ ${o.machines.length}`],
+          mayAll('viewer') && [t('CPUs in use'), sum(m => m.used.cpu), `/ ${sum(cpus)}`],
+          [t('Cache'), size(o.cache.bytes)],
+          mayAll('viewer') && [t('Cache hits'), rate(o.cache)],
+        ]),
+        o.problems?.length ? panel(t('Needs attention'), some(o.problems.length, '{0} entry', '{0} entries'), h('ul', { class: 'problems' }, o.problems.map(p =>
+          h('li', null, h('strong', null, subjectText(p)), h('p', null, prose(p.message)), p.fix && h('p', { class: 'soft' }, prose(p.fix)))))) : null,
+        panel(t('Latest jobs'), h('a', { href: '#/jobs' }, t('Show all')), jobTable(jobs, t('No jobs yet.'))),
+        mayAll('viewer') && panel(t('Machines'), null, machineTable(o.machines)),
+        panel(t('Sources of jobs'), null, table([
+          [t('Name'), s => link(s.url, s.name), 'wide'],
+          [t('State'), s => s.paused ? state('warn', t('Paused')) : s.error ? state('bad', prose(s.error)) : state('good', t('Ready')), 'wide'],
+          [t('Running'), s => String(s.running), 'number'],
+          [t('Waiting'), s => String(s.queued), 'number'],
+          [t('Use it with'), s => s.labels?.map(l => h('div', null, h('code', null, `runs-on: ${l}`)))],
+          ['', s => may('operator') && (s.paused
+            ? action(t('Resume'), t('Take jobs from {0} again?', s.name), t('Jobs that wait at GitHub start right away.'), reason => api('PATCH', `targets/${part(s.id)}`, withReason({ paused: false }, reason)))
+            : action(t('Pause'), t('Pause {0}?', s.name), t('Running jobs go on, and the others wait at GitHub for up to a day.'), reason => api('PATCH', `targets/${part(s.id)}`, withReason({ paused: true }, reason)))), 'actions'],
+        ], o.targets, t('GitHub is not connected yet. Run “runherd github connect”.'))),
+      ],
+    };
   },
 
-  async jobs() {
+  async jobs(_arg, signal) {
     const q = new URLSearchParams({ limit: '100' });
     if (filter.state) q.set('state', filter.state);
     if (filter.repo) q.set('repo', filter.repo);
-    const jobs = await get('jobs?' + q);
+    const jobs = await get('jobs?' + q, { signal });
     return [panel(t('Jobs'), jobs.length === 100 ? t('The latest {0}', 100) : some(jobs.length, '{0} entry', '{0} entries'), jobTable(jobs, t('No jobs match.')))];
   },
 
-  async job(id) {
-    const j = await get(`jobs/${part(id)}`), o = j.outcome;
+  async job(id, signal) {
+    const j = await get(`jobs/${part(id)}`, { signal }), o = j.outcome;
     const end = j.finished_at, start = j.started_at, name = j.name || j.id;
     return [
       below(t('Jobs'), 'jobs', name,
-        may('operator') && j.state !== 'completed' && action(t('Stop job'), t('Stop {0}?', name), t('Its VM is turned off at once and the job fails.'), reason => api('POST', `jobs/${part(j.id)}/stop`, { reason }))),
+        may('operator') && j.state !== 'completed' && Boolean(j.instance) && action(t('Stop job'), t('Stop {0}?', name), t('Its VM is turned off at once and the job fails.'), reason => api('POST', `jobs/${part(j.id)}/stop`, withReason({}, reason)))),
       j.waiting?.length ? panel(t('Why it waits'), null, h('ul', { class: 'plain' }, j.waiting.map(w => h('li', null, prose(w))))) : null,
       panel(t('Details'), null, facts([
         [t('State'), jobState(j)],
@@ -317,7 +386,7 @@ const pages = {
         [t('At GitHub'), isWeb(j.url) && link(j.url, t('Open the job'))],
         [t('Workflow'), j.workflow && t('{0}, started by {1}', j.workflow, j.event)],
         [t('Runs on'), h('code', null, j.label)],
-        [t('Machine'), j.machine && h('a', { href: `#/machines/${part(j.machine)}` }, j.machine)],
+        [t('Machine'), j.machine && (mayAll('viewer') ? h('a', { href: `#/machines/${part(j.machine)}` }, j.machine) : j.machine)],
         [t('Queued'), clock(j.queued_at)],
         [t('Waited'), span(secondsBetween(j.queued_at, start ?? end ?? Date.now()))],
         [t('Duration'), jobTook(j)],
@@ -329,17 +398,17 @@ const pages = {
     ];
   },
 
-  async machines() {
-    const machines = await get('machines');
+  async machines(_arg, signal) {
+    const machines = await get('machines', { signal });
     return [title(t('Machines')), panel(t('Machines'), some(machines.length, '{0} machine', '{0} machines'), machineTable(machines))];
   },
 
-  async machine(name) {
-    const m = await get(`machines/${part(name)}`), f = m.facts, room = m.state.room, at = `machines/${part(m.id)}`;
+  async machine(name, signal) {
+    const m = await get(`machines/${part(name)}`, { signal }), f = m.facts, room = m.state.room, at = `machines/${part(m.id)}`;
     return [
       below(t('Machines'), 'machines', m.name, mayAll('operator') && (m.drained
-        ? action(t('Resume'), t('Give {0} jobs again?', m.name), t('It takes new jobs right away.'), () => api('PATCH', at, { drained: false }))
-        : action(t('Drain'), t('Drain {0}?', m.name), t('Its jobs finish, but it gets no new ones. Do this before you work on the machine.'), reason => api('PATCH', at, { drained: true, reason })))),
+        ? action(t('Resume'), t('Give {0} jobs again?', m.name), t('It takes new jobs right away.'), reason => api('PATCH', at, withReason({ drained: false }, reason)))
+        : action(t('Drain'), t('Drain {0}?', m.name), t('Its jobs finish, but it gets no new ones. Do this before you work on the machine.'), reason => api('PATCH', at, withReason({ drained: true }, reason))))),
       panel(t('Details'), null, facts([
         [t('State'), machineState(m)],
         [t('Drained because'), m.drained && m.drain_reason],
@@ -365,8 +434,8 @@ const pages = {
     ];
   },
 
-  async images() {
-    const images = await get('images');
+  async images(_arg, signal) {
+    const images = await get('images', { signal });
     return [title(t('Images')), panel(t('Images'), some(images.length, '{0} entry', '{0} entries'), table([
       [t('Image'), i => i.name],
       [t('State'), i => i.active ? state('good', t('In use')) : state('', i.usable ? t('Can be used') : t('Not in use'))],
@@ -374,28 +443,34 @@ const pages = {
       [t('Runner'), i => i.manifest?.runner_version],
       [t('Machines'), i => i.machines?.map(m => h('div', null, m.machine, ' ', imageState(m.phase), m.message && h('div', { class: 'soft' }, prose(m.message)))), 'wide'],
       ['', i => mayAll('admin') && (i.active
-        ? action(t('Build'), t('Make a new build of {0}?', i.name), t('One machine makes it now instead of waiting for the weekly build.'), () => api('POST', `images/${part(i.name)}/build`, {}))
-        : i.usable && action(t('Use'), t('Use this build of {0}?', i.name), t('All new VMs boot from it. Only do this if you know who made it.'), () => api('POST', `images/${part(i.id)}/activate`, {}))), 'actions'],
+        ? action(t('Build'), t('Make a new build of {0}?', i.name), t('One machine makes it now instead of waiting for the weekly build.'), reason => api('POST', `images/${part(i.name)}/build`, withReason({}, reason)))
+        : i.usable && action(t('Use'), t('Use this build of {0}?', i.name), t('All new VMs boot from it. Only do this if you know who made it.'), reason => api('POST', `images/${part(i.id)}/activate`, withReason({}, reason)))), 'actions'],
     ], images, t('None yet.')))];
   },
 
-  async cache() {
-    const c = await get('cache');
+  async cache(_arg, signal) {
+    const c = await get('cache', { signal });
     return [
       title(t('Cache')),
-      numbers([[t('Size'), size(c.bytes)], [t('Entries'), c.entries], [t('Found'), c.hits], [t('Not found'), c.misses], [t('Cache hits'), rate(c)]]),
+      numbers([
+        [t('Size'), size(c.bytes)],
+        [t('Entries'), c.entries],
+        mayAll('viewer') && [t('Found'), c.hits],
+        mayAll('viewer') && [t('Not found'), c.misses],
+        mayAll('viewer') && [t('Cache hits'), rate(c)],
+      ]),
       panel(t('Repositories'), null, table([
         [t('Repository'), r => r.repo, 'wide'],
         [t('Size'), r => size(r.bytes), 'number'],
         [t('Entries'), r => String(r.entries), 'number'],
         [t('Last used'), r => since(r.used_at)],
-        ['', r => may('operator') && action(t('Clear'), t('Clear the cache of {0}?', r.repo), t('Its next jobs start without a cache.'), () => api('DELETE', `cache/entries?repo=${part(r.repo)}`)), 'actions'],
+        ['', r => may('operator') && action(t('Clear'), t('Clear the cache of {0}?', r.repo), t('Its next jobs start without a cache.'), reason => api('DELETE', `cache/entries?repo=${part(r.repo)}`, reason ? { reason } : undefined)), 'actions'],
       ], c.repos ?? [], t('Nothing is cached yet.'))),
     ];
   },
 
-  async audit() {
-    const events = await get('audit?limit=200');
+  async audit(_arg, signal) {
+    const events = await get('audit?limit=200', { signal });
     return [title(t('Audit log')), panel(t('What people did'), events.length === 200 ? t('The latest {0}', 200) : some(events.length, '{0} entry', '{0} entries'), table([
       [t('When'), e => h('time', { datetime: e.at }, clock(e.at))],
       [t('Who'), e => e.actor],
@@ -430,7 +505,33 @@ function picture(lines) {
 // ---- moving between pages and staying up to date
 
 const filter = { state: '', repo: '' };
-let shown = null, round = 0; // shown is the address of the page on the screen
+let shown = null, started = false, round = 0, boot = 0; // shown is the address of the page on the screen
+let refreshTimer = null, startTimer = null, activeAbort = null, refreshing = false;
+
+function stopTimers() {
+  clearTimeout(refreshTimer);
+  clearTimeout(startTimer);
+  refreshTimer = null;
+  startTimer = null;
+  activeAbort?.abort();
+  activeAbort = null;
+  refreshing = false;
+}
+
+function scheduleRefresh() {
+  clearTimeout(refreshTimer);
+  refreshTimer = null;
+  if (!started) return;
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null;
+    if (!document.hidden && started && !$('ask').open && !refreshing) refresh();
+    else scheduleRefresh();
+  }, 5000);
+}
+
+function markNav(name) {
+  for (const a of $('nav').querySelectorAll('a')) a.toggleAttribute('aria-current', a.hash === `#/${name}`);
+}
 
 function filters() {
   const options = [['', t('All')], ['queued', t('Waiting')], ['assigned', t('Starting')], ['running', t('Running')], ['completed', t('Finished')]];
@@ -441,17 +542,25 @@ function filters() {
 }
 
 async function refresh() {
+  activeAbort?.abort();
+  clearTimeout(refreshTimer);
+  refreshTimer = null;
+  const controller = new AbortController();
+  activeAbort = controller;
+  refreshing = true;
   const mine = ++round;
   const [name = '', arg] = location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent);
   const page = arg ? { jobs: 'job', machines: 'machine' }[name] : name || 'overview';
   const here = location.hash;
   try {
-    const content = await (pages[page] ?? pages.overview)(arg);
-    if (mine !== round) return; // somebody moved on meanwhile
-    if (shown !== here) {
+    const result = await (pages[page] ?? pages.overview)(arg, controller.signal);
+    if (mine !== round || controller.signal.aborted) return; // somebody moved on meanwhile
+    const content = Array.isArray(result) ? result : result.content;
+    const overview = Array.isArray(result) ? null : result.overview;
+    if (shown !== here || !$('content')) {
       $('main').replaceChildren(...page === 'jobs' ? filters() : [], h('div', { id: 'content' }));
-      for (const a of $('nav').querySelectorAll('a')) a.toggleAttribute('aria-current', a.hash === `#/${name}`);
-      if (shown !== null) $('main').focus();
+      markNav(name);
+      if (shown !== null && shown !== here) $('main').focus();
       shown = here;
     }
     // Do not pull the page away from under a selection or a button in use.
@@ -462,23 +571,46 @@ async function refresh() {
       $('fresh').textContent = t('As of {0}', new Date().toLocaleTimeString(language));
     }
     if ($('notice').dataset.kind === 'offline') { say(); $('notice').dataset.kind = ''; }
-    await banner();
+    await banner(mine, controller.signal, overview);
   } catch (err) {
-    if (mine !== round) return;
+    if (mine !== round || controller.signal.aborted || err?.name === 'AbortError') return;
     if (err.status === 401) return signIn();
-    say(err.message);
-    $('notice').dataset.kind = 'offline';
+    if (err.status === 403 || err.status === 404) {
+      $('main').replaceChildren(h('p', { class: 'empty' }, err.message));
+      $('fresh').textContent = '';
+      markNav(name);
+      if ($('notice').dataset.kind === 'offline') { say(); $('notice').dataset.kind = ''; }
+      if (shown !== null && shown !== here) $('main').focus();
+      shown = here;
+    } else {
+      if (shown !== here) {
+        $('main').replaceChildren();
+        $('fresh').textContent = '';
+        markNav(name);
+        shown = null;
+      }
+      say(err.message);
+      $('notice').dataset.kind = 'offline';
+    }
+  } finally {
+    if (mine === round) {
+      refreshing = false;
+      activeAbort = null;
+      scheduleRefresh();
+    }
   }
 }
 
 /** banner says on every page that nothing starts at the moment. */
-async function banner() {
+async function banner(mine, signal, overview) {
+  if (overview) $('version').textContent = overview.version;
   if (me.targets?.length) return;
-  const { paused, version } = await get('overview');
+  const { paused, version } = overview ?? await get('overview', { signal });
+  if (mine !== round || signal?.aborted) return;
   $('version').textContent = version;
   if (paused) {
     say(t('Paused by {0}. Nothing new starts.', paused.by) + (paused.reason ? ` ${t('Reason: {0}', paused.reason)}` : ''),
-      may('operator') ? action(t('Resume'), t('Start jobs again?'), t('Everything that waits starts right away.'), () => api('POST', 'resume', {})) : '');
+      mayAll('operator') ? action(t('Resume'), t('Start jobs again?'), t('Everything that waits starts right away.'), reason => api('POST', 'resume', withReason({}, reason))) : '');
     $('notice').dataset.kind = 'paused';
   } else if ($('notice').dataset.kind === 'paused') {
     say();
@@ -488,19 +620,27 @@ async function banner() {
 
 /** signIn leaves for the page of the server that signs people in. */
 function signIn() {
+  stopTimers();
+  started = false;
   shown = null;
   location.replace('/auth/login');
 }
 
 async function start() {
+  const myBoot = ++boot;
   document.documentElement.lang = language;
   try {
     me = await get('whoami');
+    if (myBoot !== boot) return;
   } catch (err) {
+    if (myBoot !== boot) return;
     if (err.status === 401) return signIn();
     say(err.message);
-    return setTimeout(start, 3000);
+    clearTimeout(startTimer);
+    startTimer = setTimeout(start, 3000);
+    return;
   }
+  started = true;
   say();
   $('nav').setAttribute('aria-label', t('Pages'));
   $('nav').replaceChildren(...nav.filter(([, , allowed]) => !allowed || allowed()).map(([to, text, , lines]) => text
@@ -515,6 +655,8 @@ async function start() {
 
 $('ask-cancel').addEventListener('click', () => $('ask').close('cancel'));
 addEventListener('hashchange', refresh);
-setInterval(() => { if (!document.hidden && shown !== null && !$('ask').open) refresh(); }, 5000);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && started && !$('ask').open && !refreshing) refresh();
+});
 setInterval(() => document.querySelectorAll('time[data-form]').forEach(tick), 1000);
 start();

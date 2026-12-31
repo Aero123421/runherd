@@ -31,6 +31,7 @@ export const texts = {
   "Drained": "切り離し中",
   "Drained because": "切り離しの理由",
   "Duration": "実行時間",
+  "Ending": "終了処理中",
   "Entries": "件数",
   "Everything that waits starts right away.": "待機中のジョブがすぐに始まります。",
   "Failed": "失敗",

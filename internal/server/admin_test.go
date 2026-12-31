@@ -528,6 +528,32 @@ func TestAdminExpiredToken(t *testing.T) {
 	}
 }
 
+func TestAdminActionReasons(t *testing.T) {
+	s := adminWorld(t)
+	c := s.person(api.RoleAdmin)
+	for _, op := range []struct{ method, path string }{
+		{"PATCH", "targets/acme"},
+		{"DELETE", "cache/entries?repo=acme/app"},
+		{"POST", "images/linux-x64/build"},
+		{"POST", "images/old/activate"},
+	} {
+		err := adminDo(t, c, op.method, op.path, api.UpdateTargetRequest{Paused: new(true), Reason: "two\nlines"})
+		if !httpjson.IsCode(err, api.CodeBadRequest) {
+			t.Errorf("%s %s accepted a multiline reason: %v", op.method, op.path, err)
+		}
+	}
+	if trail := adminTrail(t, s); len(trail) != 0 {
+		t.Fatalf("rejected updates changed the audit trail: %q", trail)
+	}
+	adminCheck(t, adminDo(t, c, "PATCH", "targets/acme", api.UpdateTargetRequest{Paused: new(true), Reason: " maintenance "}))
+	adminCheck(t, adminDo(t, c, "DELETE", "cache/entries?repo=acme/app&prefix=deps-", api.ReasonRequest{Reason: "refresh dependencies"}))
+	trail := adminTrail(t, s)
+	if len(trail) != 2 || !strings.Contains(trail[0], `"paused":true,"reason":"maintenance"`) ||
+		!strings.Contains(trail[1], `"prefix":"deps-","reason":"refresh dependencies"`) {
+		t.Errorf("audit = %q", trail)
+	}
+}
+
 func TestAdminCache(t *testing.T) {
 	s := adminWorld(t)
 	c := s.person(api.RoleOperator)

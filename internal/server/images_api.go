@@ -37,10 +37,18 @@ func (p *imagesPart) routes(s *Server, mux *http.ServeMux) {
 		return p.list(r.Context(), s)
 	}))
 	mux.Handle("POST /api/v1/images/{name}/build", s.allow(api.RoleAdmin, func(r *http.Request, who auth.Identity) (any, error) {
-		return nil, p.ask(r.Context(), s, who, r.PathValue("name"))
+		reason, err := adminReason(r)
+		if err != nil {
+			return nil, err
+		}
+		return nil, p.ask(r.Context(), s, who, r.PathValue("name"), reason)
 	}))
 	mux.Handle("POST /api/v1/images/{id}/activate", s.allow(api.RoleAdmin, func(r *http.Request, who auth.Identity) (any, error) {
-		return p.activate(r.Context(), s, who, r.PathValue("id"))
+		reason, err := adminReason(r)
+		if err != nil {
+			return nil, err
+		}
+		return p.activate(r.Context(), s, who, r.PathValue("id"), reason)
 	}))
 }
 
@@ -136,7 +144,7 @@ func (p *imagesPart) record(ctx context.Context, s *Server, a *store.Agent, name
 }
 
 // ask starts a new build as soon as a machine can do it.
-func (p *imagesPart) ask(ctx context.Context, s *Server, who auth.Identity, name string) error {
+func (p *imagesPart) ask(ctx context.Context, s *Server, who auth.Identity, name, reason string) error {
 	img := s.cfg.Images[name]
 	switch {
 	case !who.Can(api.RoleAdmin):
@@ -152,7 +160,7 @@ func (p *imagesPart) ask(ctx context.Context, s *Server, who auth.Identity, name
 	if w.Machine != "" {
 		return httpjson.Errorf(api.CodeConflict, "%s is being built since %s", name, w.Started.Format(time.RFC3339))
 	}
-	if err := s.audit(ctx, who, "image.build", name, nil); err != nil {
+	if err := s.audit(ctx, who, "image.build", name, adminBecause(reason)); err != nil {
 		return err
 	}
 	*w = imagesWork{Asked: true, FailedOn: w.FailedOn}
@@ -160,7 +168,7 @@ func (p *imagesPart) ask(ctx context.Context, s *Server, who auth.Identity, name
 }
 
 // activate makes a build the one that new VMs start from.
-func (p *imagesPart) activate(ctx context.Context, s *Server, who auth.Identity, id string) (any, error) {
+func (p *imagesPart) activate(ctx context.Context, s *Server, who auth.Identity, id, reason string) (any, error) {
 	if !who.Can(api.RoleAdmin) {
 		return nil, httpjson.Errorf(api.CodeForbidden, "images belong to all targets, and you may only change %s", strings.Join(who.Targets, ", "))
 	}
@@ -182,7 +190,8 @@ func (p *imagesPart) activate(ctx context.Context, s *Server, who auth.Identity,
 	if len(holders) == 0 {
 		return nil, httpjson.Errorf(api.CodeConflict, "no machine that has this build is online, so nobody could use it")
 	}
-	if err := s.audit(ctx, who, "image.activate", b.Name, map[string]any{"id": id, "digest": b.Digest}); err != nil {
+	detail := explainAction(map[string]any{"id": id, "digest": b.Digest}, reason)
+	if err := s.audit(ctx, who, "image.activate", b.Name, detail); err != nil {
 		return nil, err
 	}
 	if err := p.use(ctx, s, b, b.Recipe == ""); err != nil {

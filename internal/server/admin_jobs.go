@@ -141,7 +141,12 @@ func (a adminAPI) updateTarget(r *http.Request, who auth.Identity) (any, error) 
 	if in.Paused == nil {
 		return nil, httpjson.Errorf(api.CodeBadRequest, "nothing to change; set paused")
 	}
-	if err := a.audit(ctx, who, "target.update", t.Name, map[string]any{"id": t.ID, "paused": *in.Paused}); err != nil {
+	reason, err := adminText("reason", in.Reason, 500)
+	if err != nil {
+		return nil, err
+	}
+	detail := explainAction(map[string]any{"id": t.ID, "paused": *in.Paused}, reason)
+	if err := a.audit(ctx, who, "target.update", t.Name, detail); err != nil {
 		return nil, err
 	}
 	if _, err := a.db.UpdateTarget(ctx, t.ID, func(row *store.Target) error { row.Paused = *in.Paused; return nil }); err != nil {

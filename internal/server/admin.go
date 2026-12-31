@@ -371,10 +371,17 @@ func (a adminAPI) resume(r *http.Request, who auth.Identity) (any, error) {
 }
 
 func adminBecause(reason string) map[string]any {
-	if reason == "" {
-		return nil
+	return explainAction(nil, reason)
+}
+
+func explainAction(detail map[string]any, reason string) map[string]any {
+	if reason != "" {
+		if detail == nil {
+			detail = make(map[string]any)
+		}
+		detail["reason"] = reason
 	}
-	return map[string]any{"reason": reason}
+	return detail
 }
 
 // Cache.
@@ -449,7 +456,11 @@ func (a adminAPI) purgeCache(r *http.Request, who auth.Identity) (any, error) {
 	if len(prefix) > 512 {
 		return nil, httpjson.Errorf(api.CodeBadRequest, "prefix: a key has up to 512 characters")
 	}
-	if err := a.audit(r.Context(), who, "cache.purge", object, map[string]any{"prefix": prefix}); err != nil {
+	reason, err := adminReason(r)
+	if err != nil {
+		return nil, err
+	}
+	if err := a.audit(r.Context(), who, "cache.purge", object, explainAction(map[string]any{"prefix": prefix}, reason)); err != nil {
 		return nil, err
 	}
 	n, err := a.db.PurgeCache(r.Context(), repo, prefix)
