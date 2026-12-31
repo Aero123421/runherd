@@ -81,8 +81,12 @@ func (s *Server) cacheIdentify(ctx context.Context, a *store.Agent, instance str
 // what the token lists, then, if the configuration allows it, what the default
 // branches of related repositories saved. deliver is the one of store.FindCache.
 func (s *Server) cacheFind(ctx context.Context, j *cacheJob, in *api.CacheLookupRequest, deliver func(digest string) error) (*api.CacheEntry, error) {
-	var scopes []store.CacheScope
-	for _, ref := range j.token.Readable() {
+	readable := j.token.Readable()
+	if len(readable) == 0 {
+		return nil, store.ErrNotFound
+	}
+	scopes := make([]store.CacheScope, 0, len(readable))
+	for _, ref := range readable {
 		scopes = append(scopes, store.CacheScope{RepoID: j.repoID, Ref: ref})
 	}
 	e, err := s.db.FindCache(ctx, in.Kind, scopes, in.Keys, in.Version, deliver)

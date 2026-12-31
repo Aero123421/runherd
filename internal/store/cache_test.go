@@ -543,3 +543,272 @@ func TestLongCacheNames(t *testing.T) {
 		c.save(t, s, u, "d", 1)
 	})
 }
+
+func TestCommitCacheIdempotent(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, s *store.Store) {
+		ctx, c := t.Context(), newClock(s)
+		u := c.upload("upl-idem", "1", "refs/heads/main", "k1")
+		check(t, s.ReserveCache(ctx, u))
+		first, err := s.CommitCache(ctx, u.ID, u.Instance, u.Agent, "d-idem", 42)
+		check(t, err)
+
+		// Retrying with identical parameters returns the same entry ID and kind.
+		retry, err := s.CommitCache(ctx, u.ID, u.Instance, u.Agent, "d-idem", 42)
+		check(t, err)
+		if retry.ID != first.ID || retry.Kind != first.Kind || retry.Digest != "d-idem" || retry.Size != 42 {
+			t.Fatalf("retry = %+v, want ID=%d Kind=%q Digest=d-idem Size=42", retry, first.ID, first.Kind)
+		}
+
+		// Mismatched caller, digest, or size must still be refused.
+		for name, args := range map[string]struct {
+			inst, agt, digest string
+			size              int64
+		}{
+			"other digest":   {u.Instance, u.Agent, "other", 42},
+			"other size":     {u.Instance, u.Agent, "d-idem", 43},
+			"other instance": {"other-ins", u.Agent, "d-idem", 42},
+			"other agent":    {u.Instance, "other-agt", "d-idem", 42},
+		} {
+			if _, err := s.CommitCache(ctx, u.ID, args.inst, args.agt, args.digest, args.size); !errors.Is(err, store.ErrNotFound) {
+				t.Errorf("%s: got %v, want ErrNotFound", name, err)
+			}
+		}
+
+		// Abort after commit is a no-op and does not invalidate the receipt.
+		check(t, s.AbortCache(ctx, u.ID, u.Instance, u.Agent))
+		retry, err = s.CommitCache(ctx, u.ID, u.Instance, u.Agent, "d-idem", 42)
+		check(t, err)
+		if retry.ID != first.ID {
+			t.Fatalf("retry after abort = %+v, want ID=%d", retry, first.ID)
+		}
+
+		// Purging the entry does not make retry resurrect it.
+		if n, err := s.PurgeCache(ctx, "name/1", "k1"); err != nil || n != 1 {
+			t.Fatalf("purge = %d, %v", n, err)
+		}
+		retry, err = s.CommitCache(ctx, u.ID, u.Instance, u.Agent, "d-idem", 42)
+		check(t, err)
+		if retry.ID != first.ID {
+			t.Fatalf("retry after purge = %+v, want ID=%d", retry, first.ID)
+		}
+		if _, err := s.CacheEntry(ctx, api.CacheActions, store.CacheScope{RepoID: "1", Ref: "refs/heads/main"}, "k1", "v"); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("retry resurrected purged entry: %v", err)
+		}
+
+		// Unrelated kv keys stay untouched while expired/corrupt receipts are pruned.
+		check(t, s.Set(ctx, "unrelated.key", []byte("keep")))
+		check(t, s.Set(ctx, "cache.commit/corrupt", []byte("{bad")))
+		if _, err := s.CommitCache(ctx, "corrupt", u.Instance, u.Agent, "d", 1); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("corrupt receipt: got %v, want ErrNotFound", err)
+		}
+
+		// Receipt stays valid inside its TTL and is preserved by ExpireCache.
+		c.pass(4 * time.Minute)
+		_, err = s.ExpireCache(ctx, c.now.Add(-24*time.Hour), 1<<30, 1<<30)
+		check(t, err)
+		if _, err := s.Get(ctx, "cache.commit/corrupt"); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("corrupt receipt was not pruned: %v", err)
+		}
+		if _, err := s.Get(ctx, "cache.commit/upl-idem"); err != nil {
+			t.Errorf("valid receipt was pruned early: %v", err)
+		}
+
+		// After TTL expires, retry fails and ExpireCache prunes the receipt.
+		c.pass(2 * time.Minute)
+		if _, err := s.CommitCache(ctx, u.ID, u.Instance, u.Agent, "d-idem", 42); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("expired receipt: got %v, want ErrNotFound", err)
+		}
+		_, err = s.ExpireCache(ctx, c.now.Add(-24*time.Hour), 1<<30, 1<<30)
+		check(t, err)
+		if _, err := s.Get(ctx, "cache.commit/upl-idem"); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("expired receipt was not pruned: %v", err)
+		}
+		if got, err := s.Get(ctx, "unrelated.key"); err != nil || string(got) != "keep" {
+			t.Errorf("unrelated key = %q, %v", got, err)
+		}
+
+		// Concurrent identical retries all observe the same committed entry ID.
+		u2 := c.upload("upl-race-idem", "1", "refs/heads/main", "k2")
+		check(t, s.ReserveCache(ctx, u2))
+		ids := make(chan int64, 8)
+		var wg sync.WaitGroup
+		for range cap(ids) {
+			wg.Go(func() {
+				e, err := s.CommitCache(ctx, u2.ID, u2.Instance, u2.Agent, "d-race", 7)
+				if err != nil {
+					t.Errorf("concurrent identical commit failed: %v", err)
+					return
+				}
+				ids <- e.ID
+			})
+		}
+		wg.Wait()
+		close(ids)
+		var seenID int64
+		count := 0
+		for id := range ids {
+			count++
+			if seenID == 0 {
+				seenID = id
+			} else if id != seenID {
+				t.Errorf("concurrent commit returned ID %d, want %d", id, seenID)
+			}
+		}
+		if count != cap(ids) {
+			t.Errorf("got %d successful concurrent commits, want %d", count, cap(ids))
+		}
+	})
+}
+
+func TestConcurrentObjectUploads(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, s *store.Store) {
+		ctx, c := t.Context(), newClock(s)
+		scope := store.CacheScope{RepoID: "project/42"}
+		mk := func(id, agent, inst string) *store.CacheUpload {
+			return &store.CacheUpload{
+				ID: id, Agent: agent, Instance: inst, RepoID: scope.RepoID, Until: c.now.Add(time.Hour), Replace: true,
+				Entry: api.CacheEntry{Kind: api.CacheObject, Repo: scope.RepoID, Key: "deps", Meta: map[string]string{"id": id}},
+			}
+		}
+		// Earlier PUT survives when a concurrent later PUT is aborted.
+		uA := mk("obj-a", "agt1", "")
+		uB := mk("obj-b", "agt2", "")
+		check(t, s.ReserveCache(ctx, uA))
+		check(t, s.ReserveCache(ctx, uB))
+		check(t, s.AbortCache(ctx, uB.ID, "", "agt2"))
+		eA, err := s.CommitCache(ctx, uA.ID, "", "agt1", "d-a", 10)
+		check(t, err)
+		got, err := s.CacheEntry(ctx, api.CacheObject, scope, "deps", "")
+		check(t, err)
+		if got.ID != eA.ID || got.Digest != "d-a" || got.Scope != "" || got.Version != "" {
+			t.Fatalf("after abort B commit A: got %+v", got)
+		}
+
+		// When two concurrent PUTs both commit, last committer wins with empty scope/version.
+		uC := mk("obj-c", "agt1", "")
+		uD := mk("obj-d", "agt2", "")
+		check(t, s.ReserveCache(ctx, uC))
+		check(t, s.ReserveCache(ctx, uD))
+		c.pass(time.Millisecond)
+		if _, err := s.CommitCache(ctx, uC.ID, "", "agt1", "d-c", 20); err != nil {
+			t.Fatal(err)
+		}
+		c.pass(time.Millisecond)
+		if _, err := s.CommitCache(ctx, uD.ID, "", "agt2", "d-d", 30); err != nil {
+			t.Fatal(err)
+		}
+		got, err = s.CacheEntry(ctx, api.CacheObject, scope, "deps", "")
+		check(t, err)
+		if got.ID != eA.ID || got.Digest != "d-d" || got.Size != 30 || got.Scope != "" || got.Version != "" {
+			t.Fatalf("after both commit: got %+v", got)
+		}
+	})
+}
+
+func TestFindCachePastMaxTries(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, s *store.Store) {
+		ctx, c := t.Context(), newClock(s)
+		main := store.CacheScope{RepoID: "1", Ref: "refs/heads/main"}
+		// Oldest entry is deliverable; 120 newer entries are offline.
+		c.save(t, s, c.upload("u-good", "1", main.Ref, "deps-000"), "d-good", 10)
+		for i := 1; i <= 120; i++ {
+			c.save(t, s, c.upload(fmt.Sprintf("u-bad-%d", i), "1", main.Ref, fmt.Sprintf("deps-%03d", i)), fmt.Sprintf("d-bad-%d", i), 10)
+		}
+		e, err := s.FindCache(ctx, api.CacheActions, []store.CacheScope{main}, []string{"deps-"}, "v", func(d string) error {
+			if d == "d-good" {
+				return nil
+			}
+			return store.ErrNotFound
+		})
+		if got := digest(t, e, err); got != "d-good" {
+			t.Fatalf("FindCache past 100 entries = %q, want d-good", got)
+		}
+
+		// Duplicate offline digests are only checked once.
+		sharedScope := store.CacheScope{RepoID: "2", Ref: "refs/heads/main"}
+		c.save(t, s, c.upload("dup-good", "2", sharedScope.Ref, "dup-000"), "d-dup-good", 10)
+		for i := 1; i <= 120; i++ {
+			c.save(t, s, c.upload(fmt.Sprintf("dup-bad-%d", i), "2", sharedScope.Ref, fmt.Sprintf("dup-%03d", i)), "d-dup-off", 10)
+		}
+		calls := 0
+		e, err = s.FindCache(ctx, api.CacheActions, []store.CacheScope{sharedScope}, []string{"dup-"}, "v", func(d string) error {
+			if d == "d-dup-off" {
+				calls++
+				return store.ErrNotFound
+			}
+			return nil
+		})
+		if got := digest(t, e, err); got != "d-dup-good" || calls != 1 {
+			t.Fatalf("deduped FindCache = %q with %d offline calls, want d-dup-good and 1", got, calls)
+		}
+
+		// FindSharedCache paginates across >100 disallowed repos and >100 offline allowed repos.
+		uGood := c.upload("sh-good", "100", "refs/heads/main", "sh-exact")
+		uGood.Shared = "github.com"
+		uGood.Entry.Repo = "allow/good"
+		c.save(t, s, uGood, "d-sh-good", 10)
+		for i := range 110 {
+			u := c.upload(fmt.Sprintf("sh-off-%d", i), fmt.Sprintf("off-%d", i), "refs/heads/main", "sh-exact")
+			u.Shared = "github.com"
+			u.Entry.Repo = "allow/off"
+			c.save(t, s, u, fmt.Sprintf("d-sh-off-%d", i), 10)
+		}
+		for i := range 110 {
+			u := c.upload(fmt.Sprintf("sh-deny-%d", i), fmt.Sprintf("deny-%d", i), "refs/heads/main", "sh-exact")
+			u.Shared = "github.com"
+			u.Entry.Repo = "deny/repo"
+			c.save(t, s, u, "d-sh-deny", 10)
+		}
+		e, err = s.FindSharedCache(ctx, api.CacheActions, "github.com", "999", []string{"sh-exact"}, "v",
+			func(repo string) bool { return strings.HasPrefix(repo, "allow/") },
+			func(d string) error {
+				if d == "d-sh-good" {
+					return nil
+				}
+				return store.ErrNotFound
+			})
+		if got := digest(t, e, err); got != "d-sh-good" {
+			t.Fatalf("FindSharedCache past 100 entries = %q, want d-sh-good", got)
+		}
+	})
+}
+
+func TestCacheDaysUTC(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, s *store.Store) {
+		ctx := t.Context()
+		jst := time.FixedZone("UTC+9", 9*3600)
+		// 2026-12-31 02:00:00 +09:00 is 2026-12-30 17:00:00 UTC.
+		now := time.Date(2026, 12, 31, 2, 0, 0, 0, jst)
+		s.SetNow(func() time.Time { return now })
+
+		check(t, s.CountCache(ctx, map[string]store.CacheCount{"org/a": {Hits: 3, Misses: 1}}))
+		check(t, s.CountCacheByDay(ctx, map[string]map[string]store.CacheCount{
+			"2026-12-29": {"org/a": {Hits: 2, Misses: 4}},
+			"2026-12-30": {"org/a": {Hits: 1, Misses: 0}},
+		}))
+		// Summary for 1 day from 2026-12-30 UTC includes only 2026-12-30 (day > 2026-12-29).
+		sum, err := s.CacheSummary(ctx, 1)
+		check(t, err)
+		if sum.Hits != 4 || sum.Misses != 1 {
+			t.Fatalf("CacheSummary(1) = %+v, want Hits=4 Misses=1 (UTC 2026-12-30 only)", sum)
+		}
+		// Summary for 2 days includes both 2026-12-29 and 2026-12-30.
+		sum, err = s.CacheSummary(ctx, 2)
+		check(t, err)
+		if sum.Hits != 6 || sum.Misses != 5 {
+			t.Fatalf("CacheSummary(2) = %+v, want Hits=6 Misses=5", sum)
+		}
+		// ExpireCache computes the 90-day cutoff in UTC.
+		check(t, s.CountCacheByDay(ctx, map[string]map[string]store.CacheCount{
+			"2026-09-30": {"org/a": {Hits: 10}}, // older than 2026-10-01 UTC
+			"2026-10-01": {"org/a": {Hits: 20}}, // exact UTC cutoff (2026-12-30 - 90d)
+		}))
+		_, err = s.ExpireCache(ctx, now.Add(-24*time.Hour), 1<<30, 1<<30)
+		check(t, err)
+		sum, err = s.CacheSummary(ctx, 365)
+		check(t, err)
+		if sum.Hits != 26 || sum.Misses != 5 {
+			t.Fatalf("after UTC ExpireCache summary = %+v, want Hits=26 Misses=5", sum)
+		}
+	})
+}

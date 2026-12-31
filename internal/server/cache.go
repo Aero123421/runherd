@@ -32,12 +32,16 @@ type cachePart struct {
 	// patience is how long a job that saves something waits for GitHub's message
 	// that it has started. Everything else waits for a fifth of that.
 	patience time.Duration
+	now      func() time.Time
 	// warned holds what is in the log already, see cacheWarn.
 	warned sync.Map
 
 	mu sync.Mutex
-	// counts are the lookups that the database does not know of yet, by repository.
+	// counts is kept for compatibility with tests that initialize cachePart directly.
 	counts map[string]store.CacheCount
+	// dayCounts are the lookups that the database does not know of yet, by UTC day
+	// and repository.
+	dayCounts map[string]map[string]store.CacheCount
 }
 
 const (
@@ -51,7 +55,8 @@ const (
 )
 
 func (p *cachePart) open(ctx context.Context, s *Server) error {
-	p.tokens.HTTP, p.patience, p.counts = s.http, 10*time.Second, map[string]store.CacheCount{}
+	p.tokens.HTTP, p.patience, p.now = s.http, 10*time.Second, time.Now
+	p.counts, p.dayCounts = map[string]store.CacheCount{}, map[string]map[string]store.CacheCount{}
 	sealed, err := s.db.Get(ctx, cacheS3)
 	if errors.Is(err, store.ErrNotFound) {
 		p.s3 = cacheindex.S3Key{ID: id.New("runherd"), Secret: id.Secret()}
@@ -140,29 +145,54 @@ func (p *cachePart) clean(ctx context.Context, s *Server) {
 	}
 }
 
-// count adds to the statistics.
+func (p *cachePart) utcDay() string {
+	now := p.now
+	if now == nil {
+		now = time.Now
+	}
+	return now().UTC().Format(time.DateOnly)
+}
+
+// count adds to the statistics for the current UTC day.
 func (p *cachePart) count(repo string, hits, misses int64) {
+	day := p.utcDay()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	n := p.counts[repo]
-	p.counts[repo] = store.CacheCount{Hits: n.Hits + hits, Misses: n.Misses + misses}
+	p.addCount(day, repo, hits, misses)
+}
+
+func (p *cachePart) addCount(day, repo string, hits, misses int64) {
+	if p.dayCounts == nil {
+		p.dayCounts = map[string]map[string]store.CacheCount{}
+	}
+	repos := p.dayCounts[day]
+	if repos == nil {
+		repos = map[string]store.CacheCount{}
+		p.dayCounts[day] = repos
+	}
+	n := repos[repo]
+	repos[repo] = store.CacheCount{Hits: n.Hits + hits, Misses: n.Misses + misses}
 }
 
 // write moves the statistics to the database. Not for each lookup: a build can make
 // thousands of them, and each would wait for the disk.
 func (p *cachePart) write(ctx context.Context, s *Server) {
 	p.mu.Lock()
-	counts := p.counts
-	p.counts = map[string]store.CacheCount{}
+	counts := p.dayCounts
+	p.dayCounts = map[string]map[string]store.CacheCount{}
 	p.mu.Unlock()
 	if len(counts) == 0 {
 		return
 	}
-	if err := s.db.CountCache(ctx, counts); err != nil {
+	if err := s.db.CountCacheByDay(ctx, counts); err != nil {
 		s.log.Warn("could not write the statistics of the cache", "error", err)
-		for repo, n := range counts {
-			p.count(repo, n.Hits, n.Misses)
+		p.mu.Lock()
+		for day, repos := range counts {
+			for repo, n := range repos {
+				p.addCount(day, repo, n.Hits, n.Misses)
+			}
 		}
+		p.mu.Unlock()
 	}
 }
 
@@ -348,8 +378,19 @@ func (s *Server) cacheObjectGet(ctx context.Context, a *store.Agent, in *api.Obj
 	}
 	// gitlab-runner may ask with HEAD first, then for one byte, and fetch a large
 	// object in pieces. Every download has one request for its beginning.
-	part := in.Header["range"]
-	if in.Method == http.MethodHead || part == "bytes=0-0" || part != "" && !strings.HasPrefix(part, "bytes=0-") {
+	part := strings.ToLower(strings.TrimSpace(in.Header["range"]))
+	if in.Method == http.MethodHead || part == "bytes=0-0" {
+		if err := s.db.CheckLead(ctx); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+	if part != "" && !strings.HasPrefix(part, "bytes=0-") {
+		// Record use on continuation/non-zero-start GETs so an unsigned Range
+		// header cannot skip UseCache retention updates.
+		if out.Entry != nil {
+			return out, s.db.UseCache(ctx, e)
+		}
 		if err := s.db.CheckLead(ctx); err != nil {
 			return nil, err
 		}

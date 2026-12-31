@@ -1186,3 +1186,166 @@ func TestCacheForGitLab(t *testing.T) {
 		})
 	}
 }
+
+func TestCacheCommitRetryAndConcurrentObjects(t *testing.T) {
+	t.Parallel()
+	cacheTest(t, func(t *testing.T, s *cacheServer) {
+		ctx := t.Context()
+		token := s.github.Token(t, nil)
+		one, two := s.cacheMachine("one", "https://192.0.2.1:7444"), s.cacheMachine("two", "https://192.0.2.2:7444")
+		vm := one.confirmed(cachePush("my-org/site", "1001"))
+
+		// B-M35: retrying commit with identical parameters returns the original entry ID.
+		res, err := one.reserve(vm, token, "retry-key")
+		if err != nil {
+			t.Fatal(err)
+		}
+		commitReq := api.CacheCommitRequest{Instance: vm, Upload: res.Upload, Digest: cacheSum("payload"), Size: 7}
+		var first, retry api.CacheCommitResponse
+		if _, err := one.Do(ctx, http.MethodPost, "/agent/v1/cache/commit", commitReq, &first); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := one.Do(ctx, http.MethodPost, "/agent/v1/cache/commit", commitReq, &retry); err != nil {
+			t.Fatalf("retried commit failed: %v", err)
+		}
+		if first.EntryID == 0 || retry.EntryID != first.EntryID {
+			t.Fatalf("first=%+v retry=%+v, want identical non-zero EntryID", first, retry)
+		}
+		bad := commitReq
+		bad.Digest = cacheSum("other")
+		if _, err := one.Do(ctx, http.MethodPost, "/agent/v1/cache/commit", bad, &retry); cacheCode(err) != api.CodeNotFound {
+			t.Fatalf("mismatched retry got %v, want not_found", err)
+		}
+
+		// B-M36: concurrent GitLab PUT reservations do not cancel each other.
+		const path = "/runherd/project/42/shared-obj"
+		r1, err := one.object(http.MethodPut, path, map[string]string{"content-type": "application/octet-stream"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r2, err := two.object(http.MethodPut, path, map[string]string{"content-type": "application/octet-stream"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := two.Do(ctx, http.MethodPost, "/agent/v1/cache/abort", api.CacheAbortRequest{Upload: r2.Upload}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := one.commit("", r1.Upload, cacheSum("winner"), 6); err != nil {
+			t.Fatalf("first PUT failed after concurrent PUT aborted: %v", err)
+		}
+		got, err := one.object(http.MethodGet, path, nil)
+		if err != nil || got.Entry == nil || got.Entry.Digest != cacheSum("winner") {
+			t.Fatalf("GET after survivor commit = %+v, %v", got, err)
+		}
+	})
+}
+
+func TestCacheWriteOnlyTokenNoSharedRead(t *testing.T) {
+	t.Parallel()
+	cacheTest(t, func(t *testing.T, s *cacheServer) {
+		one := s.cacheMachine("one", "")
+		otherVM := one.confirmed(cachePush("my-org/other", "2"))
+		otherTok := s.github.Token(t, map[string]any{"repository_id": "2"})
+		one.save(otherVM, otherTok, "shared-k", "secret-shared")
+
+		siteVM := one.confirmed(cachePush("my-org/site", "1001"))
+		writeOnly := s.github.Token(t, map[string]any{"ac": cachetest.Access("refs/heads/main", 2)})
+		readOnly := s.github.Token(t, map[string]any{"ac": cachetest.Access("refs/heads/main", 1)})
+
+		one.finds("write-only token must not read shared cache", siteVM, writeOnly, "", "shared-k")
+		one.finds("read-only token reads shared cache", siteVM, readOnly, "secret-shared", "shared-k")
+	}, func(c *config.Server) {
+		c.Cache.Scope = "organization"
+	})
+}
+
+func TestCacheObjectUnsignedRangeUseCache(t *testing.T) {
+	t.Parallel()
+	cacheTest(t, func(t *testing.T, s *cacheServer) {
+		ctx := t.Context()
+		one := s.cacheMachine("one", "")
+		const path = "/runherd/project/9/obj"
+		r, err := one.object(http.MethodPut, path, map[string]string{"content-type": "application/octet-stream"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := one.commit("", r.Upload, cacheSum("data"), 4); err != nil {
+			t.Fatal(err)
+		}
+		used := func() time.Time {
+			t.Helper()
+			e, err := s.db.CacheEntries(ctx, "project/9", 1)
+			if err != nil || len(e) != 1 {
+				t.Fatalf("entries = %v, %v", e, err)
+			}
+			return e[0].UsedAt
+		}
+		backdate := func() time.Time {
+			t.Helper()
+			if _, err := s.raw.ExecContext(ctx, "UPDATE cache_entries SET used_at = used_at - 7200000"); err != nil {
+				t.Fatal(err)
+			}
+			return used()
+		}
+
+		// Single-byte probe does not count as use or hit.
+		before := backdate()
+		if _, err := one.object(http.MethodGet, path, nil, "range", "bytes=0-0"); err != nil {
+			t.Fatal(err)
+		}
+		if !used().Equal(before) {
+			t.Error("bytes=0-0 probe unexpectedly updated used_at")
+		}
+
+		// Non-zero-start Range GET updates used_at so unsigned Range cannot bypass retention.
+		if _, err := one.object(http.MethodGet, path, nil, "range", "bytes=1-3"); err != nil {
+			t.Fatal(err)
+		}
+		if !used().After(before) {
+			t.Error("non-zero-start Range GET did not update used_at")
+		}
+		s.cache.write(ctx, s.Server)
+		if sum, err := s.db.CacheSummary(ctx, 1); err != nil || sum.Hits != 0 || sum.Misses != 0 {
+			t.Errorf("summary = %+v, %v, want Hits=0 Misses=0", sum, err)
+		}
+	})
+}
+
+func TestCacheStatsUTCDayBoundary(t *testing.T) {
+	t.Parallel()
+	cacheTest(t, func(t *testing.T, s *cacheServer) {
+		ctx := t.Context()
+		t1 := time.Date(2026, 12, 30, 23, 59, 50, 0, time.UTC)
+		t2 := time.Date(2026, 12, 31, 0, 0, 10, 0, time.UTC)
+		now := t1
+		s.cache.now = func() time.Time { return now }
+		s.cache.count("my-org/site", 2, 1)
+
+		// Flush after UTC midnight: counts must remain on 2026-12-30.
+		now = t2
+		s.cache.write(ctx, s.Server)
+		var day string
+		var hits, misses int64
+		if err := s.raw.QueryRowContext(ctx, "SELECT day, hits, misses FROM cache_days WHERE repo = 'my-org/site'").Scan(&day, &hits, &misses); err != nil {
+			t.Fatal(err)
+		}
+		if day != "2026-12-30" || hits != 2 || misses != 1 {
+			t.Fatalf("cache_days = (%s, %d, %d), want (2026-12-30, 2, 1)", day, hits, misses)
+		}
+
+		// Failed flush retains original day when retried on the next day.
+		now = t1
+		s.cache.count("my-org/other", 1, 0)
+		now = t2
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		s.cache.write(cancelled, s.Server)
+		s.cache.write(ctx, s.Server)
+		if err := s.raw.QueryRowContext(ctx, "SELECT day, hits, misses FROM cache_days WHERE repo = 'my-org/other'").Scan(&day, &hits, &misses); err != nil {
+			t.Fatal(err)
+		}
+		if day != "2026-12-30" || hits != 1 || misses != 0 {
+			t.Fatalf("retried cache_days = (%s, %d, %d), want (2026-12-30, 1, 0)", day, hits, misses)
+		}
+	})
+}

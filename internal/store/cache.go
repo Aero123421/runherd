@@ -75,6 +75,12 @@ const (
 	// so lost-entry deletion (ORDER BY id) and capacity eviction cannot deadlock
 	// each other. It shares the "rher" prefix with lockLead, lockMigrate, and lockAudit.
 	lockCacheExpire = 0x7268657200000004
+	// cacheCommitPrefix stores short-lived idempotency receipts in kv so a
+	// retried CommitCache after a lost response or leader failover returns the
+	// same entry ID without altering the existing schema.
+	cacheCommitPrefix = "cache.commit/"
+	// cacheCommitReceiptTTL bounds how long commit receipts stay valid for retries.
+	cacheCommitReceiptTTL = 5 * time.Minute
 )
 
 // CacheScope is a place entries can be read from: what one ref of one
@@ -113,14 +119,25 @@ var ErrUploads = errors.New("too many unfinished uploads")
 const entryColumns = "id, kind, repo, scope, key, version, digest, size, meta, created_at, used_at"
 
 func scanEntry(row interface{ Scan(...any) error }) (*api.CacheEntry, error) {
+	e, _, err := scanEntryRaw(row)
+	return e, err
+}
+
+func scanEntryRaw(row interface{ Scan(...any) error }) (*api.CacheEntry, int64, error) {
 	e := &api.CacheEntry{}
 	var meta string
 	var created, used int64
 	if err := row.Scan(&e.ID, &e.Kind, &e.Repo, &e.Scope, &e.Key, &e.Version, &e.Digest, &e.Size, &meta, &created, &used); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	e.CreatedAt, e.UsedAt = fromMS(created), fromMS(used)
-	return e, json.Unmarshal([]byte(meta), &e.Meta)
+	return e, created, json.Unmarshal([]byte(meta), &e.Meta)
+}
+
+type cacheCursor struct {
+	created int64
+	id      int64
+	set     bool
 }
 
 // find returns the best entry for a key: an exact match before the newest entry
@@ -128,6 +145,7 @@ func scanEntry(row interface{ Scan(...any) error }) (*api.CacheEntry, error) {
 // repository that wrote an entry. An entry whose bytes nobody can deliver, which
 // is when deliver fails with ErrNotFound, leaves its place to the next one.
 func (s *Store) find(ctx context.Context, where string, args []any, key string, allowed func(repo string) bool, deliver func(digest string) error) (*api.CacheEntry, error) {
+	var tried map[string]struct{}
 	for _, match := range []struct {
 		where string
 		args  []any
@@ -135,41 +153,81 @@ func (s *Store) find(ctx context.Context, where string, args []any, key string, 
 		{" AND key = ?", []any{key}},
 		{" AND key > ? AND key < ?", []any{key, key + string(utf8.MaxRune)}}, // starts with it
 	} {
-		entries, err := s.newest(ctx, where+match.where, slices.Concat(args, match.args), allowed)
-		if err != nil {
-			return nil, err
-		}
-		for _, e := range entries {
-			if err := deliver(e.Digest); !errors.Is(err, ErrNotFound) {
-				return e, err
+		matchWhere := where + match.where
+		matchArgs := slices.Concat(args, match.args)
+		var cur cacheCursor
+		for {
+			entries, next, more, err := s.newest(ctx, matchWhere, matchArgs, allowed, cur)
+			if err != nil {
+				return nil, err
 			}
+			for _, e := range entries {
+				if _, seen := tried[e.Digest]; seen {
+					continue
+				}
+				if err := deliver(e.Digest); !errors.Is(err, ErrNotFound) {
+					return e, err
+				}
+				if tried == nil {
+					tried = map[string]struct{}{}
+				}
+				tried[e.Digest] = struct{}{}
+			}
+			if !more {
+				break
+			}
+			cur = next
 		}
 	}
 	return nil, ErrNotFound
 }
 
-// newest returns the newest entries that are allowed, as many as a lookup tries.
-func (s *Store) newest(ctx context.Context, where string, args []any, allowed func(repo string) bool) ([]*api.CacheEntry, error) {
-	query := "SELECT " + entryColumns + " FROM cache_entries WHERE " + where + " ORDER BY created_at DESC, id DESC"
-	if allowed == nil {
-		query += " LIMIT " + strconv.Itoa(maxTries)
-	}
-	rows, err := s.db.QueryContext(ctx, s.sql(query), args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
+// newest returns up to a page of allowed entries starting strictly after cur
+// in (created_at DESC, id DESC) order. It closes the DB cursor before returning
+// so callers can run deliver lookups without holding an open result set.
+func (s *Store) newest(ctx context.Context, where string, args []any, allowed func(repo string) bool, cur cacheCursor) ([]*api.CacheEntry, cacheCursor, bool, error) {
 	var out []*api.CacheEntry
-	for len(out) < maxTries && rows.Next() {
-		e, err := scanEntry(rows)
-		if err != nil {
-			return nil, err
+	for len(out) < maxTries {
+		if err := ctx.Err(); err != nil {
+			return nil, cur, false, err
 		}
-		if allowed == nil || allowed(e.Repo) {
-			out = append(out, e)
+		queryWhere, queryArgs := where, args
+		if cur.set {
+			queryWhere += " AND (created_at < ? OR (created_at = ? AND id < ?))"
+			queryArgs = append(slices.Clone(args), cur.created, cur.created, cur.id)
+		}
+		query := "SELECT " + entryColumns + " FROM cache_entries WHERE " + queryWhere + " ORDER BY created_at DESC, id DESC LIMIT " + strconv.Itoa(maxTries)
+		rows, err := s.db.QueryContext(ctx, s.sql(query), queryArgs...)
+		if err != nil {
+			return nil, cur, false, err
+		}
+		scanned := 0
+		for rows.Next() {
+			scanned++
+			if err := ctx.Err(); err != nil {
+				rows.Close()
+				return nil, cur, false, err
+			}
+			e, created, err := scanEntryRaw(rows)
+			if err != nil {
+				rows.Close()
+				return nil, cur, false, err
+			}
+			cur = cacheCursor{created: created, id: e.ID, set: true}
+			if allowed == nil || allowed(e.Repo) {
+				out = append(out, e)
+			}
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, cur, false, err
+		}
+		if scanned < maxTries {
+			return out, cur, false, nil
 		}
 	}
-	return out, rows.Err()
+	return out, cur, true, nil
 }
 
 // FindCache returns the best entry the way GitHub documents it: scopes in order,
@@ -242,13 +300,22 @@ func (s *Store) ReserveCache(ctx context.Context, u *CacheUpload) error {
 			return err
 		}
 		where, args := " WHERE kind = ? AND repo_id = ? AND scope = ? AND version = ? AND key = ?", []any{string(e.Kind), u.RepoID, e.Scope, e.Version, e.Key}
-		old, whose := "DELETE FROM cache_uploads"+where, args
-		if !u.Replace {
-			// The same VM asks again when it did not get the first answer.
-			old, whose = old+" AND instance_id = ?", append(args, u.Instance)
-		}
-		if _, err := q.ExecContext(ctx, s.sql(old), whose...); err != nil {
-			return err
+		// Concurrent object PUTs share no reservation slot so an aborted later PUT
+		// never deletes an earlier in-flight upload; CommitCache normalizes scope and
+		// version back to empty strings so the last committed upload wins.
+		concurrentObject := u.Replace && e.Kind == api.CacheObject
+		uploadScope := e.Scope
+		if concurrentObject {
+			uploadScope = u.ID
+		} else {
+			old, whose := "DELETE FROM cache_uploads"+where, args
+			if !u.Replace {
+				// The same VM asks again when it did not get the first answer.
+				old, whose = old+" AND instance_id = ?", append(args, u.Instance)
+			}
+			if _, err := q.ExecContext(ctx, s.sql(old), whose...); err != nil {
+				return err
+			}
 		}
 		var open int
 		if err := q.QueryRowContext(ctx, s.sql("SELECT COUNT(*) FROM cache_uploads WHERE instance_id = ? AND agent_id = ?"), u.Instance, u.Agent).Scan(&open); err != nil {
@@ -258,7 +325,7 @@ func (s *Store) ReserveCache(ctx context.Context, u *CacheUpload) error {
 			return ErrUploads
 		}
 		_, err := q.ExecContext(ctx, s.sql("INSERT INTO cache_uploads (id, agent_id, instance_id, kind, repo_id, scope, key, version, repo, shared, meta, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
-			u.ID, u.Agent, u.Instance, string(e.Kind), u.RepoID, e.Scope, e.Key, e.Version, e.Repo, u.Shared, string(meta), ms(u.Until))
+			u.ID, u.Agent, u.Instance, string(e.Kind), u.RepoID, uploadScope, e.Key, e.Version, e.Repo, u.Shared, string(meta), ms(u.Until))
 		if err != nil || u.Replace {
 			return s.wrap(err)
 		}
@@ -275,23 +342,56 @@ func (s *Store) ReserveCache(ctx context.Context, u *CacheUpload) error {
 	})
 }
 
+type cacheCommitReceipt struct {
+	Agent     string        `json:"agent"`
+	Instance  string        `json:"instance"`
+	Digest    string        `json:"digest"`
+	Size      int64         `json:"size"`
+	EntryID   int64         `json:"entry_id"`
+	Kind      api.CacheKind `json:"kind"`
+	ExpiresAt int64         `json:"expires_at"`
+}
+
 // CommitCache turns a reservation into an entry and records that the agent has
-// the bytes. A reservation serves once, and only those who hold it.
+// the bytes. A reservation serves once, and only those who hold it. Retrying a
+// committed upload with identical parameters returns the original entry ID and
+// kind while its short-lived receipt remains valid.
 func (s *Store) CommitCache(ctx context.Context, upload, instance, agent, digest string, size int64) (*api.CacheEntry, error) {
 	e := &api.CacheEntry{Digest: digest, Size: size}
 	err := s.tx(ctx, func(q querier) error {
+		now := s.now()
 		var repoID, shared, meta string
 		// Deleting comes first, so that of two commits at the same moment one
 		// finds nothing.
-		if err := q.QueryRowContext(ctx, s.sql(`DELETE FROM cache_uploads WHERE id = ? AND instance_id = ? AND agent_id = ? AND expires_at >= ?
-			RETURNING kind, repo_id, scope, key, version, repo, shared, meta`), upload, instance, agent, ms(s.now())).
-			Scan(&e.Kind, &repoID, &e.Scope, &e.Key, &e.Version, &e.Repo, &shared, &meta); err != nil {
+		err := q.QueryRowContext(ctx, s.sql(`DELETE FROM cache_uploads WHERE id = ? AND instance_id = ? AND agent_id = ? AND expires_at >= ?
+			RETURNING kind, repo_id, scope, key, version, repo, shared, meta`), upload, instance, agent, ms(now)).
+			Scan(&e.Kind, &repoID, &e.Scope, &e.Key, &e.Version, &e.Repo, &shared, &meta)
+		if errors.Is(err, sql.ErrNoRows) {
+			if upload != "" {
+				var raw []byte
+				if rErr := q.QueryRowContext(ctx, s.sql("SELECT value FROM kv WHERE id = ?"), cacheCommitPrefix+upload).Scan(&raw); rErr == nil {
+					var r cacheCommitReceipt
+					if json.Unmarshal(raw, &r) == nil && r.ExpiresAt >= ms(now) &&
+						r.Agent == agent && r.Instance == instance && r.Digest == digest && r.Size == size {
+						e.ID, e.Kind = r.EntryID, r.Kind
+						return nil
+					}
+				} else if !errors.Is(rErr, sql.ErrNoRows) {
+					return rErr
+				}
+			}
+			return ErrNotFound
+		}
+		if err != nil {
 			return s.wrap(err)
+		}
+		if e.Kind == api.CacheObject {
+			e.Scope, e.Version = "", ""
 		}
 		if err := json.Unmarshal([]byte(meta), &e.Meta); err != nil {
 			return err
 		}
-		e.CreatedAt = s.now().Truncate(time.Millisecond)
+		e.CreatedAt = now.Truncate(time.Millisecond)
 		e.UsedAt = e.CreatedAt
 		if s.postgres {
 			// Lock both lost entries sharing this digest and any existing entry
@@ -319,8 +419,23 @@ func (s *Store) CommitCache(ctx context.Context, upload, instance, agent, digest
 			digest, agent, size); err != nil {
 			return err
 		}
-		_, err := q.ExecContext(ctx, s.sql("UPDATE cache_blobs SET unused_since = 0 WHERE digest = ? AND unused_since > 0"), digest)
-		return err
+		if _, err := q.ExecContext(ctx, s.sql("UPDATE cache_blobs SET unused_since = 0 WHERE digest = ? AND unused_since > 0"), digest); err != nil {
+			return err
+		}
+		if upload != "" {
+			receipt, err := json.Marshal(cacheCommitReceipt{
+				Agent: agent, Instance: instance, Digest: digest, Size: size,
+				EntryID: e.ID, Kind: e.Kind, ExpiresAt: ms(now.Add(cacheCommitReceiptTTL)),
+			})
+			if err != nil {
+				return err
+			}
+			if _, err := q.ExecContext(ctx, s.sql("INSERT INTO kv (id, value) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET value = excluded.value"),
+				cacheCommitPrefix+upload, receipt); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	return e, err
 }
@@ -744,7 +859,7 @@ func (s *Store) ExpireCache(ctx context.Context, before time.Time, maxBytes, max
 				SELECT id, SUM(size) OVER latest AS total, ROW_NUMBER() OVER latest AS n FROM cache_entries WINDOW latest AS (PARTITION BY repo_id ORDER BY used_at DESC, id DESC)
 			) AS sums WHERE total > ? OR n > ?)`, []any{maxBytes, maxEntries}},
 			{"UPDATE cache_blobs SET unused_since = ? WHERE unused_since = 0 AND NOT EXISTS (SELECT 1 FROM cache_entries e WHERE e.digest = cache_blobs.digest)", []any{ms(now)}},
-			{"DELETE FROM cache_days WHERE day < ?", []any{now.Add(-90 * 24 * time.Hour).Format(time.DateOnly)}},
+			{"DELETE FROM cache_days WHERE day < ?", []any{now.UTC().Add(-90 * 24 * time.Hour).Format(time.DateOnly)}},
 		} {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -761,7 +876,7 @@ func (s *Store) ExpireCache(ctx context.Context, before time.Time, maxBytes, max
 				total += n
 			}
 		}
-		return nil
+		return s.pruneCommitReceipts(ctx, q, now)
 	})
 	if err != nil {
 		return 0, err
@@ -985,15 +1100,78 @@ func (s *Store) expireCachePG(ctx context.Context, now, before time.Time, maxByt
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if _, err := t.ExecContext(ctx, "DELETE FROM cache_days WHERE day < $1", now.Add(-90*24*time.Hour).Format(time.DateOnly)); err != nil {
+		if _, err := t.ExecContext(ctx, "DELETE FROM cache_days WHERE day < $1", now.UTC().Add(-90*24*time.Hour).Format(time.DateOnly)); err != nil {
 			return err
 		}
-		return nil
+		return s.pruneCommitReceipts(ctx, t, now)
 	})
 	if err != nil {
 		return 0, err
 	}
 	return total, nil
+}
+
+func (s *Store) pruneCommitReceipts(ctx context.Context, q querier, now time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	cutoff := ms(now)
+	rows, err := q.QueryContext(ctx, s.sql("SELECT id, value FROM kv WHERE id LIKE ?"), cacheCommitPrefix+"%")
+	if err != nil {
+		return err
+	}
+	var expired []string
+	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		var id string
+		var raw []byte
+		if err := rows.Scan(&id, &raw); err != nil {
+			rows.Close()
+			return err
+		}
+		var r cacheCommitReceipt
+		if json.Unmarshal(raw, &r) != nil || r.ExpiresAt < cutoff {
+			expired = append(expired, id)
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil || len(expired) == 0 {
+		return err
+	}
+	if s.postgres {
+		for len(expired) > 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			n := min(len(expired), pgInventoryBatch)
+			chunk := expired[:n]
+			expired = expired[n:]
+			if _, err := q.ExecContext(ctx, "DELETE FROM kv WHERE id = ANY($1::text[])", chunk); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for len(expired) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n := min(len(expired), sqliteInventoryDeleteBatch)
+		chunk := expired[:n]
+		expired = expired[n:]
+		args := make([]any, n)
+		for i, id := range chunk {
+			args[i] = id
+		}
+		if _, err := q.ExecContext(ctx, "DELETE FROM kv WHERE id IN ("+marks(n)+")", args...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // PurgeCache deletes entries of a repository, or of all if repo is empty, and of
@@ -1027,15 +1205,25 @@ func (s *Store) CacheEntries(ctx context.Context, repo string, limit int) ([]*ap
 // CacheCount is how many lookups found something, and how many did not.
 type CacheCount struct{ Hits, Misses int64 }
 
-// CountCache adds lookups to the day of each repository.
+// CountCache adds lookups to the current UTC day of each repository.
 func (s *Store) CountCache(ctx context.Context, repos map[string]CacheCount) error {
-	day := s.now().Format(time.DateOnly)
+	if len(repos) == 0 {
+		return nil
+	}
+	day := s.now().UTC().Format(time.DateOnly)
+	return s.CountCacheByDay(ctx, map[string]map[string]CacheCount{day: repos})
+}
+
+// CountCacheByDay adds lookups to the specified UTC days of each repository.
+func (s *Store) CountCacheByDay(ctx context.Context, days map[string]map[string]CacheCount) error {
 	return s.tx(ctx, func(q querier) error {
-		for repo, n := range repos {
-			if _, err := q.ExecContext(ctx, s.sql(`INSERT INTO cache_days (day, repo, hits, misses) VALUES (?, ?, ?, ?)
-				ON CONFLICT (day, repo) DO UPDATE SET hits = cache_days.hits + excluded.hits, misses = cache_days.misses + excluded.misses`),
-				day, repo, n.Hits, n.Misses); err != nil {
-				return err
+		for day, repos := range days {
+			for repo, n := range repos {
+				if _, err := q.ExecContext(ctx, s.sql(`INSERT INTO cache_days (day, repo, hits, misses) VALUES (?, ?, ?, ?)
+					ON CONFLICT (day, repo) DO UPDATE SET hits = cache_days.hits + excluded.hits, misses = cache_days.misses + excluded.misses`),
+					day, repo, n.Hits, n.Misses); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
@@ -1066,7 +1254,7 @@ func (s *Store) CacheSummary(ctx context.Context, days int) (*api.CacheSummary, 
 	}
 	rows.Close()
 	err = s.db.QueryRowContext(ctx, s.sql("SELECT CAST(COALESCE(SUM(hits), 0) AS BIGINT), CAST(COALESCE(SUM(misses), 0) AS BIGINT) FROM cache_days WHERE day > ?"),
-		s.now().Add(-time.Duration(days)*24*time.Hour).Format(time.DateOnly)).Scan(&out.Hits, &out.Misses)
+		s.now().UTC().Add(-time.Duration(days)*24*time.Hour).Format(time.DateOnly)).Scan(&out.Hits, &out.Misses)
 	return out, err
 }
 
