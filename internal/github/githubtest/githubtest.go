@@ -1009,9 +1009,12 @@ func (s *Server) openSession(w http.ResponseWriter, r *http.Request, v *set) {
 		reply(w, http.StatusConflict, exception("The runner scale set "+v.Name+" already has an active session for owner "+v.session.OwnerName+"."))
 		return
 	}
-	v.polled = time.Now()
 	var in scaleset.RunnerScaleSetSession
-	_ = json.NewDecoder(r.Body).Decode(&in)
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		reply(w, http.StatusBadRequest, exception("bad request"))
+		return
+	}
+	v.polled = time.Now()
 	v.session = &scaleset.RunnerScaleSetSession{
 		SessionID: uuid.New(), OwnerName: in.OwnerName, RunnerScaleSet: &v.RunnerScaleSet,
 		MessageQueueURL: fmt.Sprintf("%s/queue/%d", s.URL, v.ID), MessageQueueAccessToken: uuid.NewString(),
@@ -1088,7 +1091,10 @@ func (s *Server) acquire(w http.ResponseWriter, r *http.Request, v *set) {
 		return
 	}
 	var ids []int64
-	_ = json.NewDecoder(r.Body).Decode(&ids)
+	if err := json.NewDecoder(r.Body).Decode(&ids); err != nil {
+		reply(w, http.StatusBadRequest, exception("bad request"))
+		return
+	}
 	got := []int64{}
 	for _, j := range s.jobs {
 		if j.set == v && j.state == "available" && slices.Contains(ids, int64(j.id)) {
@@ -1110,7 +1116,11 @@ type jit struct {
 
 func (s *Server) generateJIT(w http.ResponseWriter, r *http.Request, v *set) {
 	var in scaleset.RunnerScaleSetJitRunnerSetting
-	_ = json.NewDecoder(r.Body).Decode(&in)
+	// An interrupted request must not leave a runner with no name to look up.
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Name == "" {
+		reply(w, http.StatusBadRequest, exception("bad request"))
+		return
+	}
 	for _, other := range s.runners {
 		if other.name == in.Name {
 			reply(w, http.StatusConflict, map[string]string{"typeName": "GitHub.DistributedTask.WebApi.TaskAgentExistsException, AgentExistsException", "message": "runner exists"})
