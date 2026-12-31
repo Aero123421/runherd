@@ -1225,6 +1225,8 @@ func TestMismatchedTiersOnLoad(t *testing.T) {
 					t.Errorf("expected blob on ssd after Pin, got %q (wantInitial=%s)", got, tc.wantFinal)
 				}
 				release()
+				// Dropping the last pin schedules removal of the .new link.
+				synctest.Wait()
 				consistent(t, s)
 			})
 		})
@@ -1252,6 +1254,7 @@ func TestMismatchedTiersOnLoad(t *testing.T) {
 				t.Errorf("ssd1=%v ssd2=%v", files(t, ssd1), files(t, ssd2))
 			}
 			release()
+			synctest.Wait()
 			consistent(t, s)
 		})
 	})
@@ -1278,6 +1281,7 @@ func TestMismatchedTiersOnLoad(t *testing.T) {
 				t.Errorf("corrupt HDD copy remained: %v", files(t, slow))
 			}
 			release()
+			synctest.Wait()
 			consistent(t, s)
 		})
 	})

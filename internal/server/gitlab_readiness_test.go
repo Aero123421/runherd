@@ -440,16 +440,15 @@ func TestGitLabUpkeepRacesPreserveHealthyVMs(t *testing.T) {
 	t.Run("paused upkeep respects unpause and Started after snapshot", func(t *testing.T) {
 		vmID, inst := newAssigned(t, "det-pause")
 		t.Cleanup(func() { _ = s.fleet.Pause(context.WithoutCancel(t.Context()), nil) })
-		if err := s.fleet.Pause(t.Context(), &api.Pause{Reason: "maintenance"}); err != nil {
-			t.Fatal(err)
-		}
+		// Plan from a paused snapshot. Pausing the live fleet while the VM is
+		// idle would let the server's own upkeep end it before we apply the plan.
 		now := time.Now()
 		actions := s.gitlab.planUpkeep([]store.Instance{inst}, true, now, now)
 		if len(actions) != 1 || actions[0].kind != actPaused {
 			t.Fatalf("planned actions = %+v, want single actPaused", actions)
 		}
-		if err := s.fleet.Pause(t.Context(), nil); err != nil {
-			t.Fatal(err)
+		if s.fleet.Paused() != nil {
+			t.Fatal("expected an unpaused fleet when applying the stale plan")
 		}
 		if err := s.gitlab.applyUpkeep(t.Context(), actions, now); err != nil {
 			t.Fatal(err)
@@ -458,15 +457,11 @@ func TestGitLabUpkeepRacesPreserveHealthyVMs(t *testing.T) {
 			t.Fatalf("VM ended after unpause: %+v (ok=%t)", got, ok)
 		}
 
-		// Pause again, plan actPaused, then start VM before apply.
-		if err := s.fleet.Pause(t.Context(), &api.Pause{Reason: "maintenance"}); err != nil {
+		// Apply the same snapshot with a live pause and a job that has started.
+		if err := s.fleet.Started(t.Context(), vmID, ""); err != nil {
 			t.Fatal(err)
 		}
-		actions = s.gitlab.planUpkeep([]store.Instance{inst}, true, now, now)
-		if len(actions) != 1 || actions[0].kind != actPaused {
-			t.Fatalf("planned actions = %+v, want single actPaused", actions)
-		}
-		if err := s.fleet.Started(t.Context(), vmID, ""); err != nil {
+		if err := s.fleet.Pause(t.Context(), &api.Pause{Reason: "maintenance"}); err != nil {
 			t.Fatal(err)
 		}
 		if err := s.gitlab.applyUpkeep(t.Context(), actions, now); err != nil {
