@@ -505,8 +505,8 @@ func TestRecoveryConservativeAndSafeOrphanCleanup(t *testing.T) {
 			}, nil
 		}, nil)
 		must(t, err)
-		if b.guests["vm-a"].qemu != nil || !b.guests["vm-a"].unverified {
-			t.Fatalf("vm-a should not steal vm-b process: %+v", b.guests["vm-a"])
+		if b.guests["vm-a"].qemu != nil || !b.guests["vm-a"].unverified || b.guests["vm-a"].number != 0 {
+			t.Fatalf("vm-a should not steal vm-b process or number: %+v", b.guests["vm-a"])
 		}
 		if b.guests["vm-b"].qemu != p || !b.guests["vm-b"].unrecoverable {
 			t.Fatalf("vm-b should claim its own survivor: %+v", b.guests["vm-b"])
@@ -644,4 +644,309 @@ func TestDestroyStopsNewlyMatchedSurvivorAndExtras(t *testing.T) {
 	if s, err := pollProcess(extra); err != nil || s != processGone {
 		t.Fatalf("extra process still alive after Destroy: state=%v err=%v", s, err)
 	}
+}
+
+func TestConflictingStaleVMJSONDoesNotCloseLiveVMTAP(t *testing.T) {
+	recordClose := func(b *Backend) *[]int {
+		var mu sync.Mutex
+		var closed []int
+		b.closeNet = func(number int) error {
+			mu.Lock()
+			closed = append(closed, number)
+			mu.Unlock()
+			return nil
+		}
+		return &closed
+	}
+
+	t.Run("stale vm-a before unrecoverable vm-b leaves vm-b network intact", func(t *testing.T) {
+		dir := t.TempDir()
+		vmA := filepath.Join(dir, "vm-a")
+		vmB := filepath.Join(dir, "vm-b")
+		must(t, os.MkdirAll(vmA, 0o700))
+		must(t, os.MkdirAll(vmB, 0o700))
+		rec, err := json.Marshal(record{Number: 4, Address: "10.213.0.5/32"})
+		must(t, err)
+		must(t, os.WriteFile(filepath.Join(vmA, "vm.json"), rec, 0o600))
+		must(t, os.WriteFile(filepath.Join(vmA, "disk.qcow2"), []byte("stale"), 0o600))
+		must(t, os.WriteFile(filepath.Join(vmB, "disk.qcow2"), []byte("live"), 0o600))
+
+		p := startSleep(t)
+		pAdopted, err := os.FindProcess(p.Pid)
+		must(t, err)
+		log, _ := testLogger()
+		scan := func() (map[int]*survivor, error) {
+			proc, err := os.FindProcess(p.Pid)
+			if err != nil {
+				return nil, err
+			}
+			return map[int]*survivor{
+				4: {ident: procIdent{pid: p.Pid, number: 4}, proc: proc, files: []string{filepath.Join(vmB, "disk.qcow2")}},
+			}, nil
+		}
+		b, err := newBackend(testOptions(dir, "10.213.0.0/16", log), func() (map[int]*survivor, error) {
+			return map[int]*survivor{
+				4: {ident: procIdent{pid: pAdopted.Pid, number: 4}, proc: pAdopted, files: []string{filepath.Join(vmB, "disk.qcow2")}},
+			}, nil
+		}, nil)
+		must(t, err)
+		b.scan = scan
+		closed := recordClose(b)
+
+		ga := b.guests["vm-a"]
+		gb := b.guests["vm-b"]
+		if ga == nil || ga.number != 0 || ga.qemu != nil || !ga.unverified {
+			t.Fatalf("expected vm-a unverified with number 0, got %+v", ga)
+		}
+		if gb == nil || gb.number != 4 || gb.qemu != pAdopted || !gb.unrecoverable {
+			t.Fatalf("expected vm-b to own number 4 and survivor, got %+v", gb)
+		}
+
+		// Destroy(vm-a) must not close number 4 or disturb vm-b.
+		must(t, b.Destroy(context.Background(), "vm-a"))
+		if len(*closed) != 0 {
+			t.Fatalf("Destroy(vm-a) closed network numbers %v, want none", *closed)
+		}
+		if _, err := os.Stat(vmA); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("vm-a directory still exists: %v", err)
+		}
+		if s, err := pollProcess(p); err != nil || s != processRunning {
+			t.Fatalf("vm-b process should still be running: state=%v err=%v", s, err)
+		}
+		if b.guests["vm-b"].number != 4 {
+			t.Fatalf("vm-b number changed to %d", b.guests["vm-b"].number)
+		}
+
+		// Destroy(vm-b) must stop vm-b and release network number 4 without leaking it.
+		must(t, b.Destroy(context.Background(), "vm-b"))
+		if len(*closed) != 1 || (*closed)[0] != 4 {
+			t.Fatalf("Destroy(vm-b) closed %v, want [4]", *closed)
+		}
+		if s, err := pollProcess(p); err != nil || s != processGone {
+			t.Fatalf("vm-b process still alive after Destroy: state=%v err=%v", s, err)
+		}
+	})
+
+	t.Run("live a-vm before stale b-vm leaves a-vm network intact", func(t *testing.T) {
+		dir := t.TempDir()
+		liveDir := filepath.Join(dir, "a-vm")
+		staleDir := filepath.Join(dir, "b-vm")
+		must(t, os.MkdirAll(liveDir, 0o700))
+		must(t, os.MkdirAll(staleDir, 0o700))
+		rec, err := json.Marshal(record{Number: 4, Address: "10.213.0.5/32"})
+		must(t, err)
+		must(t, os.WriteFile(filepath.Join(liveDir, "vm.json"), rec, 0o600))
+		must(t, os.WriteFile(filepath.Join(staleDir, "vm.json"), rec, 0o600))
+		must(t, os.WriteFile(filepath.Join(liveDir, "disk.qcow2"), []byte("live"), 0o600))
+
+		p := startSleep(t)
+		pAdopted, err := os.FindProcess(p.Pid)
+		must(t, err)
+		log, _ := testLogger()
+		b, err := newBackend(testOptions(dir, "10.213.0.0/16", log), func() (map[int]*survivor, error) {
+			return map[int]*survivor{
+				4: {ident: procIdent{pid: pAdopted.Pid, number: 4}, proc: pAdopted, files: []string{filepath.Join(liveDir, "disk.qcow2")}},
+			}, nil
+		}, nil)
+		must(t, err)
+		b.scan = func() (map[int]*survivor, error) {
+			proc, err := os.FindProcess(p.Pid)
+			if err != nil {
+				return nil, err
+			}
+			return map[int]*survivor{
+				4: {ident: procIdent{pid: p.Pid, number: 4}, proc: proc, files: []string{filepath.Join(liveDir, "disk.qcow2")}},
+			}, nil
+		}
+		closed := recordClose(b)
+
+		ga := b.guests["a-vm"]
+		gb := b.guests["b-vm"]
+		if ga == nil || ga.number != 4 || ga.qemu != pAdopted {
+			t.Fatalf("expected a-vm to own number 4 and survivor, got %+v", ga)
+		}
+		if gb == nil || gb.number != 0 || gb.qemu != nil || !gb.unverified {
+			t.Fatalf("expected b-vm unverified with number 0, got %+v", gb)
+		}
+
+		must(t, b.Destroy(context.Background(), "b-vm"))
+		if len(*closed) != 0 {
+			t.Fatalf("Destroy(b-vm) closed network numbers %v, want none", *closed)
+		}
+		if s, err := pollProcess(p); err != nil || s != processRunning {
+			t.Fatalf("a-vm process should still be running: state=%v err=%v", s, err)
+		}
+
+		must(t, b.Destroy(context.Background(), "a-vm"))
+		if len(*closed) != 1 || (*closed)[0] != 4 {
+			t.Fatalf("Destroy(a-vm) closed %v, want [4]", *closed)
+		}
+	})
+
+	t.Run("stale vm-a with unverified survivor holds deletion and never closes number", func(t *testing.T) {
+		dir := t.TempDir()
+		vmA := filepath.Join(dir, "vm-a")
+		vmB := filepath.Join(dir, "vm-b")
+		must(t, os.MkdirAll(vmA, 0o700))
+		must(t, os.MkdirAll(vmB, 0o700))
+		rec, err := json.Marshal(record{Number: 4, Address: "10.213.0.5/32"})
+		must(t, err)
+		must(t, os.WriteFile(filepath.Join(vmA, "vm.json"), rec, 0o600))
+		must(t, os.WriteFile(filepath.Join(vmA, "disk.qcow2"), []byte("keep"), 0o600))
+		must(t, os.WriteFile(filepath.Join(vmB, "disk.qcow2"), []byte("live"), 0o600))
+
+		p := startSleep(t)
+		pAdopted, err := os.FindProcess(p.Pid)
+		must(t, err)
+		log, _ := testLogger()
+		b, err := newBackend(testOptions(dir, "10.213.0.0/16", log), func() (map[int]*survivor, error) {
+			return map[int]*survivor{
+				4: {
+					ident: procIdent{pid: pAdopted.Pid, number: 4},
+					proc:  pAdopted,
+					files: []string{filepath.Join(vmB, "disk.qcow2")},
+					fdErr: errors.New("permission denied"),
+				},
+			}, nil
+		}, nil)
+		must(t, err)
+		b.scan = func() (map[int]*survivor, error) {
+			proc, err := os.FindProcess(p.Pid)
+			if err != nil {
+				return nil, err
+			}
+			return map[int]*survivor{
+				4: {
+					ident: procIdent{pid: p.Pid, number: 4},
+					proc:  proc,
+					files: []string{filepath.Join(vmB, "disk.qcow2")},
+					fdErr: errors.New("permission denied"),
+				},
+			}, nil
+		}
+		closed := recordClose(b)
+
+		if b.guests["vm-a"].number != 0 || !b.guests["vm-a"].unverified {
+			t.Fatalf("expected vm-a unverified with number 0, got %+v", b.guests["vm-a"])
+		}
+		if err := b.Destroy(context.Background(), "vm-a"); err == nil {
+			t.Fatal("Destroy(vm-a) should refuse deletion while survivor fd inspection fails")
+		}
+		if len(*closed) != 0 {
+			t.Fatalf("Destroy(vm-a) closed network numbers %v, want none", *closed)
+		}
+		if _, err := os.Stat(filepath.Join(vmA, "disk.qcow2")); err != nil {
+			t.Fatalf("vm-a disk.qcow2 removed: %v", err)
+		}
+		if s, err := pollProcess(p); err != nil || s != processRunning {
+			t.Fatalf("vm-b process should still be running: state=%v err=%v", s, err)
+		}
+		must(t, b.Destroy(context.Background(), "vm-b"))
+	})
+
+	t.Run("readable vm.json after read error does not steal allocated number or leak orphan number", func(t *testing.T) {
+		dir := t.TempDir()
+		vmA := filepath.Join(dir, "vm-a")
+		vmD := filepath.Join(dir, "vm-d")
+		must(t, os.MkdirAll(filepath.Join(vmA, "vm.json"), 0o700))
+		must(t, os.MkdirAll(filepath.Join(vmD, "vm.json"), 0o700))
+		log, _ := testLogger()
+		b, err := newBackend(testOptions(dir, "10.213.0.0/16", log), func() (map[int]*survivor, error) {
+			return map[int]*survivor{}, nil
+		}, nil)
+		must(t, err)
+		closed := recordClose(b)
+
+		// vm-c legitimately holds number 4 while vm-a/vm.json was unreadable.
+		gc := b.guest("vm-c")
+		gc.number = 4
+		b.guests[gc.id] = gc
+
+		// vm-a/vm.json becomes readable with stale number 4 -> must not claim or close 4.
+		must(t, os.Remove(filepath.Join(vmA, "vm.json")))
+		rec4, err := json.Marshal(record{Number: 4, Address: "10.213.0.5/32"})
+		must(t, err)
+		must(t, os.WriteFile(filepath.Join(vmA, "vm.json"), rec4, 0o600))
+		must(t, b.Destroy(context.Background(), "vm-a"))
+		if len(*closed) != 0 {
+			t.Fatalf("Destroy(vm-a) closed %v, want none", *closed)
+		}
+		if b.guests["vm-c"].number != 4 {
+			t.Fatalf("vm-c number changed to %d", b.guests["vm-c"].number)
+		}
+
+		// vm-d/vm.json becomes readable with unowned number 5 -> must close 5 so it is not leaked.
+		must(t, os.Remove(filepath.Join(vmD, "vm.json")))
+		rec5, err := json.Marshal(record{Number: 5, Address: "10.213.0.6/32"})
+		must(t, err)
+		must(t, os.WriteFile(filepath.Join(vmD, "vm.json"), rec5, 0o600))
+		must(t, b.Destroy(context.Background(), "vm-d"))
+		if len(*closed) != 1 || (*closed)[0] != 5 {
+			t.Fatalf("Destroy(vm-d) closed %v, want [5]", *closed)
+		}
+	})
+
+	t.Run("concurrent Destroy and confirmNoSurvivor synchronize g.number", func(t *testing.T) {
+		dir := t.TempDir()
+		vmDir := filepath.Join(dir, "race-vm")
+		must(t, os.MkdirAll(vmDir, 0o700))
+		must(t, os.WriteFile(filepath.Join(vmDir, "disk.qcow2"), []byte("keep"), 0o600))
+
+		p := startSleep(t)
+		log, _ := testLogger()
+		b, err := newBackend(testOptions(dir, "10.213.0.0/16", log), func() (map[int]*survivor, error) {
+			return map[int]*survivor{}, nil
+		}, nil)
+		must(t, err)
+		g := b.guest("race-vm")
+		g.unverified = true
+		b.guests[g.id] = g
+		closed := recordClose(b)
+
+		var calls atomic.Int32
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		b.scan = func() (map[int]*survivor, error) {
+			if calls.Add(1) == 1 {
+				close(entered)
+				<-release
+				proc, err := os.FindProcess(p.Pid)
+				if err != nil {
+					return nil, err
+				}
+				return map[int]*survivor{
+					8: {ident: procIdent{pid: p.Pid, number: 8}, proc: proc, files: []string{filepath.Join(vmDir, "disk.qcow2")}},
+				}, nil
+			}
+			return map[int]*survivor{}, nil
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = b.Destroy(context.Background(), "race-vm")
+		}()
+		<-entered
+		go func() {
+			defer wg.Done()
+			_ = b.Destroy(context.Background(), "race-vm")
+		}()
+		time.Sleep(10 * time.Millisecond)
+		close(release)
+		wg.Wait()
+
+		var saw8 bool
+		for _, n := range *closed {
+			if n == 8 {
+				saw8 = true
+			}
+		}
+		if !saw8 {
+			t.Fatalf("expected network number 8 to be closed, got %v", *closed)
+		}
+		if s, err := pollProcess(p); err != nil || s != processGone {
+			t.Fatalf("race-vm process still alive: state=%v err=%v", s, err)
+		}
+	})
 }

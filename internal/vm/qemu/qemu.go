@@ -66,6 +66,7 @@ type Backend struct {
 	reconcileTimeout time.Duration // bounded QMP reconcile timeout; 0 uses defaultReconcileTimeout
 	scan             func() (map[int]*survivor, error)
 	observe          func(*os.Process, procIdent) (processState, error)
+	closeNet         func(int) error
 
 	mu     sync.Mutex
 	guests map[string]*guest
@@ -150,6 +151,27 @@ func (b *Backend) observeProc(p *os.Process, ident procIdent) (processState, err
 	return observeProcess(p, ident, "/proc")
 }
 
+func (b *Backend) closeNetwork(number int) error {
+	if b.closeNet != nil {
+		return b.closeNet(number)
+	}
+	return b.net.Close(number)
+}
+
+// numberOwnerLocked returns another guest in b.guests that currently holds number.
+// The caller holds b.mu.
+func (b *Backend) numberOwnerLocked(self *guest, number int) *guest {
+	if number <= 0 {
+		return nil
+	}
+	for _, other := range b.guests {
+		if other != self && other.number == number {
+			return other
+		}
+	}
+	return nil
+}
+
 // New finds the VMs that an earlier process of the agent has started. It changes
 // nothing, because the agent may still be running, or somebody only wants to know
 // about this machine. The machine need not be ready for VMs, see Probe.
@@ -187,6 +209,7 @@ func newBackend(o Options, scan func() (map[int]*survivor, error), observe func(
 	}
 	var bad []badEntry
 	var missing []*guest
+	claimed := map[int]*guest{}
 	for _, e := range entries {
 		g := b.guest(e.Name())
 		if valid(g.id) != nil {
@@ -215,22 +238,34 @@ func newBackend(o Options, scan func() (map[int]*survivor, error), observe func(
 			bad = append(bad, badEntry{g: g, err: fmt.Errorf("invalid VM number %d", r.Number)})
 			continue
 		}
-		g.number = r.Number
-		if s := running[r.Number]; r.Number > 0 && s != nil {
-			if dirID := s.vmDirID(o.Dir); dirID != "" && dirID != g.id {
-				// Another directory owns the open files of this survivor.
+		if r.Number > 0 {
+			if s := running[r.Number]; s != nil {
+				if dirID := s.vmDirID(o.Dir); dirID != "" && dirID != g.id {
+					// Another directory owns the open files of this survivor.
+					// Keep g.number at 0 so Destroy cannot close the live VM's TAP.
+					g.unverified = true
+					g.recoverErr = fmt.Errorf("process %d for VM number %d uses directory %s instead of %s", s.ident.pid, r.Number, dirID, g.id)
+					o.Log.Error("cannot match a running VM to its directory", "vm", g.id, "pid", s.ident.pid, "dir", dirID)
+				} else {
+					delete(running, r.Number)
+					claimed[r.Number] = g
+					g.number = r.Number
+					g.qemu, g.ident, g.extras = s.proc, s.ident, s.extraProcs()
+					if s.fdErr != nil {
+						o.Log.Warn("could not inspect open files of a running VM", "vm", g.id, "pid", s.ident.pid, "error", s.fdErr)
+					}
+					if g.lost = r.Number > network.Max() || r.Address != network.Guest(r.Number).Address; !g.lost {
+						network.Restore(g.number)
+					}
+				}
+			} else if owner := claimed[r.Number]; owner != nil {
+				// Another VM already claimed the running process for this number.
+				// Keep g.number at 0 so Destroy cannot close the live VM's TAP.
 				g.unverified = true
-				g.recoverErr = fmt.Errorf("process %d for VM number %d uses directory %s instead of %s", s.ident.pid, r.Number, dirID, g.id)
-				o.Log.Error("cannot match a running VM to its directory", "vm", g.id, "pid", s.ident.pid, "dir", dirID)
+				g.recoverErr = fmt.Errorf("process %d for VM number %d is already matched to directory %s instead of %s", owner.ident.pid, r.Number, owner.id, g.id)
+				o.Log.Error("cannot match a running VM to its directory", "vm", g.id, "pid", owner.ident.pid, "dir", owner.id)
 			} else {
-				delete(running, r.Number)
-				g.qemu, g.ident, g.extras = s.proc, s.ident, s.extraProcs()
-				if s.fdErr != nil {
-					o.Log.Warn("could not inspect open files of a running VM", "vm", g.id, "pid", s.ident.pid, "error", s.fdErr)
-				}
-				if g.lost = r.Number > network.Max() || r.Address != network.Guest(r.Number).Address; !g.lost {
-					network.Restore(g.number)
-				}
+				g.number = r.Number
 			}
 		}
 		b.guests[g.id] = g
@@ -839,8 +874,11 @@ func (b *Backend) Destroy(_ context.Context, id string) error {
 	if err := b.stop(g); err != nil {
 		return err
 	}
-	if g.number > 0 {
-		if err := b.net.Close(g.number); err != nil {
+	b.mu.Lock()
+	number := g.number
+	b.mu.Unlock()
+	if number > 0 {
+		if err := b.closeNetwork(number); err != nil {
 			return err
 		}
 	}
@@ -1035,8 +1073,12 @@ func (b *Backend) confirmNoSurvivor(g *guest) (matched bool, err error) {
 					if dirID := s.vmDirID(b.dir); dirID != "" && dirID != g.id {
 						return false, fmt.Errorf("cannot verify VM %s before deletion: process %d for VM number %d uses directory %s", g.id, s.ident.pid, r.Number, dirID)
 					}
-					delete(found, r.Number)
 					b.mu.Lock()
+					if owner := b.numberOwnerLocked(g, r.Number); owner != nil {
+						b.mu.Unlock()
+						return false, fmt.Errorf("cannot verify VM %s before deletion: VM number %d is already assigned to %s", g.id, r.Number, owner.id)
+					}
+					delete(found, r.Number)
 					g.number = r.Number
 					g.qemu, g.ident, g.extras = s.proc, s.ident, s.extraProcs()
 					g.unrecoverable = true
@@ -1048,7 +1090,9 @@ func (b *Backend) confirmNoSurvivor(g *guest) (matched bool, err error) {
 					return true, nil
 				}
 				b.mu.Lock()
-				g.number = r.Number
+				if b.numberOwnerLocked(g, r.Number) == nil {
+					g.number = r.Number
+				}
 				b.mu.Unlock()
 			}
 		}
