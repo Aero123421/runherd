@@ -42,8 +42,9 @@ mount and restore matching files from your backup.
 
 On Windows the server runs as `NT SERVICE\runherd-server`. The same two commands give this account all rights to these
 directories, also to ones that exist already, so name some that only the server uses, such as
-`C:\ProgramData\Runherd\logs`. They also let it read the files directly in `C:\ProgramData\Runherd` that are named here.
-For files elsewhere, do that yourself:
+`C:\ProgramData\Runherd\logs`. They also let it read the files directly in `C:\ProgramData\Runherd` that are named here
+and the default `master.key` in `data_dir`, even when that file has its own protected access list.
+For a file elsewhere, grant the service read access explicitly.
 
 ```powershell
 icacls D:\certs\ui.key /grant "NT SERVICE\runherd-server:R"
@@ -286,9 +287,11 @@ The agent service requires absolute paths for `data_dir`, `vm_dir` and `log.file
 remain in the previous directory (or while inspecting it fails), the agent keeps using the previous directory until
 those VMs are gone. Stopping or removing the agent cleans both directories.
 
-On Linux, use dedicated directories for the agent's data, VMs, cache tiers and logs. The systemd unit grants the
-agent write access to those directories. For example, put the log in `/var/log/runherd-agent/` so the rest of
-`/var/log` stays read-only.
+On Linux, use dedicated directories for the agent's data, VMs, cache tiers and logs. The CLI creates missing
+directories before installing, starting or restarting the agent. Mount any separate disks first. After changing
+a path, run `sudo runherd service restart agent` to update the systemd unit's list of writable directories.
+The previous VM directory stays on that list while recorded, but the CLI leaves it alone if it is missing.
+For example, put the log in `/var/log/runherd-agent/` so the rest of `/var/log` stays read-only.
 
 On Windows, others who use the computer can often change what is in a new directory on another disk. Close one that you
 name here, for the cache or for VMs, before Runherd uses it:
