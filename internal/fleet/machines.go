@@ -29,6 +29,40 @@ func (f *Fleet) AddAgent(ctx context.Context, row *store.Agent) error {
 	return nil
 }
 
+// EnrollAgent atomically consumes a join token, stores the new agent, and
+// appends its required audit event in the store before making the machine
+// visible in memory. The store transaction runs without holding f.mu so fleet
+// traffic does not stall behind database locks.
+func (f *Fleet) EnrollAgent(
+	ctx context.Context,
+	tokenID string,
+	check func(*store.JoinToken) error,
+	candidate *store.Agent,
+	audit func(*store.JoinToken, *store.Agent) (*api.AuditEvent, error),
+) (*store.JoinToken, *store.Agent, error) {
+	f.mu.Lock()
+	if f.uncertain != nil {
+		err := f.uncertainErr()
+		f.mu.Unlock()
+		return nil, nil, err
+	}
+	f.mu.Unlock()
+
+	tok, row, err := f.db.EnrollAgent(ctx, tokenID, check, candidate, audit)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err != nil {
+		return nil, nil, f.noteWriteError(err)
+	}
+	if f.uncertain != nil {
+		// The store transaction already committed; do not return a retryable error.
+		return nil, nil, uncertainError{err: store.ErrCommitUncertain}
+	}
+	f.agents[row.ID] = newAgent(row)
+	f.touch()
+	return tok, cloneAgent(row), nil
+}
+
 // UpdateAgent changes a machine's stored record: labels, drain, certificates.
 func (f *Fleet) UpdateAgent(ctx context.Context, id string, change func(*store.Agent) error) (*store.Agent, error) {
 	f.mu.Lock()
@@ -48,9 +82,7 @@ func (f *Fleet) UpdateAgent(ctx context.Context, id string, change func(*store.A
 	a.row = row
 	a.poke()
 	f.touch()
-	cp := *row
-	cp.Labels = maps.Clone(row.Labels)
-	return &cp, nil
+	return cloneAgent(row), nil
 }
 
 // Agent returns a machine's record, or nil.
@@ -58,10 +90,51 @@ func (f *Fleet) Agent(id string) *store.Agent {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if a := f.agents[id]; a != nil {
-		row := *a.row
-		return &row
+		return cloneAgent(a.row)
 	}
 	return nil
+}
+
+func cloneFacts(in api.Facts) api.Facts {
+	out := in
+	if in.Backends != nil {
+		out.Backends = make([]api.BackendFacts, len(in.Backends))
+		for idx, b := range in.Backends {
+			b.Guests = slices.Clone(b.Guests)
+			b.MaxPerOS = maps.Clone(b.MaxPerOS)
+			out.Backends[idx] = b
+		}
+	}
+	return out
+}
+
+func cloneAgentState(in api.AgentState) api.AgentState {
+	out := in
+	out.Images = slices.Clone(in.Images)
+	out.Tiers = slices.Clone(in.Tiers)
+	return out
+}
+
+func cloneAgent(row *store.Agent) *store.Agent {
+	cp := *row
+	cp.Labels = maps.Clone(row.Labels)
+	cp.Facts = cloneFacts(row.Facts)
+	cp.State = cloneAgentState(row.State)
+	return &cp
+}
+
+func cloneInstance(i store.Instance) store.Instance {
+	i.Machines = maps.Clone(i.Machines)
+	i.Assignment = slices.Clone(i.Assignment)
+	if i.Report != nil {
+		r := *i.Report
+		i.Report = &r
+	}
+	if i.Result != nil {
+		r := *i.Result
+		i.Result = &r
+	}
+	return i
 }
 
 // RemoveAgent forgets a machine. Its certificate stops working and its VMs count
@@ -96,9 +169,9 @@ func (f *Fleet) Machines() []api.Machine {
 	out := make([]api.Machine, 0, len(f.agents))
 	for _, a := range f.agents {
 		m := api.Machine{
-			ID: a.row.ID, Name: a.row.Name, Labels: a.row.Labels,
+			ID: a.row.ID, Name: a.row.Name, Labels: maps.Clone(a.row.Labels),
 			Online: (!a.unsynced || a.heard) && a.online(now), LastSeen: a.seen, Drained: a.row.Drained, DrainReason: a.row.DrainReason,
-			Facts: a.row.Facts, State: a.row.State, NoGitHubSince: a.noGitHub, Used: a.row.State.Building,
+			Facts: cloneFacts(a.row.Facts), State: cloneAgentState(a.row.State), NoGitHubSince: a.noGitHub, Used: a.row.State.Building,
 		}
 		if now.Before(a.restUntil) {
 			m.RestingSince, m.RestingUntil, m.RestReason = a.failedAt, a.restUntil, a.failure

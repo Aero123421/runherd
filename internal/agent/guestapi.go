@@ -31,6 +31,7 @@ const (
 	guestAttachWrite  = 10*time.Minute + 30*time.Second
 	guestStreamIdle   = 2 * time.Minute
 	guestProbeTimeout = 10 * time.Second
+	guestProbeBackoff = 5 * time.Second
 )
 
 type connKey struct{}
@@ -165,31 +166,80 @@ func (g *guestConns) closeVM(id string) {
 }
 
 // attachCap caches whether the backend can attach disks to running guests.
+// Concurrent callers share one in-flight probe without holding mu during Probe.
+// A single fast transient error stays retryable immediately, while a timed-out
+// probe or repeated consecutive failures back off briefly so one stall cannot
+// block all VMs.
 type attachCap struct {
 	mu        sync.Mutex
 	known     bool
 	supported bool
+	failures  int
+	retryAt   time.Time
+	probing   chan struct{}
 	backend   vm.Backend
+	now       func() time.Time
 }
 
-func (c *attachCap) supports(ctx context.Context) bool {
+func (c *attachCap) supports(probeCtx, waitCtx context.Context) bool {
 	if c.backend == nil {
 		return true
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.known {
-		return c.supported
+	now := c.now
+	if now == nil {
+		now = time.Now
 	}
-	pctx, cancel := context.WithTimeout(ctx, guestProbeTimeout)
-	defer cancel()
-	facts, err := c.backend.Probe(pctx)
-	if err != nil {
+	c.mu.Lock()
+	if c.known {
+		ok := c.supported
+		c.mu.Unlock()
+		return ok
+	}
+	if !c.retryAt.IsZero() && now().Before(c.retryAt) {
+		c.mu.Unlock()
 		return false
 	}
-	c.known = true
-	c.supported = facts.AttachDisk
-	return c.supported
+	ch := c.probing
+	if ch == nil {
+		ch = make(chan struct{})
+		c.probing = ch
+		go func() {
+			defer func() {
+				c.mu.Lock()
+				c.probing = nil
+				close(ch)
+				c.mu.Unlock()
+			}()
+			pctx, cancel := context.WithTimeout(probeCtx, guestProbeTimeout)
+			defer cancel()
+			facts, err := c.backend.Probe(pctx)
+			c.mu.Lock()
+			if err != nil {
+				c.failures++
+				if c.failures >= 2 || errors.Is(err, context.DeadlineExceeded) {
+					c.retryAt = now().Add(guestProbeBackoff)
+				}
+			} else {
+				c.known = true
+				c.supported = facts.AttachDisk
+				c.failures = 0
+				c.retryAt = time.Time{}
+			}
+			c.mu.Unlock()
+		}()
+	}
+	c.mu.Unlock()
+	select {
+	case <-ch:
+		c.mu.Lock()
+		ok := c.known && c.supported
+		c.mu.Unlock()
+		return ok
+	case <-waitCtx.Done():
+		return false
+	case <-probeCtx.Done():
+		return false
+	}
 }
 
 // streamDeadline enforces an idle deadline across streaming reads and writes
@@ -344,30 +394,48 @@ func (a *Agent) serveGuests(ctx context.Context, l net.Listener) error {
 	handle("POST /guest/v1/job-completed", guestRPCTimeout, guestRPCTimeout, true, a.jobCompleted)
 	handle("POST /guest/v1/exited", guestRPCTimeout, guestRPCTimeout, false, a.exited)
 	handle("POST /guest/v1/attach", guestRPCTimeout, guestAttachWrite, true, func(r *http.Request, i *instance) (any, error) {
-		if a.Cache != nil && !attach.supports(ctx) {
+		if a.Cache != nil && !attach.supports(ctx, r.Context()) {
+			if err := r.Context().Err(); err != nil {
+				return nil, err
+			}
 			return nil, httpjson.Errorf(api.CodeUnsupported, "this machine cannot attach cache volumes")
 		}
 		return a.attach(r, i)
 	})
 	mux.Handle("/guest/v1/cache/", withStreamIdle(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		i, err := a.caller(r)
+		var trackedDone <-chan struct{}
 		if err == nil {
 			conn, _ := r.Context().Value(connKey{}).(net.Conn)
 			a.mu.Lock()
-			done, ending := i.done, i.doneClosed
+			done, ending := i.done, i.doneClosed || i.Unwanted || a.unwanted(i.Spec.ID) || i.Status.Phase.Ended() || i.destroyPending
 			id := i.Spec.ID
 			a.mu.Unlock()
 			if ending {
 				w.Header().Set("Connection", "close")
+				err = httpjson.Errorf(api.CodeConflict, "the VM is ending")
 			} else {
+				trackedDone = done
 				tracker.track(id, done, conn)
 			}
 		}
 		if err == nil && a.Cache == nil {
 			err = httpjson.Errorf(api.CodeNotFound, "this machine has no cache")
 		}
-		if err == nil && isVolumeCachePath(r.URL.Path) && !attach.supports(ctx) {
-			err = httpjson.Errorf(api.CodeNotFound, "this machine has no cache for volumes")
+		if err == nil && isVolumeCachePath(r.URL.Path) && !attach.supports(ctx, r.Context()) {
+			if rerr := r.Context().Err(); rerr != nil {
+				err = rerr
+			} else {
+				err = httpjson.Errorf(api.CodeNotFound, "this machine has no cache for volumes")
+			}
+		}
+		if err == nil {
+			select {
+			case <-trackedDone:
+				w.Header().Set("Connection", "close")
+				err = httpjson.Errorf(api.CodeConflict, "the VM is ending")
+			default:
+			}
 		}
 		if err != nil {
 			httpjson.WriteError(a.Log, w, r, err)

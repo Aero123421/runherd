@@ -337,6 +337,18 @@ func (f *Fleet) noteWriteError(err error) error {
 	return err
 }
 
+type uncertainError struct {
+	err error
+}
+
+func (e uncertainError) Error() string {
+	return "fleet stopped after an uncertain commit: " + e.err.Error()
+}
+
+func (e uncertainError) Unwrap() error { return e.err }
+
+func (e uncertainError) Uncertain() bool { return true }
+
 func (f *Fleet) uncertainErr() error {
 	if f.uncertain == nil {
 		return nil
@@ -344,7 +356,7 @@ func (f *Fleet) uncertainErr() error {
 	if f.db.Postgres() {
 		return fmt.Errorf("fleet stopped after an uncertain commit: %w", store.ErrNotLeader)
 	}
-	return fmt.Errorf("fleet stopped after an uncertain commit: %w", store.ErrCommitUncertain)
+	return uncertainError{err: store.ErrCommitUncertain}
 }
 
 // save writes an instance and keeps the copy in memory in step. A failed write
@@ -447,7 +459,7 @@ func (f *Fleet) Launch(ctx context.Context, l Launch) (store.Instance, error) {
 						f.recordDemand(i.CreatedAt, w.Size)
 					}
 				}
-				return *w, err
+				return cloneInstance(*w), err
 			}
 		}
 	}
@@ -457,9 +469,9 @@ func (f *Fleet) Launch(ctx context.Context, l Launch) (store.Instance, error) {
 	f.addLive(i)
 	claimed, err := f.placeWith(ctx, i, l.Prefer)
 	if claimed != nil {
-		return *claimed, err
+		return cloneInstance(*claimed), err
 	}
-	return *i, err
+	return cloneInstance(*i), err
 }
 
 // sameSpec reports whether two instances ask for the same effective size
@@ -1097,7 +1109,7 @@ func (f *Fleet) Instances(match func(*store.Instance) bool) []store.Instance {
 	var out []store.Instance
 	for _, i := range f.live {
 		if match == nil || match(i) {
-			out = append(out, *i)
+			out = append(out, cloneInstance(*i))
 		}
 	}
 	slices.SortFunc(out, func(a, b store.Instance) int { return a.CreatedAt.Compare(b.CreatedAt) })
@@ -1112,7 +1124,7 @@ func (f *Fleet) Instance(id string) (store.Instance, bool) {
 	if !ok {
 		return store.Instance{}, false
 	}
-	return *i, true
+	return cloneInstance(*i), true
 }
 
 // Update changes the fields of a live instance that belong to its owner, such as
@@ -1310,7 +1322,11 @@ func (f *Fleet) Pause(ctx context.Context, p *api.Pause) error {
 func (f *Fleet) Paused() *api.Pause {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.paused
+	if f.paused == nil {
+		return nil
+	}
+	cp := *f.paused
+	return &cp
 }
 
 var errIgnoredProbe = errors.New("legacy probe while the agent is still online")
@@ -1442,11 +1458,11 @@ func (f *Fleet) observe(ctx context.Context, agentID string, req api.SyncRequest
 	if incomplete && req.Generation == 0 && !a.unsynced && !a.incomplete && a.session != "" && req.Session != a.session && a.online(f.now()) {
 		return errIgnoredProbe
 	}
-	wasReady := !a.unsynced && !a.incomplete && a.row.State.Accepting && a.online(f.now()) && a.row.State.Room == req.State.Room &&
-		reflect.DeepEqual(a.row.Facts.Backends, req.Facts.Backends)
+	now := f.now()
+	prevReady := !a.unsynced && !a.incomplete && a.row.State.Accepting && a.online(now)
 	prevSeen, prevHeard, prevIncomplete := a.seen, a.heard, a.incomplete
 	prevFacts, prevState := a.row.Facts, a.row.State
-	a.seen, a.heard, a.incomplete = f.now(), true, incomplete
+	a.seen, a.heard, a.incomplete = now, true, incomplete
 	a.row.Facts, a.row.State = req.Facts, req.State
 	// A report can keep a VM alive even when none of its fields change.
 	// Persist its sequence before following the inventory so an older empty
@@ -1493,7 +1509,8 @@ func (f *Fleet) observe(ctx context.Context, agentID string, req api.SyncRequest
 		// A legacy probe used a separate session and may arrive after adoption.
 		a.advanceSession(req.Session, req.Seq)
 	}
-	if !wasReady && a.row.State.Accepting {
+	newReady := !a.unsynced && !a.incomplete && a.row.State.Accepting
+	if prevReady != newReady || prevState.Room != a.row.State.Room || !reflect.DeepEqual(prevFacts.Backends, a.row.Facts.Backends) {
 		f.touch()
 	}
 	if err := f.place(ctx); err != nil {
@@ -1547,16 +1564,19 @@ func (f *Fleet) follow(ctx context.Context, a *agent, i *store.Instance, s *api.
 	}
 	if i.State == api.InstanceEnding {
 		switch {
-		case !i.Silent, s.Job == nil && i.Leftover():
+		case !i.Silent:
 			return nil
-		case s.Job == nil:
-			return f.end(ctx, i, "") // the machine hears of it now
-		}
-		if err := f.save(ctx, i, func(i *store.Instance) {
-			revive(i)
-			i.Observed = true
-		}); err != nil {
-			return err
+		case s.Job == nil && i.Leftover() && !s.Phase.Ended() && s.Result == nil:
+			return nil
+		case s.Job != nil && i.Leftover() && !s.Phase.Ended() && s.Result == nil:
+			if err := f.save(ctx, i, func(i *store.Instance) {
+				revive(i)
+				i.Observed = true
+			}); err != nil {
+				return err
+			}
+		default:
+			return f.end(ctx, i, "") // the machine hears of it now, or it already ended
 		}
 	}
 	if s.Job != nil && i.Report == nil {

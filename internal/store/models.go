@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -302,6 +303,123 @@ func (s *Store) UseJoinTokenForName(ctx context.Context, id, name string, check 
 		return joinTokens.put(ctx, s, q, t)
 	})
 	return out, err
+}
+
+// EnrollAgent atomically consumes one use of join token id (when check
+// succeeds), inserts a new agent row with the token's labels, and appends the
+// required audit event returned by audit in the same transaction. Duplicate
+// names or IDs, audit errors, cancellation, or leader loss roll back the
+// entire transaction so the token use is not spent.
+func (s *Store) EnrollAgent(
+	ctx context.Context,
+	id string,
+	check func(*JoinToken) error,
+	a *Agent,
+	audit func(*JoinToken, *Agent) (*api.AuditEvent, error),
+) (*JoinToken, *Agent, error) {
+	if check == nil {
+		return nil, nil, errors.New("join token check is required")
+	}
+	if a == nil {
+		return nil, nil, errors.New("enrollment agent is required")
+	}
+	if audit == nil {
+		return nil, nil, errors.New("enrollment audit event is required")
+	}
+	var opts *sql.TxOptions
+	if s.postgres {
+		// Match auditTx: always observe the latest committed audit tail even
+		// when the DSN defaults to repeatable read or serializable.
+		opts = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	}
+	var outTok *JoinToken
+	var outAgent *Agent
+	var outAudit *api.AuditEvent
+	var seq int64
+	var prev, hash string
+	var at time.Time
+	err := s.txOpts(ctx, opts, func(q querier) error {
+		where := "id = ?"
+		if s.postgres {
+			where += " FOR UPDATE"
+		}
+		t, err := joinTokens.get(ctx, s, q, where, id)
+		if err != nil {
+			return err
+		}
+		if t.Uses < 1 || !s.now().Before(t.ExpiresAt) {
+			return ErrNotFound
+		}
+		if err := check(t); err != nil {
+			return err
+		}
+		var exists int
+		err = q.QueryRowContext(ctx, s.sql("SELECT 1 FROM agents WHERE name = ?"), a.Name).Scan(&exists)
+		if err == nil {
+			return ErrExists
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return s.wrap(err)
+		}
+		row := *a
+		row.Labels = maps.Clone(t.Labels)
+		doc, err := json.Marshal(&row)
+		if err != nil {
+			return err
+		}
+		// Plain INSERT so even an ID collision returns ErrExists instead of
+		// overwriting an existing agent.
+		if _, err := q.ExecContext(ctx, s.sql("INSERT INTO agents (id, doc, name) VALUES (?, ?, ?)"), row.ID, string(doc), row.Name); err != nil {
+			return s.wrap(err)
+		}
+		t.Uses--
+		if err := joinTokens.put(ctx, s, q, t); err != nil {
+			return err
+		}
+		ev, err := audit(t, &row)
+		if err != nil {
+			return err
+		}
+		if ev == nil {
+			return errors.New("enrollment audit event is required")
+		}
+		detail := "{}"
+		if len(ev.Detail) > 0 {
+			b, err := json.Marshal(ev.Detail)
+			if err != nil {
+				return err
+			}
+			detail = string(b)
+		}
+		if s.postgres {
+			if _, err := q.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1)", int64(lockAudit)); err != nil {
+				return err
+			}
+		}
+		seq, prev = 0, ""
+		err = q.QueryRowContext(ctx, "SELECT seq, hash FROM audit ORDER BY seq DESC LIMIT 1").Scan(&seq, &prev)
+		if err = s.wrap(err); err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		seq++
+		at = s.now().Truncate(time.Millisecond)
+		cand := *ev
+		cand.Seq, cand.Prev, cand.At = seq, prev, at
+		hash = auditHash(&cand, detail)
+		if _, err := q.ExecContext(ctx, s.sql("INSERT INTO audit (seq, at, actor, action, object, detail, prev, hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"),
+			seq, ms(at), ev.Actor, ev.Action, ev.Object, detail, prev, hash); err != nil {
+			return s.wrap(err)
+		}
+		outTok = t
+		outAgent = &row
+		outAudit = ev
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	outAudit.Seq, outAudit.Prev, outAudit.At, outAudit.Hash = seq, prev, at, hash
+	return outTok, outAgent, nil
 }
 
 // Targets and scale sets.

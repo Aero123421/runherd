@@ -78,6 +78,11 @@ func TestUncertainCommitFailsClosed(t *testing.T) {
 	if err := p.AddAgent(t.Context(), &store.Agent{ID: "m2", Name: "m2"}); !errors.Is(err, store.ErrCommitUncertain) {
 		t.Fatalf("AddAgent after uncertain commit = %v, want ErrCommitUncertain", err)
 	}
+	if _, _, err := p.EnrollAgent(t.Context(), "jt", func(*store.JoinToken) error { return nil }, &store.Agent{ID: "m3", Name: "m3"}, func(*store.JoinToken, *store.Agent) (*api.AuditEvent, error) {
+		return &api.AuditEvent{Actor: "test", Action: "machine.join"}, nil
+	}); !errors.Is(err, store.ErrCommitUncertain) {
+		t.Fatalf("EnrollAgent after uncertain commit = %v, want ErrCommitUncertain", err)
+	}
 	if err := p.RemoveAgent(t.Context(), "m"); !errors.Is(err, store.ErrCommitUncertain) {
 		t.Fatalf("RemoveAgent after uncertain commit = %v, want ErrCommitUncertain", err)
 	}

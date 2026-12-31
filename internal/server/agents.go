@@ -272,10 +272,7 @@ func (s *Server) JoinToken(ctx context.Context, by string, req api.CreateJoinReq
 	return api.CreateJoinResponse{Join: api.Secret(j.String()), ExpiresAt: t.ExpiresAt}, nil
 }
 
-const (
-	maxEnrollNameLocks  = 256
-	enrollFinishTimeout = 15 * time.Second
-)
+const maxEnrollNameLocks = 256
 
 var enrollNameLocks = struct {
 	mu sync.Mutex
@@ -404,7 +401,23 @@ func (s *Server) enroll(r *http.Request) (any, error) {
 	if err := s.db.CheckLead(reqCtx); err != nil {
 		return nil, err
 	}
-	t, err := s.db.UseJoinTokenForName(reqCtx, tokenID, in.Name, checkSecret)
+	from, _, _ := net.SplitHostPort(r.RemoteAddr)
+	candidate := &store.Agent{
+		ID:         agentID,
+		Name:       in.Name,
+		Facts:      in.Facts,
+		CertSerial: serial,
+		CreatedAt:  time.Now().UTC(),
+		LastSeen:   time.Now().UTC(),
+	}
+	_, a, err := s.fleet.EnrollAgent(reqCtx, tokenID, checkSecret, candidate, func(tok *store.JoinToken, ag *store.Agent) (*api.AuditEvent, error) {
+		return &api.AuditEvent{
+			Actor:  tok.CreatedBy,
+			Action: "machine.join",
+			Object: ag.Name,
+			Detail: map[string]any{"id": ag.ID, "address": from, "token": tok.ID},
+		}, nil
+	})
 	if errors.Is(err, store.ErrNotFound) {
 		return nil, s.leadError(reqCtx, refused)
 	}
@@ -414,21 +427,7 @@ func (s *Server) enroll(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, s.leadError(reqCtx, err)
 	}
-	// Once the join token has been consumed, finish auditing and saving the
-	// machine even if the caller disconnects.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), enrollFinishTimeout)
-	defer cancel()
-	httpjson.Applied(ctx)
-	a := &store.Agent{ID: agentID, Name: in.Name, Labels: t.Labels, Facts: in.Facts, CertSerial: serial, CreatedAt: time.Now().UTC(), LastSeen: time.Now().UTC()}
-	from, _, _ := net.SplitHostPort(r.RemoteAddr)
-	if err := s.audit(ctx, auth.Identity{Name: t.CreatedBy}, "machine.join", a.Name, map[string]any{"id": a.ID, "address": from, "token": t.ID}); err != nil {
-		return nil, err
-	}
-	if err := s.fleet.AddAgent(ctx, a); errors.Is(err, store.ErrExists) {
-		return nil, exists
-	} else if err != nil {
-		return nil, err
-	}
+	s.admin.audit.poke()
 	s.log.Info("machine joined", "machine", a.Name, "id", a.ID)
 	s.github.Refresh() // it may bring a platform nobody offered so far
 	return api.EnrollResponse{AgentID: a.ID, Certificate: cert, CA: s.ca.PEM(), Servers: s.urls()}, nil
