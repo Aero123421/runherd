@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -19,6 +18,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -29,9 +29,27 @@ import (
 	"github.com/Aero123421/runherd/internal/httpjson"
 )
 
-const blockSize = 8 << 20
+const (
+	blockSize = 8 << 20
+
+	// defaultWorkDir matches cmd/runherd-guest's Linux default runner directory.
+	defaultWorkDir = "/opt/runherd/runner/_work"
+	// containerWorkDir is where GitHub's runner mounts _work inside job containers.
+	containerWorkDir = "/__w"
+
+	resolveBeneathNoSymlinks = unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS
+)
+
+type pathLock struct {
+	mu   sync.Mutex
+	refs int
+}
 
 type volumes struct {
+	mu        sync.Mutex
+	pathLocks map[string]*pathLock
+	workDir   string // trusted runner _work directory on the host
+
 	agent    *httpjson.Client
 	log      *slog.Logger
 	dir      string // on the VM's own disk, for what is written on top of volumes
@@ -46,8 +64,13 @@ func newVolumes(agent string, token api.Secret, log *slog.Logger) *volumes {
 	// Before it answers, the agent may have to fetch a volume from another machine.
 	transport.ResponseHeaderTimeout = 10 * time.Minute
 	v := &volumes{
-		agent: &httpjson.Client{HTTP: &http.Client{Transport: transport}, Base: agent, Token: token},
-		log:   log, dir: "/var/lib/runherd/volumes", sysBlock: "/sys/block", dev: "/dev",
+		agent:     &httpjson.Client{HTTP: &http.Client{Transport: transport}, Base: agent, Token: token},
+		log:       log,
+		dir:       "/var/lib/runherd/volumes",
+		workDir:   defaultWorkDir,
+		sysBlock:  "/sys/block",
+		dev:       "/dev",
+		pathLocks: make(map[string]*pathLock),
 	}
 	switch _, err := exec.LookPath("mkfs.erofs"); {
 	case os.Geteuid() != 0:
@@ -74,45 +97,231 @@ func hasFilesystem(kind string) bool {
 	return bytes.Contains(b, []byte("/"+kind+".ko"))
 }
 
-// locate finds the directory of the VM that the request is about.
-func (v *volumes) locate(q VolumeRequest) (string, error) {
-	if v.unusable != nil {
-		return "", httpjson.Errorf(api.CodeUnsupported, "volumes do not work in this VM: %v", v.unusable)
+func (v *volumes) setWorkDir(dir string) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.workDir = dir
+}
+
+func (v *volumes) trustedWorkDir() (string, error) {
+	v.mu.Lock()
+	dir := v.workDir
+	v.mu.Unlock()
+	if dir == "" || !filepath.IsAbs(dir) {
+		return "", httpjson.Errorf(api.CodeUnsupported, "volumes have no trusted workspace")
 	}
-	path := q.Path
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(q.Workspace, path)
+	return filepath.Clean(dir), nil
+}
+
+func (v *volumes) lockPath(key string) func() {
+	v.mu.Lock()
+	if v.pathLocks == nil {
+		v.pathLocks = make(map[string]*pathLock)
 	}
-	if !filepath.IsAbs(path) {
-		return "", httpjson.Errorf(api.CodeBadRequest, "workspace has to be an absolute path")
+	l := v.pathLocks[key]
+	if l == nil {
+		l = &pathLock{}
+		v.pathLocks[key] = l
 	}
-	path = filepath.Clean(path)
-	// GitHub's runner mounts its work directory there in every job container.
-	const work = "/__w"
-	if _, inside := below(work, q.Workspace); !inside {
-		return path, nil
+	l.refs++
+	v.mu.Unlock()
+
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		v.mu.Lock()
+		l.refs--
+		if l.refs == 0 {
+			delete(v.pathLocks, key)
+		}
+		v.mu.Unlock()
+	}
+}
+
+// volumeTarget is a validated request path strictly inside a trusted workspace.
+type volumeTarget struct {
+	container bool
+	workDir   string // cleaned trusted host _work directory
+	wsRel     string // workspace path relative to workDir (e.g. "repo/repo")
+	fullRel   string // target path relative to workDir (e.g. "repo/repo/node_modules")
+}
+
+// resolveRequest validates q purely in memory without touching the filesystem or
+// /proc.
+func (v *volumes) resolveRequest(q VolumeRequest) (volumeTarget, error) {
+	if q.Workspace == "" || !filepath.IsAbs(q.Workspace) {
+		return volumeTarget{}, httpjson.Errorf(api.CodeBadRequest, "workspace has to be an absolute path")
+	}
+	if strings.ContainsRune(q.Workspace, 0) || strings.ContainsRune(q.Path, 0) {
+		return volumeTarget{}, httpjson.Errorf(api.CodeBadRequest, "invalid path")
+	}
+	for _, seg := range strings.Split(q.Workspace, "/") {
+		if seg == ".." {
+			return volumeTarget{}, httpjson.Errorf(api.CodeUnsupported, "%s is outside the workspace", q.Path)
+		}
+	}
+	workDir, err := v.trustedWorkDir()
+	if err != nil {
+		return volumeTarget{}, err
+	}
+	cleanWS := filepath.Clean(q.Workspace)
+	rawPath := q.Path
+	if !filepath.IsAbs(rawPath) {
+		rawPath = filepath.Join(cleanWS, rawPath)
+	}
+	cleanPath := filepath.Clean(rawPath)
+
+	if wsRest, isContainer := below(containerWorkDir, cleanWS); isContainer {
+		wsRel, ok := cleanWorkspaceRel(wsRest)
+		if !ok {
+			return volumeTarget{}, httpjson.Errorf(api.CodeUnsupported, "%s is outside the workspace", q.Path)
+		}
+		rel, inside := below(cleanWS, cleanPath)
+		if !inside || rel == "" {
+			if _, inWork := below(containerWorkDir, cleanPath); !inWork {
+				return volumeTarget{}, httpjson.Errorf(api.CodeUnsupported, "%s only exists inside the job container", q.Path)
+			}
+			return volumeTarget{}, httpjson.Errorf(api.CodeUnsupported, "%s is outside the workspace", q.Path)
+		}
+		rel = strings.TrimPrefix(rel, "/")
+		return volumeTarget{container: true, workDir: workDir, wsRel: wsRel, fullRel: wsRel + "/" + rel}, nil
+	}
+
+	wsRest, inside := below(workDir, cleanWS)
+	if !inside {
+		return volumeTarget{}, httpjson.Errorf(api.CodeUnsupported, "%s is outside the workspace", q.Path)
+	}
+	wsRel, ok := cleanWorkspaceRel(wsRest)
+	if !ok {
+		return volumeTarget{}, httpjson.Errorf(api.CodeUnsupported, "%s is outside the workspace", q.Path)
+	}
+	rel, inside := below(cleanWS, cleanPath)
+	if !inside || rel == "" {
+		return volumeTarget{}, httpjson.Errorf(api.CodeUnsupported, "%s is outside the workspace", q.Path)
+	}
+	rel = strings.TrimPrefix(rel, "/")
+	return volumeTarget{container: false, workDir: workDir, wsRel: wsRel, fullRel: wsRel + "/" + rel}, nil
+}
+
+func cleanWorkspaceRel(rest string) (string, bool) {
+	rest = strings.TrimPrefix(rest, "/")
+	if rest == "" {
+		return "", false
+	}
+	parts := strings.Split(rest, "/")
+	if len(parts) < 2 {
+		return "", false
+	}
+	switch parts[0] {
+	case "_actions", "_temp", "_tool", "_PipelineMapping", "_update":
+		return "", false
+	}
+	for _, p := range parts {
+		if p == "" || p == "." || p == ".." {
+			return "", false
+		}
+	}
+	return rest, true
+}
+
+func openTrustedWorkDir(workDir string) (int, string, error) {
+	fd, err := unix.Open(workDir, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, "", classifyOpenErr(err, workDir)
+	}
+	realPath, err := fdPath(fd)
+	if err != nil {
+		_ = unix.Close(fd)
+		return -1, "", err
+	}
+	return fd, realPath, nil
+}
+
+func fdPath(fd int) (string, error) {
+	p, err := os.Readlink("/proc/self/fd/" + strconv.Itoa(fd))
+	if err != nil {
+		return "", err
+	}
+	if strings.HasSuffix(p, " (deleted)") {
+		return "", httpjson.Errorf(api.CodeUnsupported, "the target directory was removed")
+	}
+	return p, nil
+}
+
+func openDirBeneath(dirfd int, rel string, flags int) (int, error) {
+	return unix.Openat2(dirfd, rel, &unix.OpenHow{
+		Flags:   uint64(flags | unix.O_DIRECTORY | unix.O_CLOEXEC),
+		Resolve: resolveBeneathNoSymlinks,
+	})
+}
+
+func classifyOpenErr(err error, displayPath string) error {
+	switch {
+	case errors.Is(err, unix.ELOOP):
+		return httpjson.Errorf(api.CodeUnsupported, "%s contains a symlink", displayPath)
+	case errors.Is(err, unix.EXDEV):
+		return httpjson.Errorf(api.CodeUnsupported, "%s is outside the workspace", displayPath)
+	case errors.Is(err, unix.ENOTDIR):
+		return httpjson.Errorf(api.CodeUnsupported, "%s is not a directory", displayPath)
+	}
+	return err
+}
+
+func dupCloexec(fd int) (int, error) {
+	return unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 0)
+}
+
+// verifyTarget opens the trusted host _work directory without following a
+// symlink at the final component and, for container workspaces, verifies that a
+// container namespace actually shares that exact _work mount at /__w.
+func (v *volumes) verifyTarget(t volumeTarget, displayPath string) (int, string, error) {
+	workFD, realWorkDir, err := openTrustedWorkDir(t.workDir)
+	if err != nil {
+		return -1, "", err
+	}
+	if !t.container {
+		return workFD, realWorkDir, nil
 	}
 	here, err := readMounts("self")
 	if err != nil {
-		return "", err
+		_ = unix.Close(workFD)
+		return -1, "", err
 	}
+	hostWork, ok := here.at(realWorkDir)
+	if !ok {
+		_ = unix.Close(workFD)
+		return -1, "", httpjson.Errorf(api.CodeUnsupported, "%s only exists inside the job container", displayPath)
+	}
+	expectedWS := place{dev: hostWork.dev, path: filepath.Join(hostWork.path, t.wsRel)}
+	containerWS := filepath.Join(containerWorkDir, t.wsRel)
 	others, err := otherNamespaces()
+	defer closeNamespaces(others)
 	if err != nil {
-		return "", err
+		_ = unix.Close(workFD)
+		return -1, "", err
 	}
 	for _, o := range others {
-		defer o.file.Close()
-		if p, ok := o.mounts.at(path); ok && o.mounts.has(work) {
-			if paths := here.paths(p); len(paths) > 0 {
-				return paths[0], nil
-			}
+		if !o.mounts.has(containerWorkDir) {
+			continue
+		}
+		cw, ok1 := o.mounts.at(containerWorkDir)
+		cws, ok2 := o.mounts.at(containerWS)
+		if ok1 && ok2 && cw == hostWork && cws == expectedWS {
+			return workFD, realWorkDir, nil
 		}
 	}
-	return "", httpjson.Errorf(api.CodeUnsupported, "%s only exists inside the job container", q.Path)
+	_ = unix.Close(workFD)
+	return -1, "", httpjson.Errorf(api.CodeUnsupported, "%s only exists inside the job container", displayPath)
 }
 
 func (v *volumes) restore(ctx context.Context, token api.Secret, q VolumeRequest) (RestoreResponse, error) {
-	path, err := v.locate(q)
+	if v.unusable != nil {
+		return RestoreResponse{}, httpjson.Errorf(api.CodeUnsupported, "volumes do not work in this VM: %v", v.unusable)
+	}
+	if !validBearerToken(token) {
+		return RestoreResponse{}, httpjson.Errorf(api.CodeUnauthorized, "a bearer token is required")
+	}
+	target, err := v.resolveRequest(q)
 	if err != nil {
 		return RestoreResponse{}, err
 	}
@@ -120,7 +329,16 @@ func (v *volumes) restore(ctx context.Context, token api.Secret, q VolumeRequest
 		a, err := v.call(ctx, "GetCacheEntryDownloadURL", token, cacheCall{Key: q.Key, RestoreKeys: q.RestoreKeys, Version: q.Version})
 		return RestoreResponse{Hit: a.OK, MatchedKey: cmp.Or(a.MatchedKey, a.MatchedKey2)}, err
 	}
-	if err := mustBeEmpty(path); err != nil {
+	workFD, realWorkDir, err := v.verifyTarget(target, q.Path)
+	if err != nil {
+		return RestoreResponse{}, err
+	}
+	defer unix.Close(workFD)
+
+	unlock := v.lockPath(filepath.Join(realWorkDir, target.fullRel))
+	defer unlock()
+
+	if err := mustBeEmptyAt(workFD, target.fullRel, q.Path); err != nil {
 		return RestoreResponse{}, err
 	}
 	var a api.AttachResponse
@@ -133,28 +351,54 @@ func (v *volumes) restore(ctx context.Context, token api.Secret, q VolumeRequest
 	if err != nil {
 		return RestoreResponse{}, err
 	}
-	if err := v.mount(disk, path); err != nil {
+	if err := v.mountAt(disk, workFD, realWorkDir, target.fullRel, q.Path); err != nil {
 		return RestoreResponse{}, err
 	}
 	return RestoreResponse{Hit: true, MatchedKey: a.MatchedKey, Size: a.Size}, nil
 }
 
-func mustBeEmpty(path string) error {
-	entries, err := os.ReadDir(path)
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		return nil
-	case errors.Is(err, unix.ENOTDIR):
-		return httpjson.Errorf(api.CodeUnsupported, "%s is not a directory", path)
-	case err == nil && len(entries) > 0:
-		return httpjson.Errorf(api.CodeUnsupported, "%s exists and is not empty", path)
+func mustBeEmptyAt(workFD int, rel, displayPath string) error {
+	fd, err := openDirBeneath(workFD, rel, unix.O_RDONLY)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil
+		}
+		return classifyOpenErr(err, displayPath)
 	}
-	return err
+	defer unix.Close(fd)
+	return isEmptyFD(fd, displayPath)
+}
+
+func isEmptyFD(fd int, displayPath string) error {
+	dup, err := dupCloexec(fd)
+	if err != nil {
+		return err
+	}
+	if _, err := unix.Seek(dup, 0, io.SeekStart); err != nil {
+		_ = unix.Close(dup)
+		return err
+	}
+	f := os.NewFile(uintptr(dup), displayPath)
+	defer f.Close()
+	names, err := f.Readdirnames(1)
+	switch {
+	case err == nil && len(names) > 0:
+		return httpjson.Errorf(api.CodeUnsupported, "%s exists and is not empty", displayPath)
+	case errors.Is(err, io.EOF):
+		return nil
+	default:
+		return err
+	}
 }
 
 func (v *volumes) waitForDisk(ctx context.Context, serial string) (string, error) {
+	if serial == "" || strings.ContainsAny(serial, "/\x00") || strings.Contains(serial, "..") {
+		return "", fmt.Errorf("invalid disk serial %q", serial)
+	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
+	timer := time.NewTimer(2 * time.Millisecond)
+	defer timer.Stop()
 	for {
 		files, err := filepath.Glob(filepath.Join(v.sysBlock, "*", "serial"))
 		if err != nil {
@@ -172,97 +416,284 @@ func (v *volumes) waitForDisk(ctx context.Context, serial string) (string, error
 				return disk, nil
 			}
 		}
+		timer.Reset(2 * time.Millisecond)
 		select {
 		case <-ctx.Done():
 			return "", fmt.Errorf("the disk %s with the volume did not appear", serial)
-		case <-time.After(2 * time.Millisecond):
+		case <-timer.C:
 		}
 	}
 }
 
-// mount makes the volume on a disk appear at path, here and in all containers
-// that see this path.
-func (v *volumes) mount(disk, path string) (err error) {
+// mountAt makes the volume on a disk appear at rel beneath workFD, here and in
+// all containers that see that path.
+func (v *volumes) mountAt(disk string, workFD int, realWorkDir, rel, displayPath string) (err error) {
+	if err := os.MkdirAll(v.dir, 0o700); err != nil {
+		return err
+	}
 	dir := filepath.Join(v.dir, strconv.FormatInt(v.count.Add(1), 10))
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		return err
+	}
 	image, upper, work := filepath.Join(dir, "image"), filepath.Join(dir, "upper"), filepath.Join(dir, "work")
 	for _, d := range []string{image, upper, work} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			_ = os.RemoveAll(dir)
 			return err
 		}
 	}
-	if err := unix.Mount(disk, image, "erofs", unix.MS_RDONLY, ""); err != nil {
+	erofsMounted := false
+	defer func() {
+		if err == nil {
+			return
+		}
+		if erofsMounted {
+			if uerr := unix.Unmount(image, unix.MNT_DETACH|unix.UMOUNT_NOFOLLOW); uerr != nil && !errors.Is(uerr, unix.EINVAL) && !errors.Is(uerr, unix.ENOENT) {
+				err = errors.Join(err, fmt.Errorf("unmount the volume image: %w", uerr))
+				return
+			}
+		}
+		_ = os.RemoveAll(dir)
+	}()
+	if err := unix.Mount(disk, image, "erofs", unix.MS_RDONLY|unix.MS_NOSUID|unix.MS_NODEV, ""); err != nil {
 		return fmt.Errorf("mount the volume: %w", err)
 	}
-	defer func() {
-		if err != nil {
-			_ = unix.Unmount(image, unix.MNT_DETACH)
-		}
-	}()
+	erofsMounted = true
+
 	// Of the directory itself, an overlay shows what the upper layer has.
-	var st unix.Stat_t
-	if err := errors.Join(unix.Stat(image, &st), unix.Chown(upper, int(st.Uid), int(st.Gid)), unix.Chmod(upper, st.Mode&0o7777),
-		unix.UtimesNano(upper, []unix.Timespec{st.Atim, st.Mtim})); err != nil {
+	if err := copyDirMeta(image, upper); err != nil {
 		return fmt.Errorf("prepare the volume: %w", err)
 	}
 
-	if err := makeDir(path); err != nil {
+	// Only create the target directories after the EROFS image mounts cleanly, so
+	// a broken image leaves nothing behind.
+	targetFD, created, err := ensureDirAt(workFD, rel, displayPath)
+	if err != nil {
 		return err
 	}
-	if path, err = filepath.EvalSymlinks(path); err != nil {
+	defer closeCreatedDirs(created)
+	defer func() {
+		if err != nil {
+			rollbackCreatedDirs(created)
+		}
+	}()
+	defer unix.Close(targetFD)
+
+	// Re-check emptiness now that the slow disk fetch is complete.
+	if err := isEmptyFD(targetFD, displayPath); err != nil {
 		return err
+	}
+	targetPath, err := fdPath(targetFD)
+	if err != nil {
+		return err
+	}
+	if _, inside := below(realWorkDir, targetPath); !inside {
+		return httpjson.Errorf(api.CodeUnsupported, "%s is outside the workspace", displayPath)
 	}
 	here, err := readMounts("self")
 	if err != nil {
 		return err
 	}
-	covered, ok := here.at(path)
+	if here.has(targetPath) {
+		return httpjson.Errorf(api.CodeUnsupported, "%s already has a mount", displayPath)
+	}
+	covered, ok := here.at(targetPath)
 	if !ok {
-		return fmt.Errorf("find the file system of %s", path)
+		return fmt.Errorf("find the file system of %s", targetPath)
+	}
+	var preSt unix.Stat_t
+	if err := unix.Fstat(targetFD, &preSt); err != nil {
+		return err
 	}
 	// redirect_dir allows directories to be renamed, index keeps files with several
 	// names one file when they change, metacopy lets chmod and chown work without
 	// copying the files, and volatile saves writing to disk at once what does not
 	// outlive this VM anyway.
 	options := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s,redirect_dir=on,index=on,metacopy=on,volatile", image, upper, work)
-	if err := unix.Mount("overlay", path, "overlay", 0, options); err != nil {
+	targetMount := "/proc/self/fd/" + strconv.Itoa(targetFD)
+	if err := unix.Mount("overlay", targetMount, "overlay", unix.MS_NOSUID|unix.MS_NODEV, options); err != nil {
 		return fmt.Errorf("mount the writable layer of the volume: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			if uerr := unix.Unmount(targetPath, unix.MNT_DETACH|unix.UMOUNT_NOFOLLOW); uerr != nil && !errors.Is(uerr, unix.EINVAL) && !errors.Is(uerr, unix.ENOENT) {
+				err = errors.Join(err, fmt.Errorf("unmount the volume overlay: %w", uerr))
+			}
+		}
+	}()
+
+	overlayFD, err := openDirBeneath(workFD, rel, unix.O_PATH)
+	if err != nil {
+		return classifyOpenErr(err, displayPath)
+	}
+	defer unix.Close(overlayFD)
+	var postSt unix.Stat_t
+	if err := unix.Fstat(overlayFD, &postSt); err != nil {
+		return err
+	}
+	var fsInfo unix.Statfs_t
+	if err := unix.Fstatfs(overlayFD, &fsInfo); err != nil {
+		return err
+	}
+	if postSt.Dev == preSt.Dev || fsInfo.Type != unix.OVERLAYFS_SUPER_MAGIC {
+		return httpjson.Errorf(api.CodeUnsupported, "%s changed while mounting", displayPath)
 	}
 
 	others, err := otherNamespaces()
-	for _, o := range others {
-		defer o.file.Close()
-		for _, inside := range o.mounts.paths(covered) {
-			if failed := showMount(path, o, inside); failed != nil {
-				err = errors.Join(err, fmt.Errorf("show the volume in a container: %w", failed))
-			}
-		}
-	}
+	defer closeNamespaces(others)
 	if err != nil {
-		_ = unix.Unmount(path, unix.MNT_DETACH)
+		return err
 	}
-	return err
+	return propagateMounts(others, covered, func(o namespace, inside string) error {
+		return showMountFD(overlayFD, o, inside)
+	}, unshowMount)
 }
 
-// makeDir creates path and what is missing above it. New directories belong to
-// the owner of the one they are in.
-func makeDir(path string) error {
-	if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+func copyDirMeta(src, dst string) error {
+	srcFD, err := unix.Open(src, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
 		return err
 	}
-	parent := filepath.Dir(path)
-	if err := makeDir(parent); err != nil {
+	defer unix.Close(srcFD)
+	dstFD, err := unix.Open(dst, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
 		return err
 	}
+	defer unix.Close(dstFD)
 	var st unix.Stat_t
-	return errors.Join(unix.Stat(parent, &st), os.Mkdir(path, 0o755), os.Lchown(path, int(st.Uid), int(st.Gid)))
+	if err := unix.Fstat(srcFD, &st); err != nil {
+		return err
+	}
+	if err := errors.Join(unix.Fchown(dstFD, int(st.Uid), int(st.Gid)), unix.Fchmod(dstFD, st.Mode&0o7777)); err != nil {
+		return err
+	}
+	return unix.UtimesNanoAt(unix.AT_FDCWD, "/proc/self/fd/"+strconv.Itoa(dstFD), []unix.Timespec{st.Atim, st.Mtim}, 0)
+}
+
+type createdDir struct {
+	parentFD int
+	name     string
+}
+
+func rollbackCreatedDirs(created []createdDir) {
+	for i := len(created) - 1; i >= 0; i-- {
+		_ = unix.Unlinkat(created[i].parentFD, created[i].name, unix.AT_REMOVEDIR)
+	}
+}
+
+func closeCreatedDirs(created []createdDir) {
+	for _, c := range created {
+		_ = unix.Close(c.parentFD)
+	}
+}
+
+// ensureDirAt opens or creates rel beneath rootFD without following symlinks.
+// Newly created directories inherit the owner of their parent and are returned
+// so the caller can remove them in reverse order if a later step fails.
+// Concurrent creation (EEXIST) is retried safely.
+func ensureDirAt(rootFD int, rel, displayPath string) (int, []createdDir, error) {
+	parts := strings.Split(rel, "/")
+	for _, p := range parts {
+		if p == "" || p == "." || p == ".." {
+			return -1, nil, httpjson.Errorf(api.CodeUnsupported, "%s is outside the workspace", displayPath)
+		}
+	}
+	curFD, err := dupCloexec(rootFD)
+	if err != nil {
+		return -1, nil, err
+	}
+	var created []createdDir
+	fail := func(e error) (int, []createdDir, error) {
+		_ = unix.Close(curFD)
+		rollbackCreatedDirs(created)
+		closeCreatedDirs(created)
+		return -1, nil, e
+	}
+	for _, part := range parts {
+		nextFD := -1
+		for range 4 {
+			fd, err := openDirBeneath(curFD, part, unix.O_RDONLY)
+			if err == nil {
+				nextFD = fd
+				break
+			}
+			if !errors.Is(err, unix.ENOENT) {
+				return fail(classifyOpenErr(err, displayPath))
+			}
+			var st unix.Stat_t
+			if err := unix.Fstat(curFD, &st); err != nil {
+				return fail(err)
+			}
+			if err := unix.Mkdirat(curFD, part, 0o755); err != nil {
+				if errors.Is(err, unix.EEXIST) {
+					continue
+				}
+				return fail(err)
+			}
+			fd, err = openDirBeneath(curFD, part, unix.O_RDONLY)
+			if errors.Is(err, unix.ENOENT) {
+				continue
+			}
+			if err != nil {
+				_ = unix.Unlinkat(curFD, part, unix.AT_REMOVEDIR)
+				return fail(classifyOpenErr(err, displayPath))
+			}
+			if err := unix.Fchown(fd, int(st.Uid), int(st.Gid)); err != nil {
+				_ = unix.Close(fd)
+				_ = unix.Unlinkat(curFD, part, unix.AT_REMOVEDIR)
+				return fail(err)
+			}
+			parentDup, err := dupCloexec(curFD)
+			if err != nil {
+				_ = unix.Close(fd)
+				_ = unix.Unlinkat(curFD, part, unix.AT_REMOVEDIR)
+				return fail(err)
+			}
+			created = append(created, createdDir{parentFD: parentDup, name: part})
+			nextFD = fd
+			break
+		}
+		if nextFD < 0 {
+			return fail(fmt.Errorf("could not create %s", displayPath))
+		}
+		_ = unix.Close(curFD)
+		curFD = nextFD
+	}
+	return curFD, created, nil
 }
 
 func (v *volumes) save(ctx context.Context, token api.Secret, q VolumeRequest) (SaveResponse, error) {
-	path, err := v.locate(q)
+	if v.unusable != nil {
+		return SaveResponse{}, httpjson.Errorf(api.CodeUnsupported, "volumes do not work in this VM: %v", v.unusable)
+	}
+	if !validBearerToken(token) {
+		return SaveResponse{}, httpjson.Errorf(api.CodeUnauthorized, "a bearer token is required")
+	}
+	target, err := v.resolveRequest(q)
 	if err != nil {
 		return SaveResponse{}, err
 	}
-	info, err := os.Stat(path)
+	workFD, realWorkDir, err := v.verifyTarget(target, q.Path)
+	if err != nil {
+		return SaveResponse{}, err
+	}
+	defer unix.Close(workFD)
+
+	dirFD, err := openDirBeneath(workFD, target.fullRel, unix.O_RDONLY)
+	if err != nil {
+		return SaveResponse{}, classifyOpenErr(err, q.Path)
+	}
+	dirFile := os.NewFile(uintptr(dirFD), q.Path)
+	defer dirFile.Close()
+
+	resolved, err := fdPath(dirFD)
+	if err != nil {
+		return SaveResponse{}, err
+	}
+	if _, inside := below(realWorkDir, resolved); !inside {
+		return SaveResponse{}, httpjson.Errorf(api.CodeUnsupported, "%s is outside the workspace", q.Path)
+	}
+	info, err := dirFile.Stat()
 	if err != nil {
 		return SaveResponse{}, err
 	}
@@ -277,7 +708,7 @@ func (v *volumes) save(ctx context.Context, token api.Secret, q VolumeRequest) (
 		return SaveResponse{Message: cmp.Or(a.Message, "there is a volume with this key already")}, nil
 	}
 
-	if err := os.MkdirAll(v.dir, 0o755); err != nil {
+	if err := os.MkdirAll(v.dir, 0o700); err != nil {
 		return SaveResponse{}, err
 	}
 	image, err := os.CreateTemp(v.dir, "save-")
@@ -288,8 +719,11 @@ func (v *volumes) save(ctx context.Context, token api.Secret, q VolumeRequest) (
 	defer image.Close()
 	// LZ4 is unpacked faster than disks deliver, and blocks of 64 KiB suit small and
 	// large files alike. Extended attributes stay out, because overlayfs would act on
-	// some of them.
-	out, err := exec.CommandContext(ctx, "mkfs.erofs", "--quiet", "-zlz4", "-C65536", "-x-1", image.Name(), path).CombinedOutput()
+	// some of them. Passing /proc/self/fd/3/. keeps mkfs.erofs pinned to the
+	// validated directory inode without re-resolving path components.
+	cmd := exec.CommandContext(ctx, "mkfs.erofs", "--quiet", "-zlz4", "-C65536", "-x-1", image.Name(), "/proc/self/fd/3/.")
+	cmd.ExtraFiles = []*os.File{dirFile}
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return SaveResponse{}, fmt.Errorf("mkfs.erofs: %w: %s", err, bytes.TrimSpace(out[max(0, len(out)-500):]))
 	}
@@ -398,6 +832,14 @@ func (v *volumes) call(ctx context.Context, method string, token api.Secret, in 
 		return a, err
 	case http.StatusNotFound:
 		return a, httpjson.Errorf(api.CodeUnsupported, "this machine has no cache for volumes")
+	case http.StatusConflict:
+		if method == "CreateCacheEntry" {
+			var tw struct {
+				Msg string `json:"msg"`
+			}
+			_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&tw)
+			return cacheAnswer{OK: false, Message: cmp.Or(tw.Msg, "there is a volume with this key already")}, nil
+		}
 	}
 	return a, unexpected(resp)
 }

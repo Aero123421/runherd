@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/Aero123421/runherd/internal/api"
 	"github.com/Aero123421/runherd/internal/httpjson"
@@ -50,7 +51,32 @@ func (f *forwarder) save(r *http.Request) (any, error) {
 	return volumeCall(r, f.volumes.save)
 }
 
+func validBearerToken(token api.Secret) bool {
+	if token == "" || len(token) > 16<<10 {
+		return false
+	}
+	for i := range len(token) {
+		c := token[i]
+		if c <= ' ' || c == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func volumeBearer(r *http.Request) (api.Secret, bool) {
+	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || !validBearerToken(api.Secret(token)) {
+		return "", false
+	}
+	return api.Secret(token), true
+}
+
 func volumeCall[T any](r *http.Request, do func(context.Context, api.Secret, VolumeRequest) (T, error)) (any, error) {
+	token, ok := volumeBearer(r)
+	if !ok {
+		return nil, httpjson.Errorf(api.CodeUnauthorized, "a bearer token is required")
+	}
 	var q VolumeRequest
 	if err := httpjson.Read(r, &q); err != nil {
 		return nil, err
@@ -58,7 +84,7 @@ func volumeCall[T any](r *http.Request, do func(context.Context, api.Secret, Vol
 	if q.Path == "" || q.Key == "" || q.Version == "" {
 		return nil, httpjson.Errorf(api.CodeBadRequest, "path, key and version are required")
 	}
-	answer, err := do(r.Context(), bearer(r), q)
+	answer, err := do(r.Context(), token, q)
 	if err == nil {
 		return answer, nil
 	}

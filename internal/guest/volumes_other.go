@@ -17,6 +17,8 @@ func newVolumes(string, api.Secret, *slog.Logger) *volumes {
 	return &volumes{unusable: httpjson.Errorf(api.CodeUnsupported, "volumes only work on Linux, not on %s", runtime.GOOS)}
 }
 
+func (v *volumes) setWorkDir(string) {}
+
 func (v *volumes) restore(context.Context, api.Secret, VolumeRequest) (RestoreResponse, error) {
 	return RestoreResponse{}, v.unusable
 }
