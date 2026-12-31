@@ -22,15 +22,15 @@ afterEach(() => {
   }
 })
 
-// Builds a raw POSIX ustar tar archive from entry descriptors, then gzip-compresses it.
-function buildTarGzBytes(entries) {
+// Builds a raw tar archive from entry descriptors.
+function buildTarBytes(entries) {
   const blocks = []
   const writeOctal = (buf, off, len, value) => {
     const str = value.toString(8).padStart(len - 1, '0')
     buf.write(str, off, len - 1, 'ascii')
     buf[off + len - 1] = 0
   }
-  const makeHeader = (name, {type = '0', mode = 0o644, size = 0, mtime = 1700000000, linkname = ''} = {}) => {
+  const makeHeader = (name, {type = '0', mode = 0o644, size = 0, mtime = 1700000000, linkname = '', magic = 'ustar\0', version = '00', prefix = '', atimeField = ''} = {}) => {
     const header = Buffer.alloc(512, 0)
     header.write(name, 0, Math.min(Buffer.byteLength(name), 100), 'utf8')
     writeOctal(header, 100, 8, mode)
@@ -43,8 +43,13 @@ function buildTarGzBytes(entries) {
     if (linkname) {
       header.write(linkname, 157, Math.min(Buffer.byteLength(linkname), 100), 'utf8')
     }
-    header.write('ustar\0', 257, 6, 'ascii')
-    header.write('00', 263, 2, 'ascii')
+    header.write(magic, 257, 6, 'ascii')
+    header.write(version, 263, 2, 'ascii')
+    if (prefix) {
+      header.write(prefix, 345, Math.min(Buffer.byteLength(prefix), 155), 'utf8')
+    } else if (atimeField) {
+      header.write(atimeField, 345, Math.min(Buffer.byteLength(atimeField), 12), 'ascii')
+    }
     let sum = 0
     for (let i = 0; i < 512; i++) sum += header[i]
     const chk = sum.toString(8).padStart(6, '0')
@@ -59,7 +64,7 @@ function buildTarGzBytes(entries) {
   }
 
   for (const e of entries) {
-    if (Buffer.byteLength(e.name) > 100) {
+    if (!e.prefix && Buffer.byteLength(e.name) > 100) {
       const longBuf = Buffer.from(e.name + '\0', 'utf8')
       blocks.push(makeHeader('././@LongLink', {type: 'L', size: longBuf.length}))
       blocks.push(padTo512(longBuf))
@@ -79,12 +84,25 @@ function buildTarGzBytes(entries) {
       blocks.push(padTo512(paxBuf))
     }
     const content = e.content !== undefined ? Buffer.from(e.content) : Buffer.alloc(0)
-    const shortName = Buffer.byteLength(e.name) > 100 ? e.name.slice(0, 100) : e.name
+    const shortName = !e.prefix && Buffer.byteLength(e.name) > 100 ? e.name.slice(0, 100) : e.name
     blocks.push(makeHeader(shortName, {...e, size: content.length}))
     if (content.length > 0) blocks.push(padTo512(content))
   }
   blocks.push(Buffer.alloc(1024, 0))
-  return zlib.gzipSync(Buffer.concat(blocks))
+  return Buffer.concat(blocks)
+}
+
+function buildTarGzBytes(entries) {
+  return zlib.gzipSync(buildTarBytes(entries))
+}
+
+function buildTarZstBytes(entries) {
+  const tarBytes = buildTarBytes(entries)
+  const res = spawnSync('zstd', ['-q', '-c'], {input: tarBytes, maxBuffer: 64 * 1024 * 1024})
+  if (res.status !== 0) {
+    throw new Error(`zstd failed: ${res.stderr?.toString() || res.error?.message}`)
+  }
+  return res.stdout
 }
 
 function withEnv(vars, fn) {
@@ -536,6 +554,377 @@ describe('S-H6 safe tar extraction (via dist/cache.js)', () => {
     assert.equal(fs.existsSync(path.join(ws, 'package.json')), false)
     assert.equal(fs.existsSync(path.join(ws, 'item')), false)
     assert.equal(fs.existsSync(path.join(outside, 'package.json')), false)
+  })
+
+  it('handles zstd child termination without unhandled rejection on validation failure', async () => {
+    const hasZstd = spawnSync('which', ['zstd'], {encoding: 'utf8'}).status === 0
+    if (!hasZstd) return
+    const root = makeTemp()
+    const ws = path.join(root, 'ws')
+    const tmp = path.join(root, 'tmp')
+    fs.mkdirSync(ws)
+    fs.mkdirSync(tmp)
+
+    const badZst = path.join(root, 'bad.tzst')
+    fs.writeFileSync(badZst, buildTarZstBytes([
+      {name: '../escape.txt', content: 'pwn'},
+      {name: 'node_modules/pad.bin', content: Buffer.alloc(2 * 1024 * 1024, 0x41)},
+    ]))
+    const goodZst = path.join(root, 'good.tzst')
+    fs.writeFileSync(goodZst, buildTarZstBytes([
+      {name: 'node_modules/ok.txt', content: 'zstd-ok'},
+    ]))
+
+    const safeTarUrl = new URL('../src/safe-tar.js', import.meta.url).href
+    const script = `
+      let unhandled = null;
+      process.on('unhandledRejection', err => { unhandled = err; });
+      const { extractTar } = await import(${JSON.stringify(safeTarUrl)});
+      let errMsg = '';
+      try {
+        await extractTar(${JSON.stringify(badZst)}, 'zstd-without-long', ['node_modules']);
+      } catch (err) {
+        errMsg = String(err?.message || err);
+      }
+      await new Promise(r => setTimeout(r, 100));
+      await extractTar(${JSON.stringify(goodZst)}, 'zstd-without-long', ['node_modules']);
+      console.log(JSON.stringify({ errMsg, unhandled: unhandled ? String(unhandled) : null }));
+    `
+    const res = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+        env: {...process.env, GITHUB_WORKSPACE: ws, RUNNER_TEMP: tmp},
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      let stdout = ''
+      let stderr = ''
+      child.stdout.on('data', d => { stdout += d.toString() })
+      child.stderr.on('data', d => { stderr += d.toString() })
+      child.on('error', reject)
+      child.on('close', status => resolve({status, stdout, stderr}))
+    })
+    assert.equal(res.status, 0, res.stderr + res.stdout)
+    const out = JSON.parse(res.stdout.trim())
+    assert.equal(out.unhandled, null, `unexpected unhandledRejection: ${out.unhandled}`)
+    assert.match(out.errMsg, /escapes declared cache paths/)
+    assert.equal(fs.existsSync(path.join(root, 'escape.txt')), false)
+    assert.equal(fs.readFileSync(path.join(ws, 'node_modules/ok.txt'), 'utf8'), 'zstd-ok')
+  })
+
+  it('ignores GNU ustar prefix bytes and handles duplicate entry type overwrites safely', async () => {
+    const root = makeTemp()
+    const ws = path.join(root, 'ws')
+    const tmp = path.join(root, 'tmp')
+    fs.mkdirSync(ws)
+    fs.mkdirSync(tmp)
+    const bin = noZstdPath(tmp)
+
+    const archive = buildTarGzBytes([
+      // GNU tar ("ustar ") stores atime at byte 345, not a POSIX prefix.
+      {name: 'node_modules/gnu.txt', content: 'gnu-ok', magic: 'ustar ', version: ' \0', atimeField: '1700000000\0'},
+      // POSIX ustar ("ustar\0") still honors prefix at byte 345.
+      {name: 'posix.txt', content: 'posix-ok', magic: 'ustar\0', version: '00', prefix: 'node_modules'},
+      // Duplicate overwrites across entry types (symlink->file, hardlink->file, file->symlink).
+      {name: 'node_modules/base.txt', content: 'base'},
+      {name: 'node_modules/s2f', type: '2', linkname: 'base.txt'},
+      {name: 'node_modules/s2f', content: 'now-a-file'},
+      {name: 'node_modules/h2f', type: '1', linkname: 'node_modules/base.txt'},
+      {name: 'node_modules/h2f', content: 'hard-now-file'},
+      {name: 'node_modules/f2s', content: 'temp-file'},
+      {name: 'node_modules/f2s', type: '2', linkname: 'base.txt'},
+    ])
+
+    const hit = await runV1Restore(archive, ['node_modules'], {
+      GITHUB_WORKSPACE: ws,
+      RUNNER_TEMP: tmp,
+      PATH: bin,
+    })
+    assert.equal(hit, 'k-1')
+    assert.equal(fs.readFileSync(path.join(ws, 'node_modules/gnu.txt'), 'utf8'), 'gnu-ok')
+    assert.equal(fs.readFileSync(path.join(ws, 'node_modules/posix.txt'), 'utf8'), 'posix-ok')
+    assert.equal(fs.lstatSync(path.join(ws, 'node_modules/s2f')).isFile(), true)
+    assert.equal(fs.readFileSync(path.join(ws, 'node_modules/s2f'), 'utf8'), 'now-a-file')
+    assert.equal(fs.lstatSync(path.join(ws, 'node_modules/h2f')).isFile(), true)
+    assert.equal(fs.readFileSync(path.join(ws, 'node_modules/h2f'), 'utf8'), 'hard-now-file')
+    assert.equal(fs.lstatSync(path.join(ws, 'node_modules/f2s')).isSymbolicLink(), true)
+    assert.equal(fs.readlinkSync(path.join(ws, 'node_modules/f2s')), 'base.txt')
+  })
+
+  it('uses case-insensitive path comparisons when running on win32', async () => {
+    const root = makeTemp()
+    const ws = path.join(root, 'ws')
+    const home = path.join(root, 'home')
+    const tmp = path.join(root, 'tmp')
+    const marker = path.join(tmp, 'runherd-cache')
+    fs.mkdirSync(ws)
+    fs.mkdirSync(home)
+    fs.mkdirSync(tmp)
+
+    const collisionArchive = path.join(root, 'collision.tgz')
+    fs.writeFileSync(collisionArchive, buildTarGzBytes([
+      {name: 'node_modules/Sub', type: '2', linkname: 'other'},
+      {name: 'node_modules/sub/child.txt', content: 'pwn'},
+    ]))
+    const caseHardlinkArchive = path.join(root, 'hardlink.tgz')
+    fs.writeFileSync(caseHardlinkArchive, buildTarGzBytes([
+      {name: 'node_modules/target.txt', content: 'hello'},
+      {name: 'node_modules/link.txt', type: '1', linkname: 'NODE_MODULES/TARGET.TXT'},
+    ]))
+
+    const safeTarUrl = new URL('../src/safe-tar.js', import.meta.url).href
+    const script = `
+      import assert from 'node:assert/strict';
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      const { buildAllowedRoots, resolveArchiveMember, extractTar } = await import(${JSON.stringify(safeTarUrl)});
+      const roots = buildAllowedRoots(['node_modules', 'dist/*.js', '~/.npm', ${JSON.stringify(marker.toUpperCase())}], {
+        workspace: ${JSON.stringify(ws)},
+        home: ${JSON.stringify(home)},
+        marker: ${JSON.stringify(marker)},
+      });
+      const m1 = resolveArchiveMember('NODE_MODULES/Pkg/Index.js', roots);
+      assert.equal(m1.rel, 'Pkg/Index.js');
+      const m2 = resolveArchiveMember('DIST/APP.JS', roots);
+      assert.equal(m2.rel, 'APP.JS');
+      const m3 = resolveArchiveMember('../../../users/runner/.NPM/pkg.tgz', roots);
+      assert.equal(m3.rel, 'pkg.tgz');
+      const m4 = resolveArchiveMember(${JSON.stringify(marker)}, roots);
+      assert.equal(m4.root.isMarker, true);
+      await assert.rejects(
+        () => extractTar(${JSON.stringify(collisionArchive)}, 'gzip', ['node_modules']),
+        /traverses non-directory/,
+      );
+      await extractTar(${JSON.stringify(caseHardlinkArchive)}, 'gzip', ['node_modules']);
+      console.log('ok');
+    `
+    const res = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+        env: {...process.env, GITHUB_WORKSPACE: ws, RUNNER_TEMP: tmp, HOME: home},
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      let stdout = ''
+      let stderr = ''
+      child.stdout.on('data', d => { stdout += d.toString() })
+      child.stderr.on('data', d => { stderr += d.toString() })
+      child.on('error', reject)
+      child.on('close', status => resolve({status, stdout, stderr}))
+    })
+    assert.equal(res.status, 0, res.stderr + res.stdout)
+    assert.equal(res.stdout.trim(), 'ok')
+    assert.equal(fs.readFileSync(path.join(ws, 'node_modules/link.txt'), 'utf8'), 'hello')
+  })
+
+  it('maps cross-depth standard home prefixes strictly within declared ~/ roots', async () => {
+    const root = makeTemp()
+    const home = path.join(root, 'custom-home')
+    const ws = path.join(root, 'ws')
+    const tmp = path.join(root, 'tmp')
+    fs.mkdirSync(home)
+    fs.mkdirSync(ws)
+    fs.mkdirSync(tmp)
+    const bin = noZstdPath(tmp)
+
+    const archive = buildTarGzBytes([
+      {name: '../../../home/runner/.npm/from-linux.tgz', content: 'linux'},
+      {name: '../../../Users/alice/.npm/from-mac.tgz', content: 'mac'},
+      {name: '../../../root/.npm/from-root.tgz', content: 'root'},
+      {name: '../../../github/home/.npm/from-gha.tgz', content: 'gha'},
+      {name: '../../home/runner/.cache/go/item.bin', content: 'go-cache'},
+      {name: '../../../../.npm/direct.tgz', content: 'direct'},
+    ])
+    const hit = await runV1Restore(archive, ['~/.npm', '~/.cache/go'], {
+      GITHUB_WORKSPACE: ws,
+      RUNNER_TEMP: tmp,
+      HOME: home,
+      PATH: bin,
+    })
+    assert.equal(hit, 'k-1')
+    assert.equal(fs.readFileSync(path.join(home, '.npm/from-linux.tgz'), 'utf8'), 'linux')
+    assert.equal(fs.readFileSync(path.join(home, '.npm/from-mac.tgz'), 'utf8'), 'mac')
+    assert.equal(fs.readFileSync(path.join(home, '.npm/from-root.tgz'), 'utf8'), 'root')
+    assert.equal(fs.readFileSync(path.join(home, '.npm/from-gha.tgz'), 'utf8'), 'gha')
+    assert.equal(fs.readFileSync(path.join(home, '.cache/go/item.bin'), 'utf8'), 'go-cache')
+    assert.equal(fs.readFileSync(path.join(home, '.npm/direct.tgz'), 'utf8'), 'direct')
+
+    const badCases = [
+      {label: 'undeclared ~/.ssh', name: '../../../home/runner/.ssh/id_rsa', declared: ['~/.npm']},
+      {label: 'dotdot escape out of homeRel', name: '../../../home/runner/.npm/../.ssh/id_rsa', declared: ['~/.npm']},
+      {label: 'missing user segment under home/', name: '../../../home/.npm/bad.tgz', declared: ['~/.npm']},
+      {label: 'non-home github subdir', name: '../../../github/other/.npm/bad.tgz', declared: ['~/.npm']},
+      {label: 'non-standard prefix', name: '../../../opt/runner/.npm/bad.tgz', declared: ['~/.npm']},
+      {label: 'extra segment after user', name: '../../../home/runner/extra/.npm/bad.tgz', declared: ['~/.npm']},
+      {label: 'no ~/ root declared', name: '../../../home/runner/.npm/bad.tgz', declared: ['node_modules']},
+      {label: 'absolute path outside current home', name: '/home/other/.npm/bad.tgz', declared: ['~/.npm']},
+    ]
+    for (const c of badCases) {
+      const bad = buildTarGzBytes([{name: c.name, content: 'pwn'}])
+      const badHit = await runV1Restore(bad, c.declared, {
+        GITHUB_WORKSPACE: ws,
+        RUNNER_TEMP: tmp,
+        HOME: home,
+        PATH: bin,
+      })
+      assert.equal(badHit, undefined, `${c.label} should be rejected`)
+    }
+  })
+
+  it('supports safe relative cross-root symlinks and top-level symlinks to declared roots', async () => {
+    const root = makeTemp()
+    const ws = path.join(root, 'ws')
+    const home = path.join(root, 'home')
+    const tmp = path.join(root, 'tmp')
+    fs.mkdirSync(ws)
+    fs.mkdirSync(home)
+    fs.mkdirSync(tmp)
+    const bin = noZstdPath(tmp)
+
+    // Cross-root relative symlinks between two declared workspace roots + top-level symlink.
+    const archive = buildTarGzBytes([
+      {name: 'packages/shared/index.js', content: 'export const ok = 1\n'},
+      {name: 'apps/web/node_modules/shared', type: '2', linkname: '../../../packages/shared'},
+      {name: 'apps/web/node_modules/shared-idx', type: '2', linkname: '../../../packages/shared/index.js'},
+      {name: 'current', type: '2', linkname: 'packages/shared'},
+    ])
+    const hit = await runV1Restore(archive, ['packages/shared', 'apps/web/node_modules', 'current'], {
+      GITHUB_WORKSPACE: ws,
+      RUNNER_TEMP: tmp,
+      HOME: home,
+      PATH: bin,
+    })
+    assert.equal(hit, 'k-1')
+    assert.equal(fs.readlinkSync(path.join(ws, 'apps/web/node_modules/shared')), '../../../packages/shared')
+    assert.equal(fs.readFileSync(path.join(ws, 'apps/web/node_modules/shared/index.js'), 'utf8'), 'export const ok = 1\n')
+    assert.equal(fs.readFileSync(path.join(ws, 'apps/web/node_modules/shared-idx'), 'utf8'), 'export const ok = 1\n')
+    assert.equal(fs.lstatSync(path.join(ws, 'current')).isSymbolicLink(), true)
+    assert.equal(fs.readFileSync(path.join(ws, 'current/index.js'), 'utf8'), 'export const ok = 1\n')
+
+    // Cross-root relative symlink between two declared ~/ roots and into a matching glob root entry.
+    const homeArchive = buildTarGzBytes([
+      {name: '../../../.cache/b/item.txt', content: 'home-shared'},
+      {name: '../../../.cache/a/link', type: '2', linkname: '../b/item.txt'},
+      {name: 'dist/app.js', content: 'app'},
+      {name: 'a/app-link', type: '2', linkname: '../dist/app.js'},
+    ])
+    const hit2 = await runV1Restore(homeArchive, ['~/.cache/a', '~/.cache/b', 'a', 'dist/*.js'], {
+      GITHUB_WORKSPACE: ws,
+      RUNNER_TEMP: tmp,
+      HOME: home,
+      PATH: bin,
+    })
+    assert.equal(hit2, 'k-1')
+    assert.equal(fs.readFileSync(path.join(home, '.cache/a/link'), 'utf8'), 'home-shared')
+    assert.equal(fs.readFileSync(path.join(ws, 'a/app-link'), 'utf8'), 'app')
+  })
+
+  it('rejects unsafe, absolute, cyclic, workspace, marker, glob-prefix, and pre-existing cross-root symlinks', async () => {
+    const root = makeTemp()
+    const ws = path.join(root, 'ws')
+    const tmp = path.join(root, 'tmp')
+    const outside = path.join(root, 'outside')
+    const markerFile = path.join(tmp, 'runherd-cache')
+    fs.mkdirSync(path.join(ws, 'existing-dir'), {recursive: true})
+    fs.mkdirSync(path.join(ws, 'realdir'), {recursive: true})
+    fs.mkdirSync(outside, {recursive: true})
+    fs.mkdirSync(tmp, {recursive: true})
+    fs.symlinkSync(path.join(ws, 'realdir'), path.join(ws, 'alias-link'))
+    fs.symlinkSync(path.join(ws, 'nonexistent'), path.join(ws, 'dangling-root'))
+    const bin = noZstdPath(tmp)
+
+    const cases = [
+      {
+        label: 'absolute cross-root symlink',
+        declared: ['a', 'b'],
+        entries: [
+          {name: 'b/f', content: 'x'},
+          {name: 'a/link', type: '2', linkname: path.join(ws, 'b/f')},
+        ],
+      },
+      {
+        label: 'absolute top-level symlink',
+        declared: ['sym', 'b'],
+        entries: [{name: 'sym', type: '2', linkname: path.join(ws, 'b')}],
+      },
+      {
+        label: 'top-level symlink pointing to itself',
+        declared: ['sym', 'b'],
+        entries: [{name: 'sym', type: '2', linkname: 'sym'}],
+      },
+      {
+        label: 'top-level symlink replacing existing directory',
+        declared: ['existing-dir', 'b'],
+        entries: [{name: 'existing-dir', type: '2', linkname: 'b'}],
+      },
+      {
+        label: 'top-level symlink replacing pre-existing symlink',
+        declared: ['alias-link', 'b'],
+        entries: [{name: 'alias-link', type: '2', linkname: 'b'}],
+      },
+      {
+        label: 'top-level symlink replacing dangling symlink',
+        declared: ['dangling-root', 'b'],
+        entries: [{name: 'dangling-root', type: '2', linkname: 'b'}],
+      },
+      {
+        label: 'cross-root symlink targeting pre-existing symlink root',
+        declared: ['a', 'alias-link'],
+        entries: [{name: 'a/link', type: '2', linkname: '../alias-link/f'}],
+      },
+      {
+        label: 'cross-root symlink targeting workspace root',
+        declared: ['.', 'a'],
+        entries: [{name: 'a/link', type: '2', linkname: '..'}],
+      },
+      {
+        label: 'cross-root symlink targeting marker file',
+        declared: ['a', markerFile],
+        entries: [{name: 'a/link', type: '2', linkname: path.relative(path.join(ws, 'a'), markerFile)}],
+      },
+      {
+        label: 'cross-root symlink targeting glob prefix dir',
+        declared: ['a', 'dist/*.js'],
+        entries: [{name: 'a/link', type: '2', linkname: '../dist'}],
+      },
+      {
+        label: 'cross-root symlink targeting non-matching file under glob root',
+        declared: ['a', 'dist/*.js'],
+        entries: [{name: 'a/link', type: '2', linkname: '../dist/secret.txt'}],
+      },
+      {
+        label: 'chained cross-root symlink escape',
+        declared: ['a', 'b'],
+        entries: [
+          {name: 'a/s1', type: '2', linkname: '../b/s2'},
+          {name: 'b/s2', type: '2', linkname: '../../outside/secret'},
+        ],
+      },
+      {
+        label: 'intermediate archived symlink escape across roots',
+        declared: ['a', 'b'],
+        entries: [
+          {name: 'a/s1', type: '2', linkname: '../b/sub/file'},
+          {name: 'b/sub', type: '2', linkname: '../../outside'},
+        ],
+      },
+      {
+        label: 'mutual top-level symlink cycle',
+        declared: ['ca', 'cb'],
+        entries: [
+          {name: 'ca', type: '2', linkname: 'cb'},
+          {name: 'cb', type: '2', linkname: 'ca'},
+        ],
+      },
+    ]
+
+    for (const c of cases) {
+      const archive = buildTarGzBytes(c.entries)
+      const hit = await runV1Restore(archive, c.declared, {
+        GITHUB_WORKSPACE: ws,
+        RUNNER_TEMP: tmp,
+        PATH: bin,
+      })
+      assert.equal(hit, undefined, `${c.label} should be rejected`)
+    }
+    assert.equal(fs.statSync(path.join(ws, 'existing-dir')).isDirectory(), true)
+    assert.equal(fs.lstatSync(path.join(ws, 'alias-link')).isSymbolicLink(), true)
+    assert.equal(fs.lstatSync(path.join(ws, 'dangling-root')).isSymbolicLink(), true)
   })
 })
 

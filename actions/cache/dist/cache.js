@@ -24629,27 +24629,27 @@ var require_reflection_json_writer = __commonJS({
           const jsonObj = {};
           switch (field.V.kind) {
             case "scalar":
-              for (const [entryKey, entryValue] of Object.entries(value)) {
+              for (const [entryKey2, entryValue] of Object.entries(value)) {
                 const val = this.scalar(field.V.T, entryValue, field.name, false, true);
                 assert_1.assert(val !== void 0);
-                jsonObj[entryKey.toString()] = val;
+                jsonObj[entryKey2.toString()] = val;
               }
               break;
             case "message":
               const messageType = field.V.T();
-              for (const [entryKey, entryValue] of Object.entries(value)) {
+              for (const [entryKey2, entryValue] of Object.entries(value)) {
                 const val = this.message(messageType, entryValue, field.name, options);
                 assert_1.assert(val !== void 0);
-                jsonObj[entryKey.toString()] = val;
+                jsonObj[entryKey2.toString()] = val;
               }
               break;
             case "enum":
               const enumInfo = field.V.T();
-              for (const [entryKey, entryValue] of Object.entries(value)) {
+              for (const [entryKey2, entryValue] of Object.entries(value)) {
                 assert_1.assert(entryValue === void 0 || typeof entryValue == "number");
                 const val = this.enum(enumInfo, entryValue, field.name, false, true, options.enumAsInteger);
                 assert_1.assert(val !== void 0);
-                jsonObj[entryKey.toString()] = val;
+                jsonObj[entryKey2.toString()] = val;
               }
               break;
           }
@@ -68795,6 +68795,12 @@ var MAX_META_BYTES = 16 * 1024 * 1024;
 var MAX_SYMLINK_DEPTH = 40;
 var O_NOFOLLOW = fs7.constants.O_NOFOLLOW ?? 0;
 var IS_WINDOWS8 = process.platform === "win32";
+function normCase(p) {
+  return IS_WINDOWS8 ? p.toLowerCase() : p;
+}
+function entryKey(rootIndex, rel) {
+  return `${rootIndex}\0${normCase(rel)}`;
+}
 var restorePathsStore = new AsyncLocalStorage2();
 function withRestorePaths(paths, fn) {
   return restorePathsStore.run(Array.isArray(paths) ? paths.slice() : [], fn);
@@ -68810,7 +68816,7 @@ function resolveMarkerPath() {
 }
 function isFilesystemRoot(p) {
   const resolved = path10.resolve(p);
-  return resolved === path10.parse(resolved).root;
+  return normCase(resolved) === normCase(path10.parse(resolved).root);
 }
 function resolveRealPath(p) {
   const target = path10.resolve(p);
@@ -68832,13 +68838,16 @@ function resolveRealPath(p) {
   }
 }
 function isInsideOrEqual(candidate, base) {
-  if (candidate === base) return true;
-  const baseWithSep = base.endsWith(path10.sep) ? base : base + path10.sep;
-  return candidate.startsWith(baseWithSep);
+  const c = normCase(candidate);
+  const b = normCase(base);
+  if (c === b) return true;
+  const baseWithSep = b.endsWith(path10.sep) ? b : b + path10.sep;
+  return c.startsWith(baseWithSep);
 }
 function relativeIfInside(candidate, base) {
   if (!isInsideOrEqual(candidate, base)) return null;
-  return candidate === base ? "" : candidate.slice(base.endsWith(path10.sep) ? base.length : base.length + 1);
+  if (normCase(candidate) === normCase(base)) return "";
+  return candidate.slice(base.endsWith(path10.sep) ? base.length : base.length + 1);
 }
 function expandHome(p, home) {
   if (p === "~") return home;
@@ -68901,7 +68910,7 @@ function globSegmentToRegex(seg) {
       re += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     }
   }
-  return new RegExp(re + "$");
+  return new RegExp(re + "$", IS_WINDOWS8 ? "i" : "");
 }
 function matchGlobSegments(pathSegs, patSegs, pi, gi) {
   if (gi === patSegs.length) return true;
@@ -68923,6 +68932,15 @@ function matchGlobOrDescendant(relPath, pattern) {
   if (matchGlobSegments(pathSegs, patSegs, 0, 0)) return true;
   return isPossibleGlobAncestor(pathSegs, patSegs, 0, 0);
 }
+function matchGlobExactOrDescendant(relPath, pattern) {
+  if (!pattern) return true;
+  if (/[{}]/.test(pattern)) return false;
+  if (relPath === "") return false;
+  const pathSegs = relPath.split(path10.sep).filter(Boolean);
+  const patSegs = pattern.split("/").filter(Boolean);
+  if (patSegs.length === 0) return true;
+  return matchGlobSegments(pathSegs, patSegs, 0, 0);
+}
 function isPossibleGlobAncestor(pathSegs, patSegs, pi, gi) {
   if (pi === pathSegs.length) return true;
   if (gi === patSegs.length) return true;
@@ -68941,7 +68959,7 @@ function buildAllowedRoots(declaredPaths, opts = {}) {
     return {
       ws,
       realWs,
-      roots: [{ kind: "subtree", logical: ws, real: realWs, external: false, homeRel: null, pattern: "" }]
+      roots: [{ kind: "subtree", logical: ws, real: realWs, external: false, isMarker: false, homeRel: null, pattern: "" }]
     };
   }
   const roots = [];
@@ -68963,14 +68981,16 @@ function buildAllowedRoots(declaredPaths, opts = {}) {
         throw new Error(`Declared cache path escapes workspace via symlink: ${raw}`);
       }
       const homeRel2 = isTilde ? relativeIfInside(realPrefix, realHome) : null;
-      roots.push({ kind: "subtree", logical: prefix2, real: realPrefix, external: external2, homeRel: homeRel2, pattern });
+      roots.push({ kind: "subtree", logical: prefix2, real: realPrefix, external: external2, isMarker: false, homeRel: homeRel2, pattern });
       continue;
     }
     const real = resolveRealPath(resolved);
     if (isFilesystemRoot(resolved) || isFilesystemRoot(real)) {
       throw new Error(`Unsafe cache path root: ${raw}`);
     }
-    const isMarker = Boolean(markerPath && (resolved === markerPath || real === realMarker));
+    const isMarker = Boolean(
+      markerPath && (normCase(resolved) === normCase(markerPath) || normCase(real) === normCase(realMarker))
+    );
     const external = isMarker || isAbsInput && !isInsideOrEqual(resolved, ws) && !isInsideOrEqual(real, realWs);
     if (!external && !isInsideOrEqual(real, realWs)) {
       throw new Error(`Declared cache path escapes workspace via symlink: ${raw}`);
@@ -68981,6 +69001,7 @@ function buildAllowedRoots(declaredPaths, opts = {}) {
       logical: resolved,
       real,
       external,
+      isMarker,
       homeRel,
       pattern: ""
     });
@@ -69014,7 +69035,7 @@ function matchCandidateAgainstRoots(candidate, roots, { requireExternal = false 
     const root = roots[i];
     if (requireExternal && !root.external) continue;
     if (root.kind === "file") {
-      if (candidate === root.logical || candidate === root.real) {
+      if (normCase(candidate) === normCase(root.logical) || normCase(candidate) === normCase(root.real)) {
         return { rootIndex: i, root, rel: path10.basename(root.real), isRootSelf: true };
       }
       continue;
@@ -69024,6 +69045,41 @@ function matchCandidateAgainstRoots(candidate, roots, { requireExternal = false 
     if (rel.split(path10.sep).includes("..")) continue;
     if (root.pattern && !matchGlobOrDescendant(rel, root.pattern)) continue;
     return { rootIndex: i, root, rel, isRootSelf: rel === "" };
+  }
+  return null;
+}
+function homeSuffixCandidates(tail) {
+  const candidates = [tail];
+  if (tail.length >= 2) {
+    const t0 = normCase(tail[0]);
+    if (t0 === "root") {
+      candidates.push(tail.slice(1));
+    }
+    if (tail.length >= 3) {
+      const t1 = normCase(tail[1]);
+      if (t0 === "home" || t0 === normCase("Users")) {
+        candidates.push(tail.slice(2));
+      } else if (t0 === "github" && t1 === "home") {
+        candidates.push(tail.slice(2));
+      }
+    }
+  }
+  return candidates;
+}
+function matchHomeRelSuffix(tailPosix, roots) {
+  const tailCmp = normCase(tailPosix);
+  for (let i = 0; i < roots.length; i++) {
+    const root = roots[i];
+    if (!root.homeRel) continue;
+    const prefix2 = root.homeRel.replace(/\\/g, "/");
+    const prefixCmp = normCase(prefix2);
+    if (tailCmp === prefixCmp || tailCmp.startsWith(prefixCmp + "/")) {
+      const relPosix = tailCmp === prefixCmp ? "" : tailPosix.slice(prefix2.length + 1);
+      const rel = relPosix ? relPosix.split("/").join(path10.sep) : "";
+      if (!root.pattern || matchGlobOrDescendant(rel, root.pattern)) {
+        return { rootIndex: i, root, rel, isRootSelf: rel === "" };
+      }
+    }
   }
   return null;
 }
@@ -69052,18 +69108,9 @@ function resolveArchiveMember(rawName, rootSet) {
   if (leadUp > 0) {
     const tail = segs.slice(leadUp);
     if (tail.length > 0 && !tail.includes("..") && !tail.includes(".")) {
-      const tailPosix = tail.join("/");
-      for (let i = 0; i < roots.length; i++) {
-        const root = roots[i];
-        if (!root.homeRel) continue;
-        const prefix2 = root.homeRel.replace(/\\/g, "/");
-        if (tailPosix === prefix2 || tailPosix.startsWith(prefix2 + "/")) {
-          const relPosix = tailPosix === prefix2 ? "" : tailPosix.slice(prefix2.length + 1);
-          const rel = relPosix ? relPosix.split("/").join(path10.sep) : "";
-          if (!root.pattern || matchGlobOrDescendant(rel, root.pattern)) {
-            return { rootIndex: i, root, rel, isRootSelf: rel === "" };
-          }
-        }
+      for (const suffix of homeSuffixCandidates(tail)) {
+        const homeMatch = matchHomeRelSuffix(suffix.join("/"), roots);
+        if (homeMatch) return homeMatch;
       }
     }
   }
@@ -69143,10 +69190,10 @@ function ancestorKeys(rootIndex, rel) {
   const keys = [];
   const parts = rel.split(path10.sep).filter(Boolean);
   if (parts.length > 0) {
-    keys.push(`${rootIndex}\0`);
+    keys.push(entryKey(rootIndex, ""));
   }
   for (let i = 1; i < parts.length; i++) {
-    keys.push(`${rootIndex}\0${parts.slice(0, i).join(path10.sep)}`);
+    keys.push(entryKey(rootIndex, parts.slice(0, i).join(path10.sep)));
   }
   return keys;
 }
@@ -69167,7 +69214,7 @@ function ensureNoParentConflict(entries, rootIndex, rel) {
   }
 }
 function hasDescendantEntry(dirSet, rootIndex, rel) {
-  return dirSet.has(`${rootIndex}\0${rel}`);
+  return dirSet.has(entryKey(rootIndex, rel));
 }
 function recordParentDirs(dirSet, rootIndex, rel) {
   for (const key of ancestorKeys(rootIndex, rel)) {
@@ -69175,19 +69222,19 @@ function recordParentDirs(dirSet, rootIndex, rel) {
   }
 }
 function validateLinks(entries, rootSet) {
-  const { ws, roots } = rootSet;
+  const { roots } = rootSet;
   for (const entry of entries.values()) {
     if (entry.type !== "hardlink") continue;
     const target = resolveArchiveMember(entry.linkname, rootSet);
     if (target.rootIndex !== entry.rootIndex) {
       throw new Error(`Archive hardlink crosses declared cache roots: ${entry.rel} -> ${entry.linkname}`);
     }
-    const targetKey = `${target.rootIndex}\0${target.rel}`;
+    const targetKey = entryKey(target.rootIndex, target.rel);
     const targetEntry = entries.get(targetKey);
     if (!targetEntry || targetEntry.type !== "file") {
       throw new Error(`Archive hardlink target is not an archived regular file: ${entry.rel} -> ${entry.linkname}`);
     }
-    entry.targetRel = target.rel;
+    entry.targetRel = targetEntry.rel;
   }
   for (const entry of entries.values()) {
     if (entry.type !== "symlink") continue;
@@ -69198,10 +69245,34 @@ function validateLinks(entries, rootSet) {
     if (!entry.linkname || entry.linkname.includes("\0")) {
       throw new Error(`Archive symlink has invalid target: ${entry.rel}`);
     }
-    checkSymlinkTarget(entry, root, entries, entry.rel, entry.linkname, 0, ws);
+    checkSymlinkTarget(entry, entry.rootIndex, entries, rootSet, entry.rel, entry.linkname, 0);
   }
 }
-function checkSymlinkTarget(origin, root, entries, currentRel, linkname, depth) {
+function findCrossRootTarget(resolved, currentRootIndex, rootSet) {
+  const matches = [];
+  for (let i = 0; i < rootSet.roots.length; i++) {
+    if (i === currentRootIndex) continue;
+    const root = rootSet.roots[i];
+    if (root.isMarker || root.kind === "file") continue;
+    if (isWorkspaceRoot(root, rootSet)) continue;
+    if (root.pattern && /[{}]/.test(root.pattern)) continue;
+    if (isPreExistingSymlinkAtRoot(root, rootSet)) continue;
+    const rel = relativeIfInside(resolved, root.logical) ?? relativeIfInside(resolved, root.real);
+    if (rel === null) continue;
+    if (rel.split(path10.sep).includes("..")) continue;
+    if (root.pattern && !matchGlobExactOrDescendant(rel, root.pattern)) continue;
+    matches.push({ rootIndex: i, root, rel });
+  }
+  if (matches.length === 0) return null;
+  const best = matches[0];
+  for (let j = 1; j < matches.length; j++) {
+    const other = matches[j];
+    const nested = isInsideOrEqual(best.root.real, other.root.real) || isInsideOrEqual(best.root.logical, other.root.logical);
+    if (!nested) return null;
+  }
+  return best;
+}
+function checkSymlinkTarget(origin, currentRootIndex, entries, rootSet, currentRel, linkname, depth) {
   if (depth > MAX_SYMLINK_DEPTH) {
     throw new Error(`Archive symlink chain too deep: ${origin.rel}`);
   }
@@ -69209,20 +69280,42 @@ function checkSymlinkTarget(origin, root, entries, currentRel, linkname, depth) 
   if (!IS_WINDOWS8 && (/^[A-Za-z]:/.test(slashTarget) || slashTarget.startsWith("//"))) {
     throw new Error(`Archive symlink uses unsupported target: ${origin.rel} -> ${linkname}`);
   }
-  const baseDir = path10.dirname(path10.join(root.logical, currentRel));
-  const resolved = slashTarget.startsWith("/") ? path10.resolve(slashTarget) : path10.resolve(baseDir, slashTarget);
-  const rel = relativeIfInside(resolved, root.logical) ?? relativeIfInside(resolved, root.real);
-  if (rel === null) {
-    throw new Error(`Archive symlink escapes declared cache root: ${origin.rel} -> ${linkname}`);
+  const currentRoot = rootSet.roots[currentRootIndex];
+  const isAbsTarget = slashTarget.startsWith("/") || IS_WINDOWS8 && /^[A-Za-z]:\//.test(slashTarget);
+  const baseDir = path10.dirname(path10.join(currentRoot.logical, currentRel));
+  const resolved = isAbsTarget ? path10.resolve(slashTarget) : path10.resolve(baseDir, slashTarget);
+  let targetRootIndex = currentRootIndex;
+  let rel = null;
+  const mustCrossRoot = depth === 0 && origin.rel === "";
+  if (!mustCrossRoot) {
+    rel = relativeIfInside(resolved, currentRoot.logical) ?? relativeIfInside(resolved, currentRoot.real);
   }
+  if (rel === null) {
+    if (isAbsTarget) {
+      throw new Error(`Archive symlink escapes declared cache root: ${origin.rel || currentRoot.logical} -> ${linkname}`);
+    }
+    const cross = findCrossRootTarget(resolved, currentRootIndex, rootSet);
+    if (!cross) {
+      throw new Error(`Archive symlink escapes declared cache root: ${origin.rel || currentRoot.logical} -> ${linkname}`);
+    }
+    targetRootIndex = cross.rootIndex;
+    rel = cross.rel;
+  }
+  const rootNext = entries.get(entryKey(targetRootIndex, ""));
+  if (rootNext && rootNext.type === "symlink" && !(targetRootIndex === currentRootIndex && currentRel === "")) {
+    const combined = rel ? `${rootNext.linkname}/${rel.split(path10.sep).join("/")}` : rootNext.linkname;
+    checkSymlinkTarget(origin, targetRootIndex, entries, rootSet, "", combined, depth + 1);
+    return;
+  }
+  if (rel === "") return;
   const parts = rel.split(path10.sep).filter(Boolean);
   for (let i = 1; i <= parts.length; i++) {
     const prefixRel = parts.slice(0, i).join(path10.sep);
-    const next = entries.get(`${origin.rootIndex}\0${prefixRel}`);
+    const next = entries.get(entryKey(targetRootIndex, prefixRel));
     if (next && next.type === "symlink") {
       const remainder = parts.slice(i).join("/");
       const combined = remainder ? `${next.linkname}/${remainder}` : next.linkname;
-      checkSymlinkTarget(origin, root, entries, prefixRel, combined, depth + 1);
+      checkSymlinkTarget(origin, targetRootIndex, entries, rootSet, prefixRel, combined, depth + 1);
       return;
     }
   }
@@ -69253,8 +69346,27 @@ function ensureDirNoSymlink(targetDir, safeBase) {
     }
   }
 }
+function isWorkspaceRoot(root, rootSet) {
+  return normCase(root.real) === normCase(rootSet.realWs) || normCase(root.logical) === normCase(rootSet.ws);
+}
 function canBeRootFile(root, rootSet) {
-  return root.kind === "subtree" && !root.pattern && root.real !== rootSet.realWs && root.logical !== rootSet.ws;
+  return root.kind === "subtree" && !root.pattern && !isWorkspaceRoot(root, rootSet);
+}
+function isPreExistingSymlinkAtRoot(root, rootSet) {
+  if (!root.external) {
+    const rel = relativeIfInside(root.logical, rootSet.ws);
+    if (rel !== null && rel !== "") {
+      const logicalUnderRealWs = path10.join(rootSet.realWs, rel);
+      if (normCase(logicalUnderRealWs) !== normCase(root.real)) return true;
+      const st2 = fs7.lstatSync(logicalUnderRealWs, { throwIfNoEntry: false });
+      return Boolean(st2 && st2.isSymbolicLink());
+    }
+  }
+  const realParent = resolveRealPath(path10.dirname(root.logical));
+  const logicalUnderRealParent = path10.join(realParent, path10.basename(root.logical));
+  if (normCase(logicalUnderRealParent) !== normCase(root.real)) return true;
+  const st = fs7.lstatSync(logicalUnderRealParent, { throwIfNoEntry: false });
+  return Boolean(st && st.isSymbolicLink());
 }
 function safeBaseForRootFile(root, rootSet) {
   if (!root.external && isInsideOrEqual(root.real, rootSet.realWs)) {
@@ -69312,11 +69424,19 @@ function commitStaged(stageDir, entries, rootSet) {
   }
   for (const rootIndex of touchedRoots) {
     const root = rootSet.roots[rootIndex];
-    const rootEntry = entries.get(`${rootIndex}\0`);
-    if (rootEntry && rootEntry.type === "file") {
+    const rootEntry = entries.get(entryKey(rootIndex, ""));
+    if (rootEntry && (rootEntry.type === "file" || rootEntry.type === "symlink")) {
       const existing = fs7.lstatSync(root.real, { throwIfNoEntry: false });
       if (existing && existing.isDirectory()) {
-        throw new Error(`Refusing regular file replacing cache root directory: ${root.real}`);
+        throw new Error(`Refusing ${rootEntry.type} replacing cache root directory: ${root.real}`);
+      }
+      if (rootEntry.type === "symlink") {
+        if (existing && existing.isSymbolicLink()) {
+          throw new Error(`Refusing symlink replacing existing symlink at cache root: ${root.real}`);
+        }
+        if (isPreExistingSymlinkAtRoot(root, rootSet)) {
+          throw new Error(`Refusing symlink replacing pre-existing symlink at cache root: ${root.real}`);
+        }
       }
       ensureDirNoSymlink(path10.dirname(root.real), safeBaseForRootFile(root, rootSet));
     } else {
@@ -69379,11 +69499,16 @@ function commitStaged(stageDir, entries, rootSet) {
   }
   for (const s of symlinks) {
     const root = rootSet.roots[s.rootIndex];
-    const dest = path10.join(root.real, s.rel);
-    ensureDirNoSymlink(path10.dirname(dest), root.real);
+    const isRootSymlink = s.rel === "";
+    const dest = isRootSymlink ? root.real : path10.join(root.real, s.rel);
+    const safeBase = isRootSymlink ? safeBaseForRootFile(root, rootSet) : root.real;
+    ensureDirNoSymlink(path10.dirname(dest), safeBase);
     const existing = fs7.lstatSync(dest, { throwIfNoEntry: false });
     if (existing) {
       if (existing.isDirectory()) throw new Error(`Refusing to overwrite directory with symlink: ${dest}`);
+      if (isRootSymlink && existing.isSymbolicLink()) {
+        throw new Error(`Refusing to overwrite existing symlink at cache root: ${dest}`);
+      }
       fs7.unlinkSync(dest);
     }
     fs7.symlinkSync(s.linkname, dest);
@@ -69449,7 +69574,7 @@ async function unpackAndValidateTarStream(stream2, stageDir, rootSet) {
         const typeChar = rawType === 0 ? "0" : String.fromCharCode(rawType);
         const rawLink = readCString(header, 157, 257);
         const magic = header.subarray(257, 263).toString("ascii");
-        const prefix2 = magic === "ustar\0" || magic === "ustar " ? readCString(header, 345, 500) : "";
+        const prefix2 = magic === "ustar\0" ? readCString(header, 345, 500) : "";
         const size = paxNext.size !== void 0 ? Number(paxNext.size) : headerSize;
         if (!Number.isSafeInteger(size) || size < 0) {
           throw new Error(`Invalid tar entry size: ${paxNext.size ?? headerSize}`);
@@ -69478,7 +69603,7 @@ async function unpackAndValidateTarStream(stream2, stageDir, rootSet) {
         gnuLongName = null;
         gnuLongLink = null;
         const mapped = resolveArchiveMember(fullName, rootSet);
-        const key = `${mapped.rootIndex}\0${mapped.rel}`;
+        const key = entryKey(mapped.rootIndex, mapped.rel);
         if (typeChar === "5") {
           if (size !== 0) throw new Error(`Directory entry has non-zero size: ${fullName}`);
           ensureNoParentConflict(entries, mapped.rootIndex, mapped.rel);
@@ -69500,7 +69625,16 @@ async function unpackAndValidateTarStream(stream2, stageDir, rootSet) {
         if (typeChar === "2") {
           if (size !== 0) throw new Error(`Symlink entry has non-zero size: ${fullName}`);
           if (mapped.isRootSelf && mapped.root.kind === "subtree") {
-            throw new Error(`Refusing symlink at cache root: ${fullName}`);
+            if (!canBeRootFile(mapped.root, rootSet)) {
+              throw new Error(`Refusing symlink at cache root: ${fullName}`);
+            }
+            const existingRoot = fs7.lstatSync(mapped.root.real, { throwIfNoEntry: false });
+            if (existingRoot && (existingRoot.isDirectory() || existingRoot.isSymbolicLink())) {
+              throw new Error(`Refusing symlink replacing existing directory or symlink at cache root: ${fullName}`);
+            }
+            if (isPreExistingSymlinkAtRoot(mapped.root, rootSet)) {
+              throw new Error(`Refusing symlink replacing pre-existing symlink at cache root: ${fullName}`);
+            }
           }
           ensureNoParentConflict(entries, mapped.rootIndex, mapped.rel);
           if (hasDescendantEntry(dirSet, mapped.rootIndex, mapped.rel)) {
@@ -69509,6 +69643,9 @@ async function unpackAndValidateTarStream(stream2, stageDir, rootSet) {
           const existing = entries.get(key);
           if (existing && existing.type === "dir") {
             throw new Error(`Archive symlink collides with directory: ${fullName}`);
+          }
+          if (existing && existing.type === "file") {
+            fs7.rmSync(stagePathFor(stageDir, mapped.rootIndex, mapped.rel), { force: true });
           }
           entries.set(key, { type: "symlink", rootIndex: mapped.rootIndex, rel: mapped.rel, mode, mtime, linkname: fullLink });
           recordParentDirs(dirSet, mapped.rootIndex, mapped.rel);
@@ -69525,6 +69662,13 @@ async function unpackAndValidateTarStream(stream2, stageDir, rootSet) {
           ensureNoParentConflict(entries, mapped.rootIndex, mapped.rel);
           if (hasDescendantEntry(dirSet, mapped.rootIndex, mapped.rel)) {
             throw new Error(`Archive hardlink collides with directory: ${fullName}`);
+          }
+          const existing = entries.get(key);
+          if (existing && existing.type === "dir") {
+            throw new Error(`Archive hardlink collides with directory: ${fullName}`);
+          }
+          if (existing && existing.type === "file") {
+            fs7.rmSync(stagePathFor(stageDir, mapped.rootIndex, mapped.rel), { force: true });
           }
           entries.set(key, { type: "hardlink", rootIndex: mapped.rootIndex, rel: mapped.rel, mode, mtime, linkname: fullLink });
           recordParentDirs(dirSet, mapped.rootIndex, mapped.rel);
@@ -69552,8 +69696,8 @@ async function unpackAndValidateTarStream(stream2, stageDir, rootSet) {
           }
           const stagedFile = stagePathFor(stageDir, mapped.rootIndex, mapped.rel);
           fs7.mkdirSync(path10.dirname(stagedFile), { recursive: true });
-          if (existing) {
-            fs7.unlinkSync(stagedFile);
+          if (existing && existing.type === "file") {
+            fs7.rmSync(stagedFile, { force: true });
           }
           currentMeta = { key, entry: { type: "file", rootIndex: mapped.rootIndex, rel: mapped.rel, mode, mtime } };
           currentFd = fs7.openSync(stagedFile, "w", 384);
@@ -69732,10 +69876,13 @@ async function decompressAndUnpack(archivePath, compressionMethod, stageDir, roo
     if (stderr.length < 4096) stderr += chunk.toString();
   });
   const exitPromise = new Promise((resolve2, reject) => {
-    child2.on("error", reject);
-    child2.on("close", (code) => {
+    child2.once("error", reject);
+    child2.once("close", (code, signal) => {
       if (code === 0) resolve2();
-      else reject(new Error(`zstd failed with code ${code}${stderr.trim() ? `: ${stderr.trim()}` : ""}`));
+      else {
+        const status = code !== null ? `code ${code}` : `signal ${signal}`;
+        reject(new Error(`zstd failed with ${status}${stderr.trim() ? `: ${stderr.trim()}` : ""}`));
+      }
     });
   });
   let entries;
@@ -69743,7 +69890,17 @@ async function decompressAndUnpack(archivePath, compressionMethod, stageDir, roo
     entries = await unpackAndValidateTarStream(child2.stdout, stageDir, rootSet);
   } catch (error2) {
     child2.stdout.destroy();
-    child2.kill();
+    child2.stderr.destroy();
+    if (child2.exitCode === null && child2.signalCode === null) {
+      try {
+        child2.kill();
+      } catch {
+      }
+    }
+    try {
+      await exitPromise;
+    } catch {
+    }
     throw error2;
   }
   await exitPromise;

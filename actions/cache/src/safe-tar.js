@@ -22,6 +22,14 @@ const MAX_SYMLINK_DEPTH = 40
 const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0
 const IS_WINDOWS = process.platform === 'win32'
 
+function normCase(p) {
+  return IS_WINDOWS ? p.toLowerCase() : p
+}
+
+function entryKey(rootIndex, rel) {
+  return `${rootIndex}\0${normCase(rel)}`
+}
+
 // Declared cache paths for the active restoreCache call, so extractTar only
 // restores archive members into explicitly declared locations.
 const restorePathsStore = new AsyncLocalStorage()
@@ -44,7 +52,7 @@ function resolveMarkerPath() {
 
 function isFilesystemRoot(p) {
   const resolved = path.resolve(p)
-  return resolved === path.parse(resolved).root
+  return normCase(resolved) === normCase(path.parse(resolved).root)
 }
 
 // Resolves symlinks on the deepest existing ancestor of p and appends the
@@ -70,14 +78,17 @@ function resolveRealPath(p) {
 }
 
 function isInsideOrEqual(candidate, base) {
-  if (candidate === base) return true
-  const baseWithSep = base.endsWith(path.sep) ? base : base + path.sep
-  return candidate.startsWith(baseWithSep)
+  const c = normCase(candidate)
+  const b = normCase(base)
+  if (c === b) return true
+  const baseWithSep = b.endsWith(path.sep) ? b : b + path.sep
+  return c.startsWith(baseWithSep)
 }
 
 function relativeIfInside(candidate, base) {
   if (!isInsideOrEqual(candidate, base)) return null
-  return candidate === base ? '' : candidate.slice(base.endsWith(path.sep) ? base.length : base.length + 1)
+  if (normCase(candidate) === normCase(base)) return ''
+  return candidate.slice(base.endsWith(path.sep) ? base.length : base.length + 1)
 }
 
 function expandHome(p, home) {
@@ -146,7 +157,7 @@ function globSegmentToRegex(seg) {
       re += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     }
   }
-  return new RegExp(re + '$')
+  return new RegExp(re + '$', IS_WINDOWS ? 'i' : '')
 }
 
 // Checks whether a relative POSIX path matches a glob pattern or is a
@@ -176,6 +187,16 @@ function matchGlobOrDescendant(relPath, pattern) {
   return isPossibleGlobAncestor(pathSegs, patSegs, 0, 0)
 }
 
+function matchGlobExactOrDescendant(relPath, pattern) {
+  if (!pattern) return true
+  if (/[{}]/.test(pattern)) return false
+  if (relPath === '') return false
+  const pathSegs = relPath.split(path.sep).filter(Boolean)
+  const patSegs = pattern.split('/').filter(Boolean)
+  if (patSegs.length === 0) return true
+  return matchGlobSegments(pathSegs, patSegs, 0, 0)
+}
+
 function isPossibleGlobAncestor(pathSegs, patSegs, pi, gi) {
   if (pi === pathSegs.length) return true
   if (gi === patSegs.length) return true
@@ -196,7 +217,7 @@ export function buildAllowedRoots(declaredPaths, opts = {}) {
     return {
       ws,
       realWs,
-      roots: [{kind: 'subtree', logical: ws, real: realWs, external: false, homeRel: null, pattern: ''}],
+      roots: [{kind: 'subtree', logical: ws, real: realWs, external: false, isMarker: false, homeRel: null, pattern: ''}],
     }
   }
 
@@ -221,7 +242,7 @@ export function buildAllowedRoots(declaredPaths, opts = {}) {
         throw new Error(`Declared cache path escapes workspace via symlink: ${raw}`)
       }
       const homeRel = isTilde ? relativeIfInside(realPrefix, realHome) : null
-      roots.push({kind: 'subtree', logical: prefix, real: realPrefix, external, homeRel, pattern})
+      roots.push({kind: 'subtree', logical: prefix, real: realPrefix, external, isMarker: false, homeRel, pattern})
       continue
     }
 
@@ -229,7 +250,9 @@ export function buildAllowedRoots(declaredPaths, opts = {}) {
     if (isFilesystemRoot(resolved) || isFilesystemRoot(real)) {
       throw new Error(`Unsafe cache path root: ${raw}`)
     }
-    const isMarker = Boolean(markerPath && (resolved === markerPath || real === realMarker))
+    const isMarker = Boolean(
+      markerPath && (normCase(resolved) === normCase(markerPath) || normCase(real) === normCase(realMarker)),
+    )
     const external = isMarker || (isAbsInput && !isInsideOrEqual(resolved, ws) && !isInsideOrEqual(real, realWs))
     if (!external && !isInsideOrEqual(real, realWs)) {
       throw new Error(`Declared cache path escapes workspace via symlink: ${raw}`)
@@ -240,6 +263,7 @@ export function buildAllowedRoots(declaredPaths, opts = {}) {
       logical: resolved,
       real,
       external,
+      isMarker,
       homeRel,
       pattern: '',
     })
@@ -278,7 +302,7 @@ function matchCandidateAgainstRoots(candidate, roots, {requireExternal = false} 
     const root = roots[i]
     if (requireExternal && !root.external) continue
     if (root.kind === 'file') {
-      if (candidate === root.logical || candidate === root.real) {
+      if (normCase(candidate) === normCase(root.logical) || normCase(candidate) === normCase(root.real)) {
         return {rootIndex: i, root, rel: path.basename(root.real), isRootSelf: true}
       }
       continue
@@ -288,6 +312,46 @@ function matchCandidateAgainstRoots(candidate, roots, {requireExternal = false} 
     if (rel.split(path.sep).includes('..')) continue
     if (root.pattern && !matchGlobOrDescendant(rel, root.pattern)) continue
     return {rootIndex: i, root, rel, isRootSelf: rel === ''}
+  }
+  return null
+}
+
+// Extracts candidate home-relative segment slices from a normalized tail after
+// leading ".." segments: the direct tail itself, or after standard home
+// directory prefixes (home/<user>/..., Users/<user>/..., root/..., github/home/...).
+function homeSuffixCandidates(tail) {
+  const candidates = [tail]
+  if (tail.length >= 2) {
+    const t0 = normCase(tail[0])
+    if (t0 === 'root') {
+      candidates.push(tail.slice(1))
+    }
+    if (tail.length >= 3) {
+      const t1 = normCase(tail[1])
+      if (t0 === 'home' || t0 === normCase('Users')) {
+        candidates.push(tail.slice(2))
+      } else if (t0 === 'github' && t1 === 'home') {
+        candidates.push(tail.slice(2))
+      }
+    }
+  }
+  return candidates
+}
+
+function matchHomeRelSuffix(tailPosix, roots) {
+  const tailCmp = normCase(tailPosix)
+  for (let i = 0; i < roots.length; i++) {
+    const root = roots[i]
+    if (!root.homeRel) continue
+    const prefix = root.homeRel.replace(/\\/g, '/')
+    const prefixCmp = normCase(prefix)
+    if (tailCmp === prefixCmp || tailCmp.startsWith(prefixCmp + '/')) {
+      const relPosix = tailCmp === prefixCmp ? '' : tailPosix.slice(prefix.length + 1)
+      const rel = relPosix ? relPosix.split('/').join(path.sep) : ''
+      if (!root.pattern || matchGlobOrDescendant(rel, root.pattern)) {
+        return {rootIndex: i, root, rel, isRootSelf: rel === ''}
+      }
+    }
   }
   return null
 }
@@ -321,26 +385,18 @@ export function resolveArchiveMember(rawName, rootSet) {
 
   // Safe cross-depth mapping for explicitly declared home (~/) roots: if the
   // archive member consists of leading ../ segments followed strictly by the
-  // declared home-relative suffix (e.g. "../../../.npm/pkg" for "~/.npm") with
-  // no further ".." in the suffix, map it inside that declared home root.
+  // declared home-relative suffix (e.g. "../../../.npm/pkg" or
+  // "../../home/runner/.npm/pkg" for "~/.npm") with no further ".." in the
+  // suffix, map it inside that declared home root.
   const segs = normalized.split('/')
   let leadUp = 0
   while (leadUp < segs.length && segs[leadUp] === '..') leadUp++
   if (leadUp > 0) {
     const tail = segs.slice(leadUp)
     if (tail.length > 0 && !tail.includes('..') && !tail.includes('.')) {
-      const tailPosix = tail.join('/')
-      for (let i = 0; i < roots.length; i++) {
-        const root = roots[i]
-        if (!root.homeRel) continue
-        const prefix = root.homeRel.replace(/\\/g, '/')
-        if (tailPosix === prefix || tailPosix.startsWith(prefix + '/')) {
-          const relPosix = tailPosix === prefix ? '' : tailPosix.slice(prefix.length + 1)
-          const rel = relPosix ? relPosix.split('/').join(path.sep) : ''
-          if (!root.pattern || matchGlobOrDescendant(rel, root.pattern)) {
-            return {rootIndex: i, root, rel, isRootSelf: rel === ''}
-          }
-        }
+      for (const suffix of homeSuffixCandidates(tail)) {
+        const homeMatch = matchHomeRelSuffix(suffix.join('/'), roots)
+        if (homeMatch) return homeMatch
       }
     }
   }
@@ -428,10 +484,10 @@ function ancestorKeys(rootIndex, rel) {
   const keys = []
   const parts = rel.split(path.sep).filter(Boolean)
   if (parts.length > 0) {
-    keys.push(`${rootIndex}\0`)
+    keys.push(entryKey(rootIndex, ''))
   }
   for (let i = 1; i < parts.length; i++) {
-    keys.push(`${rootIndex}\0${parts.slice(0, i).join(path.sep)}`)
+    keys.push(entryKey(rootIndex, parts.slice(0, i).join(path.sep)))
   }
   return keys
 }
@@ -455,7 +511,7 @@ function ensureNoParentConflict(entries, rootIndex, rel) {
 }
 
 function hasDescendantEntry(dirSet, rootIndex, rel) {
-  return dirSet.has(`${rootIndex}\0${rel}`)
+  return dirSet.has(entryKey(rootIndex, rel))
 }
 
 function recordParentDirs(dirSet, rootIndex, rel) {
@@ -465,7 +521,7 @@ function recordParentDirs(dirSet, rootIndex, rel) {
 }
 
 function validateLinks(entries, rootSet) {
-  const {ws, roots} = rootSet
+  const {roots} = rootSet
   // Validate hardlinks: target must resolve to a regular file in the same root.
   for (const entry of entries.values()) {
     if (entry.type !== 'hardlink') continue
@@ -473,16 +529,17 @@ function validateLinks(entries, rootSet) {
     if (target.rootIndex !== entry.rootIndex) {
       throw new Error(`Archive hardlink crosses declared cache roots: ${entry.rel} -> ${entry.linkname}`)
     }
-    const targetKey = `${target.rootIndex}\0${target.rel}`
+    const targetKey = entryKey(target.rootIndex, target.rel)
     const targetEntry = entries.get(targetKey)
     if (!targetEntry || targetEntry.type !== 'file') {
       throw new Error(`Archive hardlink target is not an archived regular file: ${entry.rel} -> ${entry.linkname}`)
     }
-    entry.targetRel = target.rel
+    entry.targetRel = targetEntry.rel
   }
 
   // Validate symlinks: every hop (up to MAX_SYMLINK_DEPTH) must remain inside
-  // the symlink's own declared root.
+  // an explicitly declared cache root (cross-root targets must be relative,
+  // unambiguous, non-workspace, non-marker, and free of pre-existing symlinks).
   for (const entry of entries.values()) {
     if (entry.type !== 'symlink') continue
     const root = roots[entry.rootIndex]
@@ -492,11 +549,40 @@ function validateLinks(entries, rootSet) {
     if (!entry.linkname || entry.linkname.includes('\0')) {
       throw new Error(`Archive symlink has invalid target: ${entry.rel}`)
     }
-    checkSymlinkTarget(entry, root, entries, entry.rel, entry.linkname, 0, ws)
+    checkSymlinkTarget(entry, entry.rootIndex, entries, rootSet, entry.rel, entry.linkname, 0)
   }
 }
 
-function checkSymlinkTarget(origin, root, entries, currentRel, linkname, depth) {
+function findCrossRootTarget(resolved, currentRootIndex, rootSet) {
+  const matches = []
+  for (let i = 0; i < rootSet.roots.length; i++) {
+    if (i === currentRootIndex) continue
+    const root = rootSet.roots[i]
+    if (root.isMarker || root.kind === 'file') continue
+    if (isWorkspaceRoot(root, rootSet)) continue
+    if (root.pattern && /[{}]/.test(root.pattern)) continue
+    if (isPreExistingSymlinkAtRoot(root, rootSet)) continue
+    const rel = relativeIfInside(resolved, root.logical) ?? relativeIfInside(resolved, root.real)
+    if (rel === null) continue
+    if (rel.split(path.sep).includes('..')) continue
+    if (root.pattern && !matchGlobExactOrDescendant(rel, root.pattern)) continue
+    matches.push({rootIndex: i, root, rel})
+  }
+  if (matches.length === 0) return null
+  // Roots are sorted most-specific first; if multiple match, require the
+  // best match to be inside every other match (otherwise ambiguous).
+  const best = matches[0]
+  for (let j = 1; j < matches.length; j++) {
+    const other = matches[j]
+    const nested =
+      isInsideOrEqual(best.root.real, other.root.real) ||
+      isInsideOrEqual(best.root.logical, other.root.logical)
+    if (!nested) return null
+  }
+  return best
+}
+
+function checkSymlinkTarget(origin, currentRootIndex, entries, rootSet, currentRel, linkname, depth) {
   if (depth > MAX_SYMLINK_DEPTH) {
     throw new Error(`Archive symlink chain too deep: ${origin.rel}`)
   }
@@ -504,21 +590,51 @@ function checkSymlinkTarget(origin, root, entries, currentRel, linkname, depth) 
   if (!IS_WINDOWS && (/^[A-Za-z]:/.test(slashTarget) || slashTarget.startsWith('//'))) {
     throw new Error(`Archive symlink uses unsupported target: ${origin.rel} -> ${linkname}`)
   }
-  const baseDir = path.dirname(path.join(root.logical, currentRel))
-  const resolved = slashTarget.startsWith('/') ? path.resolve(slashTarget) : path.resolve(baseDir, slashTarget)
-  const rel = relativeIfInside(resolved, root.logical) ?? relativeIfInside(resolved, root.real)
-  if (rel === null) {
-    throw new Error(`Archive symlink escapes declared cache root: ${origin.rel} -> ${linkname}`)
+  const currentRoot = rootSet.roots[currentRootIndex]
+  const isAbsTarget = slashTarget.startsWith('/') || (IS_WINDOWS && /^[A-Za-z]:\//.test(slashTarget))
+  const baseDir = path.dirname(path.join(currentRoot.logical, currentRel))
+  const resolved = isAbsTarget ? path.resolve(slashTarget) : path.resolve(baseDir, slashTarget)
+
+  let targetRootIndex = currentRootIndex
+  let rel = null
+
+  // A top-level symlink at a cache root must point to another explicitly
+  // allowed root via a relative path.
+  const mustCrossRoot = depth === 0 && origin.rel === ''
+  if (!mustCrossRoot) {
+    rel = relativeIfInside(resolved, currentRoot.logical) ?? relativeIfInside(resolved, currentRoot.real)
   }
+
+  if (rel === null) {
+    if (isAbsTarget) {
+      throw new Error(`Archive symlink escapes declared cache root: ${origin.rel || currentRoot.logical} -> ${linkname}`)
+    }
+    const cross = findCrossRootTarget(resolved, currentRootIndex, rootSet)
+    if (!cross) {
+      throw new Error(`Archive symlink escapes declared cache root: ${origin.rel || currentRoot.logical} -> ${linkname}`)
+    }
+    targetRootIndex = cross.rootIndex
+    rel = cross.rel
+  }
+
+  // Follow a top-level symlink at the target root if it is itself archived as a symlink.
+  const rootNext = entries.get(entryKey(targetRootIndex, ''))
+  if (rootNext && rootNext.type === 'symlink' && !(targetRootIndex === currentRootIndex && currentRel === '')) {
+    const combined = rel ? `${rootNext.linkname}/${rel.split(path.sep).join('/')}` : rootNext.linkname
+    checkSymlinkTarget(origin, targetRootIndex, entries, rootSet, '', combined, depth + 1)
+    return
+  }
+  if (rel === '') return
+
   // Follow any symlink along the resolved path within the archive to catch chained escapes.
   const parts = rel.split(path.sep).filter(Boolean)
   for (let i = 1; i <= parts.length; i++) {
     const prefixRel = parts.slice(0, i).join(path.sep)
-    const next = entries.get(`${origin.rootIndex}\0${prefixRel}`)
+    const next = entries.get(entryKey(targetRootIndex, prefixRel))
     if (next && next.type === 'symlink') {
       const remainder = parts.slice(i).join('/')
       const combined = remainder ? `${next.linkname}/${remainder}` : next.linkname
-      checkSymlinkTarget(origin, root, entries, prefixRel, combined, depth + 1)
+      checkSymlinkTarget(origin, targetRootIndex, entries, rootSet, prefixRel, combined, depth + 1)
       return
     }
   }
@@ -552,13 +668,29 @@ function ensureDirNoSymlink(targetDir, safeBase) {
   }
 }
 
+function isWorkspaceRoot(root, rootSet) {
+  return normCase(root.real) === normCase(rootSet.realWs) || normCase(root.logical) === normCase(rootSet.ws)
+}
+
 function canBeRootFile(root, rootSet) {
-  return (
-    root.kind === 'subtree' &&
-    !root.pattern &&
-    root.real !== rootSet.realWs &&
-    root.logical !== rootSet.ws
-  )
+  return root.kind === 'subtree' && !root.pattern && !isWorkspaceRoot(root, rootSet)
+}
+
+function isPreExistingSymlinkAtRoot(root, rootSet) {
+  if (!root.external) {
+    const rel = relativeIfInside(root.logical, rootSet.ws)
+    if (rel !== null && rel !== '') {
+      const logicalUnderRealWs = path.join(rootSet.realWs, rel)
+      if (normCase(logicalUnderRealWs) !== normCase(root.real)) return true
+      const st = fs.lstatSync(logicalUnderRealWs, {throwIfNoEntry: false})
+      return Boolean(st && st.isSymbolicLink())
+    }
+  }
+  const realParent = resolveRealPath(path.dirname(root.logical))
+  const logicalUnderRealParent = path.join(realParent, path.basename(root.logical))
+  if (normCase(logicalUnderRealParent) !== normCase(root.real)) return true
+  const st = fs.lstatSync(logicalUnderRealParent, {throwIfNoEntry: false})
+  return Boolean(st && st.isSymbolicLink())
 }
 
 function safeBaseForRootFile(root, rootSet) {
@@ -621,11 +753,19 @@ function commitStaged(stageDir, entries, rootSet) {
 
   for (const rootIndex of touchedRoots) {
     const root = rootSet.roots[rootIndex]
-    const rootEntry = entries.get(`${rootIndex}\0`)
-    if (rootEntry && rootEntry.type === 'file') {
+    const rootEntry = entries.get(entryKey(rootIndex, ''))
+    if (rootEntry && (rootEntry.type === 'file' || rootEntry.type === 'symlink')) {
       const existing = fs.lstatSync(root.real, {throwIfNoEntry: false})
       if (existing && existing.isDirectory()) {
-        throw new Error(`Refusing regular file replacing cache root directory: ${root.real}`)
+        throw new Error(`Refusing ${rootEntry.type} replacing cache root directory: ${root.real}`)
+      }
+      if (rootEntry.type === 'symlink') {
+        if (existing && existing.isSymbolicLink()) {
+          throw new Error(`Refusing symlink replacing existing symlink at cache root: ${root.real}`)
+        }
+        if (isPreExistingSymlinkAtRoot(root, rootSet)) {
+          throw new Error(`Refusing symlink replacing pre-existing symlink at cache root: ${root.real}`)
+        }
       }
       ensureDirNoSymlink(path.dirname(root.real), safeBaseForRootFile(root, rootSet))
     } else {
@@ -696,11 +836,16 @@ function commitStaged(stageDir, entries, rootSet) {
   // Place validated symlinks last so no file or dir write can traverse them.
   for (const s of symlinks) {
     const root = rootSet.roots[s.rootIndex]
-    const dest = path.join(root.real, s.rel)
-    ensureDirNoSymlink(path.dirname(dest), root.real)
+    const isRootSymlink = s.rel === ''
+    const dest = isRootSymlink ? root.real : path.join(root.real, s.rel)
+    const safeBase = isRootSymlink ? safeBaseForRootFile(root, rootSet) : root.real
+    ensureDirNoSymlink(path.dirname(dest), safeBase)
     const existing = fs.lstatSync(dest, {throwIfNoEntry: false})
     if (existing) {
       if (existing.isDirectory()) throw new Error(`Refusing to overwrite directory with symlink: ${dest}`)
+      if (isRootSymlink && existing.isSymbolicLink()) {
+        throw new Error(`Refusing to overwrite existing symlink at cache root: ${dest}`)
+      }
       fs.unlinkSync(dest)
     }
     fs.symlinkSync(s.linkname, dest)
@@ -776,7 +921,9 @@ async function unpackAndValidateTarStream(stream, stageDir, rootSet) {
         const typeChar = rawType === 0 ? '0' : String.fromCharCode(rawType)
         const rawLink = readCString(header, 157, 257)
         const magic = header.subarray(257, 263).toString('ascii')
-        const prefix = (magic === 'ustar\0' || magic === 'ustar ') ? readCString(header, 345, 500) : ''
+        // Only POSIX ustar ("ustar\0") carries a prefix field at 345..500;
+        // GNU oldgnu/gnu ("ustar ") stores atime/ctime/sparse metadata there.
+        const prefix = magic === 'ustar\0' ? readCString(header, 345, 500) : ''
 
         const size = paxNext.size !== undefined ? Number(paxNext.size) : headerSize
         if (!Number.isSafeInteger(size) || size < 0) {
@@ -819,7 +966,7 @@ async function unpackAndValidateTarStream(stream, stageDir, rootSet) {
         gnuLongLink = null
 
         const mapped = resolveArchiveMember(fullName, rootSet)
-        const key = `${mapped.rootIndex}\0${mapped.rel}`
+        const key = entryKey(mapped.rootIndex, mapped.rel)
 
         if (typeChar === '5') {
           if (size !== 0) throw new Error(`Directory entry has non-zero size: ${fullName}`)
@@ -843,7 +990,16 @@ async function unpackAndValidateTarStream(stream, stageDir, rootSet) {
         if (typeChar === '2') {
           if (size !== 0) throw new Error(`Symlink entry has non-zero size: ${fullName}`)
           if (mapped.isRootSelf && mapped.root.kind === 'subtree') {
-            throw new Error(`Refusing symlink at cache root: ${fullName}`)
+            if (!canBeRootFile(mapped.root, rootSet)) {
+              throw new Error(`Refusing symlink at cache root: ${fullName}`)
+            }
+            const existingRoot = fs.lstatSync(mapped.root.real, {throwIfNoEntry: false})
+            if (existingRoot && (existingRoot.isDirectory() || existingRoot.isSymbolicLink())) {
+              throw new Error(`Refusing symlink replacing existing directory or symlink at cache root: ${fullName}`)
+            }
+            if (isPreExistingSymlinkAtRoot(mapped.root, rootSet)) {
+              throw new Error(`Refusing symlink replacing pre-existing symlink at cache root: ${fullName}`)
+            }
           }
           ensureNoParentConflict(entries, mapped.rootIndex, mapped.rel)
           if (hasDescendantEntry(dirSet, mapped.rootIndex, mapped.rel)) {
@@ -852,6 +1008,9 @@ async function unpackAndValidateTarStream(stream, stageDir, rootSet) {
           const existing = entries.get(key)
           if (existing && existing.type === 'dir') {
             throw new Error(`Archive symlink collides with directory: ${fullName}`)
+          }
+          if (existing && existing.type === 'file') {
+            fs.rmSync(stagePathFor(stageDir, mapped.rootIndex, mapped.rel), {force: true})
           }
           entries.set(key, {type: 'symlink', rootIndex: mapped.rootIndex, rel: mapped.rel, mode, mtime, linkname: fullLink})
           recordParentDirs(dirSet, mapped.rootIndex, mapped.rel)
@@ -869,6 +1028,13 @@ async function unpackAndValidateTarStream(stream, stageDir, rootSet) {
           ensureNoParentConflict(entries, mapped.rootIndex, mapped.rel)
           if (hasDescendantEntry(dirSet, mapped.rootIndex, mapped.rel)) {
             throw new Error(`Archive hardlink collides with directory: ${fullName}`)
+          }
+          const existing = entries.get(key)
+          if (existing && existing.type === 'dir') {
+            throw new Error(`Archive hardlink collides with directory: ${fullName}`)
+          }
+          if (existing && existing.type === 'file') {
+            fs.rmSync(stagePathFor(stageDir, mapped.rootIndex, mapped.rel), {force: true})
           }
           entries.set(key, {type: 'hardlink', rootIndex: mapped.rootIndex, rel: mapped.rel, mode, mtime, linkname: fullLink})
           recordParentDirs(dirSet, mapped.rootIndex, mapped.rel)
@@ -897,8 +1063,8 @@ async function unpackAndValidateTarStream(stream, stageDir, rootSet) {
           }
           const stagedFile = stagePathFor(stageDir, mapped.rootIndex, mapped.rel)
           fs.mkdirSync(path.dirname(stagedFile), {recursive: true})
-          if (existing) {
-            fs.unlinkSync(stagedFile)
+          if (existing && existing.type === 'file') {
+            fs.rmSync(stagedFile, {force: true})
           }
           currentMeta = {key, entry: {type: 'file', rootIndex: mapped.rootIndex, rel: mapped.rel, mode, mtime}}
           currentFd = fs.openSync(stagedFile, 'w', 0o600)
@@ -1093,10 +1259,13 @@ async function decompressAndUnpack(archivePath, compressionMethod, stageDir, roo
     if (stderr.length < 4096) stderr += chunk.toString()
   })
   const exitPromise = new Promise((resolve, reject) => {
-    child.on('error', reject)
-    child.on('close', code => {
+    child.once('error', reject)
+    child.once('close', (code, signal) => {
       if (code === 0) resolve()
-      else reject(new Error(`zstd failed with code ${code}${stderr.trim() ? `: ${stderr.trim()}` : ''}`))
+      else {
+        const status = code !== null ? `code ${code}` : `signal ${signal}`
+        reject(new Error(`zstd failed with ${status}${stderr.trim() ? `: ${stderr.trim()}` : ''}`))
+      }
     })
   })
   let entries
@@ -1104,7 +1273,17 @@ async function decompressAndUnpack(archivePath, compressionMethod, stageDir, roo
     entries = await unpackAndValidateTarStream(child.stdout, stageDir, rootSet)
   } catch (error) {
     child.stdout.destroy()
-    child.kill()
+    child.stderr.destroy()
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill()
+      } catch {}
+    }
+    try {
+      await exitPromise
+    } catch {
+      // Preserve the original unpack/validation error.
+    }
     throw error
   }
   await exitPromise
