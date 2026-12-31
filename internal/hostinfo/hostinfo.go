@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 
 	"github.com/Aero123421/runherd/internal/api"
 	"github.com/Aero123421/runherd/internal/config"
@@ -22,7 +21,7 @@ type Info struct {
 
 // Read looks at this machine.
 func Read() (Info, error) {
-	i := Info{CPUs: runtime.NumCPU(), OSVersion: osVersion()}
+	i := Info{CPUs: cpus(), OSVersion: osVersion()}
 	i.Hostname, _ = os.Hostname()
 	total, err := memory()
 	if err != nil {

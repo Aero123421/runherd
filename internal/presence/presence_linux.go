@@ -3,6 +3,7 @@ package presence
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -14,21 +15,78 @@ import (
 	"time"
 )
 
+type linuxPaths struct {
+	inputDir    string
+	sysInputDir string
+	ptsDir      string
+	asoundDir   string
+}
+
+var defaultLinuxPaths = linuxPaths{
+	inputDir:    "/dev/input",
+	sysInputDir: "/sys/class/input",
+	ptsDir:      "/dev/pts",
+	asoundDir:   "/proc/asound",
+}
+
 // run listens to the input devices, which works with every desktop and without
 // one, and looks at terminals for people who work through SSH.
 func (w *Watcher) run(ctx context.Context) {
 	open := map[string]bool{}
 	closed := make(chan string)
-	scan := func() {
-		devices, _ := filepath.Glob("/dev/input/event*")
-		for _, d := range devices {
-			if open[d] || !hasKeys(d) {
+	w.scan(ctx, defaultLinuxPaths, open, closed)
+	t := time.NewTicker(10 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case d := <-closed:
+			delete(open, d)
+		case <-t.C:
+			w.scan(ctx, defaultLinuxPaths, open, closed)
+		}
+	}
+}
+
+func (w *Watcher) scan(ctx context.Context, p linuxPaths, open map[string]bool, closed chan string) {
+	var blindErr error
+	recordErr := func(err error) {
+		if blindErr == nil {
+			blindErr = err
+		}
+	}
+	entries, err := os.ReadDir(p.inputDir)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			recordErr(fmt.Errorf("read %s: %w", p.inputDir, err))
+		}
+	} else {
+		for _, e := range entries {
+			if !strings.HasPrefix(e.Name(), "event") {
+				continue
+			}
+			d := filepath.Join(p.inputDir, e.Name())
+			if open[d] {
+				continue
+			}
+			keys, err := hasKeysAt(p.sysInputDir, d)
+			if err != nil {
+				recordErr(err)
+				continue
+			}
+			if !keys {
 				continue
 			}
 			// Non-blocking, so that closing the file ends a pending read.
 			f, err := os.OpenFile(d, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 			if err != nil {
-				w.log.Debug("cannot watch an input device", "device", d, "error", err)
+				if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENODEV) {
+					recordErr(err)
+					if w.log != nil {
+						w.log.Debug("cannot watch an input device", "device", d, "error", err)
+					}
+				}
 				continue
 			}
 			open[d] = true
@@ -40,46 +98,70 @@ func (w *Watcher) run(ctx context.Context) {
 				}
 			}()
 		}
-		terminals, _ := filepath.Glob("/dev/pts/[0-9]*")
-		for _, t := range terminals {
+	}
+	terminals, err := os.ReadDir(p.ptsDir)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			recordErr(fmt.Errorf("read %s: %w", p.ptsDir, err))
+		}
+	} else {
+		for _, e := range terminals {
+			if !isDigits(e.Name()) {
+				continue
+			}
 			// The kernel notes when input was last read from a terminal. When that is
 			// still to come, the clock has been set back.
-			if st, err := os.Stat(t); err == nil {
-				if sys, ok := st.Sys().(*syscall.Stat_t); ok {
-					if ago := time.Since(time.Unix(sys.Atim.Unix())); ago >= 0 {
-						w.seen(ago)
-					}
+			st, err := os.Stat(filepath.Join(p.ptsDir, e.Name()))
+			if err != nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					recordErr(err)
+				}
+				continue
+			}
+			if sys, ok := st.Sys().(*syscall.Stat_t); ok {
+				if ago := time.Since(time.Unix(sys.Atim.Unix())); ago >= 0 {
+					w.seen(ago)
 				}
 			}
 		}
-		if playing("/proc/asound") {
-			w.seen(0)
-		}
 	}
-	scan()
-	t := time.NewTicker(10 * time.Second)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case d := <-closed:
-			delete(open, d)
-		case <-t.C:
-			scan()
-		}
+	if playing(p.asoundDir) {
+		w.seen(0)
+	}
+	if blindErr != nil {
+		w.blinded(blindErr)
+	} else {
+		w.clearBlind()
 	}
 }
 
-// hasKeys leaves out devices such as motion sensors, which report all the time.
-func hasKeys(device string) bool {
-	b, err := os.ReadFile(filepath.Join("/sys/class/input", filepath.Base(device), "device/capabilities/ev"))
-	if err != nil {
+func isDigits(s string) bool {
+	if s == "" {
 		return false
 	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// hasKeysAt leaves out devices such as motion sensors, which report all the time.
+func hasKeysAt(sysInputDir, device string) (bool, error) {
+	b, err := os.ReadFile(filepath.Join(sysInputDir, filepath.Base(device), "device/capabilities/ev"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
 	bits, err := strconv.ParseUint(strings.TrimSpace(string(b)), 16, 64)
+	if err != nil {
+		return false, err
+	}
 	const evKey = 1
-	return err == nil && bits>>evKey&1 == 1
+	return bits>>evKey&1 == 1, nil
 }
 
 // playing reports whether the machine plays sound, as films and games do. Desktops
@@ -113,28 +195,74 @@ func (w *Watcher) listen(ctx context.Context, f io.ReadCloser) {
 	}
 }
 
-// OnBattery reports whether the machine runs on battery power.
+// OnBattery reports whether the machine runs on battery power, or whether its
+// power source cannot be determined.
 func OnBattery() bool { return onBattery("/sys/class/power_supply") }
 
-func onBattery(dir string) bool {
-	read := func(supply, name string) string {
-		b, _ := os.ReadFile(filepath.Join(supply, name))
-		return strings.TrimSpace(string(b))
+func onBattery(dir string) bool { return powerStatus(dir) != powerAC }
+
+func powerStatus(dir string) powerState {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return powerAC
+		}
+		return powerUnknown
 	}
-	supplies, _ := filepath.Glob(filepath.Join(dir, "*"))
+	read := func(supply, name string) (string, error) {
+		b, err := os.ReadFile(filepath.Join(dir, supply, name))
+		return strings.TrimSpace(string(b)), err
+	}
 	discharging := false
-	for _, s := range supplies {
-		switch read(s, "type") {
+	unknown := false
+	for _, e := range entries {
+		s := e.Name()
+		typ, err := read(s, "type")
+		if err != nil {
+			unknown = true
+			continue
+		}
+		switch typ {
 		case "Mains", "USB":
-			if read(s, "online") == "1" {
-				return false
+			online, err := read(s, "online")
+			if err != nil || (online != "0" && online != "1") {
+				unknown = true
+				continue
+			}
+			if online == "1" {
+				return powerAC
 			}
 		case "Battery":
 			// Mice and headsets have batteries too.
-			discharging = discharging || read(s, "scope") != "Device" && read(s, "status") == "Discharging"
+			scope, err := read(s, "scope")
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				unknown = true
+				continue
+			}
+			if scope == "Device" {
+				continue
+			}
+			status, err := read(s, "status")
+			if err != nil {
+				unknown = true
+				continue
+			}
+			switch status {
+			case "Discharging":
+				discharging = true
+			case "Charging", "Full", "Not charging":
+			default:
+				unknown = true
+			}
 		}
 	}
-	return discharging
+	if discharging {
+		return powerBattery
+	}
+	if unknown {
+		return powerUnknown
+	}
+	return powerAC
 }
 
 // KeepAwake stops the machine from going to sleep by itself until ctx ends.

@@ -1,6 +1,9 @@
 package presence
 
 import (
+	"context"
+	"errors"
+	"os/exec"
 	"testing"
 	"time"
 
@@ -49,5 +52,71 @@ func TestIdle(t *testing.T) {
 	w.seen(time.Hour) // late news
 	if got := w.Idle(); got < time.Minute || got > 2*time.Minute {
 		t.Errorf("idle for %v, want a minute", got)
+	}
+	w.blinded(errors.New("sensor down"))
+	if got := w.Idle(); got != 0 {
+		t.Errorf("blind idle = %v, want 0", got)
+	}
+	w.clearBlind()
+	if got := w.Idle(); got > time.Minute {
+		t.Errorf("recovered idle = %v, want <= 1m", got)
+	}
+}
+
+func TestParseDarwinPower(t *testing.T) {
+	for name, tt := range map[string]struct {
+		out  string
+		want powerState
+	}{
+		"ac desktop":     {"Now drawing from 'AC Power'\n", powerAC},
+		"ac laptop":      {"Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t100%; charged\n", powerAC},
+		"battery":        {"Now drawing from 'Battery Power'\n -InternalBattery-0 (id=1)\t80%; discharging\n", powerBattery},
+		"ups":            {"Now drawing from 'UPS Power'\n -UPS-0\t95%; discharging\n", powerBattery},
+		"empty":          {"", powerUnknown},
+		"unrecognized":   {"unexpected pmset output\n", powerUnknown},
+		"partial header": {"Now drawing from 'Unknown'\n", powerUnknown},
+	} {
+		if got := parseDarwinPower(tt.out); got != tt.want {
+			t.Errorf("%s: got %v, want %v", name, got, tt.want)
+		}
+	}
+}
+
+func TestParseWindowsPower(t *testing.T) {
+	for name, tt := range map[string]struct {
+		ok                  uintptr
+		acLine, batteryFlag byte
+		want                powerState
+	}{
+		"syscall failed":             {0, 1, 128, powerUnknown},
+		"ac online":                  {1, 1, 1, powerAC},
+		"on battery":                 {1, 0, 1, powerBattery},
+		"unknown ac with battery":    {1, 255, 1, powerUnknown},
+		"unknown ac unknown battery": {1, 255, 255, powerUnknown},
+		"unknown ac no battery":      {1, 255, 128, powerAC},
+		"unexpected ac with battery": {1, 2, 0, powerUnknown},
+	} {
+		if got := parseWindowsPower(tt.ok, tt.acLine, tt.batteryFlag); got != tt.want {
+			t.Errorf("%s: got %v, want %v", name, got, tt.want)
+		}
+	}
+}
+
+func TestRunCommandTimeout(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not available")
+	}
+	start := time.Now()
+	_, err := runCommand(t.Context(), 150*time.Millisecond, "sh", "-c", "sleep 10 & wait")
+	if err == nil {
+		t.Fatal("expected timeout error")
+	}
+	if elapsed := time.Since(start); elapsed > 4*time.Second {
+		t.Errorf("runCommand took %v, expected bounded timeout", elapsed)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := runCommand(ctx, 5*time.Second, "sh", "-c", "sleep 10"); err == nil {
+		t.Fatal("expected cancellation error")
 	}
 }

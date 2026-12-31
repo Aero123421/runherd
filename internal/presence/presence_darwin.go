@@ -7,33 +7,47 @@ import (
 	"os/exec"
 	"regexp"
 	"strconv"
-	"strings"
 	"time"
 )
 
 func (w *Watcher) run(ctx context.Context) {
 	every(ctx, 10*time.Second, func() {
-		if out, err := exec.CommandContext(ctx, "/usr/bin/pmset", "-g", "assertions").Output(); err == nil && displayStaysOn.Match(out) {
-			w.seen(0)
-			return
-		}
-		out, err := exec.CommandContext(ctx, "/usr/sbin/ioreg", "-r", "-d", "1", "-c", "IOHIDSystem").Output()
-		if err == nil {
-			var idle time.Duration
-			if idle, err = parseIdle(string(out)); err == nil {
-				w.seen(idle)
-			}
-		}
-		if err != nil && ctx.Err() == nil {
-			w.log.Debug("cannot find out whether the machine is in use", "error", err)
-		}
+		w.poll(ctx, runCommand)
 	})
 }
 
-// OnBattery reports whether the machine runs on battery power.
+func (w *Watcher) poll(ctx context.Context, run cmdRunner) {
+	if out, err := run(ctx, commandTimeout, "/usr/bin/pmset", "-g", "assertions"); err == nil && displayStaysOn.Match(out) {
+		w.clearBlind()
+		w.seen(0)
+		return
+	}
+	out, err := run(ctx, commandTimeout, "/usr/sbin/ioreg", "-r", "-d", "1", "-c", "IOHIDSystem")
+	if err == nil {
+		var idle time.Duration
+		if idle, err = parseIdle(string(out)); err == nil {
+			w.clearBlind()
+			w.seen(idle)
+			return
+		}
+	}
+	if ctx.Err() == nil {
+		w.blinded(err)
+	}
+}
+
+// OnBattery reports whether the machine runs on battery power, or whether its
+// power source cannot be determined.
 func OnBattery() bool {
-	out, err := exec.Command("/usr/bin/pmset", "-g", "batt").Output()
-	return err == nil && strings.Contains(string(out), "drawing from 'Battery Power'")
+	return onBatteryDarwin(context.Background(), runCommand) != powerAC
+}
+
+func onBatteryDarwin(ctx context.Context, run cmdRunner) powerState {
+	out, err := run(ctx, commandTimeout, "/usr/bin/pmset", "-g", "batt")
+	if err != nil {
+		return powerUnknown
+	}
+	return parseDarwinPower(string(out))
 }
 
 // KeepAwake stops the machine from going to sleep by itself until ctx ends.

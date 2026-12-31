@@ -2,9 +2,12 @@ package hostinfo
 
 import (
 	"os"
+	"runtime"
 
 	"golang.org/x/sys/unix"
 )
+
+func cpus() int { return runtime.NumCPU() }
 
 func memory() (int64, error) {
 	n, err := unix.SysctlUint64("hw.memsize")

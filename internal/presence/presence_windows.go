@@ -2,7 +2,6 @@ package presence
 
 import (
 	"bufio"
-	"cmp"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -36,25 +35,36 @@ var (
 func (w *Watcher) run(ctx context.Context) {
 	if service, err := svc.IsWindowsService(); err != nil || !service {
 		every(ctx, 5*time.Second, func() {
-			if idle, err := sessionIdle(); err == nil {
-				w.seen(idle)
+			idle, err := sessionIdle()
+			if err != nil {
+				if ctx.Err() == nil {
+					w.blinded(err)
+				}
+				return
 			}
+			w.clearBlind()
+			w.seen(idle)
 		})
 		return
 	}
 	watched := map[uint32]bool{}
+	failing := map[uint32]bool{}
+	current := map[uint32]uint64{}
+	var nextGen uint64
 	type end struct {
 		session uint32
 		err     error
 	}
+	type report struct {
+		session uint32
+		gen     uint64
+	}
 	ended := make(chan end)
-	problem := ""
-	// Whoever cannot be watched may well be at work.
-	blind := func(err error) {
-		w.seen(0)
-		if err.Error() != problem {
-			problem = err.Error()
-			w.log.Warn("cannot tell whether somebody uses this computer, so it takes no jobs", "error", err)
+	healthy := make(chan report, 16)
+	activeErr := false
+	updateBlind := func() {
+		if !activeErr && len(failing) == 0 {
+			w.clearBlind()
 		}
 	}
 	t := time.NewTicker(10 * time.Second)
@@ -62,15 +72,36 @@ func (w *Watcher) run(ctx context.Context) {
 	for {
 		sessions, err := activeSessions()
 		if err != nil {
-			blind(err)
+			activeErr = true
+			w.blinded(err)
+		} else {
+			activeErr = false
+			present := make(map[uint32]bool, len(sessions))
+			for _, s := range sessions {
+				present[s] = true
+			}
+			for s := range failing {
+				if !present[s] {
+					delete(failing, s)
+				}
+			}
+			updateBlind()
 		}
 		for _, s := range sessions {
 			if watched[s] {
 				continue
 			}
 			watched[s] = true
+			nextGen++
+			gen := nextGen
+			current[s] = gen
 			go func() {
-				err := w.follow(ctx, s)
+				err := w.follow(ctx, s, func() {
+					select {
+					case healthy <- report{s, gen}:
+					default:
+					}
+				})
 				select {
 				case ended <- end{s, err}:
 				case <-ctx.Done():
@@ -80,10 +111,16 @@ func (w *Watcher) run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case r := <-healthy:
+			if current[r.session] == r.gen {
+				delete(failing, r.session)
+				updateBlind()
+			}
 		case e := <-ended:
 			delete(watched, e.session)
 			if e.err != nil {
-				blind(e.err)
+				failing[e.session] = true
+				w.blinded(e.err)
 			}
 			select { // not in a hurry when it fails at once
 			case <-ctx.Done():
@@ -122,8 +159,12 @@ func Helper(ctx context.Context, pipe string) error {
 	}
 }
 
-// follow watches a session until its user signs out.
-func (w *Watcher) follow(ctx context.Context, session uint32) error {
+const helperTimeout = 20 * time.Second
+
+var errHelperTimeout = errors.New("the program that looks for input stopped responding")
+
+// follow watches a session until its user signs out or the helper hangs.
+func (w *Watcher) follow(ctx context.Context, session uint32, onOK func()) error {
 	h, err := startHelper(session)
 	if errors.Is(err, windows.ERROR_NO_TOKEN) {
 		return nil // nobody is signed in
@@ -131,20 +172,31 @@ func (w *Watcher) follow(ctx context.Context, session uint32) error {
 	if err != nil {
 		return err
 	}
+	h.ctx = ctx
 	defer h.Close()
 	defer context.AfterFunc(ctx, h.end)()
 	heard := false
 	lines := bufio.NewScanner(h)
-	for lines.Scan() {
+	for {
+		h.deadline = time.Now().Add(helperTimeout)
+		if !lines.Scan() {
+			break
+		}
 		n, err := strconv.ParseUint(lines.Text(), 10, 32)
 		if err != nil {
 			return err
 		}
 		w.seen(time.Duration(n) * time.Second)
+		if onOK != nil {
+			onOK()
+		}
 		heard = true
 	}
+	if err := lines.Err(); err != nil {
+		return err
+	}
 	if !heard {
-		return cmp.Or(lines.Err(), errors.New("the program that looks for input has ended"))
+		return errors.New("the program that looks for input has ended")
 	}
 	return nil
 }
@@ -153,6 +205,8 @@ func (w *Watcher) follow(ctx context.Context, session uint32) error {
 type helper struct {
 	*os.File // our end of its pipe
 	process  windows.Handle
+	ctx      context.Context
+	deadline time.Time
 }
 
 // startHelper starts the helper in a session. Its pipe has a name, because a program
@@ -187,7 +241,7 @@ func startHelper(session uint32) (*helper, error) {
 		return nil, os.NewSyscallError("CreateProcessAsUser", err)
 	}
 	windows.CloseHandle(pi.Thread)
-	return &helper{pipe, pi.Process}, nil
+	return &helper{File: pipe, process: pi.Process}, nil
 }
 
 // newPipe makes a pipe that one user can write to. Opening it takes the right to read
@@ -204,21 +258,36 @@ func newPipe(name string, user *windows.SID) (*os.File, error) {
 		return nil, err
 	}
 	h, err := windows.CreateNamedPipe(p, windows.PIPE_ACCESS_INBOUND|windows.FILE_FLAG_FIRST_PIPE_INSTANCE,
-		windows.PIPE_TYPE_BYTE|windows.PIPE_REJECT_REMOTE_CLIENTS, 1, 0, 0, 0, &sa)
+		windows.PIPE_TYPE_BYTE|windows.PIPE_REJECT_REMOTE_CLIENTS|windows.PIPE_NOWAIT, 1, 0, 0, 0, &sa)
 	if err != nil {
 		return nil, os.NewSyscallError("CreateNamedPipe", err)
 	}
 	return os.NewFile(uintptr(h), name), nil
 }
 
-// Read waits until the helper has opened its end.
+// Read waits until the helper sends data, exits, or the deadline passes.
 func (h *helper) Read(b []byte) (int, error) {
 	for {
 		n, err := h.File.Read(b)
-		if !errors.Is(err, windows.ERROR_PIPE_LISTENING) {
+		if !errors.Is(err, windows.ERROR_PIPE_LISTENING) && !errors.Is(err, windows.ERROR_NO_DATA) {
 			return n, err
 		}
-		if e, _ := windows.WaitForSingleObject(h.process, 100); e != uint32(windows.WAIT_TIMEOUT) {
+		if h.ctx != nil && h.ctx.Err() != nil {
+			return 0, h.ctx.Err()
+		}
+		if !h.deadline.IsZero() && time.Now().After(h.deadline) {
+			return 0, errHelperTimeout
+		}
+		wait := uint32(100)
+		if !h.deadline.IsZero() {
+			if rem := time.Until(h.deadline); rem < 100*time.Millisecond {
+				wait = uint32(max(rem/time.Millisecond, 1))
+			}
+		}
+		if e, _ := windows.WaitForSingleObject(h.process, wait); e != uint32(windows.WAIT_TIMEOUT) {
+			if n, err := h.File.Read(b); err == nil || (!errors.Is(err, windows.ERROR_PIPE_LISTENING) && !errors.Is(err, windows.ERROR_NO_DATA)) {
+				return n, err
+			}
 			return 0, io.EOF
 		}
 	}
@@ -265,14 +334,15 @@ func sessionIdle() (time.Duration, error) {
 	return time.Duration(uint32(now)-info.tick) * time.Millisecond, nil // wraps every 49 days
 }
 
-// OnBattery reports whether the machine runs on battery power.
+// OnBattery reports whether the machine runs on battery power, or whether its
+// power source cannot be determined.
 func OnBattery() bool {
 	var status struct {
 		acLine, batteryFlag, batteryPercent, systemStatus byte
 		lifeTime, fullLifeTime                            uint32
 	}
 	ok, _, _ := procGetSystemPowerStatus.Call(uintptr(unsafe.Pointer(&status)))
-	return ok != 0 && status.acLine == 0
+	return parseWindowsPower(ok, status.acLine, status.batteryFlag) != powerAC
 }
 
 // KeepAwake stops the machine from going to sleep by itself until ctx ends.

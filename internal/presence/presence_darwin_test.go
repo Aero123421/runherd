@@ -1,6 +1,8 @@
 package presence
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -24,5 +26,34 @@ func TestDisplayStaysOn(t *testing.T) {
 		if got := displayStaysOn.MatchString(fmt.Sprintf(out, level)); got != want {
 			t.Errorf("%d: %v, want %v", level, got, want)
 		}
+	}
+}
+
+func TestPollBlindAndBattery(t *testing.T) {
+	fail := func(context.Context, time.Duration, string, ...string) ([]byte, error) {
+		return nil, errors.New("timed out")
+	}
+	w := &Watcher{}
+	w.poll(t.Context(), fail)
+	if w.Idle() != 0 {
+		t.Errorf("failed poll idle = %v, want 0", w.Idle())
+	}
+
+	okRun := func(_ context.Context, _ time.Duration, name string, _ ...string) ([]byte, error) {
+		if name == "/usr/bin/pmset" {
+			return []byte("PreventUserIdleDisplaySleep 0\n"), nil
+		}
+		return []byte("\"HIDIdleTime\" = 600000000000\n"), nil
+	}
+	w.poll(t.Context(), okRun)
+	w.mu.Lock()
+	blind := w.blind
+	w.mu.Unlock()
+	if blind {
+		t.Error("expected poll recovery to clear blind")
+	}
+
+	if got := onBatteryDarwin(t.Context(), fail); got != powerUnknown {
+		t.Errorf("failed battery check = %v, want powerUnknown", got)
 	}
 }
