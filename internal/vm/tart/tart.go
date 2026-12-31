@@ -137,8 +137,9 @@ func withinDir(base, target string) error {
 
 // Backend implements vm.Backend and vm.Builder.
 type Backend struct {
-	o      Options
-	images *images
+	o       Options
+	images  *images
+	program string // executable name shared by command and process discovery
 
 	// What only macOS can do; New sets it.
 	look     func(context.Context) facts
@@ -177,7 +178,7 @@ var _ interface {
 
 // newBackend changes nothing on this Mac, see Listen.
 func newBackend(o Options) *Backend {
-	b := &Backend{o: o, port: api.GuestPort, controls: map[string]*control{}, macOSStarting: map[string]bool{}}
+	b := &Backend{o: o, program: "tart", port: api.GuestPort, controls: map[string]*control{}, macOSStarting: map[string]bool{}}
 	b.images = newImages(b)
 	if n := o.Network; n.Subnet != "" || len(n.DNS) > 0 {
 		o.Log.Warn("network.subnet and network.dns have no effect on a Mac: macOS chooses the networks of VMs and answers their DNS requests")
@@ -255,7 +256,7 @@ func (b *Backend) exists(name string) bool {
 // keeps in ~/.tart. Without TART_NO_AUTO_PRUNE it would make room by deleting
 // images.
 func (b *Backend) command(ctx context.Context, home string, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, "tart", args...)
+	cmd := exec.CommandContext(ctx, b.program, args...)
 	cmd.Env = append(os.Environ(), "TART_HOME="+home, "TART_NO_AUTO_PRUNE=1")
 	cmd.WaitDelay = 5 * time.Second
 	return cmd
@@ -791,7 +792,8 @@ func (b *Backend) processes(ctx context.Context, name string) ([]int, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "pgrep", "-f", "--", "tart (.* )?"+regexp.QuoteMeta(name)+"( |$)").Output()
+	pattern := regexp.QuoteMeta(b.program) + " (.* )?" + regexp.QuoteMeta(name) + "( |$)"
+	out, err := exec.CommandContext(ctx, "pgrep", "-f", "--", pattern).Output()
 	var pgrepErr error
 	if err != nil {
 		var exitErr *exec.ExitError

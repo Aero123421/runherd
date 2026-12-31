@@ -5,6 +5,7 @@ package tart
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,7 +31,7 @@ import (
 // The test binary also plays Tart, because a shell script cannot take the kind of
 // lock that a running VM holds.
 func TestMain(m *testing.M) {
-	if filepath.Base(os.Args[0]) == "tart" {
+	if strings.HasPrefix(filepath.Base(os.Args[0]), "runherd-fake-tart-") {
 		if err := fakeTart(os.Args[1:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -241,11 +242,16 @@ func fakeMac(t *testing.T, dir string) *Backend {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := errors.Join(os.MkdirAll(filepath.Join(dir, "fake"), 0o700), os.Symlink(self, filepath.Join(bin, "tart"))); err != nil {
+	// pgrep sees every test process on the host. Only backends reopening this
+	// same directory should see and stop each other's simulated VMs.
+	id := sha256.Sum256([]byte(dir))
+	program := fmt.Sprintf("runherd-fake-tart-%x", id[:8])
+	if err := errors.Join(os.MkdirAll(filepath.Join(dir, "fake"), 0o700), os.Symlink(self, filepath.Join(bin, program))); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(filepath.ListSeparator)+os.Getenv("PATH"))
 	b := newBackend(Options{Dir: dir, Images: &files{}, Log: slog.New(slog.NewTextHandler(t.Output(), nil))})
+	b.program = program
 	if err := b.prepare(); err != nil {
 		t.Fatal(err)
 	}

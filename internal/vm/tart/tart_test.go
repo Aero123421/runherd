@@ -198,6 +198,10 @@ func TestDestroyAfterACrash(t *testing.T) {
 		pids, err := b.processes(ctx, name)
 		return err == nil && len(pids) == 1
 	})
+	other := fakeMac(t, t.TempDir())
+	if pids, err := other.processes(ctx, name); err != nil || len(pids) != 0 {
+		t.Fatalf("another fake Mac sees the starting VM: %v, %v", pids, err)
+	}
 	if got := list(t, b); len(got) != 2 || got["ins_1"] || got["ins_2"] {
 		t.Errorf("found %v", got)
 	}
