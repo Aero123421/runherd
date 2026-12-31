@@ -96,16 +96,23 @@ func openConsole(out io.Writer) (path string, finish func(), err error) {
 			return "", nil, os.NewSyscallError("ioctl /dev/ptmx", errno)
 		}
 	}
-	path = string(name[:bytes.IndexByte(name[:], 0)])
+	n := bytes.IndexByte(name[:], 0)
+	if n <= 0 {
+		ours.Close()
+		return "", nil, errors.New("ioctl /dev/ptmx: invalid pty name")
+	}
+	path = string(name[:n])
 	// As long as we have the other end open as well, nothing gets lost when the VM
 	// ends: closing it waits until everything has been read from ours.
 	theirs, err := unix.Open(path, unix.O_RDWR|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
-	if err == nil {
-		err = raw(theirs)
-	}
 	if err != nil {
 		ours.Close()
 		return "", nil, os.NewSyscallError("open "+path, err)
+	}
+	if err := raw(theirs); err != nil {
+		_ = unix.Close(theirs)
+		ours.Close()
+		return "", nil, os.NewSyscallError("termios "+path, err)
 	}
 	done := make(chan struct{})
 	go func() {

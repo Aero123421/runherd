@@ -95,8 +95,36 @@ func newPolicy(port int, r api.Reach, own []netip.Prefix) policy {
 	}
 	// Not from everywhere: Softnet forgets idle connections after some minutes, and
 	// only without a rule for them it still passes what the other side sends then.
-	for _, n := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"} {
-		p.Block = append(p.Block, "in proto tcp "+n, "in proto udp "+n)
+	// Keep RFC1918 blocked unconditionally; also block non-RFC1918 local/CGNAT/
+	// blocked networks unless they overlap an allowed network or allowed proxy.
+	rfc1918 := []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("192.168.0.0/16"),
+	}
+	inBlocked := slices.Clone(rfc1918)
+	for _, n := range rfc1918 {
+		p.Block = append(p.Block, "in proto tcp "+n.String(), "in proto udp "+n.String())
+	}
+	proxy, hasProxy := allowedProxy(r, own)
+	extraIn := []netip.Prefix{netip.MustParsePrefix("100.64.0.0/10")}
+	for _, a := range own {
+		extraIn = append(extraIn, a.Masked())
+	}
+	extraIn = append(extraIn, r.Block...)
+	for _, n := range extraIn {
+		n = n.Masked()
+		if !n.Addr().Is4() || n.Bits() == 0 || vm.Within(n, inBlocked) {
+			continue
+		}
+		if hasProxy && n.Contains(proxy.Addr()) {
+			continue
+		}
+		if slices.ContainsFunc(r.Allow, func(a netip.Prefix) bool { return n.Overlaps(a.Masked()) }) {
+			continue
+		}
+		inBlocked = append(inBlocked, n)
+		p.Block = append(p.Block, "in proto tcp "+n.String(), "in proto udp "+n.String())
 	}
 	return p
 }

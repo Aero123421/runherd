@@ -59,14 +59,14 @@ func TestMacOSGuest(t *testing.T) {
 		t.Fatal(err)
 	}
 	if d := cmp.Diff([]string{
-		"tart|clone|runherd-macos-macos-arm64,bld_1|runherd-vm-ins_1",
-		"tart|get|runherd-vm-ins_1|--format=json",
-		"tart|set|runherd-vm-ins_1|--random-mac|--cpu=3|--memory=6144|--disk-size=108",
-		strings.Join(append([]string{
-			"tart|run|runherd-vm-ins_1|--no-graphics|--no-audio|--no-clipboard",
+		"tart|clone|--|runherd-macos-macos-arm64,bld_1|runherd-vm-ins_1",
+		"tart|get|--format=json|--|runherd-vm-ins_1",
+		"tart|set|--random-mac|--cpu=3|--memory=6144|--disk-size=108|--|runherd-vm-ins_1",
+		strings.Join(append(append([]string{
+			"tart|run|--no-graphics|--no-audio|--no-clipboard",
 			"--dir=runherd:DIR/guests/runherd-vm-ins_1/medium:ro",
 			"--root-disk-opts=caching=cached,sync=none",
-		}, currentPolicy(t, b).flags(3)...), "|"),
+		}, currentPolicy(t, b).flags(3)...), "--", "runherd-vm-ins_1"), "|"),
 	}, b.calls(t)); d != "" {
 		t.Error(d)
 	}
@@ -194,7 +194,10 @@ func TestDestroyAfterACrash(t *testing.T) {
 	}
 	ended := make(chan error, 1)
 	go func() { ended <- early.Wait() }()
-	eventually(t, "the process is there", func() bool { return len(b.processes(ctx, name)) == 1 })
+	eventually(t, "the process is there", func() bool {
+		pids, err := b.processes(ctx, name)
+		return err == nil && len(pids) == 1
+	})
 	if got := list(t, b); len(got) != 2 || got["ins_1"] || got["ins_2"] {
 		t.Errorf("found %v", got)
 	}
@@ -266,7 +269,7 @@ func TestLinuxGuest(t *testing.T) {
 	if d := cmp.Diff([]string{
 		"tart|create|--linux|--disk-size=1|runherd-work-linux",
 		"tart|rename|runherd-work-linux|" + first,
-		"tart|clone|" + first + "|runherd-vm-ins_1",
+		"tart|clone|--|" + first + "|runherd-vm-ins_1",
 	}, calls[:3]); d != "" {
 		t.Error(d)
 	}
@@ -343,7 +346,10 @@ func TestBuild(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	result := make(chan error, 1)
 	go func() { result <- b.Build(ctx, job) }()
-	eventually(t, "the VM runs", func() bool { return b.holder("runherd-work-build-bld_7") != 0 })
+	eventually(t, "the VM runs", func() bool {
+		pid, err := b.holder("runherd-work-build-bld_7")
+		return err == nil && pid != 0
+	})
 	if err := os.WriteFile(serial, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -373,7 +379,7 @@ func TestDial(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Close()
-	if calls := b.calls(t); calls[0] != "tart|ip|runherd-vm-ins_1" {
+	if calls := b.calls(t); calls[0] != "tart|ip|--|runherd-vm-ins_1" {
 		t.Errorf("asked %q", calls)
 	}
 }
@@ -392,7 +398,11 @@ func TestYield(t *testing.T) {
 		if err := b.Start(ctx, guest(t, id, api.MacOS, "macos-arm64")); err != nil {
 			t.Fatal(err)
 		}
-		return b.holder(guestPrefix + id)
+		pid, err := b.holder(guestPrefix + id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pid
 	}
 	yield := func(on bool, want map[int]bool) {
 		t.Helper()

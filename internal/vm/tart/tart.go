@@ -32,6 +32,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -70,6 +71,70 @@ func imageName(prefix, image, version string) string {
 	return prefix + url.PathEscape(image) + "," + version
 }
 
+var (
+	validIDPattern      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	validImagePattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
+	validVersionPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	validSourcePattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,511}$`)
+)
+
+func validID(id string) bool           { return validIDPattern.MatchString(id) }
+func validImage(name string) bool      { return validImagePattern.MatchString(name) }
+func validVersion(version string) bool { return validVersionPattern.MatchString(version) }
+
+func validateSource(source string) error {
+	if !validSourcePattern.MatchString(source) ||
+		strings.Contains(source, "..") ||
+		strings.Contains(source, "//") ||
+		strings.Contains(source, "::") ||
+		strings.Contains(source, "@@") ||
+		strings.HasSuffix(source, "/") ||
+		strings.HasSuffix(source, ":") ||
+		strings.HasSuffix(source, "@") {
+		return fmt.Errorf("invalid image source %q", source)
+	}
+	return nil
+}
+
+func validVMName(name string) bool {
+	switch {
+	case strings.HasPrefix(name, guestPrefix):
+		return validID(strings.TrimPrefix(name, guestPrefix))
+	case strings.HasPrefix(name, workPrefix):
+		return validID(strings.TrimPrefix(name, workPrefix))
+	case strings.HasPrefix(name, macosPrefix), strings.HasPrefix(name, linuxPrefix):
+		rest := strings.TrimPrefix(strings.TrimPrefix(name, macosPrefix), linuxPrefix)
+		image, version, ok := strings.Cut(rest, ",")
+		return ok && validImage(image) && validVersion(version)
+	default:
+		return false
+	}
+}
+
+func validWorkName(name string) bool {
+	return strings.HasPrefix(name, workPrefix) && validID(strings.TrimPrefix(name, workPrefix))
+}
+
+// withinDir reports an error unless target is a direct child of base.
+func withinDir(base, target string) error {
+	absBase, err := filepath.Abs(base)
+	if err != nil {
+		return err
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(absBase, absTarget)
+	if err != nil {
+		return err
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || strings.ContainsRune(rel, filepath.Separator) {
+		return fmt.Errorf("path %q escapes directory %q", target, base)
+	}
+	return nil
+}
+
 // Backend implements vm.Backend and vm.Builder.
 type Backend struct {
 	o      Options
@@ -91,6 +156,10 @@ type Backend struct {
 
 	configMu configLock // serializes Configure with VM control creation, registration, and post-boot sync
 
+	slotMu        sync.Mutex      // serializes macOS 2-VM slot checks and reservations
+	macOSStarting map[string]bool // guest names reserving a macOS slot before config.json exists
+	macOSBuilding bool            // true while the macOS image builder holds a VM slot
+
 	mu          sync.Mutex
 	port        int // of the agent's listener for guests
 	reach       api.Reach
@@ -108,7 +177,7 @@ var _ interface {
 
 // newBackend changes nothing on this Mac, see Listen.
 func newBackend(o Options) *Backend {
-	b := &Backend{o: o, port: api.GuestPort, controls: map[string]*control{}}
+	b := &Backend{o: o, port: api.GuestPort, controls: map[string]*control{}, macOSStarting: map[string]bool{}}
 	b.images = newImages(b)
 	if n := o.Network; n.Subnet != "" || len(n.DNS) > 0 {
 		o.Log.Warn("network.subnet and network.dns have no effect on a Mac: macOS chooses the networks of VMs and answers their DNS requests")
@@ -229,13 +298,127 @@ func lastLines(output string) string {
 	return strings.ToValidUTF8(s[max(0, len(s)-1000):], "")
 }
 
+var errMacOSLimit = errors.New("two macOS VMs run on this Mac already, and macOS allows no more; VMs that somebody started by hand count as well")
+
+// macOSUsedLocked counts macOS guest VMs, in-flight reservations, and any active
+// or leftover macOS build VM. Caller must hold b.slotMu.
+func (b *Backend) macOSUsedLocked(exclude string) (int, error) {
+	all, err := b.vms(guestPrefix)
+	if err != nil {
+		return 0, err
+	}
+	seen := make(map[string]bool, len(all)+len(b.macOSStarting))
+	var n int
+	for _, name := range all {
+		seen[name] = true
+		if name == exclude {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(b.vmDir(name), "config.json"))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return 0, fmt.Errorf("could not inspect VM %s: %w", name, err)
+		}
+		var is struct{ OS string }
+		if err := json.Unmarshal(data, &is); err != nil {
+			n++ // conservative when OS cannot be parsed
+			continue
+		}
+		if is.OS != "linux" {
+			n++
+		}
+	}
+	for name := range b.macOSStarting {
+		if name != exclude && !seen[name] {
+			n++
+		}
+	}
+	if b.macOSBuilding {
+		n++
+	} else if b.exists(workPrefix + "macos") {
+		n++
+	}
+	return n, nil
+}
+
+func (b *Backend) acquireMacOSSlot(name string) (func(), error) {
+	b.slotMu.Lock()
+	defer b.slotMu.Unlock()
+	if b.macOSStarting == nil {
+		b.macOSStarting = map[string]bool{}
+	}
+	used, err := b.macOSUsedLocked(name)
+	if err != nil {
+		return nil, err
+	}
+	if used >= maxMacOS {
+		return nil, errMacOSLimit
+	}
+	b.macOSStarting[name] = true
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			b.slotMu.Lock()
+			delete(b.macOSStarting, name)
+			b.slotMu.Unlock()
+		})
+	}, nil
+}
+
+func (b *Backend) tryAcquireMacOSBuild() (bool, error) {
+	b.slotMu.Lock()
+	defer b.slotMu.Unlock()
+	if b.macOSBuilding {
+		return true, nil
+	}
+	used, err := b.macOSUsedLocked("")
+	if err != nil {
+		return false, err
+	}
+	if used >= maxMacOS {
+		return false, nil
+	}
+	b.macOSBuilding = true
+	return true, nil
+}
+
+func (b *Backend) releaseMacOSBuild() {
+	b.slotMu.Lock()
+	b.macOSBuilding = false
+	b.slotMu.Unlock()
+}
+
 // Start boots a clone of an image.
 func (b *Backend) Start(ctx context.Context, s vm.Spec) error {
+	if !validID(s.ID) {
+		return fmt.Errorf("invalid VM ID %q", s.ID)
+	}
+	if !validImage(s.Image) {
+		return fmt.Errorf("invalid image name %q", s.Image)
+	}
 	name := guestPrefix + s.ID
+	if err := withinDir(b.path("guests"), b.guestDir(name)); err != nil {
+		return err
+	}
+	if err := withinDir(b.vmDir(""), b.vmDir(name)); err != nil {
+		return err
+	}
 	// The directory comes first and goes last: whatever else of the VM is there
 	// after a crash, List shows it.
 	if err := os.Mkdir(b.guestDir(name), 0o700); err != nil {
 		return err
+	}
+	var releaseSlot func()
+	if s.Platform.OS == api.MacOS {
+		var err error
+		releaseSlot, err = b.acquireMacOSSlot(name)
+		if err != nil {
+			_ = os.Remove(b.guestDir(name))
+			return err
+		}
+		defer releaseSlot()
 	}
 	err := b.start(ctx, name, s)
 	if err != nil {
@@ -310,7 +493,10 @@ func (b *Backend) clone(ctx context.Context, name string, s vm.Spec) error {
 		base, err = b.linuxImage(ctx, s.Image)
 	}
 	if err == nil {
-		_, err = b.tart(ctx, "clone", base, name)
+		if !validVMName(base) || !validVMName(name) {
+			return fmt.Errorf("invalid VM name %q or %q", base, name)
+		}
+		_, err = b.tart(ctx, "clone", "--", base, name)
 	}
 	return err
 }
@@ -318,7 +504,10 @@ func (b *Backend) clone(ctx context.Context, name string, s vm.Spec) error {
 // configure gives a stopped VM its share of the Mac and a network address of its
 // own. A disk can only grow; guests grow their file systems themselves.
 func (b *Backend) configure(ctx context.Context, name string, r api.Resources) error {
-	out, err := b.tart(ctx, "get", name, "--format=json")
+	if !validVMName(name) {
+		return fmt.Errorf("invalid VM name %q", name)
+	}
+	out, err := b.tart(ctx, "get", "--format=json", "--", name)
 	if err != nil {
 		return err
 	}
@@ -326,10 +515,11 @@ func (b *Backend) configure(ctx context.Context, name string, r api.Resources) e
 	if err := json.Unmarshal([]byte(out), &is); err != nil {
 		return fmt.Errorf("tart get: %w", err)
 	}
-	args := []string{"set", name, "--random-mac", fmt.Sprintf("--cpu=%d", r.CPU), fmt.Sprintf("--memory=%d", r.MemoryMiB)}
+	args := []string{"set", "--random-mac", fmt.Sprintf("--cpu=%d", r.CPU), fmt.Sprintf("--memory=%d", r.MemoryMiB)}
 	if gb := (r.DiskGiB<<30 + 1e9 - 1) / 1e9; is.Disk != nil && gb > *is.Disk {
 		args = append(args, fmt.Sprintf("--disk-size=%d", gb))
 	}
+	args = append(args, "--", name)
 	_, err = b.tart(ctx, args...)
 	return err
 }
@@ -353,11 +543,14 @@ func (m *machine) failure() error {
 // boot starts a VM and returns once it runs. args are further arguments of `tart
 // run`.
 func (b *Backend) boot(ctx context.Context, name string, args ...string) (*machine, error) {
+	if !validVMName(name) {
+		return nil, fmt.Errorf("invalid VM name %q", name)
+	}
 	softnet, err := b.check(ctx)
 	if err != nil {
 		return nil, err
 	}
-	args = append([]string{"run", name, "--no-graphics", "--no-audio", "--no-clipboard"}, args...)
+	args = append([]string{"run", "--no-graphics", "--no-audio", "--no-clipboard"}, args...)
 	// The VM must not end with ctx, which only limits its start.
 	cmd := b.command(context.WithoutCancel(ctx), b.home(), args...)
 	cmd.SysProcAttr = ownSession()
@@ -383,6 +576,7 @@ func (b *Backend) boot(ctx context.Context, name string, args ...string) (*machi
 		}
 		defer theirs.Close()
 		cmd.Args = append(cmd.Args, control.sent.flags(3)...)
+		cmd.Args = append(cmd.Args, "--", name)
 		cmd.ExtraFiles = []*os.File{theirs} // number 3 in the new process
 		if err := cmd.Start(); err != nil {
 			b.configMu.Unlock()
@@ -394,8 +588,11 @@ func (b *Backend) boot(ctx context.Context, name string, args ...string) (*machi
 		b.controls[name] = control
 		b.mu.Unlock()
 		b.configMu.Unlock()
-	} else if err := cmd.Start(); err != nil {
-		return nil, err
+	} else {
+		cmd.Args = append(cmd.Args, "--", name)
+		if err := cmd.Start(); err != nil {
+			return nil, err
+		}
 	}
 	go func() {
 		m.err = cmd.Wait()
@@ -463,9 +660,29 @@ func (b *Backend) booted(ctx context.Context, name string, m *machine) error {
 func (b *Backend) List(context.Context) ([]vm.State, error) {
 	started, err1 := names(b.path("guests"), guestPrefix)
 	cloned, err2 := b.vms(guestPrefix)
+	if err := errors.Join(err1, err2); err != nil {
+		return nil, err
+	}
 	running := map[string]bool{}
-	for _, name := range append(started, cloned...) {
-		running[name] = b.holder(name) != 0
+	var errs []error
+	for _, name := range slices.Concat(started, cloned) {
+		if _, seen := running[name]; seen {
+			continue
+		}
+		id := strings.TrimPrefix(name, guestPrefix)
+		if !validID(id) {
+			errs = append(errs, fmt.Errorf("invalid VM name %q", name))
+			continue
+		}
+		pid, err := b.holder(name)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("could not inspect VM %s: %w", name, err))
+			continue
+		}
+		running[name] = pid != 0
+	}
+	if len(errs) > 0 {
+		return nil, errors.Join(errs...)
 	}
 	list := make([]vm.State, 0, len(running))
 	for name, r := range running {
@@ -476,7 +693,7 @@ func (b *Backend) List(context.Context) ([]vm.State, error) {
 		}
 		list = append(list, s)
 	}
-	return list, errors.Join(err1, err2)
+	return list, nil
 }
 
 // diskSize is the space that the disk of a VM takes up. What it shares with its
@@ -491,44 +708,65 @@ func (b *Backend) diskSize(name string) int64 {
 
 func (b *Backend) sizeFile(name string) string { return filepath.Join(b.guestDir(name), "disk-size") }
 
-// holder returns the process that runs a VM, or 0.
-func (b *Backend) holder(name string) int {
+// holder returns the process that runs a VM, 0 if it is not running, or an error
+// if the lock state cannot be observed.
+func (b *Backend) holder(name string) (int, error) {
 	return lockHolder(filepath.Join(b.vmDir(name), "config.json"))
 }
 
 // Destroy ends a VM and deletes it.
 func (b *Backend) Destroy(ctx context.Context, id string) error {
+	if !validID(id) {
+		return fmt.Errorf("invalid VM ID %q", id)
+	}
 	return b.remove(ctx, guestPrefix+id)
 }
 
 // remove ends a VM and deletes everything about it.
 func (b *Backend) remove(ctx context.Context, name string) error {
+	if !validVMName(name) {
+		return fmt.Errorf("invalid VM name %q", name)
+	}
+	vmPath := b.vmDir(name)
+	guestPath := b.guestDir(name)
+	if err := errors.Join(withinDir(b.vmDir(""), vmPath), withinDir(b.path("guests"), guestPath)); err != nil {
+		return err
+	}
 	if err := b.stop(ctx, name); err != nil {
 		return err
 	}
 	b.dropControl(name)
-	if err := os.RemoveAll(b.vmDir(name)); err != nil {
+	if err := os.RemoveAll(vmPath); err != nil {
 		return err
 	}
-	return os.RemoveAll(b.guestDir(name))
+	return os.RemoveAll(guestPath)
 }
 
 // stop ends a VM, and every other command of Tart for it that is still at work
-// after a crash of the agent.
+// after a crash of the agent. It never reports success while observation fails.
 func (b *Backend) stop(ctx context.Context, name string) error {
+	if !validVMName(name) {
+		return fmt.Errorf("invalid VM name %q", name)
+	}
 	const kill, giveUp = 5 * time.Second, 30 * time.Second
 	begin := time.Now()
 	for signal := os.Signal(os.Interrupt); ; {
-		pids := b.processes(ctx, name)
-		if len(pids) == 0 {
+		pids, err := b.processes(ctx, name)
+		if len(pids) == 0 && err == nil {
 			return nil
 		}
 		if time.Since(begin) > giveUp {
+			if err != nil {
+				return fmt.Errorf("could not verify whether the VM %s stopped: %w", name, err)
+			}
 			return fmt.Errorf("the process %d of the VM %s does not end", pids[0], name)
 		}
-		if signal != nil {
+		if signal != nil && len(pids) > 0 {
 			for _, pid := range pids {
-				if p, err := os.FindProcess(pid); err == nil {
+				if pid == os.Getpid() {
+					continue
+				}
+				if p, findErr := os.FindProcess(pid); findErr == nil {
 					_ = p.Signal(signal) // it may just have ended
 				}
 			}
@@ -547,15 +785,27 @@ func (b *Backend) stop(ctx context.Context, name string) error {
 
 // processes finds the commands of Tart that work on a VM. One that is about to run
 // it does not hold the lock yet.
-func (b *Backend) processes(ctx context.Context, name string) []int {
+func (b *Backend) processes(ctx context.Context, name string) ([]int, error) {
+	if !validVMName(name) {
+		return nil, fmt.Errorf("invalid VM name %q", name)
+	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	out, _ := exec.CommandContext(ctx, "pgrep", "-f", "tart (.* )?"+regexp.QuoteMeta(name)+"( |$)").Output()
+	out, err := exec.CommandContext(ctx, "pgrep", "-f", "--", "tart (.* )?"+regexp.QuoteMeta(name)+"( |$)").Output()
+	var pgrepErr error
+	if err != nil {
+		var exitErr *exec.ExitError
+		// pgrep exits with status 1 when no processes match.
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+			pgrepErr = fmt.Errorf("pgrep %s: %w", name, err)
+		}
+	}
 	pids := numbers(string(out))
-	if pid := b.holder(name); pid != 0 {
+	pid, holdErr := b.holder(name)
+	if pid > 0 && !slices.Contains(pids, pid) {
 		pids = append(pids, pid)
 	}
-	return pids
+	return pids, errors.Join(pgrepErr, holdErr)
 }
 
 func numbers(s string) []int {
@@ -568,18 +818,42 @@ func numbers(s string) []int {
 	return found
 }
 
+// Clean stops and removes unfinished image-build VMs (runherd-work-*) left behind
+// after a crash. It returns how many were running and any errors encountered.
+func (b *Backend) Clean(ctx context.Context) (int, error) {
+	left, err := b.vms(workPrefix)
+	dirs, err2 := names(b.path("guests"), workPrefix)
+	err = errors.Join(err, err2)
+	seen := make(map[string]bool, len(left)+len(dirs))
+	var ran int
+	for _, name := range slices.Concat(left, dirs) {
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		if !validWorkName(name) {
+			err = errors.Join(err, fmt.Errorf("invalid work VM name %q", name))
+			continue
+		}
+		pid, holdErr := b.holder(name)
+		if holdErr != nil {
+			err = errors.Join(err, fmt.Errorf("could not inspect work VM %s: %w", name, holdErr))
+			continue
+		}
+		if pid != 0 {
+			ran++
+		}
+		err = errors.Join(err, b.remove(ctx, name))
+	}
+	return ran, err
+}
+
 // tidy removes the VMs that were to become images when an earlier agent ended.
 func (b *Backend) tidy(ctx context.Context) {
 	b.tidyOnce.Do(func() {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 		defer cancel()
-		left, err := b.vms(workPrefix)
-		dirs, err2 := names(b.path("guests"), workPrefix)
-		err = errors.Join(err, err2)
-		for _, name := range append(left, dirs...) {
-			err = errors.Join(err, b.remove(ctx, name))
-		}
-		if err != nil {
+		if _, err := b.Clean(ctx); err != nil {
 			b.o.Log.Warn("could not remove unfinished images", "error", err)
 		}
 	})
@@ -590,10 +864,16 @@ func (b *Backend) Attach(context.Context, string, vm.Disk) error { return vm.Err
 
 // Dial connects to a guest.
 func (b *Backend) Dial(ctx context.Context, id string, port int) (net.Conn, error) {
+	if !validID(id) {
+		return nil, fmt.Errorf("invalid VM ID %q", id)
+	}
+	if port < 1 || port > 65535 {
+		return nil, fmt.Errorf("invalid guest port %d", port)
+	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	// This looks into the files of macOS's DHCP server. Softnet writes there, too.
-	address, err := b.tart(ctx, "ip", guestPrefix+id)
+	address, err := b.tart(ctx, "ip", "--", guestPrefix+id)
 	if err != nil {
 		return nil, err
 	}
@@ -613,7 +893,12 @@ func (b *Backend) Yield(ctx context.Context, yield bool) error {
 	work, err2 := b.vms(workPrefix)
 	err := errors.Join(err1, err2)
 	for _, name := range append(guests, work...) {
-		if b.holder(name) != 0 {
+		pid, holdErr := b.holder(name)
+		if holdErr != nil {
+			err = errors.Join(err, holdErr)
+			continue
+		}
+		if pid != 0 {
 			err = errors.Join(err, b.setPriority(ctx, name, yield))
 		}
 	}
@@ -623,9 +908,16 @@ func (b *Backend) Yield(ctx context.Context, yield bool) error {
 // setPriority applies to Tart and to the process of macOS that runs the VM. That
 // one is not a child of Tart, but both have files of the VM open.
 func (b *Backend) setPriority(ctx context.Context, name string, low bool) error {
+	if !validVMName(name) {
+		return fmt.Errorf("invalid VM name %q", name)
+	}
+	dir := b.vmDir(name)
+	if err := withinDir(b.vmDir(""), dir); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "lsof", "-t", "+d", b.vmDir(name)).Output()
+	out, err := exec.CommandContext(ctx, "lsof", "-t", "+d", dir).Output()
 	pids := numbers(string(out))
 	if len(pids) == 0 {
 		return fmt.Errorf("lsof does not find the processes of %s: %w", name, cmp.Or(err, os.ErrNotExist))

@@ -33,6 +33,9 @@ var (
 // shares the finished images with the other one and has links to the VMs there, as
 // Tart deletes the parts of images that no VM in its home is made of.
 func (i *images) fetch(ctx context.Context, build, source string) error {
+	if err := validateSource(source); err != nil {
+		return err
+	}
 	b := i.b
 	if have := b.sources(); !slices.Contains(have, source) {
 		if err := b.writeSources(append(have, source)); err != nil {
@@ -44,7 +47,7 @@ func (i *images) fetch(ctx context.Context, build, source string) error {
 	}
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
-	cmd := b.command(ctx, b.pullHome(), "pull", source)
+	cmd := b.command(ctx, b.pullHome(), "pull", "--", source)
 	// After an interrupt, Tart would throw away what it has.
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	lines := make(chan string)
@@ -103,9 +106,21 @@ func (i *images) fetch(ctx context.Context, build, source string) error {
 func (b *Backend) linkVMs() error {
 	links := filepath.Join(b.pullHome(), "vms")
 	all, err := b.vms("")
-	err = errors.Join(err, os.RemoveAll(links), os.Mkdir(links, 0o700))
+	if err != nil {
+		return err
+	}
+	err = errors.Join(os.RemoveAll(links), os.Mkdir(links, 0o700))
 	for _, name := range all {
-		err = errors.Join(err, os.Symlink(filepath.Join("..", "..", "tart", "vms", name), filepath.Join(links, name)))
+		if !validVMName(name) {
+			err = errors.Join(err, fmt.Errorf("invalid VM name %q", name))
+			continue
+		}
+		target := filepath.Join(links, name)
+		if werr := withinDir(links, target); werr != nil {
+			err = errors.Join(err, werr)
+			continue
+		}
+		err = errors.Join(err, os.Symlink(filepath.Join("..", "..", "tart", "vms", name), target))
 	}
 	return err
 }
@@ -160,6 +175,9 @@ func (w *lineWriter) Write(p []byte) (int, error) {
 
 // reference completes the name of a registry image the way Tart does.
 func reference(source string) string {
+	if source == "" {
+		return ""
+	}
 	if strings.ContainsAny(source[strings.LastIndex(source, "/")+1:], ":@") {
 		return source
 	}
@@ -178,7 +196,14 @@ func (b *Backend) writeSources(s []string) error {
 
 // dropSources deletes the registry images that no image is made from any more.
 func (b *Backend) dropSources(ctx context.Context, wanted map[string]bool) error {
-	have := b.sources()
+	data, err := os.ReadFile(b.path("sources"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	have := strings.Fields(string(data))
 	keep := slices.DeleteFunc(slices.Clone(have), func(s string) bool { return !wanted[s] })
 	if len(keep) == len(have) {
 		return nil
@@ -187,7 +212,10 @@ func (b *Backend) dropSources(ctx context.Context, wanted map[string]bool) error
 		if wanted[s] {
 			continue
 		}
-		if _, err := b.tart(ctx, "delete", s); err != nil && !strings.Contains(err.Error(), "does not exist") {
+		if err := validateSource(s); err != nil {
+			return err
+		}
+		if _, err := b.tart(ctx, "delete", "--", s); err != nil && !strings.Contains(err.Error(), "does not exist") {
 			return err
 		}
 	}

@@ -3,6 +3,8 @@
 package tart
 
 import (
+	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"syscall"
@@ -13,18 +15,34 @@ import (
 // ownSession keeps a process alive when the agent ends.
 func ownSession() *syscall.SysProcAttr { return &syscall.SysProcAttr{Setsid: true} }
 
-// lockHolder returns the process that has a file locked, or 0.
-func lockHolder(path string) int {
+// lockHolder returns the process that has a file locked, or 0 if the file does not
+// exist or is unlocked. It returns an error if the lock state cannot be observed.
+func lockHolder(path string) (int, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return 0
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, err
 	}
 	defer f.Close()
 	lock := unix.Flock_t{Type: unix.F_WRLCK}
-	if err := unix.FcntlFlock(f.Fd(), unix.F_GETLK, &lock); err != nil || lock.Type == unix.F_UNLCK {
-		return 0
+	for {
+		err = unix.FcntlFlock(f.Fd(), unix.F_GETLK, &lock)
+		if !errors.Is(err, unix.EINTR) {
+			break
+		}
 	}
-	return int(lock.Pid)
+	if err != nil {
+		return 0, os.NewSyscallError("fcntl F_GETLK", err)
+	}
+	if lock.Type == unix.F_UNLCK {
+		return 0, nil
+	}
+	if lock.Pid <= 0 {
+		return 0, fmt.Errorf("file %s is locked by an unknown process (pid %d)", path, lock.Pid)
+	}
+	return int(lock.Pid), nil
 }
 
 // allocated is the space that a file takes up. Disks of VMs have large holes.

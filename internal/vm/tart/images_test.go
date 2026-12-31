@@ -105,15 +105,15 @@ func TestPrepareAnImage(t *testing.T) {
 	}
 	script := "tart|exec|-i|runherd-work-macos|sudo|-n|/usr/bin/env|" + strings.Join(mac.Build.Proxy.Environment(), "|")
 	if d := cmp.Diff([]string{
-		"pull|pull|" + base,
-		"tart|clone|" + base + "|runherd-work-macos",
-		"tart|get|runherd-work-macos|--format=json",
-		"tart|set|runherd-work-macos|--random-mac|--cpu=3|--memory=6144|--disk-size=108",
-		"tart|run|runherd-work-macos",
+		"pull|pull|--|" + base,
+		"tart|clone|--|" + base + "|runherd-work-macos",
+		"tart|get|--format=json|--|runherd-work-macos",
+		"tart|set|--random-mac|--cpu=3|--memory=6144|--disk-size=108|--|runherd-work-macos",
+		"tart|run",
 		"tart|exec|runherd-work-macos|true",
 		script, script,
 		"tart|exec|runherd-work-macos|sudo|-n|shutdown|-h|now",
-		"tart|rename|runherd-work-macos|runherd-macos-macos-arm64,bld_1",
+		"tart|rename|--|runherd-work-macos|runherd-macos-macos-arm64,bld_1",
 	}, short); d != "" {
 		t.Error(d)
 	}
@@ -121,7 +121,8 @@ func TestPrepareAnImage(t *testing.T) {
 		t.Errorf("other scripts ran: %v, %s", err, scripts)
 	}
 	eventually(t, "nothing is left of the work", func() bool {
-		return b.holder("runherd-work-macos") == 0 && room(t, b) == 2 && b.Building() == (api.Resources{})
+		pid, err := b.holder("runherd-work-macos")
+		return err == nil && pid == 0 && room(t, b) == 2 && b.Building() == (api.Resources{})
 	})
 	b.empty(t)
 }
@@ -217,7 +218,7 @@ func TestNotEnoughSpace(t *testing.T) {
 	reaches(t, b, "macos-arm64", "failed", "10 GB more of free disk space are needed for "+b.o.Dir)
 	eventually(t, "it tries again, and Tart does not get to the end", func() bool {
 		calls := strings.Join(b.calls(t), "\n")
-		return strings.Count(calls, "pull|pull|") > 3 && !strings.Contains(calls, "clone")
+		return strings.Count(calls, "pull|pull|--|") > 3 && !strings.Contains(calls, "clone")
 	})
 }
 
@@ -277,7 +278,7 @@ func TestRestartDuringADownload(t *testing.T) {
 	// Another source: the old download goes.
 	want(next, wanted("macos-arm64", "bld_2", "example.com/xcode", ""), other)
 	eventually(t, "only the new source is known", func() bool { return slices.Equal(next.sources(), []string{"example.com/xcode:latest"}) })
-	if calls := strings.Join(next.calls(t), "\n"); !strings.Contains(calls, "tart|delete|"+base) {
+	if calls := strings.Join(next.calls(t), "\n"); !strings.Contains(calls, "tart|delete|--|"+base) {
 		t.Errorf("Tart was asked:\n%s", calls)
 	}
 }
@@ -293,7 +294,10 @@ func TestUnfinishedImagesGo(t *testing.T) {
 		t.Fatal(err)
 	}
 	go func() { _ = running.Wait() }()
-	eventually(t, "it runs", func() bool { return b.holder("runherd-work-macos") != 0 })
+	eventually(t, "it runs", func() bool {
+		pid, err := b.holder("runherd-work-macos")
+		return err == nil && pid != 0
+	})
 	prepare(t, b)
 	eventually(t, "it is gone", func() bool { left, _ := b.vms(""); return len(left) == 0 })
 }

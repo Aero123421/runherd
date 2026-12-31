@@ -18,8 +18,8 @@ tune() {
 
 # fetch FILE URL
 fetch() {
-	curl --fail --silent --show-error --location --connect-timeout 20 --max-time 1800 \
-		--retry 5 --retry-all-errors --output "$1" "$2"
+	curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+		--connect-timeout 20 --max-time 1800 --retry 5 --retry-all-errors --output "$1" "$2"
 }
 
 # verify FILE SHA256
@@ -35,6 +35,32 @@ command -v jq >/dev/null || fail "this image has no jq; the ones based on ghcr.i
 root=/opt/runherd
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+
+# Trust enterprise CA certificates before making any HTTPS requests.
+ca_file=${RUNHERD_CA_FILE:-/Volumes/My Shared Files/runherd-build/ca.pem}
+if [ -f "$ca_file" ]; then
+	step "Trusting the certificates in ca_file"
+	ca_dir="$tmp/ca"
+	mkdir -p "$ca_dir"
+	awk -v dir="$ca_dir" '
+		/-----BEGIN CERTIFICATE-----/ { in_cert = 1; file = sprintf("%s/runherd-%03d.crt", dir, ++n) }
+		in_cert { print > file }
+		/-----END CERTIFICATE-----/ { if (in_cert) { close(file); in_cert = 0; done++ } }
+		END { exit (done > 0 && !in_cert) ? 0 : 1 }
+	' "$ca_file" || fail "ca_file has no complete PEM certificate"
+	for cert in "$ca_dir"/*.crt; do
+		security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$cert" ||
+			fail "could not trust certificate $cert"
+	done
+	install -m 644 "$ca_file" /etc/ssl/runherd.pem
+	export NODE_EXTRA_CA_CERTS=/etc/ssl/runherd.pem
+	if [ -f /etc/ssl/cert.pem ]; then
+		{ cat /etc/ssl/cert.pem; printf '\n'; cat "$ca_file"; } >"$tmp/ca-bundle.pem"
+		install -m 644 "$tmp/ca-bundle.pem" /etc/ssl/runherd-bundle.pem
+		export SSL_CERT_FILE=/etc/ssl/runherd-bundle.pem
+		export CURL_CA_BUNDLE=/etc/ssl/runherd-bundle.pem
+	fi
+fi
 
 step "GitHub's runner"
 fetch "$tmp/release.json" https://api.github.com/repos/actions/runner/releases/latest

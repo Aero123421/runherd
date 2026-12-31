@@ -481,8 +481,8 @@ func TestSyncBootedControlWaitsForConfigureAndReportsErrors(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "sync network boom") {
 			t.Fatalf("expected boot to fail with sync error, got %v", err)
 		}
-		if pid := b.holder(name); pid != 0 {
-			t.Fatalf("expected VM stopped after failed post-boot sync, still held by pid %d", pid)
+		if pid, err := b.holder(name); err != nil || pid != 0 {
+			t.Fatalf("expected VM stopped after failed post-boot sync, still held by pid %d (err=%v)", pid, err)
 		}
 	})
 }

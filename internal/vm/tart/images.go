@@ -4,7 +4,6 @@ package tart
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +19,7 @@ import (
 	"github.com/Aero123421/runherd/internal/api"
 	"github.com/Aero123421/runherd/internal/config"
 	"github.com/Aero123421/runherd/internal/hostinfo"
+	"github.com/Aero123421/runherd/internal/private"
 )
 
 // images looks after what VMs boot from. It prepares macOS images itself, one at a
@@ -125,9 +125,14 @@ func (i *images) States() []api.ImageState {
 // find returns the VM of a macOS image: the build with this ID, or else the newest
 // one there is.
 func (i *images) find(image, build string) (name string, current bool) {
-	name = imageName(macosPrefix, image, build)
-	if i.b.exists(name) {
-		return name, true
+	if !validImage(image) {
+		return "", false
+	}
+	if build != "" && validVersion(build) {
+		name = imageName(macosPrefix, image, build)
+		if i.b.exists(name) {
+			return name, true
+		}
 	}
 	name = ""
 	var newest time.Time
@@ -218,6 +223,7 @@ func (i *images) attempt(ctx context.Context, spec api.ImageSpec, room api.Resou
 
 	err := i.prepare(ctx, spec, room)
 
+	i.b.releaseMacOSBuild()
 	i.mu.Lock()
 	i.building, i.cancel, i.reserved = "", nil, api.Resources{}
 	if err == nil {
@@ -269,11 +275,23 @@ func (i *images) report(build, phase, message string) {
 }
 
 func (i *images) prepare(ctx context.Context, spec api.ImageSpec, room api.Resources) error {
+	if !validImage(spec.Name) {
+		return fmt.Errorf("invalid image name %q", spec.Name)
+	}
+	if !validID(spec.Build.ID) {
+		return fmt.Errorf("invalid build ID %q", spec.Build.ID)
+	}
+	if err := validateSource(spec.Build.Source); err != nil {
+		return err
+	}
 	size, err := builderSize(room)
 	if err != nil {
 		return err
 	}
 	source := reference(spec.Build.Source)
+	if err := validateSource(source); err != nil {
+		return err
+	}
 	if err := i.fetch(ctx, spec.Build.ID, source); err != nil {
 		return fmt.Errorf("could not download %s: %w", source, err)
 	}
@@ -288,6 +306,15 @@ func (i *images) prepare(ctx context.Context, spec api.ImageSpec, room api.Resou
 const workSpace = 20e9
 
 func (i *images) build(ctx context.Context, spec api.ImageSpec, source string, size api.Resources) (err error) {
+	if !validImage(spec.Name) {
+		return fmt.Errorf("invalid image name %q", spec.Name)
+	}
+	if !validID(spec.Build.ID) {
+		return fmt.Errorf("invalid build ID %q", spec.Build.ID)
+	}
+	if err := validateSource(source); err != nil {
+		return err
+	}
 	const name = workPrefix + "macos"
 	b := i.b
 	if err := errors.Join(b.space(workSpace), b.remove(ctx, name)); err != nil {
@@ -305,20 +332,38 @@ func (i *images) build(ctx context.Context, spec api.ImageSpec, source string, s
 			err = cause
 		}
 	}()
-	if _, err := b.tart(ctx, "clone", source, name); err != nil {
+	if _, err := b.tart(ctx, "clone", "--", source, name); err != nil {
 		return err
 	}
 	if err := b.configure(ctx, name, size); err != nil {
 		return err
 	}
-	m, err := b.boot(ctx, name)
+	var bootArgs []string
+	if spec.Build.CA != "" {
+		if err := private.Dir(b.guestDir(name)); err != nil {
+			return err
+		}
+		buildDir := filepath.Join(b.guestDir(name), "build")
+		if err := os.Mkdir(buildDir, 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(buildDir, "ca.pem"), []byte(spec.Build.CA), 0o644); err != nil {
+			return err
+		}
+		bootArgs = append(bootArgs, "--dir=runherd-build:"+buildDir+":ro")
+	}
+	m, err := b.boot(ctx, name, bootArgs...)
 	if err != nil {
 		return err
 	}
 	if err := i.provision(ctx, name, m, spec); err != nil {
 		return err
 	}
-	_, err = b.tart(ctx, "rename", name, imageName(macosPrefix, spec.Name, spec.Build.ID))
+	target := imageName(macosPrefix, spec.Name, spec.Build.ID)
+	if !validVMName(target) {
+		return fmt.Errorf("invalid image VM name %q", target)
+	}
+	_, err = b.tart(ctx, "rename", "--", name, target)
 	return err
 }
 
@@ -332,8 +377,9 @@ func builderSize(room api.Resources) (api.Resources, error) {
 	return api.Resources{CPU: min(4, room.CPU), MemoryMiB: min(8<<10, room.MemoryMiB), DiskGiB: 100}, nil
 }
 
-// reserve waits until one of the two macOS VMs is free. The server hears first
-// that there is room for one guest less, so that it does not start one meanwhile.
+// reserve waits until one of the two macOS VMs is free and atomically claims the
+// builder slot. The server hears first that there is room for one guest less, so
+// that it does not start one meanwhile.
 func (i *images) reserve(ctx context.Context, build string, size api.Resources) error {
 	i.mu.Lock()
 	i.reserved = size
@@ -341,29 +387,34 @@ func (i *images) reserve(ctx context.Context, build string, size api.Resources) 
 	i.report(build, "building", "waiting for room for a macOS VM")
 	poke(i.changed)
 	// Without a finished image there are no guests that could be on their way.
-	finished, _ := i.b.vms(macosPrefix)
+	finished, err := i.b.vms(macosPrefix)
+	if err != nil {
+		return err
+	}
 	told := time.Now()
-	for i.b.macOSGuests() >= maxMacOS || len(finished) > 0 && time.Since(told) < i.settle {
+	for {
+		if len(finished) == 0 || time.Since(told) >= i.settle {
+			ok, err := i.b.tryAcquireMacOSBuild()
+			if err != nil {
+				return err
+			}
+			if ok {
+				return nil
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(min(5*time.Second, i.settle)):
 		}
 	}
-	return nil
 }
 
-// macOSGuests counts the guests with macOS, also those that start or end.
+// macOSGuests counts the guests with macOS, including in-flight reservations.
 func (b *Backend) macOSGuests() int {
-	var n int
-	all, _ := b.vms(guestPrefix)
-	for _, name := range all {
-		data, err := os.ReadFile(filepath.Join(b.vmDir(name), "config.json"))
-		var is struct{ OS string }
-		if err == nil && json.Unmarshal(data, &is) == nil && is.OS != "linux" {
-			n++
-		}
-	}
+	b.slotMu.Lock()
+	defer b.slotMu.Unlock()
+	n, _ := b.macOSUsedLocked("")
 	return n
 }
 
@@ -375,21 +426,32 @@ func (i *images) provision(ctx context.Context, name string, m *machine, spec ap
 		return err
 	}
 	path := filepath.Join(b.path("logs"), url.PathEscape(spec.Name)+".log")
+	if err := withinDir(b.path("logs"), path); err != nil {
+		return err
+	}
 	log, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
 	defer log.Close()
 	out := &capped{w: log, left: 16 << 20}
-	for _, s := range []struct{ name, text string }{
-		{"Runherd's setup script", macos.Provision},
-		{"the provision script of the image", spec.Build.Provision},
+	var setupEnv, userEnv []string
+	if spec.Build.CA != "" {
+		setupEnv = []string{"RUNHERD_CA_FILE=/Volumes/My Shared Files/runherd-build/ca.pem"}
+		userEnv = []string{"NODE_EXTRA_CA_CERTS=/etc/ssl/runherd.pem"}
+	}
+	for _, s := range []struct {
+		name, text string
+		env        []string
+	}{
+		{"Runherd's setup script", macos.Provision, setupEnv},
+		{"the provision script of the image", spec.Build.Provision, userEnv},
 	} {
 		if s.text == "" {
 			continue
 		}
 		i.report(id, "building", "running "+s.name)
-		if err := b.script(ctx, name, s.text, spec.Build.Proxy, out); err != nil {
+		if err := b.script(ctx, name, s.text, spec.Build.Proxy, s.env, out); err != nil {
 			return fmt.Errorf("%s failed, and %s has all of its output: %w", s.name, path, err)
 		}
 	}
@@ -437,11 +499,18 @@ func (b *Backend) ask(ctx context.Context, name string) error {
 
 // script runs a script as root in a guest. It becomes a file there, so that its
 // first line can name any interpreter.
-func (b *Backend) script(ctx context.Context, name, text string, proxy *api.Proxy, out io.Writer) error {
+// Note: `tart exec` does not take `--` before name because swift-argument-parser
+// treats `--` as the start of passthrough command arguments; name is strictly
+// validated against validVMName so it can never begin with `-`.
+func (b *Backend) script(ctx context.Context, name, text string, proxy *api.Proxy, env []string, out io.Writer) error {
+	if !validVMName(name) {
+		return fmt.Errorf("invalid VM name %q", name)
+	}
 	args := []string{"exec", "-i", name, "sudo", "-n", "/usr/bin/env"}
 	if proxy != nil {
 		args = append(args, proxy.Environment()...)
 	}
+	args = append(args, env...)
 	cmd := b.command(ctx, b.home(), append(args, "/bin/sh", "-c", runInput(len(text)))...)
 	cmd.Stdin = strings.NewReader(text)
 	var end tail
@@ -462,13 +531,21 @@ func runInput(n int) string {
 // need the image that they were cloned from.
 func (i *images) clean(ctx context.Context) {
 	b := i.b
+	// Avoid deleting finished images or OCI downloads while a temporary keychain or
+	// probe failure may have hidden this Mac's backend from the server.
+	if _, err := b.check(ctx); err != nil {
+		return
+	}
 	i.mu.Lock()
 	known, files := i.known, i.files
 	keep, sources := map[string]bool{}, map[string]bool{}
 	for _, spec := range i.want {
-		name, _ := i.find(spec.Name, spec.Build.ID)
-		keep[name] = true
-		sources[reference(spec.Build.Source)] = true
+		if name, _ := i.find(spec.Name, spec.Build.ID); name != "" {
+			keep[name] = true
+		}
+		if err := validateSource(spec.Build.Source); err == nil {
+			sources[reference(spec.Build.Source)] = true
+		}
 	}
 	i.mu.Unlock()
 	if !known || !b.bases.TryLock() { // a guest is being cloned; there is always a next time
@@ -476,19 +553,32 @@ func (i *images) clean(ctx context.Context) {
 	}
 	defer b.bases.Unlock()
 	for _, image := range files {
+		if !validImage(image) {
+			continue
+		}
 		if path, release, err := b.o.Images.File(image); err == nil {
 			release()
 			keep[linuxName(image, path)] = true
 			continue
 		}
-		all, _ := b.vms(imageName(linuxPrefix, image, ""))
+		all, err := b.vms(imageName(linuxPrefix, image, ""))
+		if err != nil {
+			b.o.Log.Warn("could not list converted images", "image", image, "error", err)
+			return
+		}
 		for _, name := range all {
 			keep[name] = true
 		}
 	}
 	macOS, err1 := b.vms(macosPrefix)
 	linux, err2 := b.vms(linuxPrefix)
-	err := errors.Join(err1, err2)
+	if err := errors.Join(err1, err2); err != nil {
+		if ctx.Err() == nil {
+			b.o.Log.Warn("could not list images for cleanup", "error", err)
+		}
+		return
+	}
+	var err error
 	for _, name := range append(macOS, linux...) {
 		if !keep[name] {
 			err = errors.Join(err, b.remove(ctx, name))

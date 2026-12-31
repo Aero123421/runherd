@@ -58,6 +58,22 @@ func fakeTart(args []string) error {
 		return err
 	}
 	fmt.Fprintf(log, "%s\n", strings.Join(append([]string{filepath.Base(home)}, args...), "|"))
+	// Extract positional arguments (supporting optional `--` end-of-options marker).
+	pos := func(a []string) []string {
+		var out []string
+		afterDash := false
+		for _, s := range a {
+			if !afterDash && s == "--" {
+				afterDash = true
+				continue
+			}
+			if !afterDash && strings.HasPrefix(s, "-") {
+				continue
+			}
+			out = append(out, s)
+		}
+		return out
+	}
 	if args[0] != "pull" && args[0] != "clone" {
 		if err := os.RemoveAll(filepath.Join(home, "tmp")); err != nil {
 			return err
@@ -65,7 +81,8 @@ func fakeTart(args []string) error {
 	}
 	switch args[0] {
 	case "pull":
-		fmt.Printf("pulling %s...\npulling manifest...\npulling disk (24.9 GB compressed)...\n0%%\n", args[1])
+		p := pos(args[1:])
+		fmt.Printf("pulling %s...\npulling manifest...\npulling disk (24.9 GB compressed)...\n0%%\n", p[0])
 		partial := filepath.Join(home, "tmp", "0123456789abcdef0123456789abcdef")
 		if err := os.MkdirAll(partial, 0o700); err != nil {
 			return err
@@ -82,26 +99,29 @@ func fakeTart(args []string) error {
 		}
 		fmt.Println("100%\npulling NVRAM...")
 		os.RemoveAll(partial)
-		return os.WriteFile(cached(args[1]), nil, 0o600)
+		return os.WriteFile(cached(p[0]), nil, 0o600)
 	case "clone":
-		if _, err := os.Stat(vmDir(args[2])); err == nil {
-			return fmt.Errorf("VM %q already exists", args[2])
+		p := pos(args[1:])
+		if _, err := os.Stat(vmDir(p[1])); err == nil {
+			return fmt.Errorf("VM %q already exists", p[1])
 		}
-		config, err := os.ReadFile(filepath.Join(vmDir(args[1]), "config.json"))
-		if _, err2 := os.Stat(cached(args[1])); err2 == nil {
+		config, err := os.ReadFile(filepath.Join(vmDir(p[0]), "config.json"))
+		if _, err2 := os.Stat(cached(p[0])); err2 == nil {
 			config, err = []byte(`{"os":"darwin"}`), nil
 		}
-		disk, _ := os.ReadFile(filepath.Join(vmDir(args[1]), "disk.img"))
-		return errors.Join(err, newVM(vmDir(args[2]), config, disk))
+		disk, _ := os.ReadFile(filepath.Join(vmDir(p[0]), "disk.img"))
+		return errors.Join(err, newVM(vmDir(p[1]), config, disk))
 	case "create":
 		return newVM(vmDir(args[len(args)-1]), []byte(`{"os":"linux"}`), nil)
 	case "get":
 		fmt.Println("{\n  \"Disk\" : 50,\n  \"DiskFormat\" : \"raw\"\n}")
 	case "rename":
-		return os.Rename(vmDir(args[1]), vmDir(args[2]))
+		p := pos(args[1:])
+		return os.Rename(vmDir(p[0]), vmDir(p[1]))
 	case "delete":
-		if os.Remove(cached(args[1])) != nil {
-			return fmt.Errorf("the specified VM %q does not exist", args[1])
+		p := pos(args[1:])
+		if os.Remove(cached(p[0])) != nil {
+			return fmt.Errorf("the specified VM %q does not exist", p[0])
 		}
 	case "ip":
 		fmt.Println("127.0.0.1")
@@ -123,7 +143,8 @@ func fakeTart(args []string) error {
 			return os.WriteFile(filepath.Join(vmDir(args[1]), "off"), nil, 0o600)
 		}
 	case "run":
-		return fakeRun(dir, vmDir(args[1]), args, told)
+		p := pos(args[1:])
+		return fakeRun(dir, vmDir(p[0]), args, told)
 	}
 	return nil
 }
