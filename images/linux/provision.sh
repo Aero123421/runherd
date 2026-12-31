@@ -107,12 +107,14 @@ fetch() {
 
 # download ADDRESS SHA256 FILE
 download() {
+	local sum
 	if ! [[ "$2" =~ ^[0-9a-fA-F]{64}$ ]]; then
 		echo "$1 has no valid SHA-256 checksum (${2:-missing})" >&2
 		return 1
 	fi
 	fetch "$1" "$3"
-	if ! sha256sum --check --quiet <<< "${2,,}  $3"; then
+	sum=$(printf '%s\n' "$2" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+	if ! sha256sum --check --quiet <<< "$sum  $3"; then
 		rm -f "$3"
 		echo "$1 is not what its publisher's checksum says ($2)" >&2
 		return 1
@@ -127,7 +129,7 @@ installed() {
 # verify_key FILE FINGERPRINT... checks that FILE contains at least one primary
 # OpenPGP key and that every primary key fingerprint is in the allowlist.
 verify_key() {
-	local file=$1 gnupghome out count=0 in_pub=0 fpr allowed ok
+	local file=$1 gnupghome out count=0 in_pub=0 fpr allowed allowed_upper ok
 	shift
 	gnupghome=$(mktemp -d)
 	chmod 700 "$gnupghome"
@@ -143,11 +145,12 @@ verify_key() {
 			fpr)
 				[ "$in_pub" -eq 1 ] || continue
 				in_pub=0
-				fpr=${field^^}
+				fpr=$(printf '%s\n' "$field" | LC_ALL=C tr '[:lower:]' '[:upper:]')
 				[[ "$fpr" =~ ^[0-9A-F]{40}$ ]] || return 1
 				ok=0
 				for allowed in "$@"; do
-					if [ "$fpr" = "${allowed^^}" ]; then
+					allowed_upper=$(printf '%s\n' "$allowed" | LC_ALL=C tr '[:lower:]' '[:upper:]')
+					if [ "$fpr" = "$allowed_upper" ]; then
 						ok=1
 						break
 					fi

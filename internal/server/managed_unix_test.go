@@ -17,7 +17,7 @@ func TestPrepareSetupForOwnershipCoordination(t *testing.T) {
 	ctx := t.Context()
 
 	t.Run("partial_state_never_resolves_owner", func(t *testing.T) {
-		dir := t.TempDir()
+		dir := realTempDir(t)
 		cfg := testManagedConfig(t, dir)
 		if err := store.Prepare(ctx, filepath.Join(dir, store.File)); err != nil {
 			t.Fatal(err)
@@ -33,7 +33,7 @@ func TestPrepareSetupForOwnershipCoordination(t *testing.T) {
 	})
 
 	t.Run("complete_state_never_resolves_owner", func(t *testing.T) {
-		cfg := testManagedConfig(t, t.TempDir())
+		cfg := testManagedConfig(t, realTempDir(t))
 		if err := PrepareSetup(ctx, cfg); err != nil {
 			t.Fatal(err)
 		}
@@ -48,7 +48,7 @@ func TestPrepareSetupForOwnershipCoordination(t *testing.T) {
 	})
 
 	t.Run("resolve_owner_error_leaves_no_dir", func(t *testing.T) {
-		dir := filepath.Join(t.TempDir(), "custom")
+		dir := filepath.Join(realTempDir(t), "custom")
 		cfg := testManagedConfig(t, dir)
 		wantErr := errors.New("no home dir")
 		err := PrepareSetupFor(ctx, cfg, func() (*SetupOwner, error) { return nil, wantErr })
@@ -61,7 +61,7 @@ func TestPrepareSetupForOwnershipCoordination(t *testing.T) {
 	})
 
 	t.Run("missing_custom_dir_created_and_owned", func(t *testing.T) {
-		base := t.TempDir()
+		base := realTempDir(t)
 		dir := filepath.Join(base, "nested", "custom")
 		cfg := testManagedConfig(t, dir)
 		wantUID, wantGID := os.Geteuid(), os.Getegid()
@@ -97,7 +97,7 @@ func TestPrepareSetupForOwnershipCoordination(t *testing.T) {
 	})
 
 	t.Run("existing_custom_dir_owned_by_caller_refused", func(t *testing.T) {
-		dir := t.TempDir()
+		dir := realTempDir(t)
 		cfg := testManagedConfig(t, dir)
 		otherUID := os.Geteuid() + 1
 		err := PrepareSetupFor(ctx, cfg, func() (*SetupOwner, error) {
@@ -117,7 +117,7 @@ func TestPrepareSetupForOwnershipCoordination(t *testing.T) {
 		if os.Geteuid() != 0 {
 			t.Skip("only root can adopt directory to another uid")
 		}
-		dir := t.TempDir()
+		dir := realTempDir(t)
 		extra := filepath.Join(dir, "keep")
 		if err := os.WriteFile(extra, []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
@@ -145,7 +145,7 @@ func TestPrepareSetupForOwnershipCoordination(t *testing.T) {
 		if os.Geteuid() != 0 {
 			t.Skip("only root can prepare directory owned by another uid")
 		}
-		dir := t.TempDir()
+		dir := realTempDir(t)
 		if err := os.Chown(dir, 12345, 12345); err != nil {
 			t.Fatal(err)
 		}
@@ -172,7 +172,7 @@ func TestPrepareSetupForOwnershipCoordination(t *testing.T) {
 	})
 
 	t.Run("symlink_rejected", func(t *testing.T) {
-		base := t.TempDir()
+		base := realTempDir(t)
 		target := filepath.Join(base, "real")
 		link := filepath.Join(base, "link")
 		if err := os.Mkdir(target, 0o700); err != nil {
@@ -185,14 +185,14 @@ func TestPrepareSetupForOwnershipCoordination(t *testing.T) {
 		err := PrepareSetupFor(ctx, cfg, func() (*SetupOwner, error) {
 			return &SetupOwner{UID: os.Geteuid(), GID: os.Getegid()}, nil
 		})
-		if err == nil || !strings.Contains(err.Error(), "symlink") {
-			t.Fatalf("err = %v, want symlink rejection", err)
+		if err == nil || !strings.Contains(err.Error(), "symlink") || !strings.Contains(err.Error(), link) {
+			t.Fatalf("err = %v, want symlink rejection for %s", err, link)
 		}
 	})
 
 	t.Run("root_and_dotdot_rejected", func(t *testing.T) {
-		for _, bad := range []string{"/", t.TempDir() + "/a/../b"} {
-			cfg := testManagedConfig(t, t.TempDir())
+		for _, bad := range []string{"/", realTempDir(t) + "/a/../b"} {
+			cfg := testManagedConfig(t, realTempDir(t))
 			cfg.DataDir = bad
 			err := PrepareSetupFor(ctx, cfg, func() (*SetupOwner, error) {
 				return &SetupOwner{UID: os.Geteuid(), GID: os.Getegid()}, nil
@@ -202,6 +202,17 @@ func TestPrepareSetupForOwnershipCoordination(t *testing.T) {
 			}
 		}
 	})
+}
+
+func realTempDir(t *testing.T) string {
+	t.Helper()
+	// Canonicalize temp root so strict no-symlink walks don't reject macOS
+	// symlinked parents (e.g. /var -> /private/var).
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }
 
 func mustStat(t *testing.T, path string) os.FileInfo {

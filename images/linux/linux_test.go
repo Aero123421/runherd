@@ -160,14 +160,14 @@ func TestProvisionFunctions(t *testing.T) {
 		"fetch() { echo FETCH_CALLED >&2; return 99; }\n" +
 		extractFunc("download") + "\n" +
 		"download https://example.invalid/f '' " + filepath.Join(dir, "out") + "\n"
-	if out, err := exec.Command("bash", "-c", script).CombinedOutput(); err == nil || strings.Contains(string(out), "FETCH_CALLED") {
+	if out, err := exec.Command("bash", "-c", script).CombinedOutput(); err == nil || strings.Contains(string(out), "FETCH_CALLED") || !strings.Contains(string(out), "no valid SHA-256 checksum") {
 		t.Errorf("download should reject empty checksum before fetch: err=%v out=%s", err, out)
 	}
 	script = "set -euo pipefail\n" +
 		"fetch() { echo FETCH_CALLED >&2; return 99; }\n" +
 		extractFunc("download") + "\n" +
 		"download https://example.invalid/f " + strings.Repeat("z", 64) + " " + filepath.Join(dir, "out") + "\n"
-	if out, err := exec.Command("bash", "-c", script).CombinedOutput(); err == nil || strings.Contains(string(out), "FETCH_CALLED") {
+	if out, err := exec.Command("bash", "-c", script).CombinedOutput(); err == nil || strings.Contains(string(out), "FETCH_CALLED") || !strings.Contains(string(out), "no valid SHA-256 checksum") {
 		t.Errorf("download should reject non-hex checksum before fetch: err=%v out=%s", err, out)
 	}
 
@@ -187,7 +187,7 @@ func TestProvisionFunctions(t *testing.T) {
 	if err := os.WriteFile(fakeGPG, []byte("#!/bin/sh\ncat \"$5\"\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	verify := func(colons string, allow ...string) error {
+	verify := func(colons string, allow ...string) (string, error) {
 		f := filepath.Join(dir, "keys")
 		if err := os.WriteFile(f, []byte(colons), 0o600); err != nil {
 			t.Fatal(err)
@@ -197,25 +197,28 @@ func TestProvisionFunctions(t *testing.T) {
 		cmd := exec.Command("bash", "-c", "set -euo pipefail\n"+extractFunc("verify_key")+"\nverify_key \"$@\"", "--")
 		cmd.Args = append(cmd.Args, args...)
 		cmd.Env = append(os.Environ(), "PATH="+fakeBin+":"+os.Getenv("PATH"))
-		_, err := cmd.CombinedOutput()
-		return err
+		out, err := cmd.CombinedOutput()
+		return string(out), err
 	}
 	pubLine := func(fpr string) string { return "pub::::::::::::\nfpr:::::::::" + fpr + ":\n" }
 	subLine := func(fpr string) string { return "sub::::::::::::\nfpr:::::::::" + fpr + ":\n" }
-	if err := verify(pubLine(good1)+subLine(sub1), good1); err != nil {
-		t.Errorf("valid primary key with subkey should pass: %v", err)
+	if out, err := verify(pubLine(good1)+subLine(sub1), good1); err != nil {
+		t.Errorf("valid primary key with subkey should pass: %v\n%s", err, out)
 	}
-	if err := verify(pubLine(good1)+pubLine(good2), good1, good2); err != nil {
-		t.Errorf("multiple allowed primary keys should pass: %v", err)
+	if out, err := verify(pubLine(strings.ToLower(good1)), good1); err != nil {
+		t.Errorf("lowercase primary key fingerprint should match uppercase allowlist: %v\n%s", err, out)
 	}
-	if err := verify(pubLine(good1)+pubLine(evil), good1, good2); err == nil {
-		t.Error("keyring containing an unpinned primary key must fail")
+	if out, err := verify(pubLine(good1)+pubLine(good2), good1, strings.ToLower(good2)); err != nil {
+		t.Errorf("multiple allowed primary keys should pass: %v\n%s", err, out)
 	}
-	if err := verify(subLine(good1), good1); err == nil {
-		t.Error("keyring with no primary key must fail")
+	if out, err := verify(pubLine(good1)+pubLine(evil), good1, good2); err == nil || !strings.Contains(out, "unexpected GPG key fingerprint: "+evil) {
+		t.Errorf("keyring containing an unpinned primary key must fail with unexpected fingerprint error: err=%v out=%s", err, out)
 	}
-	if err := verify("", good1); err == nil {
-		t.Error("empty keyring must fail")
+	if out, err := verify(subLine(good1), good1); err == nil || strings.Contains(out, "bad substitution") {
+		t.Errorf("keyring with no primary key must fail cleanly: err=%v out=%s", err, out)
+	}
+	if out, err := verify("", good1); err == nil || strings.Contains(out, "bad substitution") {
+		t.Errorf("empty keyring must fail cleanly: err=%v out=%s", err, out)
 	}
 
 	// Verify bash -eo pipefail fails when first command in pipeline fails.

@@ -87,9 +87,30 @@ func TestOwnAndEnsureRejectRootAliases(t *testing.T) {
 	if err := os.Symlink(rootLink, chainLink); err != nil {
 		t.Fatal(err)
 	}
-	// First segment of base (e.g. "tmp") exists directly under "/".
-	parts := strings.Split(strings.TrimPrefix(base, "/"), "/")
-	existingTop := parts[0]
+	// Pick a real non-symlink directory directly under "/" whose parent is "/"
+	// (on macOS, /var symlinks to /private/var, so /var/.. resolves to /private
+	// rather than /).
+	rootInfo, err := os.Stat("/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidates := []string{"usr", "bin", "lib", "etc", "var", "tmp"}
+	existingTop := ""
+	for _, cand := range candidates {
+		info, err := os.Lstat("/" + cand)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		parent, err := os.Stat("/" + cand + "/..")
+		if err != nil || !os.SameFile(parent, rootInfo) {
+			continue
+		}
+		existingTop = cand
+		break
+	}
+	if existingTop == "" {
+		t.Fatal("no real non-symlink top-level directory found under /")
+	}
 
 	missingChild := "runherd-does-not-exist-check"
 	aliases := []string{
