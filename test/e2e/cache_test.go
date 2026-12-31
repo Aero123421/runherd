@@ -140,6 +140,109 @@ func TestCache(t *testing.T) {
 	}
 }
 
+// cutOnce closes the first peer connection once after writing `after` bytes so
+// the receiving machine must resume with HTTP Range 206.
+type cutOnce struct {
+	net.Listener
+	after int64
+	cut   atomic.Bool
+	conns atomic.Int64
+}
+
+func (l *cutOnce) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	l.conns.Add(1)
+	return &cutConn{Conn: c, l: l}, nil
+}
+
+type cutConn struct {
+	net.Conn
+	l    *cutOnce
+	sent atomic.Int64
+}
+
+func (c *cutConn) Write(b []byte) (int, error) {
+	if !c.l.cut.Load() && c.sent.Load()+int64(len(b)) >= c.l.after && c.l.cut.CompareAndSwap(false, true) {
+		keep := max(int64(0), c.l.after-c.sent.Load())
+		var n int
+		var err error
+		if keep > 0 {
+			n, err = c.Conn.Write(b[:keep])
+			c.sent.Add(int64(n))
+		}
+		_ = c.Conn.Close()
+		if err != nil {
+			return n, err
+		}
+		return n, net.ErrClosed
+	}
+	n, err := c.Conn.Write(b)
+	c.sent.Add(int64(n))
+	return n, err
+}
+
+var sha256Line = regexp.MustCompile(`(?m)^([0-9a-f]{64})  file$`)
+
+// TestCacheRangeResume restores an entry using parallel HTTP Range 206 requests
+// with mid-stream interruption and resume, including a mid-transfer peer drop,
+// and verifies the exact bytes and SHA-256 digest in the job.
+func TestCacheRangeResume(t *testing.T) {
+	t.Parallel()
+	for name, baseEnv := range map[string]map[string]string{"version 2": {}, "version 1": {"CACHE_V1": "1"}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w := newWorld(t)
+			w.github.Install("acme", "Organization")
+			one := w.machine("one", big, nil)
+			saved := w.job(githubtest.Job{
+				Script: fmt.Sprintf("head -c %d /dev/urandom > file; cksum file; sha256sum file; $NODE save file linux-1\n", 8<<20),
+				Env:    baseEnv,
+			})
+			says(t, saved, "saved linux-1", `Runherd: saved "linux-1" \(8 MiB\) in \d+\.\d s\.`)
+			wantSum := checksum.FindString(saved)
+			wantSHA := sha256Line.FindStringSubmatch(saved)
+			if wantSum == "" || len(wantSHA) != 2 {
+				t.Fatalf("missing checksum/sha256 in save log:\n%s", saved)
+			}
+
+			line := &cutOnce{after: 2 << 20}
+			one.stop()
+			one.line = func(l net.Listener) net.Listener { line.Listener = l; return line }
+			one.run()
+			w.rest(one, true)
+			w.machine("two", big, nil)
+
+			rangeEnv := map[string]string{"CACHE_RANGE": "1", "CACHE_V1": baseEnv["CACHE_V1"]}
+			restoreScript := "$NODE restore file linux-2 linux-1; [ ! -e file ] || { cksum file; sha256sum file; }\n"
+			log := w.job(githubtest.Job{Script: restoreScript, Env: rangeEnv})
+			if !line.cut.Load() || line.conns.Load() < 2 {
+				t.Errorf("peer transfer was not interrupted and resumed: cut=%v conns=%d", line.cut.Load(), line.conns.Load())
+			}
+			says(t, log,
+				"range-ok chunks=8 resumed=2 bytes=8388608 sha256="+wantSHA[1],
+				"restored linux-1",
+				regexp.QuoteMeta(wantSum),
+				regexp.QuoteMeta(wantSHA[0]),
+				`Runherd: restored "linux-1" \(8 MiB\) from another machine in \d+\.\d s\.`,
+			)
+
+			// Re-read from two's own SSD using parallel Range 206 + interruption/resume.
+			one.stop()
+			log = w.job(githubtest.Job{Script: restoreScript, Env: rangeEnv})
+			says(t, log,
+				"range-ok chunks=8 resumed=2 bytes=8388608 sha256="+wantSHA[1],
+				"restored linux-1",
+				regexp.QuoteMeta(wantSum),
+				regexp.QuoteMeta(wantSHA[0]),
+				`Runherd: restored "linux-1" \(8 MiB\) from this machine's SSD in \d+\.\d s\.`,
+			)
+		})
+	}
+}
+
 // TestCacheScopes has jobs look for what others saved.
 func TestCacheScopes(t *testing.T) {
 	t.Parallel()

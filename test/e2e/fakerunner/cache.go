@@ -2,7 +2,10 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -73,6 +77,12 @@ func (c client) restore(file string, keys []string) (string, error) {
 	if err != nil || address == "" {
 		return "", err
 	}
+	if os.Getenv("CACHE_RANGE") != "" {
+		if err := restoreRanges(file, address); err != nil {
+			return "", err
+		}
+		return a.MatchedKey + a.CacheKey, nil
+	}
 	resp, err := http.Get(address)
 	if err != nil {
 		return "", err
@@ -92,6 +102,187 @@ func (c client) restore(file string, keys []string) (string, error) {
 	pause()
 	_, err = io.Copy(f, resp.Body)
 	return a.MatchedKey + a.CacheKey, err
+}
+
+// restoreRanges downloads address with parallel HTTP Range 206 requests,
+// interrupts two chunks mid-body and resumes them with If-Range, assembles the
+// file at exact offsets, and checks its SHA-256 digest against ETag.
+func restoreRanges(file, address string) error {
+	hc := &http.Client{Transport: &http.Transport{Proxy: nil, MaxIdleConnsPerHost: 8}}
+	defer hc.CloseIdleConnections()
+
+	headReq, err := http.NewRequest(http.MethodHead, address, nil)
+	if err != nil {
+		return err
+	}
+	headResp, err := hc.Do(headReq)
+	if err != nil {
+		return err
+	}
+	headResp.Body.Close()
+	if headResp.StatusCode != http.StatusOK {
+		return fmt.Errorf("HEAD answered %s", headResp.Status)
+	}
+	if got := headResp.Header.Get("Accept-Ranges"); got != "bytes" {
+		return fmt.Errorf("Accept-Ranges = %q, want bytes", got)
+	}
+	total := headResp.ContentLength
+	if total <= 0 {
+		return fmt.Errorf("HEAD Content-Length = %d", total)
+	}
+	etag := headResp.Header.Get("ETag")
+	if etag == "" {
+		return errors.New("HEAD response missing ETag")
+	}
+
+	type span struct{ start, end int64 }
+	var chunks []span
+	for off := int64(0); off < total; off += part {
+		chunks = append(chunks, span{start: off, end: min(off+part, total) - 1})
+	}
+	if len(chunks) < 2 {
+		return fmt.Errorf("expected multiple chunks for %d bytes", total)
+	}
+
+	f, err := os.Create(file)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := f.Truncate(total); err != nil {
+		return err
+	}
+
+	fetch := func(start, end int64, headerName, ifRange string, interruptAt int64) (int64, error) {
+		want := end - start + 1
+		reqCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, address, nil)
+		if err != nil {
+			return 0, err
+		}
+		req.Header.Set(headerName, fmt.Sprintf("bytes=%d-%d", start, end))
+		if ifRange != "" {
+			req.Header.Set("If-Range", ifRange)
+		}
+		resp, err := hc.Do(req)
+		if err != nil {
+			return 0, err
+		}
+		if resp.StatusCode != http.StatusPartialContent {
+			resp.Body.Close()
+			return 0, fmt.Errorf("%s bytes=%d-%d answered %s, want 206", headerName, start, end, resp.Status)
+		}
+		wantRange := fmt.Sprintf("bytes %d-%d/%d", start, end, total)
+		if got := resp.Header.Get("Content-Range"); got != wantRange {
+			resp.Body.Close()
+			return 0, fmt.Errorf("Content-Range = %q, want %q", got, wantRange)
+		}
+		if got := resp.Header.Get("ETag"); got != etag {
+			resp.Body.Close()
+			return 0, fmt.Errorf("ETag = %q, want %q", got, etag)
+		}
+		if interruptAt > 0 && interruptAt < want {
+			buf := make([]byte, interruptAt)
+			if _, err := io.ReadFull(resp.Body, buf); err != nil {
+				resp.Body.Close()
+				return 0, err
+			}
+			// Interrupt mid-stream before closing the body.
+			cancel()
+			_ = resp.Body.Close()
+			if _, err := f.WriteAt(buf, start); err != nil {
+				return 0, err
+			}
+			return interruptAt, nil
+		}
+		if resp.ContentLength != want {
+			resp.Body.Close()
+			return 0, fmt.Errorf("range Content-Length = %d, want %d", resp.ContentLength, want)
+		}
+		buf := make([]byte, want)
+		_, err = io.ReadFull(resp.Body, buf)
+		if err == nil {
+			var extra [1]byte
+			var n int
+			n, err = resp.Body.Read(extra[:])
+			if n != 0 || !errors.Is(err, io.EOF) {
+				resp.Body.Close()
+				return 0, fmt.Errorf("expected EOF after %d bytes, got n=%d err=%v", want, n, err)
+			}
+			err = nil
+		}
+		resp.Body.Close()
+		if err != nil {
+			return 0, err
+		}
+		if _, err := f.WriteAt(buf, start); err != nil {
+			return 0, err
+		}
+		return want, nil
+	}
+
+	var (
+		g         errgroup.Group
+		bytesDone atomic.Int64
+		resumed   atomic.Int64
+	)
+	g.SetLimit(4)
+	for i, ch := range chunks {
+		g.Go(func() error {
+			headerName := "Range"
+			if i == 1 {
+				headerName = "X-Ms-Range"
+			}
+			size := ch.end - ch.start + 1
+			if (i == 0 || i == len(chunks)/2) && size > part/4 {
+				cut := int64(part / 4)
+				got, err := fetch(ch.start, ch.end, headerName, "", cut)
+				if err != nil {
+					return fmt.Errorf("chunk %d initial: %w", i, err)
+				}
+				if i == 0 {
+					pause()
+				}
+				rem, err := fetch(ch.start+got, ch.end, headerName, etag, 0)
+				if err != nil {
+					return fmt.Errorf("chunk %d resume: %w", i, err)
+				}
+				bytesDone.Add(got + rem)
+				resumed.Add(1)
+				return nil
+			}
+			got, err := fetch(ch.start, ch.end, headerName, "", 0)
+			if err != nil {
+				return fmt.Errorf("chunk %d: %w", i, err)
+			}
+			bytesDone.Add(got)
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	if got := bytesDone.Load(); got != total {
+		return fmt.Errorf("assembled %d bytes, want %d", got, total)
+	}
+
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return err
+	}
+	sum := hex.EncodeToString(h.Sum(nil))
+	if want := strings.Trim(etag, `"`); sum != want {
+		return fmt.Errorf("sha256 %s != ETag %s", sum, want)
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	fmt.Printf("range-ok chunks=%d resumed=%d bytes=%d sha256=%s\n", len(chunks), resumed.Load(), total, sum)
+	return nil
 }
 
 func (c client) save(file, key string) error {

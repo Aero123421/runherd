@@ -5,6 +5,7 @@
 package e2e
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/Aero123421/runherd/internal/agent"
@@ -76,6 +78,13 @@ type world struct {
 
 func newWorld(t *testing.T, edit ...func(*config.Server)) *world {
 	t.Helper()
+	w := newWorldIdle(t, edit...)
+	w.start()
+	return w
+}
+
+func newWorldIdle(t *testing.T, edit ...func(*config.Server)) *world {
+	t.Helper()
 	w := &world{t: t, github: githubtest.New(t)}
 	var out io.Writer = io.Discard
 	if testing.Verbose() {
@@ -100,7 +109,6 @@ func newWorld(t *testing.T, edit ...func(*config.Server)) *world {
 	if err := w.cfg.Finish(); err != nil {
 		t.Fatal(err)
 	}
-	w.start()
 	return w
 }
 
@@ -130,19 +138,27 @@ func (w *world) start() {
 // run starts a server, which need not lead at once.
 func (w *world) run(cfg config.Server, name string) (s *server.Server, stop func()) {
 	w.t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	s, err := server.New(ctx, cfg, w.log.With("who", name))
-	if err != nil {
-		w.t.Fatal(err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- s.Run(ctx) }()
+	s, cancel, done := w.launch(cfg, name)
 	return s, sync.OnceFunc(func() {
 		cancel()
 		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
 			w.t.Errorf("%s: %v", name, err)
 		}
 	})
+}
+
+// launch starts a server and separates canceling it from reading its exit error.
+func (w *world) launch(cfg config.Server, name string) (s *server.Server, cancel context.CancelFunc, done <-chan error) {
+	w.t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	s, err := server.New(ctx, cfg, w.log.With("who", name))
+	if err != nil {
+		cancel()
+		w.t.Fatal(err)
+	}
+	ch := make(chan error, 1)
+	go func() { ch <- s.Run(ctx) }()
+	return s, cancel, ch
 }
 
 // leads waits until s leads.
@@ -517,6 +533,142 @@ func TestTakeover(t *testing.T) {
 	w.leads(second)
 	eventually(t, "its commands", func() bool { return socket.Do(t.Context(), http.MethodGet, "whoami", nil, nil) == nil })
 	w.ok(meanwhile)
+	g.open(t)
+	w.ok(running)
+	m.empty(t)
+	if n := len(m.Started()); n != 2 {
+		t.Errorf("%d VMs for 2 jobs", n)
+	}
+}
+
+// terminateLeadLock closes only the single advisory-lock backend connection
+// owned by the leader in ctrl's current per-test database.
+func terminateLeadLock(t *testing.T, ctrl *pgx.Conn) {
+	t.Helper()
+	const lockLead = int64(0x7268657200000001)
+	rows, err := ctrl.Query(t.Context(), `SELECT l.pid
+		FROM pg_locks l
+		JOIN pg_database d ON d.oid = l.database
+		WHERE l.locktype = 'advisory' AND l.granted
+		  AND d.datname = current_database()
+		  AND l.pid <> pg_backend_pid()
+		  AND ((l.classid::bigint << 32) | (l.objid::bigint & 4294967295)) = $1`, lockLead)
+	if err != nil {
+		t.Fatal("could not query advisory lock owner:", err)
+	}
+	var pids []int32
+	for rows.Next() {
+		var pid int32
+		if err := rows.Scan(&pid); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		pids = append(pids, pid)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		t.Fatal(err)
+	}
+	rows.Close()
+	if len(pids) != 1 {
+		t.Fatalf("found %d advisory lock backends in test database, want 1", len(pids))
+	}
+	var terminated bool
+	if err := ctrl.QueryRow(t.Context(), "SELECT pg_terminate_backend($1)", pids[0]).Scan(&terminated); err != nil {
+		t.Fatal("could not terminate leader advisory lock backend:", err)
+	}
+	if !terminated {
+		t.Fatalf("pg_terminate_backend(%d) returned false", pids[0])
+	}
+}
+
+// TestTakeoverLostLock drops only the leader's PostgreSQL advisory-lock
+// connection and verifies that the leader steps down with ErrNotLeader, the
+// standby takes over with a fresh token, and work continues without restarting
+// the running VM.
+func TestTakeoverLostLock(t *testing.T) {
+	t.Parallel()
+	database := storetest.PostgresURL(t)
+	var standby config.Server
+	w := newWorldIdle(t, func(c *config.Server) {
+		c.Database, c.MasterKey.File = database, filepath.Join(t.TempDir(), "master.key")
+		other := freeAddr(t)
+		c.URLs = append(c.URLs, "https://"+other)
+		standby = *c
+		standby.Listen, standby.DataDir = other, t.TempDir()
+		if err := standby.Finish(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	first, cancelFirst, firstDone := w.launch(w.cfg, "server")
+	w.server = first
+	firstWaited := false
+	t.Cleanup(func() {
+		cancelFirst()
+		if !firstWaited {
+			<-firstDone
+		}
+	})
+	w.leads(first)
+
+	w.github.Install("acme", "Organization")
+	m := w.machine("one", big, nil)
+	g := newGate(t)
+	running := w.github.Queue(&githubtest.Job{Repo: "acme/site", Label: "runherd-linux", Name: "running", Script: g.script()})
+	g.started(t, 1)
+
+	second, stopSecond := w.run(standby, "standby")
+	t.Cleanup(stopSecond)
+	select {
+	case <-second.Addr:
+		t.Fatal("two servers lead at the same time")
+	case <-time.After(300 * time.Millisecond):
+	}
+	socket := client.Local(filepath.Join(standby.DataDir, client.SocketName))
+	eventually(t, "the second server to stand by", func() bool {
+		return errors.Is(socket.Do(t.Context(), http.MethodGet, "whoami", nil, nil), client.ErrStandby)
+	})
+
+	ctrl, err := pgx.Connect(t.Context(), database)
+	if err != nil {
+		t.Fatal("could not connect to test database")
+	}
+	defer ctrl.Close(context.Background())
+
+	var oldToken []byte
+	if err := ctrl.QueryRow(t.Context(), "SELECT value FROM kv WHERE id = 'lead.token'").Scan(&oldToken); err != nil {
+		t.Fatal("could not read lead token:", err)
+	}
+	terminateLeadLock(t, ctrl)
+
+	meanwhile := w.github.Queue(&githubtest.Job{Repo: "acme/site", Label: "runherd-linux", Name: "meanwhile", Script: "echo continued"})
+
+	select {
+	case err := <-firstDone:
+		firstWaited = true
+		if !errors.Is(err, api.ErrNotLeader) {
+			t.Fatalf("deposed leader exited with %v, want api.ErrNotLeader", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the deposed leader did not step down after losing its advisory lock")
+	}
+
+	w.leads(second)
+	eventually(t, "standby commands to answer", func() bool {
+		return socket.Do(t.Context(), http.MethodGet, "whoami", nil, nil) == nil
+	})
+	var newToken []byte
+	if err := ctrl.QueryRow(t.Context(), "SELECT value FROM kv WHERE id = 'lead.token'").Scan(&newToken); err != nil {
+		t.Fatal("could not read new lead token:", err)
+	}
+	if bytes.Equal(oldToken, newToken) {
+		t.Fatal("the standby reused the previous leader token")
+	}
+
+	w.ok(meanwhile)
+	if _, log := w.github.Wait(meanwhile, 0); !strings.Contains(log, "continued") {
+		t.Errorf("meanwhile job did not print expected output:\n%s", log)
+	}
 	g.open(t)
 	w.ok(running)
 	m.empty(t)
