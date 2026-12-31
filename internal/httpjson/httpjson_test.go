@@ -336,6 +336,94 @@ func TestClientDoDisablesNonIdempotentRedirects(t *testing.T) {
 			t.Fatalf("custom CheckRedirect not preserved: out=%v called=%v err=%v", out, called, err)
 		}
 	})
+
+	t.Run("authenticated_get_blocks_cross_origin_redirect", func(t *testing.T) {
+		var targetHits atomic.Int32
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			targetHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"ok":true}`)
+		}))
+		defer target.Close()
+		redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL+"/final", http.StatusFound)
+		}))
+		defer redir.Close()
+
+		hc := redir.Client()
+		c := httpjson.Client{HTTP: hc, Base: redir.URL, Token: api.Secret("secret")}
+		_, err := c.Do(t.Context(), http.MethodGet, "/start", nil, &map[string]bool{})
+		if err == nil || targetHits.Load() != 0 {
+			t.Fatalf("cross-origin authenticated redirect allowed: hits=%d err=%v", targetHits.Load(), err)
+		}
+		if hc.CheckRedirect != nil {
+			t.Fatal("caller's http.Client was mutated")
+		}
+	})
+
+	t.Run("authenticated_get_allows_same_origin_redirect", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/start" {
+				http.Redirect(w, r, "/final", http.StatusFound)
+				return
+			}
+			if r.Header.Get("Authorization") != "Bearer secret" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"ok":true}`)
+		}))
+		defer srv.Close()
+
+		c := httpjson.Client{HTTP: srv.Client(), Base: srv.URL, Token: api.Secret("secret")}
+		var out map[string]bool
+		if _, err := c.Do(t.Context(), http.MethodGet, "/start", nil, &out); err != nil || !out["ok"] {
+			t.Fatalf("same-origin authenticated redirect failed: out=%v err=%v", out, err)
+		}
+	})
+
+	t.Run("authenticated_post_blocks_cross_origin_even_with_custom_check_redirect", func(t *testing.T) {
+		var targetHits atomic.Int32
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			targetHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"ok":true}`)
+		}))
+		defer target.Close()
+		redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL+"/final", http.StatusTemporaryRedirect)
+		}))
+		defer redir.Close()
+
+		hc := redir.Client()
+		hc.CheckRedirect = func(*http.Request, []*http.Request) error { return nil }
+		c := httpjson.Client{HTTP: hc, Base: redir.URL, Token: api.Secret("secret")}
+		_, err := c.Do(t.Context(), http.MethodPost, "/start", map[string]string{"a": "b"}, &map[string]bool{})
+		if err == nil || targetHits.Load() != 0 {
+			t.Fatalf("authenticated cross-origin POST redirect allowed: hits=%d err=%v", targetHits.Load(), err)
+		}
+	})
+
+	t.Run("get_blocks_https_downgrade_without_token", func(t *testing.T) {
+		var httpHits atomic.Int32
+		plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			httpHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"ok":true}`)
+		}))
+		defer plain.Close()
+		secure := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, plain.URL+"/final", http.StatusFound)
+		}))
+		defer secure.Close()
+
+		c := httpjson.Client{HTTP: secure.Client(), Base: secure.URL}
+		_, err := c.Do(t.Context(), http.MethodGet, "/start", nil, &map[string]bool{})
+		if err == nil || httpHits.Load() != 0 {
+			t.Fatalf("HTTPS downgrade redirect allowed: hits=%d err=%v", httpHits.Load(), err)
+		}
+	})
 }
 
 func TestShutdownDoesNotAcknowledgeInterruptedWrite(t *testing.T) {

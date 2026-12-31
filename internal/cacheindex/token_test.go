@@ -5,8 +5,10 @@ import (
 	"crypto/x509"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -212,4 +214,99 @@ func TestKeysWithoutConfiguration(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestKeysRejectsForeignJWKSAndRedirects(t *testing.T) {
+	t.Parallel()
+
+	t.Run("foreign_jwks_uri_falls_back_to_issuer", func(t *testing.T) {
+		t.Parallel()
+		g := cachetest.NewGitHub(t)
+		var foreignHits atomic.Int32
+		foreign := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			foreignHits.Add(1)
+			http.NotFound(w, r)
+		}))
+		defer foreign.Close()
+		var answer http.HandlerFunc = func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"jwks_uri":"` + foreign.URL + `/keys"}`))
+		}
+		g.Answer.Store(&answer)
+		tokens := &Tokens{HTTP: g.Client()}
+		if _, err := tokens.Verify(t.Context(), g.Host, g.Token(t, nil)); err != nil {
+			t.Fatalf("expected fallback to issuer jwks, got %v", err)
+		}
+		if foreignHits.Load() != 0 {
+			t.Fatalf("foreign jwks_uri was fetched %d times", foreignHits.Load())
+		}
+	})
+
+	t.Run("userinfo_jwks_uri_falls_back_to_issuer", func(t *testing.T) {
+		t.Parallel()
+		g := cachetest.NewGitHub(t)
+		var answer http.HandlerFunc = func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"jwks_uri":"https://user:pass@` + g.Host + `/keys"}`))
+		}
+		g.Answer.Store(&answer)
+		tokens := &Tokens{HTTP: g.Client()}
+		if _, err := tokens.Verify(t.Context(), g.Host, g.Token(t, nil)); err != nil {
+			t.Fatalf("expected fallback to issuer jwks, got %v", err)
+		}
+	})
+
+	t.Run("cross_origin_redirect_refused", func(t *testing.T) {
+		t.Parallel()
+		var foreignHits atomic.Int32
+		foreign := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			foreignHits.Add(1)
+			_, _ = w.Write([]byte(`{"keys":[]}`))
+		}))
+		defer foreign.Close()
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, foreign.URL+"/keys", http.StatusFound)
+		}))
+		defer srv.Close()
+
+		var out map[string]any
+		err := getJSON(t.Context(), srv.Client(), srv.URL+"/.well-known/jwks", &out)
+		if err == nil || foreignHits.Load() != 0 {
+			t.Fatalf("cross-origin redirect allowed: hits=%d err=%v", foreignHits.Load(), err)
+		}
+	})
+
+	t.Run("same_origin_https_redirect_allowed", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/.well-known/jwks" {
+				http.Redirect(w, r, "/real-jwks", http.StatusFound)
+				return
+			}
+			_, _ = w.Write([]byte(`{"keys":[]}`))
+		}))
+		defer srv.Close()
+
+		var out struct{ Keys []any }
+		if err := getJSON(t.Context(), srv.Client(), srv.URL+"/.well-known/jwks", &out); err != nil {
+			t.Fatalf("same-origin HTTPS redirect failed: %v", err)
+		}
+	})
+
+	t.Run("non_https_and_userinfo_rejected", func(t *testing.T) {
+		t.Parallel()
+		var out map[string]any
+		for _, raw := range []string{
+			"http://example.com/.well-known/jwks",
+			"https://user:pass@example.com/.well-known/jwks",
+		} {
+			if err := getJSON(t.Context(), http.DefaultClient, raw, &out); err == nil {
+				t.Errorf("expected %q to be rejected", raw)
+			}
+		}
+		if !validJWKSURL("https://TOKEN.EXAMPLE.COM:443/_services/token/.well-known/jwks", "https://token.example.com/_services/token") {
+			t.Error("expected case-insensitive default-port same-origin URL to be valid")
+		}
+		if validJWKSURL("https://other.example.com/_services/token/.well-known/jwks", "https://token.example.com/_services/token") {
+			t.Error("expected different host to be invalid")
+		}
+	})
 }

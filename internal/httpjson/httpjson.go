@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -171,9 +172,41 @@ func (c *Client) Do(ctx context.Context, method, path string, in, out any) (bool
 		req.Header.Set("Authorization", "Bearer "+c.Token.Reveal())
 	}
 	hc := c.HTTP
+	if hc == nil {
+		hc = http.DefaultClient
+	}
 	if !isSafeMethod(method) && hc.CheckRedirect == nil {
 		cp := *hc
 		cp.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		hc = &cp
+	} else if hc.CheckRedirect == nil || c.Token != "" {
+		cp := *hc
+		prev := cp.CheckRedirect
+		hasToken := c.Token != ""
+		cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if len(via) > 0 {
+				requireSameOrigin := hasToken || via[0].Header.Get("Authorization") != ""
+				if req.URL.User != nil || (!strings.EqualFold(req.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "http")) {
+					stripAuth(req.Header)
+					return fmt.Errorf("refusing redirect to %s://%s", req.URL.Scheme, req.URL.Host)
+				}
+				if hasHTTPSDowngrade(via, req.URL) {
+					stripAuth(req.Header)
+					return fmt.Errorf("refusing redirect to %s://%s", req.URL.Scheme, req.URL.Host)
+				}
+				if requireSameOrigin && !allSameOrigin(via, req.URL) {
+					stripAuth(req.Header)
+					return fmt.Errorf("refusing redirect to a different origin: %s://%s", req.URL.Scheme, req.URL.Host)
+				}
+			}
+			if prev != nil {
+				return prev(req, via)
+			}
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			return nil
+		}
 		hc = &cp
 	}
 	resp, err := hc.Do(req)
@@ -236,6 +269,50 @@ func isSafeMethod(method string) bool {
 		return true
 	}
 	return false
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	return a != nil && b != nil &&
+		strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(normalizedHost(a), normalizedHost(b))
+}
+
+func normalizedHost(u *url.URL) string {
+	host, port := u.Hostname(), u.Port()
+	if (strings.EqualFold(u.Scheme, "https") && port == "443") || (strings.EqualFold(u.Scheme, "http") && port == "80") {
+		port = ""
+	}
+	if port == "" {
+		return host
+	}
+	return net.JoinHostPort(host, port)
+}
+
+func allSameOrigin(via []*http.Request, dest *url.URL) bool {
+	for _, prev := range via {
+		if !sameOrigin(prev.URL, dest) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasHTTPSDowngrade(via []*http.Request, dest *url.URL) bool {
+	if strings.EqualFold(dest.Scheme, "https") {
+		return false
+	}
+	for _, prev := range via {
+		if strings.EqualFold(prev.URL.Scheme, "https") {
+			return true
+		}
+	}
+	return false
+}
+
+func stripAuth(h http.Header) {
+	h.Del("Authorization")
+	h.Del("Proxy-Authorization")
+	h.Del("Cookie")
 }
 
 // CanRetry reports whether trying another server after err is safe for method.

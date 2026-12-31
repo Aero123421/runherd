@@ -11,7 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -25,6 +27,7 @@ import (
 // Client is a connection to one installation.
 type Client struct {
 	http    *http.Client
+	mu      sync.Mutex
 	servers []string // the one that worked last comes first
 	token   api.Secret
 	// Name says in messages where this leads.
@@ -38,7 +41,7 @@ func New(a pki.Access) *Client {
 			TLSClientConfig: pki.PinnedTLS(a.Fingerprint), ForceAttemptHTTP2: true, TLSHandshakeTimeout: 10 * time.Second,
 			DialContext: (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
 		}},
-		servers: a.Servers, token: api.Secret(a.Token), Name: strings.Join(a.Servers, " or "),
+		servers: slices.Clone(a.Servers), token: api.Secret(a.Token), Name: strings.Join(a.Servers, " or "),
 	}
 }
 
@@ -140,17 +143,40 @@ func Forget() error {
 	return nil
 }
 
+// serverError keeps the server's message as Error() while letting callers
+// unwrap the typed *api.Error.
+type serverError struct {
+	err *api.Error
+}
+
+func (e serverError) Error() string { return e.err.Message }
+func (e serverError) Unwrap() error { return e.err }
+
+func (c *Client) serverList() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.servers)
+}
+
+func (c *Client) prefer(server string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if i := slices.Index(c.servers, server); i > 0 {
+		c.servers[0], c.servers[i] = c.servers[i], c.servers[0]
+	}
+}
+
 // Do calls an endpoint below /api/v1/. With several servers it finds the one that
 // leads.
 func (c *Client) Do(ctx context.Context, method, path string, in, out any) error {
 	var errs []error
-	for i, server := range c.servers {
+	for _, server := range c.serverList() {
 		h := httpjson.Client{HTTP: c.http, Base: server, Token: c.token}
 		_, err := h.Do(ctx, method, "/api/v1/"+path, in, out)
 		if err == nil || httpjson.Decided(err) {
-			c.servers[0], c.servers[i] = c.servers[i], c.servers[0]
+			c.prefer(server)
 			if e, ok := errors.AsType[*api.Error](err); ok {
-				return errors.New(e.Message)
+				return serverError{e}
 			}
 			return nil
 		}
@@ -159,7 +185,7 @@ func (c *Client) Do(ctx context.Context, method, path string, in, out any) error
 		}
 		if !httpjson.CanRetry(method, err) {
 			if e, ok := errors.AsType[*api.Error](err); ok {
-				return errors.New(e.Message)
+				return serverError{e}
 			}
 			return fmt.Errorf("lost the server's answer: %w", err)
 		}
@@ -170,7 +196,7 @@ func (c *Client) Do(ctx context.Context, method, path string, in, out any) error
 		return ErrStandby
 	}
 	if e, ok := errors.AsType[*api.Error](err); ok {
-		return errors.New(e.Message)
+		return serverError{e}
 	}
 	return fmt.Errorf("cannot reach the server: %w", err)
 }

@@ -46,7 +46,7 @@ func TestFileStaysSmall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { f.f.Close() }()
+	defer f.close()
 	for range 50 {
 		if _, err := f.Write([]byte("nine chars\n")); err != nil {
 			t.Fatal(err)
@@ -56,5 +56,100 @@ func TestFileStaysSmall(t *testing.T) {
 		if st, err := os.Stat(p); err != nil || st.Size() == 0 || st.Size() > 100 {
 			t.Errorf("%s: %v, %v", p, st, err)
 		}
+	}
+}
+
+func TestFileStaysSmallWhenRenameFailsAndRecovers(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "a.log")
+	// Block os.Rename(path, path+".old") with a non-empty directory.
+	oldDir := path + ".old"
+	if err := os.Mkdir(oldDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(oldDir, "keep"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := openFile(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.close()
+	for range 50 {
+		if _, err := f.Write([]byte("nine chars\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := f.Write([]byte("latest\n")); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(path)
+	if err != nil || st.Size() == 0 || st.Size() > 100 {
+		t.Fatalf("%s: size=%v err=%v, want 1..100", path, st, err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(b), "latest\n") {
+		t.Fatalf("latest line missing: %q, %v", b, err)
+	}
+	// Once the blocker is gone, normal rotation to .old resumes.
+	if err := os.RemoveAll(oldDir); err != nil {
+		t.Fatal(err)
+	}
+	for range 20 {
+		if _, err := f.Write([]byte("after fix!\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, p := range []string{path, oldDir} {
+		if st, err := os.Stat(p); err != nil || st.Size() == 0 || st.Size() > 100 {
+			t.Errorf("after recovery %s: %v, %v", p, st, err)
+		}
+	}
+}
+
+func TestFileRecoversAfterReopenFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.log")
+	f, err := openFile(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.close()
+	if _, err := f.Write([]byte(strings.Repeat("a", 90))); err != nil {
+		t.Fatal(err)
+	}
+	// Replace the log file with a directory and block rename with a non-empty .old directory
+	// so both rename and reopen fail.
+	if err := os.Mkdir(path+".old", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path+".old", "keep"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write([]byte(strings.Repeat("b", 20))); err == nil {
+		t.Fatal("expected error when reopen fails")
+	}
+	if f.f != nil {
+		t.Fatal("closed file handle remained set after reopen failure")
+	}
+	// Subsequent small writes also fail cleanly without touching a closed handle.
+	if _, err := f.Write([]byte("tiny\n")); err == nil || strings.Contains(err.Error(), "already closed") {
+		t.Fatalf("err = %v, want reopen error", err)
+	}
+	// Once the directory is cleared, logging recovers automatically.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write([]byte("recovered\n")); err != nil {
+		t.Fatalf("write after recovery failed: %v", err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil || string(b) != "recovered\n" {
+		t.Fatalf("got %q, %v", b, err)
 	}
 }

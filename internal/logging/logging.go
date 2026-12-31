@@ -68,11 +68,15 @@ type file struct {
 
 func openFile(path string, max int64) (*file, error) {
 	l := &file{path: path, max: max}
-	return l, l.open()
+	return l, l.open(false)
 }
 
-func (l *file) open() error {
-	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+func (l *file) open(truncate bool) error {
+	flags := os.O_CREATE | os.O_APPEND | os.O_WRONLY
+	if truncate {
+		flags |= os.O_TRUNC
+	}
+	f, err := os.OpenFile(l.path, flags, 0o600)
 	if err != nil {
 		return err
 	}
@@ -85,14 +89,26 @@ func (l *file) open() error {
 	return nil
 }
 
+func (l *file) close() {
+	if l.f != nil {
+		l.f.Close()
+		l.f = nil
+	}
+}
+
 func (l *file) Write(b []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.f == nil {
+		if err := l.open(false); err != nil {
+			return 0, err
+		}
+	}
 	if l.size+int64(len(b)) > l.max && l.size > 0 {
-		l.f.Close() // Windows cannot rename open files
-		// When renaming fails, the log goes on in the same file.
-		_ = os.Rename(l.path, l.path+".old")
-		if err := l.open(); err != nil {
+		l.close() // Windows cannot rename open files
+		// If renaming fails, truncate when reopening so the file still stays within max.
+		truncate := os.Rename(l.path, l.path+".old") != nil
+		if err := l.open(truncate); err != nil {
 			return 0, err
 		}
 	}
