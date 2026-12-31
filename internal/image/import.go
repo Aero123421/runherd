@@ -365,14 +365,15 @@ func (m *Manager) restoreStagedImport(r *result, why string) bool {
 	return false
 }
 
-// recoverImports reattaches pending staged imports, cleans accepted leftover
-// staged files, and restores any remaining orphaned staged import files left
-// behind by an earlier process without overwriting newer files at the original
-// paths.
-func (m *Manager) recoverImports() {
+// recoverImportsLocked runs once, before settings or blob restoration can
+// drop records for staged files. Reattach pending imports, remove accepted
+// copies and return interrupted imports to their original names.
+func (m *Manager) recoverImportsLocked() {
+	if m.recovered {
+		return
+	}
+	m.recovered = true
 	dir := filepath.Join(m.o.Dir, importDir)
-	m.mu.Lock()
-	defer m.mu.Unlock()
 
 	claimed := map[string]bool{}
 	pending := map[string]bool{}
@@ -454,6 +455,8 @@ func (m *Manager) recoverImports() {
 		if m.removeImportFile(stagedPath, stamp, true) {
 			r.importFile, r.importStamp, r.importStaged, r.Staged = "", fileStamp{}, false, nil
 			dirty = true
+		} else {
+			r.importFile, r.importStamp, r.importStaged = stagedPath, stamp, true
 		}
 	}
 

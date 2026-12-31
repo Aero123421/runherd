@@ -57,6 +57,7 @@ type Manager struct {
 	heard     bool // the server has spoken since this process started
 	restoreMu sync.Mutex
 	restored  bool
+	recovered bool
 	images    map[string]*image
 
 	building        string        // ID of the build that runs
@@ -278,6 +279,7 @@ func (m *Manager) wanted(name string) *api.ImageSpec {
 func (m *Manager) Want(s api.AgentSettings) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.recoverImportsLocked()
 	m.heard = true
 	defer poke(m.wake)
 	if s.SigningKey == m.kept.SigningKey && reflect.DeepEqual(s.Images, m.kept.Wanted) {
@@ -536,7 +538,6 @@ func (m *Manager) Run(ctx context.Context) error {
 			return err
 		}
 	}
-	m.recoverImports()
 	m.Restore(ctx)
 	t := time.NewTicker(2 * time.Second)
 	defer t.Stop()
@@ -557,6 +558,7 @@ func (m *Manager) Run(ctx context.Context) error {
 // (or concurrent guest uploads) cannot evict another before its pin is restored.
 func (m *Manager) holdPersisted() pendingRestore {
 	m.mu.Lock()
+	m.recoverImportsLocked()
 	if m.restored {
 		m.mu.Unlock()
 		return pendingRestore{}

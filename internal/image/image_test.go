@@ -2026,7 +2026,8 @@ func TestImportRecoverOnRestart(t *testing.T) {
 	if err := errors.Join(os.WriteFile(staged2, oldBytes, 0o600), os.WriteFile(orig, newBytes, 0o600)); err != nil {
 		t.Fatal(err)
 	}
-	x.Manager.recoverImports()
+	x.initManager()
+	x.Manager.recoverImportsLocked()
 	if got, err := os.ReadFile(orig); err != nil || !bytes.Equal(got, newBytes) {
 		t.Fatalf("recoverImports overwrote orig: err=%v got=%q", err, got)
 	}
@@ -2046,7 +2047,8 @@ func TestImportRecoverOnRestart(t *testing.T) {
 	if err := os.Link(orig, staged3); err != nil {
 		t.Fatal(err)
 	}
-	x.Manager.recoverImports()
+	x.initManager()
+	x.Manager.recoverImportsLocked()
 	if _, err := os.Lstat(staged3); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected duplicate staged link to be removed, got %v", err)
 	}
@@ -2271,7 +2273,7 @@ func TestImportRestartRecoversPendingStagedWithoutDuplicate(t *testing.T) {
 
 		// Simulate restart with a new Manager sharing the same state dir and blobs.
 		x.initManager()
-		x.Manager.recoverImports()
+		x.Manager.recoverImportsLocked()
 		if _, err := os.Lstat(src); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("recoverImports moved pending staged file back to orig: %v", err)
 		}
@@ -2318,7 +2320,7 @@ func TestImportRestartRecoversPendingStagedWithoutDuplicate(t *testing.T) {
 		}
 
 		x.initManager()
-		x.Manager.recoverImports()
+		x.Manager.recoverImportsLocked()
 		if got, err := os.ReadFile(src); err != nil || !bytes.Equal(got, newer) {
 			t.Fatalf("replacement at orig changed on recovery: err=%v got=%q", err, got)
 		}
@@ -2356,7 +2358,7 @@ func TestImportRestartRecoversPendingStagedWithoutDuplicate(t *testing.T) {
 		x.take(t.Context(), "linux")
 		x.set(func() { x.answer = httpjson.Errorf(api.CodeForbidden, "denied after restart") })
 		x.initManager()
-		x.Manager.recoverImports()
+		x.Manager.recoverImportsLocked()
 		if len(x.kept.Results) != 1 || !x.kept.Results[0].importStaged {
 			t.Fatalf("expected restored pending staged import, got %+v", x.kept.Results)
 		}
@@ -2401,7 +2403,7 @@ func TestImportRestartRecoversPendingStagedWithoutDuplicate(t *testing.T) {
 		}
 
 		x.initManager()
-		x.Manager.recoverImports()
+		x.Manager.recoverImportsLocked()
 		if left := findStagedImports(t, x.dir); len(left) != 0 {
 			t.Fatalf("accepted leftover staged file not removed on recovery: %v", left)
 		}
@@ -2505,7 +2507,7 @@ func TestImportRestartRecoversPendingStagedWithoutDuplicate(t *testing.T) {
 		}
 
 		x.initManager()
-		x.Manager.recoverImports()
+		x.Manager.recoverImportsLocked()
 
 		if got, err := os.ReadFile(canary); err != nil || string(got) != "do not touch" {
 			t.Fatalf("canary damaged: err=%v got=%q", err, got)
@@ -2554,7 +2556,7 @@ func TestImportRestartRecoversPendingStagedWithoutDuplicate(t *testing.T) {
 			t.Fatal(err)
 		}
 		x.initManager()
-		x.Manager.recoverImports()
+		x.Manager.recoverImportsLocked()
 		if got, err := os.ReadFile(origPath); err != nil || string(got) != "new file" {
 			t.Fatalf("orig damaged: err=%v got=%q", err, got)
 		}
@@ -2759,4 +2761,255 @@ func TestImportConcurrentTellWantSaveCleanupRace(t *testing.T) {
 	if len(x.reported()) != 1 || len(findStagedImports(t, x.dir)) != 0 {
 		t.Fatal("import must be reported once and its staged file cleaned up")
 	}
+}
+
+func TestImportStartupOrderRecovery(t *testing.T) {
+	t.Parallel()
+
+	writeAcceptedStaged := func(t *testing.T, x *machine) (src, staged string) {
+		t.Helper()
+		x.cloud("")
+		x.initManager()
+		prepareImportDirs(t, x.dir)
+		spec := api.ImageSpec{Name: "linux", Platform: linuxX64, Digest: "sha256:old"}
+		x.want(spec)
+		src = filepath.Join(x.dir, importDir, "linux")
+		past := time.Now().Add(-time.Minute)
+		if err := errors.Join(os.WriteFile(src, x.files["/noble/cloud.img"], 0o600), os.Chtimes(src, past, past)); err != nil {
+			t.Fatal(err)
+		}
+		x.take(t.Context(), "linux")
+		left := findStagedImports(t, x.dir)
+		if len(left) != 1 {
+			t.Fatalf("expected 1 staged import before restart, got %v", left)
+		}
+		x.Manager.mu.Lock()
+		r := x.kept.Results[0]
+		r.ID = "img-accepted"
+		r.While = spec.Digest
+		if err := x.Manager.writeRecord(); err != nil {
+			x.Manager.mu.Unlock()
+			t.Fatal(err)
+		}
+		x.Manager.mu.Unlock()
+		return src, left[0]
+	}
+
+	startRun := func(t *testing.T, m *Manager) func() {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- m.Run(ctx) }()
+		stop := sync.OnceFunc(func() {
+			cancel()
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		})
+		t.Cleanup(stop)
+		return stop
+	}
+
+	for _, first := range []string{"Hold", "Want"} {
+		t.Run(first+" before Run drops accepted image", func(t *testing.T) {
+			t.Parallel()
+			x := newMachine(t)
+			src, _ := writeAcceptedStaged(t, x)
+			x.initManager()
+			if first == "Want" {
+				x.want()
+			}
+			finish := x.Manager.Hold()
+			if first == "Hold" {
+				x.want()
+			}
+			finish(t.Context())
+			if left := findStagedImports(t, x.dir); len(left) != 0 {
+				t.Fatalf("accepted staged file not cleaned before Run: %v", left)
+			}
+			if _, err := os.Lstat(src); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("accepted file was restored for reimport: %v", err)
+			}
+			rec, err := load(x.dir)
+			if err != nil || len(rec.Results) != 0 {
+				t.Fatalf("expected accepted result to be forgotten: err=%v rec=%+v", err, rec)
+			}
+		})
+	}
+
+	t.Run("missing blob with changed staged file before Run", func(t *testing.T) {
+		t.Parallel()
+		x := newMachine(t)
+		x.cloud("")
+		prepareImportDirs(t, x.dir)
+		impDir := filepath.Join(x.dir, importDir)
+		claim, err := newClaimName("linux")
+		if err != nil {
+			t.Fatal(err)
+		}
+		staged := filepath.Join(impDir, claim)
+		orig := filepath.Join(impDir, "linux")
+		if err := os.WriteFile(staged, []byte("original staged"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		oldInfo, err := os.Lstat(staged)
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldStamp, ok := stampFile(staged, oldInfo)
+		if !ok {
+			t.Fatal("missing stamp for original staged file")
+		}
+		replacement := []byte("replaced staged content")
+		if err := errors.Join(
+			os.WriteFile(staged+".new", replacement, 0o600),
+			os.Rename(staged+".new", staged),
+		); err != nil {
+			t.Fatal(err)
+		}
+		missingDigest := "sha256:" + strings.Repeat("b", 64)
+		rec := record{
+			Wanted: []api.ImageSpec{{Name: "linux", Platform: linuxX64}},
+			Ready:  map[string]api.ImageSpec{},
+			Results: []*result{{
+				Name:   "linux",
+				Report: api.ImageBuiltRequest{Manifest: &api.ImageManifest{Name: "linux", Platform: linuxX64, Digest: missingDigest, Size: 1}},
+				Staged: newStagedImport(claim, oldStamp),
+			}},
+		}
+		raw, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(x.dir, recordFile), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Production startup order: New -> Hold -> finishRestore (missing blob) -> Run.
+		x.initManager()
+		finish := x.Manager.Hold()
+		finish(t.Context())
+
+		if got, err := os.ReadFile(staged); err != nil || !bytes.Equal(got, replacement) {
+			t.Fatalf("changed staged file modified or lost after Hold/restore: err=%v got=%q", err, got)
+		}
+		if _, err := os.Lstat(orig); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("changed staged file was restored to orig on restore: %v", err)
+		}
+		loaded, err := load(x.dir)
+		if err != nil || len(loaded.Results) != 1 || loaded.Results[0].Staged != nil {
+			t.Fatalf("expected staged metadata cleared after failed validation: err=%v rec=%+v", err, loaded)
+		}
+
+		// Run must not do a second orphan scan that moves the replaced staged file back to orig.
+		stop := startRun(t, x.Manager)
+		stop()
+		if got, err := os.ReadFile(staged); err != nil || !bytes.Equal(got, replacement) {
+			t.Fatalf("changed staged file modified or lost after Run: err=%v got=%q", err, got)
+		}
+		if _, err := os.Lstat(orig); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("changed staged file was treated as orphan by Run: %v", err)
+		}
+	})
+
+	t.Run("missing blob with unchanged staged file restores before Run", func(t *testing.T) {
+		t.Parallel()
+		x := newMachine(t)
+		x.cloud("")
+		prepareImportDirs(t, x.dir)
+		impDir := filepath.Join(x.dir, importDir)
+		claim, err := newClaimName("linux")
+		if err != nil {
+			t.Fatal(err)
+		}
+		staged := filepath.Join(impDir, claim)
+		orig := filepath.Join(impDir, "linux")
+		data := x.files["/noble/cloud.img"]
+		past := time.Now().Add(-time.Minute)
+		if err := errors.Join(os.WriteFile(staged, data, 0o600), os.Chtimes(staged, past, past)); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Lstat(staged)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stamp, ok := stampFile(staged, info)
+		if !ok {
+			t.Fatal("missing stamp")
+		}
+		missingDigest := "sha256:" + strings.Repeat("c", 64)
+		rec := record{
+			Wanted: []api.ImageSpec{{Name: "linux", Platform: linuxX64}},
+			Ready:  map[string]api.ImageSpec{},
+			Results: []*result{{
+				Name:   "linux",
+				Report: api.ImageBuiltRequest{Manifest: &api.ImageManifest{Name: "linux", Platform: linuxX64, Digest: missingDigest, Size: 1}},
+				Staged: newStagedImport(claim, stamp),
+			}},
+		}
+		raw, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(x.dir, recordFile), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		x.initManager()
+		finish := x.Manager.Hold()
+		finish(t.Context())
+		if got, err := os.ReadFile(orig); err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("unchanged pending staged file not restored on missing blob: err=%v len=%d", err, len(got))
+		}
+		if left := findStagedImports(t, x.dir); len(left) != 0 {
+			t.Fatalf("expected no staged file left after restore: %v", left)
+		}
+		stop := startRun(t, x.Manager)
+		defer stop()
+		x.want(api.ImageSpec{Name: "linux", Platform: linuxX64})
+		x.eventually("reimported pending staged image", func() bool {
+			return len(x.reported()) == 1 && x.reported()[0].Manifest != nil
+		})
+	})
+
+	t.Run("Run does not rescan orphans after Hold", func(t *testing.T) {
+		t.Parallel()
+		x := newMachine(t)
+		x.initManager()
+		prepareImportDirs(t, x.dir)
+		finish := x.Manager.Hold()
+		finish(t.Context())
+
+		claim, err := newClaimName("linux")
+		if err != nil {
+			t.Fatal(err)
+		}
+		impDir := filepath.Join(x.dir, importDir)
+		staged := filepath.Join(impDir, claim)
+		orig := filepath.Join(impDir, "linux")
+		if err := os.WriteFile(staged, []byte("late orphan"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stop := startRun(t, x.Manager)
+		stop()
+		if _, err := os.Lstat(staged); err != nil {
+			t.Fatalf("Run unexpectedly moved staged file after Hold already recovered: %v", err)
+		}
+		if _, err := os.Lstat(orig); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("Run unexpectedly restored staged file to orig: %v", err)
+		}
+	})
+
+	t.Run("missing directory is safe before Run", func(t *testing.T) {
+		t.Parallel()
+		x := newMachine(t)
+		x.dir = filepath.Join(t.TempDir(), "does-not-exist")
+		x.initManager()
+		x.want(api.ImageSpec{Name: "linux", Platform: linuxX64})
+		finish := x.Manager.Hold()
+		finish(t.Context())
+		if _, err := os.Lstat(x.dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected missing directory to stay untouched before Run, got %v", err)
+		}
+	})
 }
