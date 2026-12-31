@@ -377,6 +377,16 @@ func (s *Server) Repos(login string, repos ...string) {
 	s.change(login, func(i *install) { i.repos = repos })
 }
 
+// RecreateRepo assigns a new immutable repository ID to repo while keeping its
+// full name (and any existing scale sets registered under that name), matching
+// deleting and recreating a repository on GitHub.
+func (s *Server) RecreateRepo(repo string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nextID++
+	s.ids[repo] = s.nextID
+}
+
 // Archive makes a repository read-only.
 func (s *Server) Archive(login, repo string) {
 	s.change(login, func(i *install) { i.archived = append(i.archived, repo) })

@@ -189,11 +189,84 @@ func TestAppsName(t *testing.T) {
 	}
 	// GitHub has answered this code, but the App could not be saved then.
 	s.apps.mu.Lock()
-	s.apps.code, s.apps.made = g.URL+" c0de", github.CreatedApp{Slug: "late", ClientID: "Iv1.late", PEM: api.Secret(g.KeyPEM)}
+	s.apps.clear()
+	s.apps.codeHash, s.apps.made, s.apps.at = appsCodeKey(g.URL, "c0de"), github.CreatedApp{Slug: "late", ClientID: "Iv1.late", PEM: api.Secret(g.KeyPEM)}, time.Now()
 	s.apps.mu.Unlock()
 	if app := connect("c0de"); app.Name != "late" || app.ClientID != "Iv1.late" {
 		t.Errorf("%+v", app)
 	}
+}
+
+// After PutApp succeeds, the plaintext PEM and CreatedApp are cleared
+// from memory, retry cache is cleared on disconnect or TTL expiry, and a
+// disconnected App cannot be resurrected with its old manifest code.
+func TestAppsRetryCacheClearedAndNoResurrection(t *testing.T) {
+	s, g := appsStart(t)
+	ctx := t.Context()
+	admin := s.person(api.RoleAdmin)
+
+	oldCode := g.Code()
+	req := api.ConnectGitHubRequest{Name: "ephemeral", URL: g.URL, Code: api.Secret(oldCode)}
+	var app api.App
+	if _, err := admin.Do(ctx, http.MethodPost, "/api/v1/apps", req, &app); err != nil {
+		t.Fatal(err)
+	}
+	s.apps.mu.Lock()
+	if s.apps.made.PEM != "" || s.apps.made.ClientID != "" || !s.apps.saved {
+		s.apps.mu.Unlock()
+		t.Fatalf("expected CreatedApp/PEM cleared after PutApp, got saved=%t clientID=%q pemLen=%d", s.apps.saved, s.apps.made.ClientID, len(s.apps.made.PEM.Reveal()))
+	}
+	s.apps.mu.Unlock()
+
+	// Lost-response retry while the app still exists returns the saved app.
+	var retry api.App
+	if _, err := admin.Do(ctx, http.MethodPost, "/api/v1/apps", req, &retry); err != nil || retry.ID != app.ID {
+		t.Fatalf("retry = (%+v, %v), want ID %s", retry, err, app.ID)
+	}
+
+	// Disconnect clears the retry cache so the old code cannot resurrect the app.
+	if _, err := admin.Do(ctx, http.MethodDelete, "/api/v1/apps/"+app.ID, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	s.apps.mu.Lock()
+	if s.apps.saved || s.apps.savedID != "" || s.apps.codeHash != ([32]byte{}) {
+		s.apps.mu.Unlock()
+		t.Fatalf("expected retry cache cleared on disconnect, got saved=%t savedID=%q", s.apps.saved, s.apps.savedID)
+	}
+	s.apps.mu.Unlock()
+
+	// Even if the DB row is gone and a stale saved entry somehow remained, no resurrection occurs.
+	if err := s.db.DeleteApp(ctx, app.ID); err != nil {
+		t.Fatal(err)
+	}
+	s.apps.mu.Lock()
+	s.apps.codeHash = appsCodeKey(g.URL, oldCode)
+	s.apps.saved = true
+	s.apps.savedID = app.ID
+	s.apps.savedURL = g.URL
+	s.apps.savedClientID = app.ClientID
+	s.apps.at = time.Now()
+	s.apps.mu.Unlock()
+	if _, err := admin.Do(ctx, http.MethodPost, "/api/v1/apps", req, nil); !httpjson.IsCode(err, api.CodeConflict) {
+		t.Fatalf("expected conflict on deleted app retry, got %v", err)
+	}
+
+	// Expired unsaved retry cache is cleared and cannot reuse made.PEM.
+	s.apps.mu.Lock()
+	s.apps.codeHash = appsCodeKey(g.URL, "expired-code")
+	s.apps.made = github.CreatedApp{Slug: "stale", ClientID: "Iv1.stale", PEM: api.Secret(g.KeyPEM)}
+	s.apps.saved = false
+	s.apps.at = time.Now().Add(-appsRetryTTL - time.Second)
+	s.apps.mu.Unlock()
+	if _, err := admin.Do(ctx, http.MethodPost, "/api/v1/apps", api.ConnectGitHubRequest{Name: "stale", URL: g.URL, Code: "expired-code"}, nil); err == nil {
+		t.Fatal("expected expired retry cache to be rejected")
+	}
+	s.apps.mu.Lock()
+	if s.apps.made.PEM != "" || s.apps.made.ClientID != "" {
+		s.apps.mu.Unlock()
+		t.Fatalf("expected expired made cleared, got clientID=%q pemLen=%d", s.apps.made.ClientID, len(s.apps.made.PEM.Reveal()))
+	}
+	s.apps.mu.Unlock()
 }
 
 func TestResolvePendingScaleSetAPI(t *testing.T) {
@@ -291,4 +364,176 @@ func TestResolvePendingScaleSetAPI(t *testing.T) {
 	if !slices.Equal(resolved, []string{"acme/linux", "me/site/linux"}) {
 		t.Fatalf("audit resolved = %v, want [acme/linux me/site/linux]", resolved)
 	}
+}
+
+// Regression: when PutApp returns uncertain and the DB committed, retrying with
+// the same (url, code) while !p.saved must match stored (url, clientID) from
+// p.made before vacancy/name assignment, clear p.made, and record saved state;
+// removal/deletion must conflict and never resurrect the App.
+func TestAppsConnectRetryAfterUncertainPutApp(t *testing.T) {
+	s, g := appsStart(t)
+	ctx := t.Context()
+	admin := s.person(api.RoleAdmin)
+
+	t.Run("matches committed app before vacancy and name assignment", func(t *testing.T) {
+		committed := &store.App{
+			ID: "app_uncertain", Name: "taken-name", URL: g.URL, ClientID: "Iv1.uncertain",
+			AppID: 9001, Slug: "uncertain-slug", InstallURL: g.URL + "/github-apps/uncertain-slug/installations/new",
+			CreatedBy: "token:admin", CreatedAt: time.Now().UTC(),
+		}
+		if err := s.db.PutApp(ctx, committed); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.db.DeleteApp(ctx, committed.ID) }()
+
+		code := "uncertain-code-1"
+		s.apps.mu.Lock()
+		s.apps.clear()
+		s.apps.codeHash = appsCodeKey(g.URL, code)
+		s.apps.made = github.CreatedApp{ID: 9001, Slug: "uncertain-slug", ClientID: "Iv1.uncertain", PEM: api.Secret(g.KeyPEM)}
+		s.apps.madeURL = g.URL
+		s.apps.putUncertain = true
+		s.apps.saved = false
+		s.apps.at = time.Now()
+		s.apps.mu.Unlock()
+
+		// Retry with empty name (would otherwise assign slug-id and duplicate)
+		// or the committed app's name (would otherwise fail appsVacant).
+		for _, reqName := range []string{"", "taken-name"} {
+			if reqName == "taken-name" {
+				// Restore unsaved state to test the explicit-name path too.
+				s.apps.mu.Lock()
+				s.apps.clear()
+				s.apps.codeHash = appsCodeKey(g.URL, code)
+				s.apps.made = github.CreatedApp{ID: 9001, Slug: "uncertain-slug", ClientID: "Iv1.uncertain", PEM: api.Secret(g.KeyPEM)}
+				s.apps.madeURL = g.URL
+				s.apps.putUncertain = true
+				s.apps.saved = false
+				s.apps.at = time.Now()
+				s.apps.mu.Unlock()
+			}
+			var got api.App
+			if _, err := admin.Do(ctx, http.MethodPost, "/api/v1/apps", api.ConnectGitHubRequest{
+				Name: reqName, URL: g.URL, Code: api.Secret(code),
+			}, &got); err != nil {
+				t.Fatalf("reqName=%q retry failed: %v", reqName, err)
+			}
+			if got.ID != committed.ID || got.Name != committed.Name || got.ClientID != committed.ClientID {
+				t.Fatalf("reqName=%q got %+v, want %+v", reqName, got, committed)
+			}
+			s.apps.mu.Lock()
+			if s.apps.made.PEM != "" || s.apps.made.ClientID != "" || s.apps.madeURL != "" || s.apps.putUncertain ||
+				!s.apps.saved || s.apps.savedID != committed.ID || s.apps.savedURL != g.URL || s.apps.savedClientID != committed.ClientID {
+				s.apps.mu.Unlock()
+				t.Fatalf("reqName=%q unexpected retry cache state: saved=%t id=%q url=%q client=%q madeClient=%q madeURL=%q uncertain=%t pemLen=%d",
+					reqName, s.apps.saved, s.apps.savedID, s.apps.savedURL, s.apps.savedClientID,
+					s.apps.made.ClientID, s.apps.madeURL, s.apps.putUncertain, len(s.apps.made.PEM.Reveal()))
+			}
+			s.apps.mu.Unlock()
+		}
+		apps, err := s.db.Apps(ctx)
+		if err != nil || len(apps) != 1 {
+			t.Fatalf("expected single app in DB, got %+v err=%v", apps, err)
+		}
+	})
+
+	t.Run("conflicts when committed app is already being removed", func(t *testing.T) {
+		removing := &store.App{
+			ID: "app_removing", Name: "removing-app", URL: g.URL, ClientID: "Iv1.removing",
+			AppID: 9002, Slug: "removing-slug", CreatedBy: "token:admin", CreatedAt: time.Now().UTC(), Removed: time.Now().UTC(),
+		}
+		if err := s.db.PutApp(ctx, removing); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.db.DeleteApp(ctx, removing.ID) }()
+
+		for _, saved := range []bool{false, true} {
+			code := "removing-code"
+			s.apps.mu.Lock()
+			s.apps.clear()
+			s.apps.codeHash = appsCodeKey(g.URL, code)
+			s.apps.at = time.Now()
+			if saved {
+				s.apps.saved = true
+				s.apps.savedID = removing.ID
+				s.apps.savedURL = g.URL
+				s.apps.savedClientID = removing.ClientID
+			} else {
+				s.apps.made = github.CreatedApp{ID: 9002, Slug: "removing-slug", ClientID: removing.ClientID, PEM: api.Secret(g.KeyPEM)}
+				s.apps.madeURL = g.URL
+				s.apps.putUncertain = true
+			}
+			s.apps.mu.Unlock()
+
+			if _, err := admin.Do(ctx, http.MethodPost, "/api/v1/apps", api.ConnectGitHubRequest{
+				Name: removing.Name, URL: g.URL, Code: api.Secret(code),
+			}, nil); !httpjson.IsCode(err, api.CodeConflict) {
+				t.Fatalf("saved=%t expected conflict on removing app, got %v", saved, err)
+			}
+			s.apps.mu.Lock()
+			if s.apps.saved || s.apps.made.PEM != "" || s.apps.made.ClientID != "" || s.apps.putUncertain {
+				s.apps.mu.Unlock()
+				t.Fatalf("saved=%t expected retry cache cleared on conflict", saved)
+			}
+			s.apps.mu.Unlock()
+		}
+	})
+
+	t.Run("conflicts instead of resurrecting deleted app after uncertain PutApp", func(t *testing.T) {
+		code := "deleted-uncertain-code"
+		s.apps.mu.Lock()
+		s.apps.clear()
+		s.apps.codeHash = appsCodeKey(g.URL, code)
+		s.apps.made = github.CreatedApp{ID: 9003, Slug: "ghost", ClientID: "Iv1.ghost", PEM: api.Secret(g.KeyPEM)}
+		s.apps.madeURL = g.URL
+		s.apps.putUncertain = true
+		s.apps.saved = false
+		s.apps.at = time.Now()
+		s.apps.mu.Unlock()
+
+		if _, err := admin.Do(ctx, http.MethodPost, "/api/v1/apps", api.ConnectGitHubRequest{
+			Name: "ghost", URL: g.URL, Code: api.Secret(code),
+		}, nil); !httpjson.IsCode(err, api.CodeConflict) {
+			t.Fatalf("expected conflict after uncertain PutApp with missing row, got %v", err)
+		}
+		apps, err := s.db.Apps(ctx)
+		if err != nil || len(apps) != 0 {
+			t.Fatalf("app was resurrected: %+v err=%v", apps, err)
+		}
+		s.apps.mu.Lock()
+		if s.apps.made.PEM != "" || s.apps.made.ClientID != "" || s.apps.putUncertain {
+			s.apps.mu.Unlock()
+			t.Fatal("expected retry cache cleared after uncertain missing-row conflict")
+		}
+		s.apps.mu.Unlock()
+	})
+	t.Run("disconnect does not clear unsaved made for different GitHub URL", func(t *testing.T) {
+		other := &store.App{
+			ID: "app_other_url", Name: "other-url", URL: "https://other.github.example", ClientID: "Iv1.same",
+			CreatedBy: "token:admin", CreatedAt: time.Now().UTC(),
+		}
+		if err := s.db.PutApp(ctx, other); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.db.DeleteApp(ctx, other.ID) }()
+
+		s.apps.mu.Lock()
+		s.apps.clear()
+		s.apps.codeHash = appsCodeKey(g.URL, "same-client-id-code")
+		s.apps.made = github.CreatedApp{ID: 9004, Slug: "same-client", ClientID: "Iv1.same", PEM: api.Secret(g.KeyPEM)}
+		s.apps.madeURL = g.URL
+		s.apps.at = time.Now()
+		s.apps.mu.Unlock()
+
+		if _, err := admin.Do(ctx, http.MethodDelete, "/api/v1/apps/"+other.ID, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		s.apps.mu.Lock()
+		stillSet := s.apps.made.ClientID == "Iv1.same" && s.apps.madeURL == g.URL
+		s.apps.clear()
+		s.apps.mu.Unlock()
+		if !stillSet {
+			t.Fatal("disconnecting an App at a different URL cleared p.made")
+		}
+	})
 }

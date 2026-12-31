@@ -30,7 +30,7 @@ func TestCommandSigner(t *testing.T) {
 	if err := check(`openssl dgst -sha256 -sign "$0" | openssl base64`); err != nil {
 		t.Error(err)
 	}
-	if err := check(`echo "no access to the key" >&2; exit 3`); err == nil || !strings.Contains(err.Error(), "sign_command: exit status 3: no access to the key") {
-		t.Error(err)
+	if err := check(`echo "no access to the key" >&2; exit 3`); err == nil || !strings.Contains(err.Error(), "sign_command: exit status 3") || strings.Contains(err.Error(), "no access to the key") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }

@@ -216,6 +216,10 @@ func (g *InstanceGroup) Increase(ctx context.Context, n int) (int, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for _, i := range list {
+		if vm := g.vms[i.ID]; vm != nil {
+			vm.found = false
+			continue
+		}
 		g.vms[i.ID] = g.newMachine(i.Platform, false)
 	}
 	if got += len(list); got < n {

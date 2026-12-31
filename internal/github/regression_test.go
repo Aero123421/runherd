@@ -1007,3 +1007,876 @@ func TestResumeInstallationDuringWorkflowOutage(t *testing.T) {
 		w.succeeds(3*time.Minute, w.job("ann/b", "linux", time.Second))
 	})
 }
+
+// When a repository is deleted and recreated with the same name (new
+// immutable GitHub ID), the retired target's old scale set is left (never
+// permanently blocking the new target with foreign()), and the DB row is removed.
+func TestRetiredTargetLeavesOldScaleSet(t *testing.T) {
+	t.Run("recreated repo drains and deletes old scale set", func(t *testing.T) {
+		inWorld(t, func(w *world) {
+			w.github.Install("me", "User", "me/app")
+			w.within(time.Minute, "initial scale set", w.sets("me/app linux"))
+			oldID := w.target("me/app").ID
+
+			// Keep a job running on the old scale set while recreating the repo.
+			job := w.job("me/app", "linux", 10*time.Minute)
+			time.Sleep(time.Minute)
+
+			w.github.RecreateRepo("me/app")
+			w.c.Refresh()
+
+			w.within(2*time.Minute, "new target created and old target retired", func() bool {
+				oldTgt, err := w.db.Target(w.Context(), oldID)
+				if err != nil || !oldTgt.Gone || !strings.HasSuffix(oldTgt.URL, "#deleted-"+oldID) {
+					return false
+				}
+				cur := w.target("me/app")
+				return cur.ID != "" && cur.ID != oldID && !cur.Gone
+			})
+			// The running job completes cleanly and the old scale set is deleted.
+			w.succeeds(15*time.Minute, job)
+			// Match TestForeignScaleSet: after foreign() hits the 5m backoff cap,
+			// the new target retries within 8m once the old scale set is deleted.
+			w.within(8*time.Minute, "new target takes over and runs jobs", func() bool {
+				cur := w.target("me/app")
+				return cur.ID != "" && cur.Error == "" && len(w.github.ScaleSets()) == 1
+			})
+			w.succeeds(5*time.Minute, w.job("me/app", "linux", time.Second))
+			sets, err := w.db.ScaleSets(w.Context())
+			if err != nil {
+				w.Fatal(err)
+			}
+			for _, s := range sets {
+				if s.TargetID == oldID {
+					w.Fatalf("retired target scale set row survived: %+v", s)
+				}
+			}
+		})
+	})
+
+	t.Run("retired target leaves after restart without using deleted fragment URL", func(t *testing.T) {
+		inWorld(t, func(w *world) {
+			w.github.Install("me", "User", "me/app")
+			w.within(time.Minute, "initial scale set", w.sets("me/app linux"))
+			oldID := w.target("me/app").ID
+
+			w.stop()
+			w.github.RecreateRepo("me/app")
+			// Persist the retired target state as if the controller crashed right
+			// after ResolveGitHubTarget retired oldID and before leave started.
+			if _, err := w.db.UpdateTarget(w.Context(), oldID, func(tgt *store.Target) error {
+				tgt.Gone = true
+				tgt.URL = tgt.URL + "#deleted-" + tgt.ID
+				return nil
+			}); err != nil {
+				w.Fatal(err)
+			}
+			w.serve()
+
+			w.within(3*time.Minute, "old scale set left and replaced", func() bool {
+				sets, err := w.db.ScaleSets(w.Context())
+				if err != nil {
+					return false
+				}
+				for _, s := range sets {
+					if s.TargetID == oldID {
+						return false
+					}
+				}
+				cur := w.target("me/app")
+				return cur.ID != "" && cur.ID != oldID && cur.Error == "" && len(w.github.ScaleSets()) == 1
+			})
+			w.succeeds(3*time.Minute, w.job("me/app", "linux", time.Second))
+		})
+	})
+
+	t.Run("retired target never deletes foreign scale set with same name", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			g := githubtest.NewInMemory(t)
+			g.Install("me", "User", "me/app")
+			w := newWorld(t, g)
+			w.serve()
+			w.machine("one", linux)
+			w.within(time.Minute, "initial scale set", w.sets("me/app linux"))
+			oldID := w.target("me/app").ID
+
+			// Replace the remote scale set with a foreign one (different ID, same name).
+			w.stop()
+			g.RemoveSet("me/app", "linux")
+			g2 := newWorld(t, g)
+			g2.config.Only = []string{"me/app"}
+			g.RecreateRepo("me/app")
+			// Mark oldID retired in DB while its stale ScaleSet row still points to old RemoteID.
+			if _, err := w.db.UpdateTarget(w.Context(), oldID, func(tgt *store.Target) error {
+				tgt.Gone = true
+				tgt.URL = tgt.URL + "#deleted-" + tgt.ID
+				return nil
+			}); err != nil {
+				w.Fatal(err)
+			}
+			// Foreign server creates a new scale set named "linux" on me/app.
+			g2.serve()
+			g2.machine("one", linux)
+			g2.within(2*time.Minute, "foreign scale set created", func() bool {
+				return len(g.ScaleSets()) == 1 && g2.target("me/app").Error == ""
+			})
+
+			w.serve()
+			// Our retired target forgets its stale DB row without deleting g2's scale set.
+			w.within(2*time.Minute, "retired DB row forgotten", func() bool {
+				sets, err := w.db.ScaleSets(w.Context())
+				if err != nil {
+					return false
+				}
+				for _, s := range sets {
+					if s.TargetID == oldID {
+						return false
+					}
+				}
+				return true
+			})
+			if got := g.ScaleSets(); !slices.Equal(got, []string{"me/app linux"}) {
+				w.Fatalf("foreign scale set was deleted: %v", got)
+			}
+			w.within(2*time.Minute, "new target reports foreign without deleting it", w.says("me/app", "already has a scale set"))
+			g2.succeeds(3*time.Minute, g2.job("me/app", "linux", time.Second))
+		})
+	})
+
+	t.Run("simultaneous rename collision does not leave live renamed target", func(t *testing.T) {
+		db := storetest.Open(t)
+		ctx := t.Context()
+		log := slog.New(slog.NewTextHandler(io.Discard, nil))
+		const appURL = "https://github.example"
+		const instID = int64(10)
+		box, err := secrets.Open(ctx, config.KeySource{File: filepath.Join(t.TempDir(), "master.key")}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := fleet.Open(ctx, db, box, fleet.Config{Sizes: sizes, Jobs: config.Jobs{MaxDuration: config.Duration(time.Hour), BootTimeout: config.Duration(5 * time.Minute)}}, log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Seed tgt_a (repo ID 100, currently at ann/a) and tgt_c (repo ID 300, currently at ann/c).
+		tgtA, _, err := db.ResolveGitHubTarget(ctx, store.GitHubTargetInput{
+			Key: targetKey(appURL, true, 100), App: "app", Name: "ann/a", URL: appURL + "/ann/a", InstallationID: instID, NewID: "tgt_a",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tgtC, _, err := db.ResolveGitHubTarget(ctx, store.GitHubTargetInput{
+			Key: targetKey(appURL, true, 300), App: "app", Name: "ann/c", URL: appURL + "/ann/c", InstallationID: instID, NewID: "tgt_c",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.PutScaleSet(ctx, &store.ScaleSet{ID: "set_a", TargetID: tgtA.ID, Label: "linux", RemoteID: 42}); err != nil {
+			t.Fatal(err)
+		}
+		s := &source{
+			app:     App{Name: "app", URL: appURL, ClientID: "Iv1.test", Signer: scaleset.JWTProviderFunc(func(context.Context) (string, error) { return "tok", nil })},
+			policy:  config.Policy{Labels: []string{"linux"}},
+			known:   true,
+			connect: make(chan struct{}, 1),
+			places: map[int64]*place{
+				instID: {
+					targetType: "User",
+					known:      true,
+					usable:     map[string]bool{"ann/a": true, "ann/b": true},
+					// Process colliding ann/a (300) BEFORE renamed ann/b (100).
+					wanted: []found{{300, "ann/a"}, {100, "ann/b"}},
+				},
+			},
+		}
+		c := &Controller{DB: db, Box: box, Fleet: f, Sizes: sizes, HTTP: http.DefaultClient, Log: log}
+		c.init()
+		c.sources = []*source{s}
+		defer c.stop(func(duty) bool { return true })
+		// Prevent started workers from talking to real network by using an unreachable transport.
+		c.HTTP = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, context.Canceled
+		})}
+		if err := c.arrange(ctx, []*store.Target{tgtA, tgtC}); err != nil {
+			t.Fatal(err)
+		}
+		for d := range c.running {
+			if d.target == tgtA.ID && d.leave {
+				t.Fatalf("live renamed target tgt_a was erroneously scheduled for leave: %+v", d)
+			}
+		}
+		gotA, err := db.Target(ctx, tgtA.ID)
+		if err != nil || gotA.Gone || gotA.Name != "ann/b" {
+			t.Fatalf("tgt_a = %+v (err=%v), want Gone=false Name=ann/b", gotA, err)
+		}
+	})
+}
+
+// arrange stops the old worker before deleting a RemoteID==0 scale set
+// row, and promotes it to a leave worker if the worker persisted a remote ID
+// while stopping.
+func TestArrangeStopsWorkerBeforeDeletingZeroRemoteSet(t *testing.T) {
+	t.Parallel()
+
+	t.Run("promotes to leave if worker persists remote ID while stopping", func(t *testing.T) {
+		db := storetest.Open(t)
+		ctx := t.Context()
+		log := slog.New(slog.NewTextHandler(io.Discard, nil))
+		const appURL = "https://github.example"
+		const instID = int64(10)
+		box, err := secrets.Open(ctx, config.KeySource{File: filepath.Join(t.TempDir(), "master.key")}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := fleet.Open(ctx, db, box, fleet.Config{Sizes: sizes, Jobs: config.Jobs{MaxDuration: config.Duration(time.Hour), BootTimeout: config.Duration(5 * time.Minute)}}, log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tgt := &store.Target{ID: "tgt_1", Kind: "github", App: "app", Name: "acme", URL: appURL + "/acme", InstallationID: instID}
+		if err := db.PutTarget(ctx, tgt); err != nil {
+			t.Fatal(err)
+		}
+		set := &store.ScaleSet{ID: "set_1", TargetID: tgt.ID, Label: "linux", RemoteID: 0}
+		if err := db.PutScaleSet(ctx, set); err != nil {
+			t.Fatal(err)
+		}
+		s := &source{
+			app:     App{Name: "app", URL: appURL, ClientID: "Iv1.test", Signer: scaleset.JWTProviderFunc(func(context.Context) (string, error) { return "tok", nil })},
+			policy:  config.Policy{Labels: []string{"other"}}, // linux removed
+			known:   true,
+			connect: make(chan struct{}, 1),
+			places: map[int64]*place{
+				instID: {targetType: "Organization", known: true, wanted: []found{{1, "acme"}}},
+			},
+		}
+		c := &Controller{
+			DB: db, Box: box, Fleet: f, Sizes: sizes, Log: log,
+			HTTP: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return nil, context.Canceled
+			})},
+		}
+		c.init()
+		c.sources = []*source{s}
+		defer c.stop(func(duty) bool { return true })
+
+		// Register a fake running worker that persists RemoteID=123 during stop.
+		wCtx, wStop := context.WithCancel(ctx)
+		wDone := make(chan struct{})
+		oldDuty := duty{source: s, target: tgt.ID, name: tgt.Name, installation: instID, label: "linux"}
+		c.running[oldDuty] = &running{stop: wStop, done: wDone}
+		go func() {
+			defer close(wDone)
+			<-wCtx.Done()
+			updated := *set
+			updated.RemoteID = 123
+			_ = db.PutScaleSet(context.WithoutCancel(ctx), &updated)
+		}()
+
+		if err := c.arrange(ctx, []*store.Target{tgt}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := db.ScaleSet(ctx, tgt.ID, "linux")
+		if err != nil {
+			t.Fatalf("ScaleSet was deleted despite worker persisting RemoteID while stopping: %v", err)
+		}
+		if got.RemoteID != 123 {
+			t.Fatalf("ScaleSet RemoteID = %d, want 123", got.RemoteID)
+		}
+		leaveDuty := duty{source: s, target: tgt.ID, name: tgt.Name, installation: instID, label: "linux", leave: true}
+		if c.running[leaveDuty] == nil {
+			t.Fatalf("expected leave worker started for promoted ScaleSet, running=%v", c.running)
+		}
+	})
+
+	t.Run("deletes row after worker stops when RemoteID remains zero", func(t *testing.T) {
+		db := storetest.Open(t)
+		ctx := t.Context()
+		log := slog.New(slog.NewTextHandler(io.Discard, nil))
+		const appURL = "https://github.example"
+		const instID = int64(10)
+		box, err := secrets.Open(ctx, config.KeySource{File: filepath.Join(t.TempDir(), "master.key")}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := fleet.Open(ctx, db, box, fleet.Config{Sizes: sizes, Jobs: config.Jobs{MaxDuration: config.Duration(time.Hour), BootTimeout: config.Duration(5 * time.Minute)}}, log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tgt := &store.Target{ID: "tgt_1", Kind: "github", App: "app", Name: "acme", URL: appURL + "/acme", InstallationID: instID}
+		if err := db.PutTarget(ctx, tgt); err != nil {
+			t.Fatal(err)
+		}
+		set := &store.ScaleSet{ID: "set_1", TargetID: tgt.ID, Label: "linux", RemoteID: 0}
+		if err := db.PutScaleSet(ctx, set); err != nil {
+			t.Fatal(err)
+		}
+		s := &source{
+			app:     App{Name: "app", URL: appURL, ClientID: "Iv1.test", Signer: scaleset.JWTProviderFunc(func(context.Context) (string, error) { return "tok", nil })},
+			policy:  config.Policy{Labels: []string{"other"}},
+			known:   true,
+			connect: make(chan struct{}, 1),
+			places: map[int64]*place{
+				instID: {targetType: "Organization", known: true, wanted: []found{{1, "acme"}}},
+			},
+		}
+		c := &Controller{DB: db, Box: box, Fleet: f, Sizes: sizes, HTTP: http.DefaultClient, Log: log}
+		c.init()
+		c.sources = []*source{s}
+
+		var workerStopped atomic.Bool
+		wCtx, wStop := context.WithCancel(ctx)
+		wDone := make(chan struct{})
+		oldDuty := duty{source: s, target: tgt.ID, name: tgt.Name, installation: instID, label: "linux"}
+		c.running[oldDuty] = &running{stop: wStop, done: wDone}
+		go func() {
+			defer close(wDone)
+			<-wCtx.Done()
+			workerStopped.Store(true)
+		}()
+
+		if err := c.arrange(ctx, []*store.Target{tgt}); err != nil {
+			t.Fatal(err)
+		}
+		if !workerStopped.Load() {
+			t.Fatal("worker was not stopped")
+		}
+		if _, err := db.ScaleSet(ctx, tgt.ID, "linux"); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("expected ScaleSet deleted, got %v", err)
+		}
+	})
+}
+
+// Zero-FinishTime and out-of-order JobCompleted messages must not
+// complete a newer attempt, overwrite its InstanceID/Result, or regress LastMsgID.
+func TestStaleZeroFinishTimeAndOutOfOrderCompletion(t *testing.T) {
+	t.Parallel()
+	db := storetest.Open(t)
+	ctx := t.Context()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	box, err := secrets.Open(ctx, config.KeySource{File: filepath.Join(t.TempDir(), "master.key")}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := fleet.Open(ctx, db, box, fleet.Config{Sizes: sizes, Jobs: config.Jobs{MaxDuration: config.Duration(time.Hour), BootTimeout: config.Duration(5 * time.Minute)}}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tgt := &store.Target{ID: "tgt_1", Kind: "github", App: "app", Name: "acme", URL: "https://github.example/acme"}
+	if err := db.PutTarget(ctx, tgt); err != nil {
+		t.Fatal(err)
+	}
+	set := &store.ScaleSet{ID: "set_1", TargetID: tgt.ID, Label: "linux", RemoteID: 10}
+	if err := db.PutScaleSet(ctx, set); err != nil {
+		t.Fatal(err)
+	}
+	vm1, err := f.Launch(ctx, fleet.Launch{Purpose: api.PurposeGitHub, Size: "linux", TargetID: tgt.ID, ScaleSetID: set.ID, App: "app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm2, err := f.Launch(ctx, fleet.Launch{Purpose: api.PurposeGitHub, Size: "linux", TargetID: tgt.ID, ScaleSetID: set.ID, App: "app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pair := range []struct {
+		id     string
+		runner string
+	}{{vm1.ID, "runner-1"}, {vm2.ID, "runner-2"}} {
+		if err := f.Update(ctx, pair.id, func(i *store.Instance) {
+			i.Runner = pair.runner
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := &Controller{DB: db, Box: box, Fleet: f, Sizes: sizes, Log: log}
+	w := &worker{c: c, duty: duty{label: "linux"}, target: *tgt, set: set, log: log, lock: make(chan struct{}, 1), news: make(chan struct{}, 1)}
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	base := func(reqID int64, q, a, s, fin time.Time) scaleset.JobMessageBase {
+		return scaleset.JobMessageBase{
+			RunnerRequestID: reqID, OwnerName: "acme", RepositoryName: "site",
+			JobDisplayName: "build", QueueTime: q, ScaleSetAssignTime: a, RunnerAssignTime: s, FinishTime: fin,
+		}
+	}
+
+	// Start attempt 2 on vm2 at MessageID 50.
+	if err := w.record(ctx, &scaleset.RunnerScaleSetMessage{
+		MessageID:          50,
+		JobStartedMessages: []*scaleset.JobStarted{{RunnerName: "runner-2", JobMessageBase: base(1, t0, t0.Add(time.Second), t0.Add(2*time.Second), time.Time{})}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Older MessageID 49 with zero FinishTime must be ignored without regressing LastMsgID.
+	if err := w.record(ctx, &scaleset.RunnerScaleSetMessage{
+		MessageID:            49,
+		JobCompletedMessages: []*scaleset.JobCompleted{{Result: "abandoned", RunnerName: "runner-1", JobMessageBase: base(1, t0, time.Time{}, time.Time{}, time.Time{})}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	j, err := db.JobByRequest(ctx, set.ID, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j.State != api.JobRunning || j.InstanceID != vm2.ID || j.LastMsgID != 50 {
+		t.Fatalf("after older msgID 49: job = %+v, want running on %s with LastMsgID=50", j, vm2.ID)
+	}
+
+	// Newer MessageID 51 with zero FinishTime from runner-1 must not complete attempt 2 on vm2.
+	if err := w.record(ctx, &scaleset.RunnerScaleSetMessage{
+		MessageID:            51,
+		JobCompletedMessages: []*scaleset.JobCompleted{{Result: "abandoned", RunnerName: "runner-1", JobMessageBase: base(1, t0, time.Time{}, time.Time{}, time.Time{})}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	j, err = db.JobByRequest(ctx, set.ID, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j.State != api.JobRunning || j.InstanceID != vm2.ID {
+		t.Fatalf("after zero-FinishTime completion from vm1: job = %+v, want running on %s", j, vm2.ID)
+	}
+	if gotVM1, err := db.Instance(ctx, vm1.ID); err != nil || gotVM1.State == api.InstanceEnding {
+		t.Fatalf("vm1 should not have been finished by stale completion: %+v err=%v", gotVM1, err)
+	}
+
+	// Legitimate zero-FinishTime completion from runner-2 (matching InstanceID) succeeds.
+	if err := w.record(ctx, &scaleset.RunnerScaleSetMessage{
+		MessageID:            52,
+		JobCompletedMessages: []*scaleset.JobCompleted{{Result: "succeeded", RunnerName: "runner-2", JobMessageBase: base(1, t0, t0.Add(time.Second), t0.Add(2*time.Second), time.Time{})}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	j, err = db.JobByRequest(ctx, set.ID, 1)
+	if err != nil || j.State != api.JobCompleted || j.Result != "succeeded" || j.InstanceID != vm2.ID {
+		t.Fatalf("after matching vm2 completion: job = %+v (err=%v)", j, err)
+	}
+
+	// Attempt 1 completed with timestamp T1; attempt 2 reopened and canceled with zero FinishTime and no runner still completes.
+	if err := w.record(ctx, &scaleset.RunnerScaleSetMessage{
+		MessageID:            60,
+		JobCompletedMessages: []*scaleset.JobCompleted{{Result: "failed", RunnerName: "runner-1", JobMessageBase: base(2, t0, time.Time{}, time.Time{}, t0.Add(10*time.Second))}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Newer zero-FinishTime completion from vm1 while already completed with timestamp must not overwrite Result.
+	if err := w.record(ctx, &scaleset.RunnerScaleSetMessage{
+		MessageID:            61,
+		JobCompletedMessages: []*scaleset.JobCompleted{{Result: "abandoned", RunnerName: "runner-2", JobMessageBase: base(2, t0, time.Time{}, time.Time{}, time.Time{})}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	j2, err := db.JobByRequest(ctx, set.ID, 2)
+	if err != nil || j2.State != api.JobCompleted || j2.Result != "failed" || j2.InstanceID != vm1.ID {
+		t.Fatalf("after stale zero-FinishTime on timestamped completed job: job = %+v (err=%v)", j2, err)
+	}
+	// Reopen and cancel with zero FinishTime and empty RunnerName.
+	if err := w.record(ctx, &scaleset.RunnerScaleSetMessage{
+		MessageID:            62,
+		JobAvailableMessages: []*scaleset.JobAvailable{{JobMessageBase: base(2, t0.Add(11*time.Second), time.Time{}, time.Time{}, time.Time{})}},
+		JobAssignedMessages:  []*scaleset.JobAssigned{{JobMessageBase: base(2, t0.Add(11*time.Second), t0.Add(12*time.Second), time.Time{}, time.Time{})}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.record(ctx, &scaleset.RunnerScaleSetMessage{
+		MessageID:            63,
+		JobCompletedMessages: []*scaleset.JobCompleted{{Result: "canceled", RunnerName: "", JobMessageBase: base(2, t0.Add(11*time.Second), t0.Add(12*time.Second), time.Time{}, time.Time{})}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	j2, err = db.JobByRequest(ctx, set.ID, 2)
+	if err != nil || j2.State != api.JobCompleted || j2.Result != "canceled" {
+		t.Fatalf("after legitimate cancel: job = %+v (err=%v)", j2, err)
+	}
+}
+
+// source.sign stores only a SHA-256 fingerprint and zeroes the temporary
+// plaintext PEM slice. commandFingerprint separates commands unambiguously.
+func TestSourceKeyFingerprintAndZeroing(t *testing.T) {
+	t.Parallel()
+	g := githubtest.New(t)
+	keyBuf := append([]byte(nil), g.KeyPEM...)
+	want := keyFingerprint(g.KeyPEM)
+
+	s := &source{app: App{Name: "app", URL: g.URL, ClientID: githubtest.ClientID}}
+	s.sign(keyBuf, nil)
+	if s.badKey != "" || s.app.Signer == nil {
+		t.Fatalf("sign failed: badKey=%q signer=%v", s.badKey, s.app.Signer)
+	}
+	if s.key != want {
+		t.Fatalf("source.key fingerprint mismatch: got %x, want %x", s.key, want)
+	}
+	for i, b := range keyBuf {
+		if b != 0 {
+			t.Fatalf("keyBuf[%d] = %d, want zeroed", i, b)
+		}
+	}
+
+	c1 := commandFingerprint([]string{"kms-sign", "--key", "a"})
+	c2 := commandFingerprint([]string{"kms-sign", "--key", "b"})
+	c3 := commandFingerprint([]string{"kms-sign", "--key", "a"})
+	if c1 == c2 || c1 != c3 || c1 == want {
+		t.Fatalf("unexpected command fingerprints: c1=%x c2=%x c3=%x pem=%x", c1, c2, c3, want)
+	}
+}
+
+// Regression: disconnect() must not delete a disconnected App while a retired
+// (Gone) target still has scale sets that need cleanup or a running leave worker.
+func TestDisconnectWaitsForRetiredTarget(t *testing.T) {
+	t.Parallel()
+	db := storetest.Open(t)
+	ctx := t.Context()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	const appURL = "https://github.example"
+	const instID = int64(10)
+
+	app := &store.App{ID: "app_1", Name: "app", URL: appURL, ClientID: "Iv1.test", CreatedAt: time.Now(), Removed: time.Now()}
+	if err := db.PutApp(ctx, app); err != nil {
+		t.Fatal(err)
+	}
+	retired := &store.Target{
+		ID: "tgt_old", Kind: "github", App: "app", Name: "me/app",
+		URL: appURL + "/me/app#deleted-tgt_old", InstallationID: instID, Gone: true,
+	}
+	if err := db.PutTarget(ctx, retired); err != nil {
+		t.Fatal(err)
+	}
+	set := &store.ScaleSet{ID: "set_old", TargetID: retired.ID, Label: "linux", RemoteID: 42}
+	if err := db.PutScaleSet(ctx, set); err != nil {
+		t.Fatal(err)
+	}
+	box, err := secrets.Open(ctx, config.KeySource{File: filepath.Join(t.TempDir(), "master.key")}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := fleet.Open(ctx, db, box, fleet.Config{Sizes: sizes, Jobs: config.Jobs{MaxDuration: config.Duration(time.Hour), BootTimeout: config.Duration(5 * time.Minute)}}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Controller{DB: db, Box: box, Fleet: f, Sizes: sizes, HTTP: http.DefaultClient, Log: log}
+	c.init()
+	s := &source{
+		app:    App{Name: "app", URL: appURL, ClientID: "Iv1.test"},
+		stored: app,
+		known:  true,
+		rest:   &rest{},
+		places: map[int64]*place{
+			instID: {targetType: "User", known: true, usable: map[string]bool{"me/app": true}},
+		},
+	}
+	c.sources = []*source{s}
+
+	// Usable retired target with a scale set keeps the App.
+	if err := c.disconnect(ctx, []*store.Target{retired}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if apps, err := db.Apps(ctx); err != nil || len(apps) != 1 {
+		t.Fatalf("App was dropped while retired target still had a scale set: %+v err=%v", apps, err)
+	}
+
+	// Suspended installation or repo-list error also keeps the App.
+	s.places[instID].suspended = true
+	if err := c.disconnect(ctx, []*store.Target{retired}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if apps, err := db.Apps(ctx); err != nil || len(apps) != 1 {
+		t.Fatalf("App was dropped while retired target's installation was suspended: %+v err=%v", apps, err)
+	}
+	s.places[instID].suspended = false
+	s.places[instID].err = &Error{Status: http.StatusBadGateway}
+	if err := c.disconnect(ctx, []*store.Target{retired}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if apps, err := db.Apps(ctx); err != nil || len(apps) != 1 {
+		t.Fatalf("App was dropped while retired target's repo list failed: %+v err=%v", apps, err)
+	}
+	s.places[instID].err = nil
+
+	// Once the scale set is gone, a running leave worker still keeps the App.
+	if err := db.DeleteScaleSet(ctx, set.ID); err != nil {
+		t.Fatal(err)
+	}
+	leaveDuty := duty{source: s, target: retired.ID, name: retired.Name, installation: instID, label: "linux", leave: true}
+	c.running[leaveDuty] = &running{stop: func() {}, done: make(chan struct{})}
+	if err := c.disconnect(ctx, []*store.Target{retired}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if apps, err := db.Apps(ctx); err != nil || len(apps) != 1 {
+		t.Fatalf("App was dropped while retired target's leave worker was running: %+v err=%v", apps, err)
+	}
+
+	// Once both the scale set and leave worker are gone, the App is removed.
+	delete(c.running, leaveDuty)
+	if err := c.disconnect(ctx, []*store.Target{retired}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if apps, err := db.Apps(ctx); err != nil || len(apps) != 0 {
+		t.Fatalf("App was not removed after retired target finished cleaning up: %+v err=%v", apps, err)
+	}
+}
+
+// Regression: deferred RemoteID==0 rows of an installation marked unresolved
+// must neither be deleted nor promoted to leave while an existing worker for
+// that installation is retained; they are processed once the installation resolves.
+func TestArrangeDefersZeroRemoteDeleteForUnresolvedInstallation(t *testing.T) {
+	t.Parallel()
+	for _, promoteRemoteID := range []int{0, 123} {
+		t.Run(fmt.Sprintf("remoteID=%d", promoteRemoteID), func(t *testing.T) {
+			db := storetest.Open(t)
+			ctx := t.Context()
+			log := slog.New(slog.NewTextHandler(io.Discard, nil))
+			const appURL = "https://github.example"
+			const instID = int64(10)
+			box, err := secrets.Open(ctx, config.KeySource{File: filepath.Join(t.TempDir(), "master.key")}, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f, err := fleet.Open(ctx, db, box, fleet.Config{Sizes: sizes, Jobs: config.Jobs{MaxDuration: config.Duration(time.Hour), BootTimeout: config.Duration(5 * time.Minute)}}, log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tgtA, _, err := db.ResolveGitHubTarget(ctx, store.GitHubTargetInput{
+				Key: targetKey(appURL, true, 100), App: "app", Name: "ann/a", URL: appURL + "/ann/a", InstallationID: instID, NewID: "tgt_a",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Non-github target blocks resolving ann/block in the same installation.
+			if err := db.PutTarget(ctx, &store.Target{ID: "tgt_gl", Kind: "gitlab", Name: "block", URL: appURL + "/ann/block"}); err != nil {
+				t.Fatal(err)
+			}
+			setA := &store.ScaleSet{ID: "set_a", TargetID: tgtA.ID, Label: "linux", RemoteID: 0}
+			if err := db.PutScaleSet(ctx, setA); err != nil {
+				t.Fatal(err)
+			}
+			s := &source{
+				app:     App{Name: "app", URL: appURL, ClientID: "Iv1.test", Signer: scaleset.JWTProviderFunc(func(context.Context) (string, error) { return "tok", nil })},
+				policy:  config.Policy{Labels: []string{"other"}}, // linux removed
+				known:   true,
+				connect: make(chan struct{}, 1),
+				places: map[int64]*place{
+					instID: {
+						targetType: "User",
+						known:      true,
+						usable:     map[string]bool{"ann/a": true, "ann/block": true},
+						wanted:     []found{{100, "ann/a"}, {200, "ann/block"}},
+					},
+				},
+			}
+			c := &Controller{
+				DB: db, Box: box, Fleet: f, Sizes: sizes, Log: log,
+				HTTP: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+					return nil, context.Canceled
+				})},
+			}
+			c.init()
+			c.sources = []*source{s}
+			defer c.stop(func(duty) bool { return true })
+
+			wCtx, wStop := context.WithCancel(ctx)
+			wDone := make(chan struct{})
+			oldDuty := duty{source: s, target: tgtA.ID, name: tgtA.Name, installation: instID, label: "linux"}
+			c.running[oldDuty] = &running{stop: wStop, done: wDone}
+			go func() {
+				defer close(wDone)
+				<-wCtx.Done()
+			}()
+
+			// If promoteRemoteID != 0, persist it during c.stop (via an unrelated
+			// installation's worker stopping) so arrange saw RemoteID==0 at the top
+			// and placed setA in toDelete, then DB has RemoteID!=0 when toDelete runs.
+			if promoteRemoteID != 0 {
+				oCtx, oStop := context.WithCancel(ctx)
+				oDone := make(chan struct{})
+				otherDuty := duty{source: s, target: "tgt_other", name: "other", installation: instID + 1, label: "linux"}
+				c.running[otherDuty] = &running{stop: oStop, done: oDone}
+				go func() {
+					defer close(oDone)
+					<-oCtx.Done()
+					updated := *setA
+					updated.RemoteID = promoteRemoteID
+					_ = db.PutScaleSet(context.WithoutCancel(ctx), &updated)
+				}()
+			}
+			if err := c.arrange(ctx, []*store.Target{tgtA}); err == nil {
+				t.Fatal("expected unresolved target resolution error")
+			}
+			if c.running[oldDuty] == nil {
+				t.Fatal("retained worker was stopped despite unresolved installation")
+			}
+			leaveDuty := duty{source: s, target: tgtA.ID, name: tgtA.Name, installation: instID, label: "linux", leave: true}
+			if c.running[leaveDuty] != nil {
+				t.Fatal("leave worker was started while existing worker was retained")
+			}
+			got, err := db.ScaleSet(ctx, tgtA.ID, "linux")
+			if err != nil {
+				t.Fatalf("ScaleSet was deleted while installation was unresolved: %v", err)
+			}
+			if got.RemoteID != promoteRemoteID {
+				t.Fatalf("ScaleSet RemoteID = %d, want %d", got.RemoteID, promoteRemoteID)
+			}
+
+			// Next round after the failing target is removed (installation resolved):
+			// retained worker stops and the deferred row is deleted or promoted.
+			s.places[instID].wanted = []found{{100, "ann/a"}}
+			if err := c.arrange(ctx, []*store.Target{tgtA}); err != nil {
+				t.Fatal(err)
+			}
+			if c.running[oldDuty] != nil {
+				t.Fatal("old worker was not stopped after installation resolved")
+			}
+			if promoteRemoteID == 0 {
+				if _, err := db.ScaleSet(ctx, tgtA.ID, "linux"); !errors.Is(err, store.ErrNotFound) {
+					t.Fatalf("expected ScaleSet deleted after resolution, got %v", err)
+				}
+			} else {
+				if c.running[leaveDuty] == nil {
+					t.Fatal("expected leave worker started after resolution")
+				}
+			}
+		})
+	}
+}
+
+// Regression: zero-FinishTime stale completions for a pruned previous named
+// runner must not clobber a running attempt with a different known instance or
+// overwrite already completed jobs; same-message retry of Fleet.Finished still runs.
+func TestStaleZeroFinishTimePrunedRunner(t *testing.T) {
+	t.Parallel()
+	db := storetest.Open(t)
+	ctx := t.Context()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	box, err := secrets.Open(ctx, config.KeySource{File: filepath.Join(t.TempDir(), "master.key")}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := fleet.Open(ctx, db, box, fleet.Config{Sizes: sizes, Jobs: config.Jobs{MaxDuration: config.Duration(time.Hour), BootTimeout: config.Duration(5 * time.Minute)}}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tgt := &store.Target{ID: "tgt_1", Kind: "github", App: "app", Name: "acme", URL: "https://github.example/acme"}
+	if err := db.PutTarget(ctx, tgt); err != nil {
+		t.Fatal(err)
+	}
+	set := &store.ScaleSet{ID: "set_1", TargetID: tgt.ID, Label: "linux", RemoteID: 10}
+	if err := db.PutScaleSet(ctx, set); err != nil {
+		t.Fatal(err)
+	}
+	vm2, err := f.Launch(ctx, fleet.Launch{Purpose: api.PurposeGitHub, Size: "linux", TargetID: tgt.ID, ScaleSetID: set.ID, App: "app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Update(ctx, vm2.ID, func(i *store.Instance) {
+		i.Runner = "runner-2"
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c := &Controller{DB: db, Box: box, Fleet: f, Sizes: sizes, Log: log}
+	w := &worker{c: c, duty: duty{label: "linux"}, target: *tgt, set: set, log: log, lock: make(chan struct{}, 1), news: make(chan struct{}, 1)}
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	base := func(reqID int64) scaleset.JobMessageBase {
+		return scaleset.JobMessageBase{
+			RunnerRequestID: reqID, OwnerName: "acme", RepositoryName: "site",
+			JobDisplayName: "build", QueueTime: t0, ScaleSetAssignTime: t0.Add(time.Second), RunnerAssignTime: t0.Add(2 * time.Second),
+		}
+	}
+
+	// Start attempt 2 on vm2.
+	if err := w.record(ctx, &scaleset.RunnerScaleSetMessage{
+		MessageID:          10,
+		JobStartedMessages: []*scaleset.JobStarted{{RunnerName: "runner-2", JobMessageBase: base(1)}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Stale zero-FinishTime completion for pruned "runner-pruned" must not clobber vm2's running attempt.
+	if err := w.record(ctx, &scaleset.RunnerScaleSetMessage{
+		MessageID:            11,
+		JobCompletedMessages: []*scaleset.JobCompleted{{Result: "abandoned", RunnerName: "runner-pruned", JobMessageBase: base(1)}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	j, err := db.JobByRequest(ctx, set.ID, 1)
+	if err != nil || j.State != api.JobRunning || j.InstanceID != vm2.ID || j.Result != "" {
+		t.Fatalf("pruned runner clobbered running job: %+v err=%v", j, err)
+	}
+	if gotVM2, err := db.Instance(ctx, vm2.ID); err != nil || gotVM2.RunnerDone {
+		t.Fatalf("pruned runner called Fleet.Finished on vm2: %+v err=%v", gotVM2, err)
+	}
+
+	// Complete job 1 on vm2 with zero FinishTime, then verify pruned runner does not overwrite it.
+	if err := w.record(ctx, &scaleset.RunnerScaleSetMessage{
+		MessageID:            12,
+		JobCompletedMessages: []*scaleset.JobCompleted{{Result: "succeeded", RunnerName: "runner-2", JobMessageBase: base(1)}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.record(ctx, &scaleset.RunnerScaleSetMessage{
+		MessageID:            13,
+		JobCompletedMessages: []*scaleset.JobCompleted{{Result: "abandoned", RunnerName: "runner-pruned", JobMessageBase: base(1)}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	j, err = db.JobByRequest(ctx, set.ID, 1)
+	if err != nil || j.State != api.JobCompleted || j.Result != "succeeded" || j.InstanceID != vm2.ID {
+		t.Fatalf("pruned runner overwrote completed job: %+v err=%v", j, err)
+	}
+
+	// Already-completed job with zero LastFinishedAt and empty InstanceID must also not be overwritten.
+	if err := w.record(ctx, &scaleset.RunnerScaleSetMessage{
+		MessageID:            20,
+		JobCompletedMessages: []*scaleset.JobCompleted{{Result: "canceled", RunnerName: "", JobMessageBase: base(2)}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.record(ctx, &scaleset.RunnerScaleSetMessage{
+		MessageID:            21,
+		JobCompletedMessages: []*scaleset.JobCompleted{{Result: "abandoned", RunnerName: "runner-pruned", JobMessageBase: base(2)}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	j2, err := db.JobByRequest(ctx, set.ID, 2)
+	if err != nil || j2.State != api.JobCompleted || j2.Result != "canceled" || j2.InstanceID != "" {
+		t.Fatalf("pruned runner overwrote canceled job: %+v err=%v", j2, err)
+	}
+
+	// Same-message retry of Fleet.Finished must still succeed when PutJob already
+	// committed MessageID/jobMsgCompleted before Fleet.Finished failed.
+	vm3, err := f.Launch(ctx, fleet.Launch{Purpose: api.PurposeGitHub, Size: "linux", TargetID: tgt.ID, ScaleSetID: set.ID, App: "app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Update(ctx, vm3.ID, func(i *store.Instance) {
+		i.Runner = "runner-3"
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.record(ctx, &scaleset.RunnerScaleSetMessage{
+		MessageID:          30,
+		JobStartedMessages: []*scaleset.JobStarted{{RunnerName: "runner-3", JobMessageBase: base(3)}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	j3, err := db.JobByRequest(ctx, set.ID, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate PutJob having committed MessageID=31 (zero FinishTime) before Fleet.Finished ran.
+	j3.State = api.JobCompleted
+	j3.Result = "succeeded"
+	j3.LastMsgID = 31
+	j3.LastMsgParts = jobMsgCompleted
+	if err := db.PutJob(ctx, j3); err != nil {
+		t.Fatal(err)
+	}
+	// Force vm3 into a state where Finished hasn't run yet; retry of msg 31 must call Finished.
+	if err := w.record(ctx, &scaleset.RunnerScaleSetMessage{
+		MessageID:            31,
+		JobCompletedMessages: []*scaleset.JobCompleted{{Result: "succeeded", RunnerName: "runner-3", JobMessageBase: base(3)}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gotVM3, err := db.Instance(ctx, vm3.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !gotVM3.RunnerDone || gotVM3.FinishedAt.IsZero() {
+		t.Fatalf("same-message retry did not call Fleet.Finished on vm3: RunnerDone=%t FinishedAt=%v", gotVM3.RunnerDone, gotVM3.FinishedAt)
+	}
+}

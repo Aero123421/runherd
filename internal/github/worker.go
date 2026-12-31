@@ -858,12 +858,15 @@ func (w *worker) record(ctx context.Context, m *scaleset.RunnerScaleSetMessage) 
 		}
 		var finishInstance bool
 		if err := w.jobMsg(ctx, m.MessageID, jobMsgCompleted, j.JobMessageBase, seen, func(r *store.Job, already bool) bool {
+			if m.MessageID > 0 && r.LastMsgID > m.MessageID {
+				return false
+			}
 			if already {
 				// Retry Fleet.Finished only if this completion is still the job's current state.
 				finishInstance = instance != "" && r.State == api.JobCompleted && r.InstanceID == instance
 				return false
 			}
-			if staleCompletion(r, j.FinishTime) {
+			if staleCompletion(r, j.FinishTime, j.RunnerName, instance) {
 				// Retry Fleet.Finished only if this exact completion is still
 				// the job's current state (PutJob succeeded before Finished failed).
 				finishInstance = instance != "" && r.State == api.JobCompleted && r.InstanceID == instance && !j.FinishTime.IsZero() && r.LastFinishedAt.Equal(j.FinishTime)
@@ -925,7 +928,7 @@ func (w *worker) record(ctx context.Context, m *scaleset.RunnerScaleSetMessage) 
 		if err := w.jobMsg(ctx, m.MessageID, jobMsgStarted, j.JobMessageBase, seen, func(r *store.Job, already bool) bool {
 			jobID = r.ID
 			if already {
-				startInstance = instance != "" && r.State == api.JobRunning && r.InstanceID == instance
+				startInstance = instance != "" && (m.MessageID == 0 || r.LastMsgID == m.MessageID) && r.State == api.JobRunning && r.InstanceID == instance
 				return false
 			}
 			prevState, prevInst := r.State, r.InstanceID
@@ -966,9 +969,18 @@ func (w *worker) record(ctx context.Context, m *scaleset.RunnerScaleSetMessage) 
 }
 
 // staleCompletion reports whether a JobCompleted message belongs to an earlier
-// attempt than the latest GitHub completion timestamp already recorded.
-func staleCompletion(r *store.Job, finish time.Time) bool {
-	return !finish.IsZero() && !r.LastFinishedAt.IsZero() && !finish.After(r.LastFinishedAt)
+// attempt than the job's current recorded state.
+func staleCompletion(r *store.Job, finish time.Time, runnerName, instance string) bool {
+	if !finish.IsZero() {
+		return !r.LastFinishedAt.IsZero() && !finish.After(r.LastFinishedAt)
+	}
+	if r.State == api.JobRunning && r.InstanceID != "" {
+		return (instance != "" && instance != r.InstanceID) || (runnerName != "" && instance == "")
+	}
+	if r.State == api.JobCompleted {
+		return true
+	}
+	return false
 }
 
 // jobMsg creates or changes the record of one job, recording which phases of
@@ -994,7 +1006,7 @@ func (w *worker) jobMsg(ctx context.Context, msgID int, part uint8, m scaleset.J
 	firstForCall := seen[key] == msgUnseen
 	already := seen[key] == msgAlreadyDone
 	if firstForCall {
-		if !created && msgID > 0 && r.LastMsgID == msgID && r.LastMsgParts&part != 0 {
+		if !created && msgID > 0 && (r.LastMsgID > msgID || (r.LastMsgID == msgID && r.LastMsgParts&part != 0)) {
 			seen[key] = msgAlreadyDone
 			already = true
 		} else {

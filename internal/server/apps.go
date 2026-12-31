@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"net"
 	"net/http"
@@ -19,16 +20,44 @@ import (
 	"github.com/Aero123421/runherd/internal/store"
 )
 
+// appsRetryTTL bounds how long a traded manifest response stays cached for retries,
+// matching GitHub's manifest code lifetime.
+const appsRetryTTL = time.Hour
+
 // appsPart connects GitHub Apps at run time. It only keeps the list: the
 // controller works with every App on it, and takes one that was disconnected off
 // the list once nothing at GitHub needs its key any more.
 type appsPart struct {
 	mu sync.Mutex // held while an App is connected
-	// code is the last one that was traded, and made is what GitHub answered. It
-	// does that only once for each code, so this lets people try again when the App
-	// could not be saved.
-	code string
-	made github.CreatedApp
+	// codeHash identifies the last manifest code that was traded. While a save
+	// has not yet succeeded, made holds GitHub's answer so people can retry;
+	// once PutApp succeeds, made (including its PEM) is zeroed and only the
+	// saved identity fields remain for lost-response retries until TTL or disconnect.
+	codeHash      [32]byte
+	made          github.CreatedApp
+	madeURL       string
+	putUncertain  bool
+	saved         bool
+	savedID       string
+	savedURL      string
+	savedClientID string
+	at            time.Time
+}
+
+func appsCodeKey(address, code string) [32]byte {
+	return sha256.Sum256([]byte(address + "\x00" + code))
+}
+
+func (p *appsPart) clear() {
+	p.codeHash = [32]byte{}
+	p.made = github.CreatedApp{}
+	p.madeURL = ""
+	p.putUncertain = false
+	p.saved = false
+	p.savedID = ""
+	p.savedURL = ""
+	p.savedClientID = ""
+	p.at = time.Time{}
 }
 
 func (p *appsPart) open(ctx context.Context, s *Server) error { return nil }
@@ -107,12 +136,42 @@ func (s *Server) appsConnect(r *http.Request, who auth.Identity) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	again := p.code == address+" "+in.Code.Reveal()
+	if !p.at.IsZero() && time.Since(p.at) > appsRetryTTL {
+		p.clear()
+	}
+	codeKey := appsCodeKey(address, in.Code.Reveal())
+	again := (p.saved || p.made.ClientID != "") && p.codeHash == codeKey
 	if again {
+		matchURL, matchClientID := p.savedURL, p.savedClientID
+		if !p.saved {
+			matchURL, matchClientID = address, p.made.ClientID
+		}
 		for _, a := range stored {
-			if a.URL == address && a.ClientID == p.made.ClientID {
+			if a.URL == matchURL && a.ClientID == matchClientID {
+				wasUnsaved := !p.saved
+				if wasUnsaved {
+					p.made = github.CreatedApp{}
+					p.madeURL = ""
+					p.putUncertain = false
+					p.saved, p.savedID, p.savedURL, p.savedClientID = true, a.ID, a.URL, a.ClientID
+				}
+				if !a.Removed.IsZero() {
+					p.clear()
+					return nil, httpjson.Errorf(api.CodeConflict, "this GitHub App was already connected and removed; create a new App to connect it again")
+				}
+				if wasUnsaved {
+					s.github.Refresh()
+				}
 				return appsView(a, 0), nil // the answer to the first request got lost
 			}
+		}
+		if p.saved {
+			p.clear()
+			return nil, httpjson.Errorf(api.CodeConflict, "this GitHub App was already connected and removed; create a new App to connect it again")
+		}
+		if p.putUncertain {
+			p.clear()
+			return nil, httpjson.Errorf(api.CodeConflict, "this GitHub App's previous save had an unknown outcome and it is not present; check the list of Apps or create a new App to connect it again")
 		}
 	}
 	if err := s.appsVacant(stored, name); err != nil {
@@ -129,7 +188,8 @@ func (s *Server) appsConnect(r *http.Request, who auth.Identity) (any, error) {
 		if err != nil {
 			return nil, appsTradeError(err)
 		}
-		p.code, p.made = address+" "+in.Code.Reveal(), made
+		p.clear()
+		p.codeHash, p.made, p.madeURL, p.at = codeKey, made, address, time.Now()
 	}
 	// Once GitHub has answered, the key must not get lost because nobody waits.
 	ctx := context.WithoutCancel(reqCtx)
@@ -144,15 +204,25 @@ func (s *Server) appsConnect(r *http.Request, who auth.Identity) (any, error) {
 			a.Name += "-" + strconv.FormatInt(a.AppID, 10)
 		}
 	}
-	if a.KeySealed, err = s.box.Seal("app/"+a.ID, []byte(p.made.PEM.Reveal())); err != nil {
+	pemBytes := []byte(p.made.PEM.Reveal())
+	a.KeySealed, err = s.box.Seal("app/"+a.ID, pemBytes)
+	clear(pemBytes)
+	if err != nil {
 		return nil, err
 	}
 	if err := s.audit(ctx, who, "app.connect", a.Name, map[string]any{"id": a.ID, "url": a.URL, "client_id": a.ClientID}); err != nil {
 		return nil, err
 	}
 	if err := s.db.PutApp(ctx, a); err != nil {
+		if errors.Is(err, store.ErrCommitUncertain) {
+			p.putUncertain = true
+		}
 		return nil, err
 	}
+	p.made = github.CreatedApp{}
+	p.madeURL = ""
+	p.putUncertain = false
+	p.saved, p.savedID, p.savedURL, p.savedClientID = true, a.ID, a.URL, a.ClientID
 	s.github.Refresh()
 	return appsView(a, 0), nil
 }
@@ -202,7 +272,8 @@ func (s *Server) appsDisconnect(r *http.Request, who auth.Identity) (any, error)
 	if at < 0 {
 		return nil, httpjson.Errorf(api.CodeNotFound, "there is no connected GitHub App with this ID; one from the configuration file has to be removed there")
 	}
-	if a := stored[at]; a.Removed.IsZero() {
+	a := stored[at]
+	if a.Removed.IsZero() {
 		if err := s.audit(r.Context(), who, "app.disconnect", a.Name, map[string]any{"id": a.ID}); err != nil {
 			return nil, err
 		}
@@ -211,6 +282,11 @@ func (s *Server) appsDisconnect(r *http.Request, who auth.Identity) (any, error)
 			return nil, err
 		}
 	}
+	s.apps.mu.Lock()
+	if s.apps.savedID == a.ID || (s.apps.savedURL == a.URL && s.apps.savedClientID == a.ClientID) || (s.apps.made.ClientID != "" && s.apps.made.ClientID == a.ClientID && (s.apps.madeURL == "" || s.apps.madeURL == a.URL)) {
+		s.apps.clear()
+	}
+	s.apps.mu.Unlock()
 	s.github.Refresh()
 	return nil, nil
 }

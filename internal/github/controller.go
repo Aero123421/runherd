@@ -3,6 +3,7 @@ package github
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -267,7 +268,7 @@ func (c *Controller) load(ctx context.Context) error {
 		}
 		s := &source{app: App{Name: g.Name, URL: g.URL, ClientID: g.ClientID}, policy: g.Policy}
 		if len(g.SignCommand) > 0 {
-			s.app.Signer, s.key = CommandSigner(g.ClientID, g.SignCommand), strings.Join(g.SignCommand, "\x00")
+			s.app.Signer, s.key = CommandSigner(g.ClientID, g.SignCommand), commandFingerprint(g.SignCommand)
 		} else {
 			key, err := os.ReadFile(g.PrivateKeyFile)
 			s.sign(key, err)
@@ -337,12 +338,18 @@ func (c *Controller) arrange(ctx context.Context, targets []*store.Target) error
 	unresolved := map[instKey]bool{}
 	unresolvedApp := map[string]bool{}
 	retired := map[string]bool{}
+	type pendingDelete struct {
+		d   duty
+		t   store.Target
+		set *store.ScaleSet
+	}
+	var toDelete []pendingDelete
 	leave := func(d duty, t *store.Target, set *store.ScaleSet) {
 		d.label, d.leave = set.Label, true
 		if set.RemoteID != 0 {
 			duties[d] = *t
-		} else if err := c.DB.DeleteScaleSet(ctx, set.ID); err != nil { // it only held an error
-			errs = append(errs, err)
+		} else {
+			toDelete = append(toDelete, pendingDelete{d: d, t: *t, set: set})
 		}
 	}
 	for _, s := range c.sources {
@@ -409,6 +416,23 @@ func (c *Controller) arrange(ctx context.Context, targets []*store.Target) error
 		}
 		if t.Gone {
 			idle[t.ID] = true // its worker may have started VMs until it stopped
+			// Retired targets (replaced by a different immutable GitHub ID)
+			// must leave their old scale sets so the replacement target is not
+			// permanently blocked by foreign(). Clean up using the live URL
+			// rather than the #deleted-<id> fragment stored on the retired row.
+			if (retired[t.ID] || isRetiredTarget(t)) && len(sets[t.ID]) > 0 {
+				if n := slices.IndexFunc(c.sources, func(s *source) bool { return s.app.Name == t.App }); n >= 0 {
+					s := c.sources[n]
+					p := s.places[t.InstallationID]
+					if s.known && p != nil && !p.suspended && (!isRepo(t.Name) || (p.known && p.err == nil && p.usable[t.Name])) {
+						lt := *t
+						lt.URL = s.app.URL + "/" + t.Name
+						for _, set := range sets[t.ID] {
+							leave(duty{source: s, target: t.ID, name: t.Name, installation: t.InstallationID}, &lt, set)
+						}
+					}
+				}
+			}
 			continue
 		}
 		var s *source
@@ -451,14 +475,39 @@ func (c *Controller) arrange(ctx context.Context, targets []*store.Target) error
 		}
 		t.Gone = true
 	}
-	// Stop removed workers before ending idle VMs, and recheck state under the
-	// fleet lock so a job that started just in time is never killed.
+	// Stop removed workers before ending idle VMs or deleting RemoteID==0 scale
+	// set rows, and recheck state so a job or remote creation that finished just
+	// in time is never killed or orphaned.
 	c.stop(func(d duty) bool {
 		if _, ok := duties[d]; ok {
 			return false
 		}
 		return !unresolved[instKey{d.source.app.Name, d.installation}]
 	})
+	for _, item := range toDelete {
+		if unresolved[instKey{item.d.source.app.Name, item.d.installation}] {
+			continue
+		}
+		cur, err := c.DB.ScaleSet(ctx, item.t.ID, item.set.Label)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if cur.ID != item.set.ID {
+			continue
+		}
+		if cur.RemoteID != 0 {
+			// The worker persisted a remote ID (or creating marker) while stopping.
+			duties[item.d] = item.t
+			continue
+		}
+		if err := c.DB.DeleteScaleSet(ctx, cur.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
+			errs = append(errs, err)
+		}
+	}
 	for _, i := range c.Fleet.Instances(func(i *store.Instance) bool { return idle[i.TargetID] && !i.HadJob() }) {
 		targetID := i.TargetID
 		err := c.Fleet.EndIf(ctx, i.ID, "the GitHub App cannot be used there any more", func(cur *store.Instance) bool {
@@ -504,6 +553,12 @@ func (c *Controller) disconnect(ctx context.Context, targets []*store.Target, un
 			continue
 		}
 		left := slices.ContainsFunc(targets, func(t *store.Target) bool { return t.App == s.app.Name && !t.Gone })
+		if !left && s.known {
+			var err error
+			if left, err = c.retiredNeedsApp(ctx, s, targets); err != nil {
+				return err
+			}
+		}
 		status := 0
 		if s.err != nil {
 			status, _ = said(s.err)
@@ -518,6 +573,41 @@ func (c *Controller) disconnect(ctx context.Context, targets []*store.Target, un
 		}
 	}
 	return nil
+}
+
+func (c *Controller) retiredNeedsApp(ctx context.Context, s *source, targets []*store.Target) (bool, error) {
+	for d := range c.running {
+		if d.source != nil && d.source.app.Name == s.app.Name {
+			return true, nil
+		}
+	}
+	var retiredTargets []*store.Target
+	for _, t := range targets {
+		if t.App != s.app.Name || !isRetiredTarget(t) {
+			continue
+		}
+		p := s.places[t.InstallationID]
+		if p != nil && (p.suspended || !isRepo(t.Name) || !p.known || p.err != nil || p.usable[t.Name]) {
+			retiredTargets = append(retiredTargets, t)
+		}
+	}
+	if len(retiredTargets) == 0 {
+		return false, nil
+	}
+	sets, err := c.DB.ScaleSets(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, t := range retiredTargets {
+		if slices.ContainsFunc(sets, func(set *store.ScaleSet) bool { return set.TargetID == t.ID }) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func isRetiredTarget(t *store.Target) bool {
+	return t.Gone && strings.HasSuffix(t.URL, "#deleted-"+t.ID)
 }
 
 func targetKey(appURL string, repo bool, id int64) string {
@@ -639,8 +729,8 @@ func (c *Controller) stop(match func(duty) bool) {
 // source is a GitHub App and what GitHub last said about it.
 type source struct {
 	app     App
-	key     string // tells whether the credentials have changed
-	badKey  string // why the key that is there now is of no use
+	key     [32]byte // SHA-256 fingerprint telling whether the credentials have changed
+	badKey  string   // why the key that is there now is of no use
 	policy  config.Policy
 	stored  *store.App // nil for an App from the configuration file
 	rest    *rest      // nil when the App has no usable key
@@ -707,9 +797,31 @@ type checked struct {
 
 func (s *source) removed() bool { return s.stored != nil && !s.stored.Removed.IsZero() }
 
+func commandFingerprint(cmd []string) [32]byte {
+	h := sha256.New()
+	h.Write([]byte("cmd\x00"))
+	for _, part := range cmd {
+		h.Write([]byte(part))
+		h.Write([]byte{0})
+	}
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+func keyFingerprint(key []byte) [32]byte {
+	h := sha256.New()
+	h.Write([]byte("pem\x00"))
+	h.Write(key)
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
 func (s *source) sign(key []byte, err error) {
+	defer clear(key)
 	if err == nil {
-		s.key = string(key)
+		s.key = keyFingerprint(key)
 		s.app.Signer, err = KeySigner(s.app.ClientID, key)
 	}
 	if err != nil {

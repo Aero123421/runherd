@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -635,4 +636,189 @@ func TestJoinPreservesHalfClose(t *testing.T) {
 			t.Fatal("Join hung on non-half-close pipes")
 		}
 	})
+}
+
+// Increase racing with Update must keep the existing machine so its
+// listener, context, and ConnectInfo address are never leaked or replaced.
+func TestIncreaseUpdateRacePreservesMachine(t *testing.T) {
+	t.Parallel()
+
+	t.Run("preserves listener and address after ConnectInfo", func(t *testing.T) {
+		f := newFake(t, 1)
+		var hold atomic.Bool
+		created := make(chan struct{})
+		release := make(chan struct{})
+		orig := f.handler(0)
+		mux := http.NewServeMux()
+		const path = "/api/v1/gitlab/instances"
+		mux.HandleFunc("GET "+path, orig.ServeHTTP)
+		mux.HandleFunc("DELETE "+path+"/{id}", orig.ServeHTTP)
+		mux.HandleFunc("GET "+path+"/{id}/ssh", orig.ServeHTTP)
+		mux.HandleFunc("POST "+path, func(w http.ResponseWriter, r *http.Request) {
+			if !hold.Load() {
+				orig.ServeHTTP(w, r)
+				return
+			}
+			// Record response into a buffer after the VM is created on the server,
+			// then hold the HTTP reply until Update and ConnectInfo have run.
+			rec := &bufferedResponseWriter{header: make(http.Header)}
+			orig.ServeHTTP(rec, r)
+			close(created)
+			<-release
+			for k, vals := range rec.header {
+				for _, v := range vals {
+					w.Header().Add(k, v)
+				}
+			}
+			if rec.status != 0 {
+				w.WriteHeader(rec.status)
+			}
+			_, _ = w.Write(rec.body)
+		})
+		f.servers[0].Config.Handler = mux
+
+		g := f.plugin(provider.Settings{})
+		hold.Store(true)
+		incDone := make(chan error, 1)
+		go func() {
+			n, err := g.Increase(t.Context(), 1)
+			if err == nil && n != 1 {
+				err = fmt.Errorf("Increase returned %d, want 1", n)
+			}
+			incDone <- err
+		}()
+
+		select {
+		case <-created:
+		case <-time.After(5 * time.Second):
+			t.Fatal("POST did not reach server")
+		}
+
+		// Update #1 discovers vm1 (found=true); Update #2 reports it to fleeting (found=false).
+		f.sees(g)
+		f.sees(g, "vm1 creating")
+		beforeInfo, err := g.ConnectInfo(t.Context(), "vm1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		g.mu.Lock()
+		beforeVM := g.vms["vm1"]
+		g.mu.Unlock()
+		if beforeVM == nil || beforeVM.listener == nil {
+			t.Fatalf("expected existing machine with listener, got %+v", beforeVM)
+		}
+
+		close(release)
+		if err := <-incDone; err != nil {
+			t.Fatal(err)
+		}
+
+		g.mu.Lock()
+		afterVM := g.vms["vm1"]
+		g.mu.Unlock()
+		if afterVM != beforeVM {
+			t.Fatalf("Increase overwrote existing *machine (before=%p, after=%p)", beforeVM, afterVM)
+		}
+		if afterVM.found {
+			t.Fatal("expected vm.found to remain false after Increase")
+		}
+		afterInfo, err := g.ConnectInfo(t.Context(), "vm1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if afterInfo.InternalAddr != beforeInfo.InternalAddr {
+			t.Fatalf("ConnectInfo address changed from %s to %s", beforeInfo.InternalAddr, afterInfo.InternalAddr)
+		}
+
+		if err := g.Shutdown(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if c, err := net.DialTimeout("tcp", beforeInfo.InternalAddr, 200*time.Millisecond); err == nil {
+			c.Close()
+			t.Fatalf("original listener %s still accepting connections after Shutdown", beforeInfo.InternalAddr)
+		}
+	})
+
+	t.Run("clears found flag when Update #1 ran before Increase returned", func(t *testing.T) {
+		f := newFake(t, 1)
+		var hold atomic.Bool
+		created := make(chan struct{})
+		release := make(chan struct{})
+		orig := f.handler(0)
+		mux := http.NewServeMux()
+		const path = "/api/v1/gitlab/instances"
+		mux.HandleFunc("GET "+path, orig.ServeHTTP)
+		mux.HandleFunc("DELETE "+path+"/{id}", orig.ServeHTTP)
+		mux.HandleFunc("GET "+path+"/{id}/ssh", orig.ServeHTTP)
+		mux.HandleFunc("POST "+path, func(w http.ResponseWriter, r *http.Request) {
+			if !hold.Load() {
+				orig.ServeHTTP(w, r)
+				return
+			}
+			rec := &bufferedResponseWriter{header: make(http.Header)}
+			orig.ServeHTTP(rec, r)
+			close(created)
+			<-release
+			for k, vals := range rec.header {
+				for _, v := range vals {
+					w.Header().Add(k, v)
+				}
+			}
+			if rec.status != 0 {
+				w.WriteHeader(rec.status)
+			}
+			_, _ = w.Write(rec.body)
+		})
+		f.servers[0].Config.Handler = mux
+
+		g := f.plugin(provider.Settings{})
+		hold.Store(true)
+		incDone := make(chan error, 1)
+		go func() {
+			n, err := g.Increase(t.Context(), 1)
+			if err == nil && n != 1 {
+				err = fmt.Errorf("Increase returned %d, want 1", n)
+			}
+			incDone <- err
+		}()
+		select {
+		case <-created:
+		case <-time.After(5 * time.Second):
+			t.Fatal("POST did not reach server")
+		}
+		// Only Update #1 runs, so vm.found is true when Increase merges.
+		f.sees(g)
+		g.mu.Lock()
+		beforeVM := g.vms["vm1"]
+		if beforeVM == nil || !beforeVM.found {
+			g.mu.Unlock()
+			t.Fatalf("expected discovered machine with found=true, got %+v", beforeVM)
+		}
+		g.mu.Unlock()
+
+		close(release)
+		if err := <-incDone; err != nil {
+			t.Fatal(err)
+		}
+		g.mu.Lock()
+		afterVM := g.vms["vm1"]
+		found := afterVM != nil && afterVM.found
+		g.mu.Unlock()
+		if afterVM != beforeVM || found {
+			t.Fatalf("got vm=%p (want %p), found=%t (want false)", afterVM, beforeVM, found)
+		}
+	})
+}
+
+type bufferedResponseWriter struct {
+	header http.Header
+	status int
+	body   []byte
+}
+
+func (w *bufferedResponseWriter) Header() http.Header  { return w.header }
+func (w *bufferedResponseWriter) WriteHeader(code int) { w.status = code }
+func (w *bufferedResponseWriter) Write(p []byte) (int, error) {
+	w.body = append(w.body, p...)
+	return len(p), nil
 }
