@@ -2,40 +2,99 @@ package server
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io/fs"
 	"net"
 	"net/http"
-	"os"
 	"path"
 	"path/filepath"
 	"strings"
-	"syscall"
-	"time"
+	"sync"
 
 	"github.com/Aero123421/runherd/internal/api"
 	"github.com/Aero123421/runherd/internal/auth"
 	"github.com/Aero123421/runherd/internal/httpjson"
 )
 
-// socket serves the admin API on admin.sock in the data directory. Whoever may
-// open it is an administrator, so the command line works on this machine without
-// any setup.
+const (
+	adminSocketName    = "admin.sock"
+	adminSocketMaxPath = 103 // macOS sun_path limit (others allow a few more)
+)
+
+// adminConn carries the verified local peer identity for an accepted admin
+// socket connection.
+type adminConn struct {
+	net.Conn
+	peer string
+}
+
+// adminListener verifies each peer before returning the connection and fails
+// closed on verification errors or unauthorized peers.
+type adminListener struct {
+	net.Listener
+	verify     func(net.Conn) (string, error)
+	closeExtra func()
+	closeOnce  sync.Once
+}
+
+func (l *adminListener) Accept() (net.Conn, error) {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		if l.verify == nil {
+			_ = c.Close()
+			continue
+		}
+		peer, err := l.verify(c)
+		if err != nil || peer == "" {
+			_ = c.Close()
+			continue
+		}
+		return &adminConn{Conn: c, peer: peer}, nil
+	}
+}
+
+func (l *adminListener) Close() error {
+	err := l.Listener.Close()
+	l.closeOnce.Do(func() {
+		if l.closeExtra != nil {
+			l.closeExtra()
+		}
+	})
+	return err
+}
+
+// socket serves the admin API on admin.sock in the data directory. Only the
+// verified local service account (or root / Administrators) is granted access.
 func (p *adminPart) socket(ctx context.Context, s *Server) {
 	admin := p.api()
-	p.keep(ctx, s, "admin.sock", func() (net.Listener, error) { return adminListen(ctx, s.cfg.DataDir) }, &http.Server{
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// Don't let ServeMux redirect a local command outside the admin API.
-			if !strings.HasPrefix(path.Clean(r.URL.Path), "/api/v1/") {
-				http.NotFound(w, r)
-				return
-			}
-			admin.ServeHTTP(w, r)
-		}),
+	p.keep(ctx, s, adminSocketName, func() (net.Listener, error) { return adminListen(ctx, s.cfg.DataDir) }, &http.Server{
+		Handler: adminSocketHandler(admin),
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
-			return auth.With(ctx, auth.Identity{Name: "local:" + adminPeer(c), Role: api.RoleAdmin})
+			ac, ok := c.(*adminConn)
+			if !ok || ac.peer == "" {
+				return ctx
+			}
+			return auth.With(ctx, auth.Identity{Name: "local:" + ac.peer, Role: api.RoleAdmin})
 		},
+	})
+}
+
+func adminSocketHandler(admin http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Fail closed if a request ever reaches the socket handler without a
+		// verified local peer identity attached by ConnContext.
+		if _, ok := auth.From(r.Context()); !ok {
+			http.Error(w, "unauthorized local peer", http.StatusUnauthorized)
+			return
+		}
+		// Don't let ServeMux redirect a local command outside the admin API.
+		if !strings.HasPrefix(path.Clean(r.URL.Path), "/api/v1/") {
+			http.NotFound(w, r)
+			return
+		}
+		admin.ServeHTTP(w, r)
 	})
 }
 
@@ -59,34 +118,12 @@ func (p *adminPart) api() *http.ServeMux {
 	return mux
 }
 
-// adminListen opens the socket for the server's own user only. dir is closed to
-// others, which is all that counts on Windows.
+// adminListen opens the local admin channel restricted to the server's own
+// account and local system administrators.
 func adminListen(ctx context.Context, dir string) (net.Listener, error) {
-	// macOS has room for 103 characters, the others for a few more.
-	const name, longest = "admin.sock", 103
-	path := filepath.Join(dir, name)
-	if len(path) > longest {
-		return nil, fmt.Errorf("%s is too long for the name of a socket; choose a data_dir with up to %d characters", path, longest-len(name)-1)
+	p := filepath.Join(dir, adminSocketName)
+	if len(p) > adminSocketMaxPath {
+		return nil, fmt.Errorf("%s is too long for the name of a socket; choose a data_dir with up to %d characters", p, adminSocketMaxPath-len(adminSocketName)-1)
 	}
-	dialer := net.Dialer{Timeout: time.Second}
-	c, err := dialer.DialContext(ctx, "unix", path)
-	if err == nil {
-		c.Close()
-	}
-	if err == nil || os.IsTimeout(err) || errors.Is(err, syscall.EAGAIN) {
-		return nil, fmt.Errorf("another server answers on %s", path)
-	}
-	// A server that was killed leaves its socket behind.
-	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return nil, err
-	}
-	l, err := (&net.ListenConfig{}).Listen(ctx, "unix", path)
-	if err != nil {
-		return nil, err
-	}
-	if err := os.Chmod(path, 0o600); err != nil {
-		l.Close()
-		return nil, err
-	}
-	return l, nil
+	return adminListenPlatform(ctx, dir, adminSocketName)
 }

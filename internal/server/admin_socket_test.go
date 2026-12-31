@@ -4,14 +4,18 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/user"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -103,3 +107,261 @@ func TestAdminSocketPath(t *testing.T) {
 		t.Errorf("a long path: %v", err)
 	}
 }
+
+func TestAdminSocketPeerVerification(t *testing.T) {
+	t.Run("same uid allowed", func(t *testing.T) {
+		self := uint32(os.Geteuid())
+		peer, err := adminVerifyPeerWith(nil, self, func(net.Conn) (uint32, error) { return self, nil })
+		if err != nil || peer == "" || peer == "unknown" {
+			t.Fatalf("peer=%q, err=%v; want verified peer name", peer, err)
+		}
+	})
+
+	t.Run("root allowed for non-root service", func(t *testing.T) {
+		peer, err := adminVerifyPeerWith(nil, 1000, func(net.Conn) (uint32, error) { return 0, nil })
+		if err != nil || peer == "" || peer == "unknown" {
+			t.Fatalf("peer=%q, err=%v; want verified root peer", peer, err)
+		}
+	})
+
+	t.Run("different non-root uid rejected", func(t *testing.T) {
+		peer, err := adminVerifyPeerWith(nil, 1000, func(net.Conn) (uint32, error) { return 1001, nil })
+		if err == nil || peer != "" {
+			t.Fatalf("peer=%q, err=%v; want rejection", peer, err)
+		}
+	})
+
+	t.Run("peer lookup error fails closed", func(t *testing.T) {
+		peer, err := adminVerifyPeerWith(nil, 1000, func(net.Conn) (uint32, error) { return 0, errors.New("boom") })
+		if err == nil || peer != "" {
+			t.Fatalf("peer=%q, err=%v; want rejection on error", peer, err)
+		}
+	})
+
+	t.Run("non-unix conn fails closed", func(t *testing.T) {
+		a, b := net.Pipe()
+		defer a.Close()
+		defer b.Close()
+		if _, err := adminPeerUID(a); err == nil {
+			t.Fatal("expected error for non-unix connection")
+		}
+	})
+
+	t.Run("listener closes rejected peers and keeps serving", func(t *testing.T) {
+		base := &stubListener{conns: make(chan net.Conn, 4)}
+		bad1, bad1Srv := net.Pipe()
+		bad2, bad2Srv := net.Pipe()
+		good, goodSrv := net.Pipe()
+		defer bad1.Close()
+		defer bad2.Close()
+		defer good.Close()
+		adminCheck(t, bad1.SetReadDeadline(time.Now().Add(time.Second)))
+		adminCheck(t, bad2.SetReadDeadline(time.Now().Add(time.Second)))
+
+		calls := 0
+		l := &adminListener{
+			Listener: base,
+			verify: func(net.Conn) (string, error) {
+				calls++
+				switch calls {
+				case 1:
+					return "", errors.New("peer cred error")
+				case 2:
+					return "", errors.New("unauthorized uid")
+				default:
+					return "operator", nil
+				}
+			},
+		}
+		base.conns <- bad1Srv
+		base.conns <- bad2Srv
+		base.conns <- goodSrv
+
+		got, err := l.Accept()
+		if err != nil {
+			t.Fatalf("Accept: %v", err)
+		}
+		defer got.Close()
+		ac, ok := got.(*adminConn)
+		if !ok || ac.peer != "operator" {
+			t.Fatalf("got %T (%+v), want *adminConn{peer:operator}", got, got)
+		}
+		var buf [1]byte
+		if _, err := bad1.Read(buf[:]); !errors.Is(err, io.EOF) {
+			t.Errorf("rejected peer 1 read err = %v, want io.EOF", err)
+		}
+		if _, err := bad2.Read(buf[:]); !errors.Is(err, io.EOF) {
+			t.Errorf("rejected peer 2 read err = %v, want io.EOF", err)
+		}
+	})
+
+	t.Run("handler fails closed without verified peer context", func(t *testing.T) {
+		called := false
+		h := adminSocketHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			called = true
+			w.WriteHeader(http.StatusOK)
+		}))
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/whoami", nil)
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized || called {
+			t.Fatalf("code=%d called=%v; want 401 and handler not called", rec.Code, called)
+		}
+	})
+}
+
+func TestAdminSocketCreationSafeguards(t *testing.T) {
+	t.Run("rejects symlink data directory", func(t *testing.T) {
+		realDir := t.TempDir()
+		linkDir := filepath.Join(t.TempDir(), "link")
+		adminCheck(t, os.Symlink(realDir, linkDir))
+		if _, err := adminListen(t.Context(), linkDir); err == nil {
+			t.Fatal("expected symlink data_dir to be rejected")
+		}
+	})
+
+	t.Run("rejects group or world accessible data directory", func(t *testing.T) {
+		for _, mode := range []os.FileMode{0o755, 0o750, 0o705, 0o710, 0o701} {
+			dir := t.TempDir()
+			adminCheck(t, os.Chmod(dir, mode))
+			if _, err := adminListen(t.Context(), dir); err == nil {
+				t.Errorf("mode %04o: expected error, got nil", mode)
+			}
+		}
+	})
+
+	t.Run("rejects regular file at admin.sock without deleting it", func(t *testing.T) {
+		dir := t.TempDir()
+		p := filepath.Join(dir, adminSocketName)
+		adminCheck(t, os.WriteFile(p, []byte("keep"), 0o600))
+		if _, err := adminListen(t.Context(), dir); err == nil {
+			t.Fatal("expected regular file to be rejected")
+		}
+		if b, err := os.ReadFile(p); err != nil || string(b) != "keep" {
+			t.Fatalf("regular file was modified or removed: %q, %v", b, err)
+		}
+	})
+
+	t.Run("rejects symlink at admin.sock without deleting symlink or target", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(t.TempDir(), "target")
+		adminCheck(t, os.WriteFile(target, []byte("keep"), 0o600))
+		p := filepath.Join(dir, adminSocketName)
+		adminCheck(t, os.Symlink(target, p))
+		if _, err := adminListen(t.Context(), dir); err == nil {
+			t.Fatal("expected symlink to be rejected")
+		}
+		if info, err := os.Lstat(p); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("symlink was removed or replaced: %v, %v", info, err)
+		}
+		if b, err := os.ReadFile(target); err != nil || string(b) != "keep" {
+			t.Fatalf("target was modified or removed: %q, %v", b, err)
+		}
+	})
+
+	t.Run("rejects directory and fifo at admin.sock without deleting them", func(t *testing.T) {
+		dir := t.TempDir()
+		p := filepath.Join(dir, adminSocketName)
+		adminCheck(t, os.Mkdir(p, 0o700))
+		if _, err := adminListen(t.Context(), dir); err == nil {
+			t.Fatal("expected directory to be rejected")
+		}
+		if info, err := os.Lstat(p); err != nil || !info.IsDir() {
+			t.Fatalf("directory was removed or replaced: %v, %v", info, err)
+		}
+		adminCheck(t, os.Remove(p))
+		adminCheck(t, syscall.Mkfifo(p, 0o600))
+		if _, err := adminListen(t.Context(), dir); err == nil {
+			t.Fatal("expected fifo to be rejected")
+		}
+		if info, err := os.Lstat(p); err != nil || info.Mode()&os.ModeNamedPipe == 0 {
+			t.Fatalf("fifo was removed or replaced: %v, %v", info, err)
+		}
+	})
+
+	t.Run("mode is 0600 even under permissive umask and close preserves replacement", func(t *testing.T) {
+		defer syscall.Umask(syscall.Umask(0o000))
+		dir := t.TempDir()
+		adminCheck(t, os.Chmod(dir, 0o700))
+		l, err := adminListen(t.Context(), dir)
+		adminCheck(t, err)
+		p := filepath.Join(dir, adminSocketName)
+		info, err := os.Lstat(p)
+		adminCheck(t, err)
+		if info.Mode() != os.ModeSocket|0o600 {
+			t.Fatalf("mode = %v, want %v", info.Mode(), os.ModeSocket|0o600)
+		}
+		entries, err := os.ReadDir(dir)
+		adminCheck(t, err)
+		if len(entries) != 1 || entries[0].Name() != adminSocketName {
+			t.Fatalf("unexpected entries in dir: %v", entries)
+		}
+		// Simulate another process replacing admin.sock with a different file.
+		adminCheck(t, os.Remove(p))
+		adminCheck(t, os.WriteFile(p, []byte("replacement"), 0o600))
+		adminCheck(t, l.Close())
+		if b, err := os.ReadFile(p); err != nil || string(b) != "replacement" {
+			t.Fatalf("Close removed replaced file: %q, %v", b, err)
+		}
+	})
+
+	t.Run("stale socket is replaced and cleaned up on close", func(t *testing.T) {
+		dir := t.TempDir()
+		adminCheck(t, os.Chmod(dir, 0o700))
+		p := filepath.Join(dir, adminSocketName)
+		old, err := net.ListenUnix("unix", &net.UnixAddr{Name: p})
+		adminCheck(t, err)
+		old.SetUnlinkOnClose(false)
+		adminCheck(t, old.Close())
+
+		l, err := adminListen(t.Context(), dir)
+		adminCheck(t, err)
+		info, err := os.Lstat(p)
+		adminCheck(t, err)
+		if info.Mode() != os.ModeSocket|0o600 {
+			t.Fatalf("mode = %v, want %v", info.Mode(), os.ModeSocket|0o600)
+		}
+		adminCheck(t, l.Close())
+		if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("socket remained after Close: %v", err)
+		}
+	})
+}
+
+func TestAdminSocketMaxPathStaging(t *testing.T) {
+	base := t.TempDir()
+	maxDir := adminSocketMaxPath - len(adminSocketName) - 1
+	if len(base) >= maxDir {
+		t.Skipf("temp dir %q already exceeds maxDir %d", base, maxDir)
+	}
+	dir := base
+	for len(dir) < maxDir {
+		rem := maxDir - len(dir) - 1
+		if rem <= 0 {
+			break
+		}
+		seg := strings.Repeat("a", min(rem, 16))
+		dir = filepath.Join(dir, seg)
+	}
+	if len(dir) != maxDir {
+		t.Skipf("could not construct exact length %d path (got %d)", maxDir, len(dir))
+	}
+	adminCheck(t, os.MkdirAll(dir, 0o700))
+	l, err := adminListen(t.Context(), dir)
+	adminCheck(t, err)
+	adminCheck(t, l.Close())
+}
+
+type stubListener struct {
+	conns chan net.Conn
+}
+
+func (s *stubListener) Accept() (net.Conn, error) {
+	c, ok := <-s.conns
+	if !ok {
+		return nil, net.ErrClosed
+	}
+	return c, nil
+}
+func (s *stubListener) Close() error   { close(s.conns); return nil }
+func (s *stubListener) Addr() net.Addr { return &net.UnixAddr{Name: "stub", Net: "unix"} }
