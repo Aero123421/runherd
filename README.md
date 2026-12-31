@@ -93,8 +93,10 @@ sudo runherd machine add
 On somebody's own computer, add how much it should give:
 
 ```bash
-sudo runherd join TOKEN --shared --cpu 4 --memory 8GiB
+sudo runherd join - --shared --cpu 4 --memory 8GiB
 ```
+
+Then paste the join token on standard input so it does not appear in process lists.
 
 ## What runs where
 

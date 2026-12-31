@@ -33,6 +33,16 @@ one or only in part, and empty if nothing was found.
 
 ## Good to know
 
+- Runherd compares cache keys byte-for-byte, unlike GitHub's hosted cache which is case-insensitive.
+- `lookup-only: true` uses a metadata-only lookup on Runherd without downloading or mounting blobs or starting peer
+  transfers.
+- When restoring a mix of volumes and normal cache entries, an exact hit in the normal cache beats a prefix-matched
+  volume hit in the same or a closer branch scope. Runherd checks metadata before transferring or mounting a shadowed
+  volume.
+- Volume paths must resolve strictly inside the real workspace with no symlinks along the path and no overlapping glob
+  patterns, and at most 12 distinct volumes are mounted per job. Ineligible paths and top-level symlinks use the normal
+  cache, and if saving a directory as a volume fails (for reasons other than the key already existing), the post step
+  falls back to the normal cache.
 - Use the action after `actions/checkout`, which would otherwise try to remove the directory again.
 - Whatever is in the directory can be changed, renamed and deleted. The directory itself is a mount point: `rm -rf`
   empties it, but then says that it is busy.

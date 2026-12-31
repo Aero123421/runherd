@@ -14,7 +14,8 @@ directories `server` and `agent`, on macOS and Windows.
 
 `runherd config check server` finds mistakes, and `runherd config show server` prints the effective settings.
 It masks database and proxy URL credentials. The same works for `agent`. Changes apply after
-`runherd service restart server` (or `agent`). Running jobs go on.
+`runherd service restart server` (or `agent`). Running GitHub jobs go on; restarting the server or an agent breaks
+GitLab's SSH tunnel and ends running GitLab jobs (see [GitLab updates](gitlab.md#updates)).
 
 Below, a value is the default unless its comment says *example*. Sizes are written like `64GiB`, times like `90s`, `6h`
 or `14d`.
@@ -32,6 +33,12 @@ if they are missing. On Linux they give them to this user, and also the files in
 backup. Directories of yours that exist already stay as they are. So name ones that only the server uses, such as
 `/var/log/runherd`, and none in a home directory, which the service does not see. To move `data_dir`, stop the server,
 move the directory, change the setting and restart.
+
+With SQLite, the managed server service refuses to start if `runherd.db` or the master key is missing (for example,
+when `data_dir` is unmounted), rather than creating a fresh database and identity. For a new install, run
+`runherd setup` first: it prepares the SQLite database and default `master.key` atomically before installing the
+service, and refuses to overwrite or recreate state when a database file, SQLite sidecar (`-wal`, `-shm`, `-journal`),
+or default `master.key` exists alone.
 
 On Windows the server runs as `NT SERVICE\runherd-server`. The same two commands give this account all rights to these
 directories, also to ones that exist already, so name some that only the server uses, such as
@@ -265,6 +272,10 @@ against the provider's UserInfo endpoint every 15 minutes by default when the se
 provider outage delays that check. The session lifetime still applies.
 
 ## Agent
+
+The agent service requires absolute paths for `data_dir`, `vm_dir` and `log.file`. If you change `vm_dir` while VMs
+remain in the previous directory (or while inspecting it fails), the agent keeps using the previous directory until
+those VMs are gone. Stopping or removing the agent cleans both directories.
 
 On Windows, others who use the computer can often change what is in a new directory on another disk. Close one that you
 name here, for the cache or for VMs, before Runherd uses it:

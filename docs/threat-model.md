@@ -11,6 +11,7 @@ that is enforced, and what is *not* protected.
 | Operators | stopping, pausing and resuming work |
 | The server | all credentials: GitHub App keys, the CA, the cache policy |
 | An agent | its own VMs and the bytes of the cache it holds; nothing about other machines |
+| `gitlab-runner` (with `fleeting-plugin-runherd`) | creating, connecting to over SSH, and ending VMs in its exact assigned group, and that GitLab cache scope |
 | People with write access to a repository | whatever its jobs can do, inside a VM, for that repository |
 | A job's code | nothing outside its VM and its repository's cache |
 | Pull requests from forks | nothing; they do not run unless `allow_forks` is set |
@@ -24,7 +25,7 @@ that is enforced, and what is *not* protected.
 | Break out of the VM | Hardware virtualization; QEMU runs unprivileged with few devices. A hypervisor escape is not covered further. |
 | Get a second assignment or another VM's | Assignments are bound to a per-VM token and end with the first job report. |
 | Lie about its repository | The hook reports before any code of the repository runs, and only the first report counts. Cache access also needs GitHub's signed token. |
-| Run although it is refused | An error of the hook would not stop steps with the condition `always()`. So the hook stops GitHub's runner altogether, and the agent destroys the VM after a minute whatever happens in it. |
+| Run although it is refused | An error of the hook would not stop steps with the condition `always()`. So the hook stops GitHub's runner altogether. If stopping it fails, the hook notifies the agent so the VM ends immediately; if the agent cannot be reached, the agent destroys the VM after a minute whatever happens in it. |
 | Poison the cache of a trusted branch | Pull requests write to a scope that no branch reads. Writes to a branch's scope need an allowlisted event. `pull_request_target`, `issue_comment` and `workflow_run` are not on the list. |
 | Read another repository's cache | Entries are looked up by the repository's ID in GitHub's signed token. Sharing is off unless configured, and never extends to forks. |
 | Fill the disk | Entry, repository and tier limits; the disk of a VM is bounded. VMs may be promised more than there is, so when the host runs short of space all the same, its agent ends the VM that has written the most. |
@@ -33,17 +34,23 @@ that is enforced, and what is *not* protected.
 
 ## What someone in the LAN could try
 
-- **Pose as the server or an agent.** Everything uses TLS 1.3 with a private CA. The join token carries the CA's
-  fingerprint, lives for an hour and serves one machine by default. Agent certificates live for 48 hours. The server
-  renews them for up to 90 days longer, so that a computer that was switched off finds its way back.
-  During rotation the previous serial also works until the machine starts using its new certificate.
+- **Pose as the server or an agent.** Server, agent, peer, command-line and GitLab plugin connections use TLS 1.3
+  with a private CA. The web interface listener allows TLS 1.2 or newer when configured with `ui.cert` and `ui.key`.
+  The join token carries the CA's fingerprint, lives for an hour and serves one machine by default. Agent certificates
+  live for 48 hours. The server continues to accept them (including for renewal) for up to 90 days longer, so that a
+  computer that was switched off finds its way back. During rotation the previous serial also works until the machine
+  starts using its new certificate.
 - **Fetch cached data from an agent.** For each new read the serving agent asks the leader to confirm the
   requesting machine's enrollment and certificate serial. Removal blocks subsequent requests. A transfer that
   already passed this check can finish. [Recovery](ha.md#recover-with-live-agents) needs an external record of
   machines removed since the backup.
 - **Attack the web interface.** It listens on localhost unless told otherwise, is separate from the machines' port, uses
   no passwords (single sign-on, or a one-time link from the command line), and has no function that shows a secret or
-  opens a shell. State-changing requests need a same-origin check, and pages load no scripts from elsewhere.
+  opens a shell. State-changing requests need a same-origin check (requests missing both `Origin` and `Sec-Fetch-Site`
+  are rejected), responses set `X-Frame-Options: DENY` and `Permissions-Policy`, and pages load no scripts from
+  elsewhere. `X-Forwarded-For` is ignored unless `auth.trusted_proxies` is set. OpenID Connect sessions are rechecked
+  against the provider's UserInfo endpoint when supported, and back-channel logout revokes matching sessions at
+  `/auth/backchannel-logout`.
 
 ## A compromised agent
 

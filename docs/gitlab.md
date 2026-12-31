@@ -29,14 +29,20 @@ fresh VM, from the same pool as the jobs of GitHub.
    sudo runherd gitlab config --url https://gitlab.example.com --group linux --size runherd-linux
    ```
 
-   Leave out `--url` for gitlab.com. `runherd size list` shows which sizes your machines can run. Put the configuration
-   into `/etc/gitlab-runner/config.toml`, fill in the token of step 1, and restart:
+   Leave out `--url` for gitlab.com. `--url` must use `https://` unless you pass `--allow-insecure-http` (only on a
+   trusted private network; tokens and job data are then sent unencrypted and a warning is printed). `--group` takes up
+   to 100 letters, digits, dots, dashes, underscores and slashes, starting with a letter or digit; Runherd matches
+   GitLab group names exactly (without GitHub account/repository case-folding) and derives a valid token name (up to
+   63 characters) automatically. `runherd size list` shows which sizes your machines can run. Put the configuration into
+   `/etc/gitlab-runner/config.toml`, fill in the token of step 1, and restart:
 
    ```bash
    sudo systemctl restart gitlab-runner
    ```
 
-   The file contains secrets and must stay readable for root only.
+   The file contains secrets and must stay readable for root only. If you store the Runherd access token separately via
+   `access_file` in `plugin_config`, on Unix it must be a regular file owned by the user running `gitlab-runner` and
+   not accessible to group or others (`chmod 600`).
 
 Jobs load their code from GitLab. If its address is private or in the network of your machines, name it in
 [`network.allow_private`](configuration.md#jobs-and-network) in `server.yaml`, or they cannot reach it.
@@ -72,7 +78,9 @@ section of
 sudo runherd gitlab config --url https://gitlab.example.com --group mac --size runherd-macos
 ```
 
-to the same file. Every section needs a `--group` name of its own. After changes to the file, restart gitlab-runner: it
+to the same file. Every section needs a `--group` name of its own. A group belongs to one `gitlab-runner` at a time:
+while another runner holds an active SSH tunnel in that group (or requests VMs with a different key), Runherd refuses
+takeover with a conflict error until it stops or disconnects. After changes to the file, restart gitlab-runner: it
 reads the part about VMs only when it starts.
 
 ## How many VMs

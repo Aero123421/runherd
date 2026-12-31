@@ -51,6 +51,10 @@ elsewhere, has no function that shows a secret or opens a shell, and answers onl
 
 A proxy with TLS in front works as well: set `ui.url` to the public address and let `ui.listen` be `127.0.0.1:7480`. The
 same settings are right for a tunnel that opens no port in your network, such as Cloudflare Tunnel with Access in front.
+Set `auth.trusted_proxies` to the proxy's address or network so Runherd reads `X-Forwarded-For` from it; by default it
+ignores that header. See [configuration.md](configuration.md#people) for `trusted_proxies`, `trusted_jwks_origins` and
+`revalidate_every`. Providers that support OpenID Connect Back-Channel Logout can post signed logout tokens to
+`/auth/backchannel-logout`.
 
 ## Command line and automation
 
@@ -69,6 +73,13 @@ Every change is recorded before it happens: who, what, when, and the reason they
 
 ```bash
 sudo runherd audit list
+```
+
+Without `--after`, this lists the newest entries. To read from the beginning or paginate oldest first, pass `--after`
+(`0` or greater) and optionally `--limit`:
+
+```bash
+sudo runherd audit list --after 0 --limit 50
 ```
 
 ```bash

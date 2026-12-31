@@ -95,7 +95,7 @@ sudo runherd cache show
 ```
 
 ```bash
-sudo runherd cache list acme/website
+sudo runherd cache list acme/website    # --limit N (1 to 1000, default 100)
 ```
 
 ```bash
@@ -112,6 +112,7 @@ To keep lookups quick, hits and misses appear up to a minute late, and the time 
   finds the newest entry on the machines that are on.
 - Port 7444 between the machines is closed. The log of the machine that ran the job says so:
   `sudo journalctl -u runherd-agent`.
+- The key differs in letter case: Runherd compares cache keys byte-for-byte, unlike GitHub's hosted cache.
 - The key contains something that changes with every run.
 - What other repositories share is only found once GitHub has told the server that the job is running. If that takes too
   long, the server's log says so.

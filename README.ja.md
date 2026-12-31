@@ -85,8 +85,10 @@ sudo runherd machine add
 誰かの普段使いの PC なら、どれだけ使ってよいかを足します。
 
 ```bash
-sudo runherd join TOKEN --shared --cpu 4 --memory 8GiB
+sudo runherd join - --shared --cpu 4 --memory 8GiB
 ```
+
+コマンドを実行してから、参加トークンを標準入力に貼り付けます。こうすると、プロセス一覧にトークンが表示されません。
 
 ## 何がどこで動くか
 

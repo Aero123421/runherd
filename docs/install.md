@@ -114,9 +114,18 @@ Windows, in a terminal with administrator rights:
 irm https://raw.githubusercontent.com/Aero123421/runherd/main/install.ps1 | iex
 ```
 
-Both check the download against the checksums of the release. The
-[releases](https://github.com/Aero123421/runherd/releases) also contain `.deb` and `.rpm` packages, and every file carries
-a signed statement about where it was built:
+Both check the download against the checksums of the release and enforce HTTPS with TLS 1.2 or newer on downloads and
+redirects. On Linux and macOS, `install.sh` downloads and verifies the binary as the invoking user in a private temporary
+directory (preserving proxy and CA environment variables without running `curl` as root), validates `RUNHERD_VERSION`
+and `RUNHERD_DIR` (absolute path with no `..`, control characters or backslashes, refusing to install into a symlink
+with administrator rights), stages and re-verifies the checksum before replacing the binary atomically, and restarts
+running services via `systemctl` or `launchctl`. On Windows, `install.ps1` requires 64-bit PowerShell and
+administrator rights on AMD64, verifies ownership and DACLs of the target and parent directories (rejecting reparse
+points, untrusted owners, null or empty DACLs, and non-administrator write rights). Both scripts keep the previous
+binary if running `runherd version` on the new one fails.
+
+The [releases](https://github.com/Aero123421/runherd/releases) also contain `.deb` and `.rpm` packages, and every file
+carries a signed statement about where it was built:
 
 ```bash
 gh attestation verify runherd-linux-x64 --repo Aero123421/runherd
@@ -168,7 +177,7 @@ They are written to `agent.yaml`, where [more is possible](configuration.md#agen
 
 For many machines at once, `sudo runherd machine add --uses 50 --valid 7d` makes one token for all of them. Let your
 deployment tool run `runherd join -` and write the token to its standard input: arguments of a command can be seen by
-everybody on the machine while it runs.
+everybody on the machine while it runs, and passing a token as an argument prints a warning.
 
 ### A computer that somebody works with
 
@@ -206,13 +215,18 @@ sudo runherd service stop agent     # ends its jobs; "start" or the next start o
 | From | To | Port | |
 |---|---|---|---|
 | machines, command line, GitLab plugin | server | 7443/tcp | always needed |
-| machines | machines | 7444/tcp | copies of cached data and images. Without it, import images on each machine that needs them or provide another source. |
+| machines | machines | 7444/tcp | copies of cached data and images. Without it, Linux and Windows images have no automatic self-fetch fallback: import images on each machine that needs them or provide another source. (macOS machines prepare their own image.) |
 | server and machines | internet | 443/tcp | GitHub or GitLab, images |
 
 On Linux and macOS, `runherd setup` and `join` do not touch the firewall of the machine itself. On Windows they let
-these connections in with a rule named `runherd-server` or `runherd-agent`. Change or disable it as you like; if you
-delete it, it comes back. Where a policy makes Windows ignore it, the policy has to allow the same: TCP for the program
+these connections in with a rule named `runherd-server` or `runherd-agent` (scoped to the Domain and Private profiles
+and the configured ports, falling back to `7443` or `7444` if the configuration cannot be loaded). Updating a service
+applies changes to those ports while keeping other changes you made to the rule; if you delete it, it comes back. Where
+a policy makes Windows ignore it, the policy has to allow the same: TCP for the program
 `C:\Program Files\Runherd\runherd.exe`.
+
+Inside a VM, the guest cache forwarder listens on port `7471` by default and falls back to another free port if it is
+already taken; the runner launcher reads the actual address automatically.
 
 Hyper-V guests also need access to the agent's guest port (7470/tcp) and DNS (UDP and TCP port 53) on the host's
 internal switch. Scope those rules to the guest subnet and the host's address on that switch. For image
@@ -242,9 +256,11 @@ two settings. They are for Ethernet and Wi-Fi. Whether they also cover the netwo
 
 ## Back up and restore
 
-With SQLite, choose a new filename for each snapshot. Runherd checks the copy with `PRAGMA quick_check` and
-checks for CA and signing records before publishing it. Existing files stay untouched. Use the server account
-so SQLite creates any temporary WAL files with the right owner, even if the backup is interrupted.
+With SQLite, the managed server service refuses to start if `runherd.db` or the master key is missing (for example,
+when `data_dir` is unmounted), rather than initializing a fresh database and identity. Choose a new filename for each
+snapshot. Runherd checks the copy with `PRAGMA quick_check` and checks for CA and signing records before publishing it.
+Existing files stay untouched. Use the server account so SQLite creates any temporary WAL files with the right owner,
+even if the backup is interrupted.
 
 On a Linux service installation, create a private backup directory once and run both commands as `runherd`.
 
