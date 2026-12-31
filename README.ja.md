@@ -7,7 +7,7 @@
 **GitHub Actions と GitLab CI を、手元の Mac・Windows・Linux で動かす。<br>ジョブごとに新しい VM。キャッシュはすぐ隣に。**
 
 [![CI](https://github.com/Aero123421/runherd/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Aero123421/runherd/actions/workflows/ci.yml)
-[![ライセンス: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-14532d)](LICENSE)
+[![ライセンス: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-17171a)](LICENSE)
 
 [はじめかた](#はじめかた) · [ドキュメント](#ドキュメント) · [いまの状態](#いまの状態) · [English](README.md)
 
@@ -100,7 +100,7 @@ VM の大きさは用意された[サイズ](docs/configuration.md#sizes-images-
 
 ## 様子を見る・操作する
 
-![管理画面。実行中のジョブと 3 台のマシンが並び、1 台は持ち主が使っているので休んでいる](docs/images/overview.png)
+![管理画面。実行中のジョブと 3 台のマシンが並び、1 台は持ち主が使っているので休んでいる](docs/images/overview-ja.png)
 
 | | |
 |---|---|

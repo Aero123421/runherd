@@ -193,7 +193,7 @@ func TestRefuse(t *testing.T) {
 	w, audited := testWeb(t)
 	for range 1000 {
 		rec := httptest.NewRecorder()
-		w.refuse(rec, httptest.NewRequest("POST", "/auth/link", nil), Identity{Name: "unknown"}, http.StatusForbidden, "why", "Not you.")
+		w.refuse(rec, httptest.NewRequest("POST", "/auth/link", nil), Identity{Name: "unknown"}, http.StatusForbidden, "why", text{en: "Not you."})
 		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "Not you.") {
 			t.Fatalf("%d %s", rec.Code, rec.Body)
 		}
@@ -266,6 +266,30 @@ func TestDiscover(t *testing.T) {
 		remote, err := w.discover(oidc.ClientContext(t.Context(), w.client()))
 		if (err == nil && remote != nil) != step.ok || asked != step.asked {
 			t.Errorf("%s: %v %v, asked %d times", step.name, remote, err, asked)
+		}
+	}
+}
+
+func TestLanguage(t *testing.T) {
+	for _, c := range []struct {
+		accept, cookie string
+		want           bool
+	}{
+		{"", "", false},
+		{"en-US,en;q=0.9,ja;q=0.8", "", false},
+		{"ja,en;q=0.9", "", true},
+		{"ja-JP", "", true},
+		{"ja", "en", false},
+		{"en", "ja", true},
+		{"ja", "tlh", true},
+	} {
+		r := httptest.NewRequest("GET", "/auth/login", nil)
+		r.Header.Set("Accept-Language", c.accept)
+		if c.cookie != "" {
+			r.AddCookie(&http.Cookie{Name: "runherd-lang", Value: c.cookie})
+		}
+		if japanese(r) != c.want {
+			t.Errorf("Accept-Language %q with the cookie %q: not %v", c.accept, c.cookie, c.want)
 		}
 	}
 }

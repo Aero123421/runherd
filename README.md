@@ -7,7 +7,7 @@
 **Run GitHub Actions and GitLab CI on your own Mac, Windows and Linux machines.<br>A fresh VM for every job. The cache right next to it.**
 
 [![CI](https://github.com/Aero123421/runherd/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Aero123421/runherd/actions/workflows/ci.yml)
-[![Licence: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-14532d)](LICENSE)
+[![Licence: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-17171a)](LICENSE)
 
 [Quick start](#quick-start) · [Documentation](#documentation) · [Status](#status) · [日本語](README.ja.md)
 

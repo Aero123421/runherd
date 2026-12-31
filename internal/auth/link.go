@@ -78,7 +78,8 @@ func (w *Web) stands(ctx context.Context, s *store.Session) (bool, error) {
 	}), err
 }
 
-const deadLink = "This link does not work any more. It is good for five minutes and for one use."
+var deadLink = text{"This link does not work any more. It is good for five minutes and for one use.",
+	"このリンクはもう使えません。有効なのは 5 分間、1 回だけです。"}
 
 // showLink asks for a click, because programs that show a preview of a link open
 // it too.
@@ -86,10 +87,11 @@ func (w *Web) showLink(rw http.ResponseWriter, r *http.Request) {
 	token := r.URL.Query().Get("token")
 	l, ok := w.links.find(token, false)
 	if !ok {
-		w.show(rw, http.StatusNotFound, page{Text: deadLink})
+		w.show(rw, r, http.StatusNotFound, page{Text: deadLink})
 		return
 	}
-	w.show(rw, http.StatusOK, page{Text: "This link signs you in as " + l.by + ", with all rights of an administrator.", Token: token})
+	w.show(rw, r, http.StatusOK, page{Token: token, Text: text{"This link signs you in as " + l.by + ", with all rights of an administrator.",
+		"このリンクで " + l.by + " としてサインインします。管理者のすべての権限を持ちます。"}})
 }
 
 func (w *Web) useLink(rw http.ResponseWriter, r *http.Request) {

@@ -129,7 +129,8 @@ const flowCookie = "runherd-signin"
 
 func (w *Web) start(rw http.ResponseWriter, r *http.Request) {
 	if w.Auth.OIDC == nil {
-		w.show(rw, http.StatusNotFound, page{Text: "There is no identity provider. An administrator can set one as auth.oidc in the server's configuration."})
+		w.show(rw, r, http.StatusNotFound, page{Text: text{"There is no identity provider. An administrator can set one as auth.oidc in the server's configuration.",
+			"ID プロバイダーが設定されていません。管理者がサーバーの設定の auth.oidc で指定できます。"}})
 		return
 	}
 	if r.Host != w.url.Host && !r.URL.Query().Has("here") {
@@ -143,7 +144,8 @@ func (w *Web) start(rw http.ResponseWriter, r *http.Request) {
 	_, oauth, err := w.oauth(ctx)
 	if err != nil {
 		w.Log.Error("could not start a sign-in", "issuer", w.Auth.OIDC.Issuer, "error", err)
-		w.show(rw, http.StatusBadGateway, page{Text: w.issuer() + " cannot be asked right now. The server's log says why."})
+		w.show(rw, r, http.StatusBadGateway, page{Text: text{w.issuer() + " cannot be asked right now. The server's log says why.",
+			w.issuer() + " に接続できません。理由はサーバーのログにあります。"}})
 		return
 	}
 	f := flow{State: id.Secret(), Nonce: id.Secret(), Verifier: oauth2.GenerateVerifier(), Until: time.Now().Add(flowFor)}
@@ -186,7 +188,8 @@ func (w *Web) callback(rw http.ResponseWriter, r *http.Request) {
 	http.SetCookie(rw, w.cookie(flowCookie, "", http.SameSiteLaxMode, -time.Second))
 	if !ok || w.Auth.OIDC == nil || subtle.ConstantTimeCompare([]byte(q.Get("state")), []byte(f.State)) != 1 {
 		// Anybody can open this address, so it says nothing about anybody.
-		w.show(rw, http.StatusBadRequest, page{Text: "This sign-in was started in another window or too long ago."})
+		w.show(rw, r, http.StatusBadRequest, page{Text: text{"This sign-in was started in another window or too long ago.",
+			"このサインインは別のウィンドウで始まったか、時間がたちすぎています。"}})
 		return
 	}
 	if !w.mayTry(rw, r) {
@@ -194,7 +197,7 @@ func (w *Web) callback(rw http.ResponseWriter, r *http.Request) {
 	}
 	if q.Has("error") {
 		why := printable(strings.TrimSpace(q.Get("error")+" "+q.Get("error_description")), 300)
-		w.refuse(rw, r, Identity{Name: "unknown"}, http.StatusForbidden, why, w.issuer()+" did not let you in: "+why)
+		w.refuse(rw, r, Identity{Name: "unknown"}, http.StatusForbidden, why, text{w.issuer() + " did not let you in: " + why, w.issuer() + " がサインインを許可しませんでした: " + why})
 		return
 	}
 	ctx, cancel := context.WithTimeout(oidc.ClientContext(r.Context(), w.client()), callTimeout)
@@ -202,17 +205,20 @@ func (w *Web) callback(rw http.ResponseWriter, r *http.Request) {
 	who, err := w.exchange(ctx, f, q.Get("code"))
 	if err != nil {
 		w.Log.Error("could not finish a sign-in", "issuer", w.Auth.OIDC.Issuer, "error", printable(err.Error(), 1000))
-		w.refuse(rw, r, Identity{Name: "unknown"}, http.StatusForbidden, "not confirmed by "+w.issuer(), w.issuer()+" did not confirm who you are. The server's log says more.")
+		w.refuse(rw, r, Identity{Name: "unknown"}, http.StatusForbidden, "not confirmed by "+w.issuer(), text{
+			w.issuer() + " did not confirm who you are. The server's log says more.", w.issuer() + " で本人確認ができませんでした。詳細はサーバーのログにあります。"})
 		return
 	}
 	s := store.Session{Name: who.name(), Email: who.email, Groups: who.groups}
 	role, targets, ok := assign(w.Auth.Roles, s.Email, s.Groups)
 	if !ok {
-		text := "You are " + s.Name + " at " + w.issuer() + ", but nobody has given you a role here. Ask an administrator to add you to auth.roles."
+		say := text{"You are " + s.Name + " at " + w.issuer() + ", but nobody has given you a role here. Ask an administrator to add you to auth.roles.",
+			w.issuer() + " では " + s.Name + " ですが、ここでのロールがありません。管理者に auth.roles への追加を依頼してください。"}
 		if who.unverified {
-			text += " Your e-mail address does not count, because " + w.issuer() + " does not say that it is verified. Your groups do."
+			say.en += " Your e-mail address does not count, because " + w.issuer() + " does not say that it is verified. Your groups do."
+			say.ja += w.issuer() + " がメールアドレスを確認済みとしていないため、アドレスではなくグループだけで判定します。"
 		}
-		w.refuse(rw, r, Identity{Name: s.Name}, http.StatusForbidden, "no role", text)
+		w.refuse(rw, r, Identity{Name: s.Name}, http.StatusForbidden, "no role", say)
 		return
 	}
 	detail := map[string]any{"with": w.issuer(), "subject": who.subject, "role": role}

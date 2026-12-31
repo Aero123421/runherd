@@ -1,28 +1,33 @@
 <!doctype html>
-<html lang="en">
+<html lang="{{if .Japanese}}ja{{else}}en{{end}}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
 <title>Runherd</title>
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
 <link rel="stylesheet" href="/auth/style.css">
 </head>
 <body>
 <main>
-<h1>Runherd</h1>
-{{- if .Text}}
-<p>{{.Text}}</p>
+<h1><img src="/icon.svg" alt="" width="40" height="40">Runherd</h1>
+{{- with .Say}}
+<p>{{.}}</p>
 {{- end}}
 {{- if .Token}}
 <form method="post" action="/auth/link">
 <input type="hidden" name="token" value="{{.Token}}">
-<button>Sign in</button>
+<button>{{if .Japanese}}サインイン{{else}}Sign in{{end}}</button>
 </form>
 {{- else}}
 {{- if .Issuer}}
-<p><a class="button" href="/auth/start">Sign in with {{.Issuer}}</a></p>
+<p><a class="button" href="/auth/start">{{if .Japanese}}{{.Issuer}} でサインイン{{else}}Sign in with {{.Issuer}}{{end}}</a></p>
 {{- end}}
+{{- if .Japanese}}
+<p class="hint">サーバーで <code>runherd ui</code> を実行すると、{{if .Issuer}}これを使わずに{{end}}サインインできるリンクが表示されます。</p>
+{{- else}}
 <p class="hint">Run <code>runherd ui</code> on the server to get a link that signs you in{{if .Issuer}} without it{{end}}.</p>
+{{- end}}
 {{- end}}
 </main>
 </body>

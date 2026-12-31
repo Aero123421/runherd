@@ -91,7 +91,7 @@ func (w *Web) Handler(admin, files http.Handler) http.Handler {
 		files.ServeHTTP(rw, r)
 	})
 	mux.Handle("/api/v1/", w.signedIn(admin))
-	mux.HandleFunc("GET /auth/login", func(rw http.ResponseWriter, r *http.Request) { w.show(rw, http.StatusOK, page{}) })
+	mux.HandleFunc("GET /auth/login", func(rw http.ResponseWriter, r *http.Request) { w.show(rw, r, http.StatusOK, page{}) })
 	mux.HandleFunc("GET /auth/start", w.start)
 	mux.HandleFunc("GET /auth/callback", w.callback)
 	mux.HandleFunc("GET /auth/link", w.showLink)
@@ -151,7 +151,8 @@ func (w *Web) mayTry(rw http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	rw.Header().Set("Retry-After", "60")
-	w.show(rw, http.StatusTooManyRequests, page{Text: "There were too many attempts to sign in from your address. Wait a minute."})
+	w.show(rw, r, http.StatusTooManyRequests, page{Text: text{"There were too many attempts to sign in from your address. Wait a minute.",
+		"このアドレスからのサインインの試行が多すぎます。1 分ほど待ってください。"}})
 	return false
 }
 
@@ -178,7 +179,7 @@ func (w *Web) signIn(rw http.ResponseWriter, r *http.Request, s store.Session, d
 }
 
 // refuse turns somebody away who tried to sign in.
-func (w *Web) refuse(rw http.ResponseWriter, r *http.Request, who Identity, status int, why, text string) {
+func (w *Web) refuse(rw http.ResponseWriter, r *http.Request, who Identity, status int, why string, say text) {
 	from := address(r).String()
 	if !w.failures.Allow() {
 		// Strangers must not be able to fill the database.
@@ -187,7 +188,7 @@ func (w *Web) refuse(rw http.ResponseWriter, r *http.Request, who Identity, stat
 		w.fail(rw, r, err)
 		return
 	}
-	w.show(rw, status, page{Text: text})
+	w.show(rw, r, status, page{Text: say})
 }
 
 func (w *Web) logout(rw http.ResponseWriter, r *http.Request) {
@@ -259,9 +260,31 @@ func (w *Web) signedIn(next http.Handler) http.Handler {
 
 // page is what people see while they sign in.
 type page struct {
-	Text   string
+	Text   text
 	Issuer string // offers single sign-on
 	Token  string // of a link, to be confirmed
+
+	Japanese bool
+}
+
+// text is something to read in every language of the interface.
+type text struct{ en, ja string }
+
+// japanese reports whether to show Japanese: as chosen on the pages, which leave
+// a cookie, or else as the browser prefers.
+func japanese(r *http.Request) bool {
+	if c, err := r.Cookie("runherd-lang"); err == nil && (c.Value == "ja" || c.Value == "en") {
+		return c.Value == "ja"
+	}
+	return strings.HasPrefix(strings.ToLower(r.Header.Get("Accept-Language")), "ja")
+}
+
+// Say is what the template shows as Text.
+func (p page) Say() string {
+	if p.Japanese {
+		return p.Text.ja
+	}
+	return p.Text.en
 }
 
 var (
@@ -273,8 +296,8 @@ var (
 	pages = template.Must(template.New("page").Parse(pageText))
 )
 
-func (w *Web) show(rw http.ResponseWriter, status int, p page) {
-	p.Issuer = w.issuer()
+func (w *Web) show(rw http.ResponseWriter, r *http.Request, status int, p page) {
+	p.Issuer, p.Japanese = w.issuer(), japanese(r)
 	var b bytes.Buffer
 	if err := pages.Execute(&b, p); err != nil {
 		w.Log.Error("could not write a page", "error", err)
@@ -291,5 +314,5 @@ func (w *Web) fail(rw http.ResponseWriter, r *http.Request, err error) {
 		return
 	}
 	w.Log.Error("sign-in failed", "path", r.URL.Path, "error", err)
-	w.show(rw, http.StatusInternalServerError, page{Text: "Something went wrong. The server's log says more."})
+	w.show(rw, r, http.StatusInternalServerError, page{Text: text{"Something went wrong. The server's log says more.", "問題が発生しました。詳細はサーバーのログにあります。"}})
 }

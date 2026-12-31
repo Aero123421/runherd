@@ -2,6 +2,8 @@
 // the few things one does by hand. Text from outside, such as names of jobs, only
 // ever becomes text nodes.
 
+import { answers, texts } from './ja.js';
+
 const $ = id => document.getElementById(id);
 
 /** h makes an element. Strings among the children become text. */
@@ -14,6 +16,52 @@ function h(tag, props, ...children) {
   }
   el.append(...children.flat().filter(c => c != null && c !== false));
   return el;
+}
+
+// ---- languages
+
+// The language is in a cookie because the page to sign in needs it as well.
+const languages = { en: 'English', ja: '日本語' };
+let language = document.cookie.match(/(?:^|; )runherd-lang=(\w+)/)?.[1];
+if (!languages[language]) language = navigator.language.startsWith('ja') ? 'ja' : 'en';
+
+const fill = (text, args) => text.replace(/\{(\d)\}/g, (_, n) => args[n]);
+
+/** t returns a text in the person's language. The English text is its own key. */
+const t = (text, ...args) => fill(language === 'ja' ? texts[text] ?? text : text, args);
+
+/** some is a number of things. */
+const some = (n, one, many) => t(n === 1 ? one : many, n);
+
+const escape = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+// The server joins reasons with “; ”, so only what follows a colon may have more than one.
+const known = answers.map(([text, ja]) => [new RegExp(`^${text.split(/(\{\d\})/).map((s, i, all) =>
+  i % 2 ? all[i - 1].endsWith(': ') ? '(.+?)' : '([^;]+?)' : escape(s)).join('')}$`, 's'), ja]);
+
+/**
+ * said translates what the server says, with its names and numbers. What it says
+ * can have parts that are texts of their own. Unknown ones stay as they are.
+ */
+function said(text) {
+  if (!text) return text;
+  text = text.replace(/\b(\d+h)0m0s\b|\b(\d+m)0s\b/g, '$1$2'); // as Go writes a duration
+  if (language !== 'ja') return text;
+  const time = text.match(/^(\d+)([hms])$/);
+  if (time) return t({ h: '{0} h', m: '{0} min', s: '{0} s' }[time[2]], time[1]);
+  for (const [pattern, ja] of known) {
+    const m = text.match(pattern);
+    if (m) return fill(ja, m.slice(1).map(said));
+  }
+  const parts = text.split('; ');
+  const spoken = parts.length > 1 ? parts.map(said) : parts;
+  return spoken.some((part, i) => part !== parts[i]) ? spoken.join('、') : text;
+}
+
+function speak(to) {
+  language = to;
+  document.cookie = `runherd-lang=${to}; path=/; max-age=31536000; samesite=lax${location.protocol === 'https:' ? '; secure' : ''}`;
+  shown = null;
+  start();
 }
 
 // ---- talking to the server
@@ -35,11 +83,11 @@ async function api(method, path, body) {
   try {
     resp = await fetch('/api/v1/' + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
   } catch {
-    throw new Failure(0, 'The server does not answer.');
+    throw new Failure(0, t('The server does not answer.'));
   }
   if (resp.status === 204) return null;
   const answer = await resp.json().catch(() => ({}));
-  if (!resp.ok) throw new Failure(resp.status, answer.message ?? `The server answers ${resp.status}.`);
+  if (!resp.ok) throw new Failure(resp.status, answer.message ? said(answer.message) : t('The server answers {0}.', resp.status));
   return answer;
 }
 
@@ -48,26 +96,27 @@ const part = encodeURIComponent;
 
 // ---- showing things
 
-const units = [[86400 * 2, 86400, 'days'], [3600 * 1.5, 3600, 'h'], [90, 60, 'min'], [0, 1, 's']];
+const units = [[86400 * 2, 86400, '{0} days'], [3600 * 1.5, 3600, '{0} h'], [90, 60, '{0} min'], [0, 1, '{0} s']];
 
 function span(seconds) {
   seconds = Math.max(0, seconds);
   const [, size, name] = units.find(([from]) => seconds >= from);
-  return `${Math.floor(seconds / size)} ${name}`;
+  return t(name, Math.floor(seconds / size));
 }
 
 const secondsBetween = (a, b) => (new Date(b) - new Date(a)) / 1000;
+const clock = at => new Date(at).toLocaleString(language);
 
 /** since is a time that stays right while the page is open. */
-function since(at, form = '{} ago') {
+function since(at, form = '{0} ago') {
   if (!at) return '–';
-  const t = h('time', { datetime: at, title: new Date(at).toLocaleString(), 'data-form': form });
-  tick(t);
-  return t;
+  const el = h('time', { datetime: at, title: clock(at), 'data-form': form });
+  tick(el);
+  return el;
 }
 
-function tick(t) {
-  t.textContent = t.dataset.form.replace('{}', span(secondsBetween(t.dateTime, Date.now())));
+function tick(el) {
+  el.textContent = t(el.dataset.form, span(secondsBetween(el.dateTime, Date.now())));
 }
 
 function size(bytes) {
@@ -76,17 +125,17 @@ function size(bytes) {
   return `${unit && bytes < 100 ? bytes.toFixed(1) : Math.round(bytes)} ${['B', 'KiB', 'MiB', 'GiB', 'TiB'][unit]}`;
 }
 
+const gib = mib => Math.round(mib / 1024);
+
 /** prose shows `commands` in a text of the server as such. */
-const prose = text => text.split('`').map((s, i) => i % 2 ? h('code', null, s) : s);
+const prose = text => said(text).split('`').map((s, i) => i % 2 ? h('code', null, s) : s);
 
-const count = (n, one, many = one + 's') => `${n} ${n === 1 ? one : many}`;
-
-const state = (kind, ...text) => h('span', { class: `state ${kind}` }, ...text);
+const state = (kind, ...text) => h('span', { class: `state ${kind}` }, h('span', null, ...text));
 
 /** use is a number out of a total with a small bar. */
 function use(used, total, text) {
-  const bar = h('b');
-  bar.style.width = `${total ? Math.min(100, used / total * 100) : 0}%`;
+  const part = total ? Math.min(1, used / total) : 0, bar = h('b', { class: part > 0.9 && 'full' });
+  bar.style.width = `${part * 100}%`;
   return h('span', { class: 'use' }, text, h('i', { 'aria-hidden': true }, bar));
 }
 
@@ -94,11 +143,20 @@ function use(used, total, text) {
 function table(columns, rows, empty) {
   if (!rows.length) return h('p', { class: 'empty' }, empty);
   return h('div', { class: 'scroll' }, h('table', null,
-    h('thead', null, h('tr', null, columns.map(([title]) => h('th', { scope: 'col' }, title)))),
-    h('tbody', null, rows.map(row => h('tr', null, columns.map(([, cell, cls]) => h('td', { class: cls }, cell(row) ?? '–')))))));
+    h('thead', null, h('tr', null, columns.map(([title, , cls]) => h('th', { scope: 'col', class: cls === 'number' && cls }, title)))),
+    h('tbody', null, rows.map(row => h('tr', null, columns.map(([, cell, cls]) => h('td', { class: cls }, cell(row) || '–')))))));
 }
 
-const block = (title, ...content) => h('section', null, h('h2', null, title), ...content);
+/** panel is a box with a title, which may have a note at its right end. */
+const panel = (title, note, ...content) => h('section', { class: 'panel' }, title && h('h2', null, title, note && h('span', null, note)), ...content);
+
+const title = (text, ...buttons) => h('div', { class: 'title' }, h('h1', null, text), ...buttons);
+
+/** below is the title of a page about one thing out of a list. */
+const below = (list, to, text, ...buttons) => h('div', { class: 'title' },
+  h('div', null, h('p', { class: 'path' }, h('a', { href: `#/${to}` }, list)), h('h1', null, text)), ...buttons);
+
+const facts = rows => h('dl', { class: 'facts' }, rows.filter(([, v]) => v).flatMap(([k, v]) => [h('dt', null, k), h('dd', null, v)]));
 
 // Only addresses of web pages become links, whatever the API says.
 const isWeb = url => /^https?:\/\//.test(url ?? '');
@@ -115,6 +173,8 @@ const mayAll = role => may(role) && !me.targets?.length;
 function ask(title, text, ok) {
   $('ask-title').textContent = title;
   $('ask-text').textContent = text;
+  $('ask-reason').textContent = t('Reason, for the audit log');
+  $('ask-cancel').textContent = t('Cancel');
   $('ask-ok').textContent = ok;
   const dialog = $('ask'), input = dialog.querySelector('input');
   input.value = '';
@@ -145,75 +205,94 @@ function say(text, ...more) {
 
 // ---- pages
 
-const jobStates = { queued: ['warn', 'waiting'], assigned: ['warn', 'starting'], running: ['busy', 'running'] };
+const jobStates = { queued: ['warn', () => t('Waiting')], assigned: ['warn', () => t('Starting')], running: ['busy', () => t('Running')] };
+const results = {
+  succeeded: ['good', () => t('Succeeded')], success: ['good', () => t('Succeeded')],
+  failed: ['bad', () => t('Failed')], failure: ['bad', () => t('Failed')],
+  canceled: ['', () => t('Canceled')], cancelled: ['', () => t('Canceled')],
+  '': ['', () => t('Finished')],
+};
 
 function jobState(j) {
-  if (j.state === 'completed') {
-    const result = (j.result || 'finished').toLowerCase();
-    return state({ succeeded: 'good', success: 'good', failed: 'bad', failure: 'bad' }[result] ?? '', result);
-  }
-  return state(...jobStates[j.state] ?? ['', j.state]);
+  const result = (j.result ?? '').toLowerCase();
+  const [kind, text] = (j.state === 'completed' ? results[result] : jobStates[j.state]) ?? ['', () => result || j.state];
+  return state(kind, text());
 }
 
-function jobTime(j) {
-  if (j.finished_at) return [j.started_at ? `took ${span(secondsBetween(j.started_at, j.finished_at))}, ` : '', since(j.finished_at)];
-  return since(j.started_at ?? j.queued_at, 'for {}');
-}
+const jobTook = j => j.started_at && span(secondsBetween(j.started_at, j.finished_at ?? Date.now()));
 
 const jobTable = (jobs, empty) => table([
-  ['State', jobState],
-  ['Job', j => h('a', { href: `#/jobs/${part(j.id)}` }, j.name || j.id), 'wide'],
-  ['Repository', j => j.repo, 'wide'],
-  ['Runs on', j => h('code', null, j.label)],
-  ['Machine', j => j.machine],
-  ['Time', jobTime],
+  [t('State'), jobState],
+  [t('Job'), j => h('a', { href: `#/jobs/${part(j.id)}` }, j.name || j.id), 'wide'],
+  [t('Repository'), j => j.repo, 'wide'],
+  [t('Runs on'), j => h('code', null, j.label)],
+  [t('Machine'), j => j.machine && (mayAll('viewer') ? h('a', { href: `#/machines/${part(j.machine)}` }, j.machine) : j.machine)],
+  [t('Queued'), j => since(j.queued_at)],
+  [t('Duration'), jobTook, 'number'],
 ], jobs, empty);
 
 function machineState(m) {
-  if (!m.online) return state('bad', 'offline ', since(m.last_seen, 'for {}'));
-  if (m.drained) return state('warn', 'drained');
-  if (!m.state.accepting) return state('', m.state.reason || 'not now');
-  if (m.resting_until && new Date(m.resting_until) > Date.now()) return state('warn', `resting: ${m.rest_reason}`);
-  if (m.no_github_since) return state('bad', 'its VMs do not reach GitHub');
-  return state('good', 'ready');
+  if (!m.online) return state('bad', t('Offline'), ' (', since(m.last_seen, 'for {0}'), ')');
+  if (m.drained) return state('warn', t('Drained'));
+  if (!m.state.accepting) return state('', t('Not now'), m.state.reason && `: ${said(m.state.reason)}`);
+  if (m.resting_until && new Date(m.resting_until) > Date.now()) return state('warn', t('Resting'), m.rest_reason && `: ${said(m.rest_reason)}`);
+  if (m.no_github_since) return state('bad', t('Its VMs do not reach GitHub'));
+  return state('good', t('Ready'));
 }
 
 // Guests may share CPUs, so a machine can give more than it has.
 const cpus = m => Math.floor(m.state.room.cpu * Math.max(m.state.cpu_ratio || 1, 1));
 
-function machineTable(machines) {
-  return table([
-    ['Machine', m => h('a', { href: `#/machines/${part(m.name)}` }, m.name)],
-    ['State', machineState, 'wide'],
-    ['System', m => `${m.facts.platform.os}/${m.facts.platform.arch}`],
-    ['VMs', m => String(m.instances)],
-    ['CPUs', m => use(m.used.cpu, cpus(m), `${m.used.cpu} of ${cpus(m)}`)],
-    ['Memory', m => use(m.used.memory_mib, m.state.room.memory_mib, `${Math.round(m.used.memory_mib / 1024)} of ${Math.round(m.state.room.memory_mib / 1024)} GiB`)],
-  ], machines, 'No machine has joined yet. Run “runherd machine add” on the server.');
+const machineTable = machines => table([
+  [t('Machine'), m => h('a', { href: `#/machines/${part(m.name)}` }, m.name)],
+  [t('State'), machineState, 'wide'],
+  [t('System'), m => `${m.facts.platform.os}/${m.facts.platform.arch}`],
+  [t('VMs'), m => String(m.instances), 'number'],
+  [t('CPUs'), m => use(m.used.cpu, cpus(m), `${m.used.cpu} / ${cpus(m)}`)],
+  [t('Memory'), m => use(m.used.memory_mib, m.state.room.memory_mib, `${gib(m.used.memory_mib)} / ${gib(m.state.room.memory_mib)} GiB`)],
+], machines, t('No machine has joined yet. Run “runherd machine add” on the server.'));
+
+const kinds = { ready: ['good', () => t('Ready')], failed: ['bad', () => t('Failed')], missing: ['warn', () => t('Missing')], building: ['busy', () => t('Being built')], fetching: ['busy', () => t('Being copied')] };
+
+function imageState(phase) {
+  const [kind, text] = kinds[phase] ?? ['busy', () => phase];
+  return state(kind, text());
 }
+
+const rate = c => c.hits + c.misses ? `${Math.round(c.hits / (c.hits + c.misses) * 100)} %` : '–';
+
+/** numbers takes rows of [title, number, what follows it]. */
+const numbers = rows => h('dl', { class: 'panel numbers' }, rows.filter(Boolean).map(([k, v, more]) => h('div', null, h('dt', null, k), h('dd', null, String(v), more && h('small', null, more)))));
 
 const pages = {
   async overview() {
     const [o, jobs] = await Promise.all([get('overview'), get('jobs?limit=15')]);
-    const online = o.machines.filter(m => m.online).length;
+    const on = o.machines.filter(m => m.online), sum = of => on.reduce((n, m) => n + of(m), 0);
     return [
-      h('div', { class: 'title' },
-        h('h1', null, `${online} of ${count(o.machines.length, 'machine')} online, ${count(o.running, 'job')} running, ${o.queued} waiting`),
-        mayAll('operator') && !o.paused && action('Pause everything', 'Pause everything?', 'Running jobs go on, but nothing new starts until somebody resumes.', reason => api('POST', 'pause', { reason }))),
-      o.problems?.length ? h('ul', { class: 'problems', 'aria-label': 'Problems' }, o.problems.map(p =>
-        h('li', null, state('warn', h('strong', null, p.subject), ' ', prose(p.message)), p.fix && h('p', null, prose(p.fix))))) : null,
-      block('Latest jobs', jobTable(jobs, 'No jobs yet.')),
-      block('Machines', machineTable(o.machines)),
-      block('Sources of jobs', table([
-        ['Name', t => link(t.url, t.name), 'wide'],
-        ['State', t => t.paused ? state('warn', 'paused') : t.error ? state('bad', t.error) : state('good', 'ready'), 'wide'],
-        ['Running', t => String(t.running)],
-        ['Waiting', t => String(t.queued)],
-        ['Use it with', t => t.labels?.map(l => h('div', null, h('code', null, `runs-on: ${l}`)))],
-        ['', t => may('operator') && (t.paused
-          ? action('Resume', `Take jobs from ${t.name} again?`, 'Jobs that wait at GitHub start right away.', () => api('PATCH', `targets/${part(t.id)}`, { paused: false }))
-          : action('Pause', `Pause ${t.name}?`, 'Running jobs go on, and the others wait at GitHub for up to a day.', () => api('PATCH', `targets/${part(t.id)}`, { paused: true }))), 'actions'],
-      ], o.targets, 'GitHub is not connected yet. Run “runherd github connect”.')),
+      title(t('Overview'),
+        mayAll('operator') && !o.paused && action(t('Pause everything'), t('Pause everything?'), t('Running jobs go on, but nothing new starts until somebody resumes.'), reason => api('POST', 'pause', { reason }))),
+      numbers([
+        [t('Running jobs'), o.running],
+        [t('Waiting jobs'), o.queued],
+        mayAll('viewer') && [t('Machines online'), on.length, `/ ${o.machines.length}`],
+        mayAll('viewer') && [t('CPUs in use'), sum(m => m.used.cpu), `/ ${sum(cpus)}`],
+        [t('Cache'), size(o.cache.bytes)],
+        [t('Cache hits'), rate(o.cache)],
+      ]),
+      o.problems?.length ? panel(t('Needs attention'), some(o.problems.length, '{0} entry', '{0} entries'), h('ul', { class: 'problems' }, o.problems.map(p =>
+        h('li', null, h('strong', null, said(p.subject)), h('p', null, prose(p.message)), p.fix && h('p', { class: 'soft' }, prose(p.fix)))))) : null,
+      panel(t('Latest jobs'), h('a', { href: '#/jobs' }, t('Show all')), jobTable(jobs, t('No jobs yet.'))),
+      mayAll('viewer') && panel(t('Machines'), null, machineTable(o.machines)),
+      panel(t('Sources of jobs'), null, table([
+        [t('Name'), s => link(s.url, s.name), 'wide'],
+        [t('State'), s => s.paused ? state('warn', t('Paused')) : s.error ? state('bad', prose(s.error)) : state('good', t('Ready')), 'wide'],
+        [t('Running'), s => String(s.running), 'number'],
+        [t('Waiting'), s => String(s.queued), 'number'],
+        [t('Use it with'), s => s.labels?.map(l => h('div', null, h('code', null, `runs-on: ${l}`)))],
+        ['', s => may('operator') && (s.paused
+          ? action(t('Resume'), t('Take jobs from {0} again?', s.name), t('Jobs that wait at GitHub start right away.'), () => api('PATCH', `targets/${part(s.id)}`, { paused: false }))
+          : action(t('Pause'), t('Pause {0}?', s.name), t('Running jobs go on, and the others wait at GitHub for up to a day.'), () => api('PATCH', `targets/${part(s.id)}`, { paused: true }))), 'actions'],
+      ], o.targets, t('GitHub is not connected yet. Run “runherd github connect”.'))),
     ];
   },
 
@@ -221,109 +300,132 @@ const pages = {
     const q = new URLSearchParams({ limit: '100' });
     if (filter.state) q.set('state', filter.state);
     if (filter.repo) q.set('repo', filter.repo);
-    return [jobTable(await get('jobs?' + q), 'No jobs match.')];
+    const jobs = await get('jobs?' + q);
+    return [panel(t('Jobs'), jobs.length === 100 ? t('The latest {0}', 100) : some(jobs.length, '{0} entry', '{0} entries'), jobTable(jobs, t('No jobs match.')))];
   },
 
   async job(id) {
-    const j = await get(`jobs/${part(id)}`);
-    const end = j.finished_at, start = j.started_at;
+    const j = await get(`jobs/${part(id)}`), o = j.outcome;
+    const end = j.finished_at, start = j.started_at, name = j.name || j.id;
     return [
-      h('div', { class: 'title' }, h('h1', null, j.name || j.id),
-        may('operator') && j.state !== 'completed' && action('Stop job', `Stop ${j.name || j.id}?`, 'Its VM is turned off at once and the job fails.', reason => api('POST', `jobs/${part(j.id)}/stop`, { reason }))),
-      facts([
-        ['State', jobState(j)],
-        ['Repository', j.repo],
-        ['At GitHub', isWeb(j.url) && link(j.url, 'Open the job')],
-        ['Workflow', j.workflow && `${j.workflow}, started by ${j.event}`],
-        ['Runs on', j.label],
-        ['Machine', j.machine && h('a', { href: `#/machines/${part(j.machine)}` }, j.machine)],
-        ['Waited', span(secondsBetween(j.queued_at, start ?? end ?? Date.now()))],
-        ['Ran', start && span(secondsBetween(start, end ?? Date.now()))],
-        ['Memory', j.outcome?.peak_memory_mib && `up to ${size(j.outcome.peak_memory_mib * 1048576)}`],
-        ['Cache', j.outcome && (j.outcome.cache_hits || j.outcome.cache_misses) ? `${count(j.outcome.cache_hits ?? 0, 'hit')}, ${count(j.outcome.cache_misses ?? 0, 'miss', 'misses')}` : null],
-        ['VM', j.vm?.reason],
-        ['Refused', j.report?.refused],
-      ]),
-      j.waiting?.length ? block('Why it waits', h('ul', null, j.waiting.map(w => h('li', null, prose(w))))) : null,
+      below(t('Jobs'), 'jobs', name,
+        may('operator') && j.state !== 'completed' && action(t('Stop job'), t('Stop {0}?', name), t('Its VM is turned off at once and the job fails.'), reason => api('POST', `jobs/${part(j.id)}/stop`, { reason }))),
+      j.waiting?.length ? panel(t('Why it waits'), null, h('ul', { class: 'plain' }, j.waiting.map(w => h('li', null, prose(w))))) : null,
+      panel(t('Details'), null, facts([
+        [t('State'), jobState(j)],
+        [t('Repository'), j.repo],
+        [t('At GitHub'), isWeb(j.url) && link(j.url, t('Open the job'))],
+        [t('Workflow'), j.workflow && t('{0}, started by {1}', j.workflow, j.event)],
+        [t('Runs on'), h('code', null, j.label)],
+        [t('Machine'), j.machine && h('a', { href: `#/machines/${part(j.machine)}` }, j.machine)],
+        [t('Queued'), clock(j.queued_at)],
+        [t('Waited'), span(secondsBetween(j.queued_at, start ?? end ?? Date.now()))],
+        [t('Duration'), jobTook(j)],
+        [t('Memory'), o?.peak_memory_mib && t('up to {0}', size(o.peak_memory_mib * 1048576))],
+        [t('Cache'), o && (o.cache_hits || o.cache_misses) ? t('{0} found, {1} not found', o.cache_hits ?? 0, o.cache_misses ?? 0) : null],
+        [t('VM'), j.vm?.reason && prose(j.vm.reason)],
+        [t('Refused'), j.report?.refused && prose(j.report.refused)],
+      ])),
     ];
   },
 
-  async machines() { return [h('h1', null, 'Machines'), machineTable(await get('machines'))]; },
+  async machines() {
+    const machines = await get('machines');
+    return [title(t('Machines')), panel(t('Machines'), some(machines.length, '{0} machine', '{0} machines'), machineTable(machines))];
+  },
 
   async machine(name) {
     const m = await get(`machines/${part(name)}`), f = m.facts, room = m.state.room, at = `machines/${part(m.id)}`;
     return [
-      h('div', { class: 'title' }, h('h1', null, m.name), mayAll('operator') && h('div', { class: 'buttons' }, m.drained
-        ? action('Resume', `Give ${m.name} jobs again?`, 'It takes new jobs right away.', () => api('PATCH', at, { drained: false }))
-        : action('Drain', `Drain ${m.name}?`, 'Its jobs finish, but it gets no new ones. Do this before you work on the machine.', reason => api('PATCH', at, { drained: true, reason })))),
-      facts([
-        ['State', machineState(m)],
-        ['Drained because', m.drained && m.drain_reason],
-        ['System', `${f.os_version ?? f.platform.os}, ${f.cpus} CPUs, ${Math.round(f.memory_mib / 1024)} GiB of memory`],
-        ['For jobs', `${room.cpu} CPUs, ${Math.round(room.memory_mib / 1024)} GiB of memory, ${room.disk_gib} GiB of disk`],
-        ['In use', `${count(m.instances, 'VM')}${m.state.building ? ' and an image build' : ''} with ${m.used.cpu} CPUs and ${Math.round(m.used.memory_mib / 1024)} GiB`],
-        ['Runs', f.backends?.map(b => `${b.guests.map(g => `${g.os}/${g.arch}`).join(' and ')} with ${b.name}`).join('; ')],
-        ['Labels', Object.entries(m.labels ?? {}).map(([k, v]) => `${k}=${v}`).join(', ')],
-        ['Agent', f.agent_version],
-      ]),
-      block('Images', table([
-        ['Name', i => i.name],
-        ['State', i => state({ ready: 'good', failed: 'bad', missing: 'warn' }[i.phase] ?? 'busy', i.phase)],
-        ['Details', i => i.message, 'wide'],
-      ], m.state.images ?? [], 'None yet.')),
-      block('Cache', table([
-        ['Directory', t => h('code', null, t.path), 'wide'],
-        ['Disk', t => t.kind.toUpperCase()],
-        ['Used', t => use(t.used, t.capacity, `${size(t.used)} of ${size(t.capacity)}`)],
-        ['Files', t => String(t.blobs)],
-      ], m.state.tiers ?? [], 'None yet.')),
+      below(t('Machines'), 'machines', m.name, mayAll('operator') && (m.drained
+        ? action(t('Resume'), t('Give {0} jobs again?', m.name), t('It takes new jobs right away.'), () => api('PATCH', at, { drained: false }))
+        : action(t('Drain'), t('Drain {0}?', m.name), t('Its jobs finish, but it gets no new ones. Do this before you work on the machine.'), reason => api('PATCH', at, { drained: true, reason })))),
+      panel(t('Details'), null, facts([
+        [t('State'), machineState(m)],
+        [t('Drained because'), m.drained && m.drain_reason],
+        [t('System'), t('{0}, {1} CPUs, {2} GiB of memory', f.os_version ?? f.platform.os, f.cpus, gib(f.memory_mib))],
+        [t('For jobs'), t('{0} CPUs, {1} GiB of memory, {2} GiB of disk', room.cpu, gib(room.memory_mib), room.disk_gib)],
+        [t('In use'), t('{0} CPUs and {1} GiB of memory', m.used.cpu, gib(m.used.memory_mib))],
+        [t('VMs'), `${m.instances}${m.state.building ? ` (${t('and an image is being built')})` : ''}`],
+        [t('Runs'), f.backends?.map(b => `${b.guests.map(g => `${g.os}/${g.arch}`).join(', ')} (${b.name})`).join('; ')],
+        [t('Labels'), Object.entries(m.labels ?? {}).map(([k, v]) => `${k}=${v}`).join(', ')],
+        [t('Agent'), f.agent_version],
+      ])),
+      panel(t('Images'), null, table([
+        [t('Name'), i => i.name],
+        [t('State'), i => imageState(i.phase)],
+        [t('Details'), i => i.message && prose(i.message), 'wide'],
+      ], m.state.images ?? [], t('None yet.'))),
+      panel(t('Cache'), null, table([
+        [t('Directory'), d => h('code', null, d.path), 'wide'],
+        [t('Disk'), d => d.kind.toUpperCase()],
+        [t('Used'), d => use(d.used, d.capacity, `${size(d.used)} / ${size(d.capacity)}`)],
+        [t('Files'), d => String(d.blobs), 'number'],
+      ], m.state.tiers ?? [], t('None yet.'))),
     ];
   },
 
   async images() {
-    return [h('h1', null, 'Images'), table([
-      ['Image', i => i.name],
-      ['State', i => i.active ? state('good', 'in use') : state('', i.usable ? 'can be used' : 'not in use')],
-      ['Made', i => i.created_at ? since(i.created_at) : 'by each machine'],
-      ['Runner', i => i.manifest?.runner_version],
-      ['Machines', i => i.machines?.map(m => h('div', null, `${m.machine}: ${m.phase}`, m.message && h('span', { class: 'soft' }, ` – ${m.message}`))), 'wide'],
+    const images = await get('images');
+    return [title(t('Images')), panel(t('Images'), some(images.length, '{0} entry', '{0} entries'), table([
+      [t('Image'), i => i.name],
+      [t('State'), i => i.active ? state('good', t('In use')) : state('', i.usable ? t('Can be used') : t('Not in use'))],
+      [t('Made'), i => i.created_at ? since(i.created_at) : t('by each machine')],
+      [t('Runner'), i => i.manifest?.runner_version],
+      [t('Machines'), i => i.machines?.map(m => h('div', null, m.machine, ' ', imageState(m.phase), m.message && h('div', { class: 'soft' }, prose(m.message)))), 'wide'],
       ['', i => mayAll('admin') && (i.active
-        ? action('Build', `Make a new build of ${i.name}?`, 'One machine makes it now instead of waiting for the weekly build.', () => api('POST', `images/${part(i.name)}/build`, {}))
-        : i.usable && action('Use', `Use this build of ${i.name}?`, 'All new VMs boot from it. Only do this if you know who made it.', () => api('POST', `images/${part(i.id)}/activate`, {}))), 'actions'],
-    ], await get('images'), 'None yet.')];
+        ? action(t('Build'), t('Make a new build of {0}?', i.name), t('One machine makes it now instead of waiting for the weekly build.'), () => api('POST', `images/${part(i.name)}/build`, {}))
+        : i.usable && action(t('Use'), t('Use this build of {0}?', i.name), t('All new VMs boot from it. Only do this if you know who made it.'), () => api('POST', `images/${part(i.id)}/activate`, {}))), 'actions'],
+    ], images, t('None yet.')))];
   },
 
   async cache() {
-    const c = await get('cache'), all = c.hits + c.misses;
+    const c = await get('cache');
     return [
-      h('h1', null, `${size(c.bytes)} in ${count(c.entries, 'entry', 'entries')}` + (all ? `, ${Math.round(c.hits / all * 100)} % of lookups were hits` : '')),
-      table([
-        ['Repository', r => r.repo, 'wide'],
-        ['Size', r => size(r.bytes)],
-        ['Entries', r => String(r.entries)],
-        ['Used', r => since(r.used_at)],
-        ['', r => may('operator') && action('Clear', `Clear the cache of ${r.repo}?`, 'Its next jobs start without a cache.', () => api('DELETE', `cache/entries?repo=${part(r.repo)}`)), 'actions'],
-      ], c.repos ?? [], 'Nothing is cached yet.'),
+      title(t('Cache')),
+      numbers([[t('Size'), size(c.bytes)], [t('Entries'), c.entries], [t('Found'), c.hits], [t('Not found'), c.misses], [t('Cache hits'), rate(c)]]),
+      panel(t('Repositories'), null, table([
+        [t('Repository'), r => r.repo, 'wide'],
+        [t('Size'), r => size(r.bytes), 'number'],
+        [t('Entries'), r => String(r.entries), 'number'],
+        [t('Last used'), r => since(r.used_at)],
+        ['', r => may('operator') && action(t('Clear'), t('Clear the cache of {0}?', r.repo), t('Its next jobs start without a cache.'), () => api('DELETE', `cache/entries?repo=${part(r.repo)}`)), 'actions'],
+      ], c.repos ?? [], t('Nothing is cached yet.'))),
     ];
   },
 
   async audit() {
-    return [h('h1', null, 'What people did'), table([
-      ['When', e => since(e.at)],
-      ['Who', e => e.actor],
-      ['What', e => e.action],
-      ['To', e => e.object, 'wide'],
-      ['Details', e => e.detail && Object.entries(e.detail).map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`).join(', '), 'wide'],
-    ], await get('audit?limit=200'), 'Nothing yet.')];
+    const events = await get('audit?limit=200');
+    return [title(t('Audit log')), panel(t('What people did'), events.length === 200 ? t('The latest {0}', 200) : some(events.length, '{0} entry', '{0} entries'), table([
+      [t('When'), e => h('time', { datetime: e.at }, clock(e.at))],
+      [t('Who'), e => e.actor],
+      [t('Action'), e => h('code', null, e.action)],
+      [t('On'), e => e.object, 'wide'],
+      [t('Details'), e => e.detail && Object.entries(e.detail).map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`).join(', '), 'wide'],
+    ], events, t('Nothing yet.')))];
   },
 };
 
-const facts = rows => h('dl', null, rows.filter(([, v]) => v).flatMap(([k, v]) => [h('dt', null, k), h('dd', null, v)]));
-
+// Each has the lines of its picture.
 const nav = [
-  ['', 'Overview', () => true], ['jobs', 'Jobs', () => true], ['machines', 'Machines', () => mayAll('viewer')],
-  ['images', 'Images', () => mayAll('viewer')], ['cache', 'Cache', () => true], ['audit', 'Audit log', () => mayAll('admin')],
+  [() => t('Operation')],
+  ['', () => t('Overview'), () => true, 'M2.5 2.5h5.5v6.5H2.5zM11 2.5h4.5v3.5H11zM11 9h4.5v6.5H11zM2.5 12h5.5v3.5H2.5z'],
+  ['jobs', () => t('Jobs'), () => true, 'M2.5 4h1M6.5 4h9M2.5 9h1M6.5 9h9M2.5 14h1M6.5 14h9'],
+  ['machines', () => t('Machines'), () => mayAll('viewer'), 'M2.5 3h13v5h-13zM2.5 10h13v5h-13zM5 5.5h.01M5 12.5h.01M9 5.5h4M9 12.5h4'],
+  [() => t('Administration')],
+  ['images', () => t('Images'), () => mayAll('viewer'), 'M9 2.2 15.5 5.6 9 9 2.5 5.6zM2.5 9 9 12.4 15.5 9M2.5 12.4 9 15.8 15.5 12.4'],
+  ['cache', () => t('Cache'), () => true, 'M3 4.5a6 2.2 0 1 0 12 0a6 2.2 0 1 0-12 0v9c0 1.2 2.7 2.2 6 2.2s6-1 6-2.2v-9M3 9c0 1.2 2.7 2.2 6 2.2s6-1 6-2.2'],
+  ['audit', () => t('Audit log'), () => mayAll('admin'), 'M4 2.5h7l3 3v10H4zM11 2.5v3h3M6.5 9h5M6.5 12h5'],
 ];
+
+function picture(lines) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'), path = document.createElementNS(svg.namespaceURI, 'path');
+  svg.setAttribute('viewBox', '0 0 18 18');
+  svg.setAttribute('aria-hidden', 'true');
+  path.setAttribute('d', lines);
+  svg.append(path);
+  return svg;
+}
 
 // ---- moving between pages and staying up to date
 
@@ -331,11 +433,11 @@ const filter = { state: '', repo: '' };
 let shown = null, round = 0; // shown is the address of the page on the screen
 
 function filters() {
-  const options = [['', 'All states'], ['queued', 'Waiting'], ['assigned', 'Starting'], ['running', 'Running'], ['completed', 'Finished']];
-  return [h('h1', null, 'Jobs'), h('div', { class: 'filters' },
-    h('select', { 'aria-label': 'State', onchange(e) { filter.state = e.target.value; refresh(); } },
-      options.map(([v, t]) => h('option', { value: v, selected: v === filter.state }, t))),
-    h('input', { type: 'search', placeholder: 'owner/repository', 'aria-label': 'Repository', value: filter.repo, onchange(e) { filter.repo = e.target.value.trim(); refresh(); } }))];
+  const options = [['', t('All')], ['queued', t('Waiting')], ['assigned', t('Starting')], ['running', t('Running')], ['completed', t('Finished')]];
+  return [title(t('Jobs')), h('div', { class: 'panel filters' },
+    h('label', null, t('State'), h('select', { onchange(e) { filter.state = e.target.value; refresh(); } },
+      options.map(([v, text]) => h('option', { value: v, selected: v === filter.state }, text)))),
+    h('label', null, t('Repository'), h('input', { type: 'search', placeholder: 'owner/name', value: filter.repo, onchange(e) { filter.repo = e.target.value.trim(); refresh(); } })))];
 }
 
 async function refresh() {
@@ -348,14 +450,17 @@ async function refresh() {
     if (mine !== round) return; // somebody moved on meanwhile
     if (shown !== here) {
       $('main').replaceChildren(...page === 'jobs' ? filters() : [], h('div', { id: 'content' }));
-      for (const a of $('nav').children) a.toggleAttribute('aria-current', a.hash === `#/${name}`);
+      for (const a of $('nav').querySelectorAll('a')) a.toggleAttribute('aria-current', a.hash === `#/${name}`);
       if (shown !== null) $('main').focus();
       shown = here;
     }
     // Do not pull the page away from under a selection or a button in use.
     const box = $('content'), busy = !getSelection().isCollapsed || box.contains(document.activeElement) && document.activeElement !== document.body;
     const next = h('div', null, content);
-    if (!busy || box.childElementCount === 0) box.replaceChildren(...next.childNodes);
+    if (!busy || box.childElementCount === 0) {
+      box.replaceChildren(...next.childNodes);
+      $('fresh').textContent = t('As of {0}', new Date().toLocaleTimeString(language));
+    }
     if ($('notice').dataset.kind === 'offline') { say(); $('notice').dataset.kind = ''; }
     await banner();
   } catch (err) {
@@ -369,10 +474,11 @@ async function refresh() {
 /** banner says on every page that nothing starts at the moment. */
 async function banner() {
   if (me.targets?.length) return;
-  const { paused } = await get('overview');
+  const { paused, version } = await get('overview');
+  $('version').textContent = version;
   if (paused) {
-    say(`Paused by ${paused.by}${paused.reason ? `: ${paused.reason}` : ''}. Nothing new starts.`,
-      may('operator') ? action('Resume', 'Start jobs again?', 'Everything that waits starts right away.', () => api('POST', 'resume', {})) : '');
+    say(t('Paused by {0}. Nothing new starts.', paused.by) + (paused.reason ? ` ${t('Reason: {0}', paused.reason)}` : ''),
+      may('operator') ? action(t('Resume'), t('Start jobs again?'), t('Everything that waits starts right away.'), () => api('POST', 'resume', {})) : '');
     $('notice').dataset.kind = 'paused';
   } else if ($('notice').dataset.kind === 'paused') {
     say();
@@ -387,6 +493,7 @@ function signIn() {
 }
 
 async function start() {
+  document.documentElement.lang = language;
   try {
     me = await get('whoami');
   } catch (err) {
@@ -395,14 +502,19 @@ async function start() {
     return setTimeout(start, 3000);
   }
   say();
-  $('nav').replaceChildren(...nav.filter(([, , allowed]) => allowed()).map(([to, text]) => h('a', { href: `#/${to}` }, text)));
-  $('who').replaceChildren(`${me.name} (${me.role})`,
-    h('form', { method: 'post', action: '/auth/logout' }, h('button', null, 'Sign out')));
+  $('nav').setAttribute('aria-label', t('Pages'));
+  $('nav').replaceChildren(...nav.filter(([, , allowed]) => !allowed || allowed()).map(([to, text, , lines]) => text
+    ? h('a', { href: `#/${to}` }, picture(lines), text()) : h('h2', null, to())));
+  $('who').replaceChildren(
+    h('select', { 'aria-label': 'Language / 言語', onchange(e) { speak(e.target.value); } },
+      Object.entries(languages).map(([code, name]) => h('option', { value: code, lang: code, selected: code === language }, name))),
+    h('span', null, `${me.name} (${{ viewer: t('viewer'), operator: t('operator'), admin: t('administrator') }[me.role] ?? me.role})`),
+    h('form', { method: 'post', action: '/auth/logout' }, h('button', null, t('Sign out'))));
   await refresh();
 }
 
 $('ask-cancel').addEventListener('click', () => $('ask').close('cancel'));
 addEventListener('hashchange', refresh);
 setInterval(() => { if (!document.hidden && shown !== null && !$('ask').open) refresh(); }, 5000);
-setInterval(() => document.querySelectorAll('time').forEach(tick), 1000);
+setInterval(() => document.querySelectorAll('time[data-form]').forEach(tick), 1000);
 start();

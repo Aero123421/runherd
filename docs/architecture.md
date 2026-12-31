@@ -254,6 +254,10 @@ The web interface also has the pages for signing in: `GET /auth/login`, `/auth/s
 `/auth/link`, `POST /auth/link` and `/auth/logout`. Without a session, the API answers 401 there. Requests that a page
 sends by itself have the header `X-Runherd-Background`; they do not keep a session alive.
 
+It speaks English and Japanese: whichever the browser prefers, or what was chosen on the page, which the cookie
+`runherd-lang` remembers. The API answers in English. `internal/ui/static/ja.js` has the Japanese for the pages and for
+the answers that people see often; other answers stay in English. A test fails when a text lacks its translation.
+
 | Endpoint | Role | Body → answer (`internal/api`) |
 |---|---|---|
 | `GET whoami` | any | `WhoAmI` |

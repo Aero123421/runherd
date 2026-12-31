@@ -9,22 +9,30 @@
 <script type="module" src="/app.js"></script>
 </head>
 <body>
-<header>
-  <a class="brand" href="#/"><img src="/icon.svg" alt="" width="20" height="20">Runherd</a>
-  <nav id="nav" aria-label="Pages"></nav>
-  <span id="who"></span>
-</header>
-<p id="notice" role="status" hidden></p>
-<main id="main" tabindex="-1">
-  <noscript>This page needs JavaScript. The command line can do the same: <code>runherd status</code>.</noscript>
-</main>
+<aside>
+  <a class="brand" href="#/"><img src="/icon.svg" alt="" width="28" height="28">Runherd</a>
+  <nav id="nav"></nav>
+  <p id="version"></p>
+</aside>
+<div id="page">
+  <header>
+    <span id="fresh"></span>
+    <span id="who"></span>
+  </header>
+  <p id="notice" role="status" hidden></p>
+  <main id="main" tabindex="-1">
+    <noscript>This page needs JavaScript. The command line can do the same: <code>runherd status</code>.</noscript>
+  </main>
+</div>
 <dialog id="ask" aria-labelledby="ask-title">
   <form method="dialog">
     <h2 id="ask-title"></h2>
-    <p id="ask-text"></p>
-    <label id="ask-reason">Reason, for the audit log <input name="reason" maxlength="200" autocomplete="off"></label>
+    <div class="body">
+      <p id="ask-text"></p>
+      <label><span id="ask-reason"></span> <input name="reason" maxlength="200" autocomplete="off"></label>
+    </div>
     <div class="buttons">
-      <button type="button" id="ask-cancel">Cancel</button>
+      <button type="button" id="ask-cancel"></button>
       <button value="ok" id="ask-ok" class="primary"></button>
     </div>
   </form>

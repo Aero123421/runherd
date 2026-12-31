@@ -1,49 +1,49 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" role="img" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Hiragino Sans','Noto Sans JP','Noto Sans CJK JP',Helvetica,Arial,sans-serif"><title>The Runherd server in your network asks GitHub and GitLab for jobs and hands them out to your machines. Each job runs in a VM of its own. Every machine keeps a cache on its disks, and machines copy from each other.</title><defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" fill="#5f7a6b"/></marker></defs>
-<rect x="286" y="8" width="666" height="424" rx="16" fill="#f6f8f7" stroke="#cfd8d3"/>
-<text x="308" y="38" fill="#5b6762" font-size="14" font-weight="600" text-anchor="start">Your network</text>
-<rect x="8" y="132" width="130" height="60" rx="10" fill="#ffffff" stroke="#cfd8d3"/>
-<text x="73" y="168" fill="#1c2421" font-size="17" font-weight="600" text-anchor="middle">GitHub</text>
-<rect x="8" y="248" width="130" height="60" rx="10" fill="#ffffff" stroke="#cfd8d3"/>
-<text x="73" y="284" fill="#1c2421" font-size="17" font-weight="600" text-anchor="middle">GitLab</text>
-<rect x="308" y="164" width="180" height="112" rx="12" fill="#14532d"/>
-<text x="398" y="215" fill="#ffffff" font-size="16" font-weight="600" text-anchor="middle">Runherd server</text>
-<text x="398" y="239" fill="#ffffff" font-size="13" font-weight="400" text-anchor="middle">hands out the jobs</text>
-<path d="M306 196 H222 V162 H142" fill="none" stroke="#5f7a6b" stroke-width="2" marker-end="url(#a)"/>
-<path d="M306 244 H222 V278 H142" fill="none" stroke="#5f7a6b" stroke-width="2" marker-end="url(#a)"/>
-<text x="178" y="216" fill="#5b6762" font-size="13" font-weight="400" text-anchor="middle">asks for</text>
-<text x="178" y="234" fill="#5b6762" font-size="13" font-weight="400" text-anchor="middle">jobs</text>
-<rect x="580" y="56" width="350" height="108" rx="12" fill="#ffffff" stroke="#cfd8d3"/>
-<text x="598" y="84" fill="#1c2421" font-size="16" font-weight="600" text-anchor="start">Linux server</text>
-<text x="598" y="150" fill="#5b6762" font-size="13" font-weight="400" text-anchor="start">4 jobs, 4 VMs</text>
-<rect x="598" y="98" width="42" height="30" rx="6" fill="#dcefe3"/>
-<text x="619" y="118" fill="#14532d" font-size="13" font-weight="600" text-anchor="middle">VM</text>
-<rect x="648" y="98" width="42" height="30" rx="6" fill="#dcefe3"/>
-<text x="669" y="118" fill="#14532d" font-size="13" font-weight="600" text-anchor="middle">VM</text>
-<rect x="698" y="98" width="42" height="30" rx="6" fill="#dcefe3"/>
-<text x="719" y="118" fill="#14532d" font-size="13" font-weight="600" text-anchor="middle">VM</text>
-<rect x="748" y="98" width="42" height="30" rx="6" fill="#dcefe3"/>
-<text x="769" y="118" fill="#14532d" font-size="13" font-weight="600" text-anchor="middle">VM</text>
-<rect x="816" y="98" width="96" height="30" rx="6" fill="#e9edf5"/>
-<text x="864" y="118" fill="#33466b" font-size="13" font-weight="600" text-anchor="middle">Cache</text>
-<rect x="580" y="180" width="350" height="108" rx="12" fill="#ffffff" stroke="#cfd8d3"/>
-<text x="598" y="208" fill="#1c2421" font-size="16" font-weight="600" text-anchor="start">Mac mini</text>
-<text x="598" y="274" fill="#5b6762" font-size="13" font-weight="400" text-anchor="start">2 jobs, 2 VMs</text>
-<rect x="598" y="222" width="42" height="30" rx="6" fill="#dcefe3"/>
-<text x="619" y="242" fill="#14532d" font-size="13" font-weight="600" text-anchor="middle">VM</text>
-<rect x="648" y="222" width="42" height="30" rx="6" fill="#dcefe3"/>
-<text x="669" y="242" fill="#14532d" font-size="13" font-weight="600" text-anchor="middle">VM</text>
-<rect x="816" y="222" width="96" height="30" rx="6" fill="#e9edf5"/>
-<text x="864" y="242" fill="#33466b" font-size="13" font-weight="600" text-anchor="middle">Cache</text>
-<rect x="580" y="304" width="350" height="108" rx="12" fill="#ffffff" stroke="#cfd8d3"/>
-<text x="598" y="332" fill="#1c2421" font-size="16" font-weight="600" text-anchor="start">Office PC</text>
-<text x="598" y="398" fill="#5b6762" font-size="13" font-weight="400" text-anchor="start">runs jobs while nobody uses it</text>
-<rect x="598" y="346" width="42" height="30" rx="6" fill="#dcefe3"/>
-<text x="619" y="366" fill="#14532d" font-size="13" font-weight="600" text-anchor="middle">VM</text>
-<rect x="816" y="346" width="96" height="30" rx="6" fill="#e9edf5"/>
-<text x="864" y="366" fill="#33466b" font-size="13" font-weight="600" text-anchor="middle">Cache</text>
-<path d="M490 220 H534 V110 H576" fill="none" stroke="#5f7a6b" stroke-width="2" marker-end="url(#a)"/>
-<path d="M490 220 H576" fill="none" stroke="#5f7a6b" stroke-width="2" marker-end="url(#a)"/>
-<path d="M490 220 H534 V358 H576" fill="none" stroke="#5f7a6b" stroke-width="2" marker-end="url(#a)"/>
-<path d="M864 130 V220" fill="none" stroke="#5f7a6b" stroke-width="2" marker-end="url(#a)" marker-start="url(#a)"/>
-<path d="M864 254 V344" fill="none" stroke="#5f7a6b" stroke-width="2" marker-end="url(#a)" marker-start="url(#a)"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" role="img" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Hiragino Sans','Noto Sans JP','Noto Sans CJK JP',Helvetica,Arial,sans-serif"><title>The Runherd server in your network asks GitHub and GitLab for jobs and hands them out to your machines. Each job runs in a VM of its own. Every machine keeps a cache on its disks, and machines copy from each other.</title><defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" fill="#77777a"/></marker></defs>
+<rect x="286" y="8" width="666" height="424" rx="16" fill="#f4f4f3" stroke="#d2d2d0"/>
+<text x="308" y="38" fill="#5f5f63" font-size="14" font-weight="600" text-anchor="start">Your network</text>
+<rect x="8" y="132" width="130" height="60" rx="10" fill="#ffffff" stroke="#d2d2d0"/>
+<text x="73" y="168" fill="#17171a" font-size="17" font-weight="600" text-anchor="middle">GitHub</text>
+<rect x="8" y="248" width="130" height="60" rx="10" fill="#ffffff" stroke="#d2d2d0"/>
+<text x="73" y="284" fill="#17171a" font-size="17" font-weight="600" text-anchor="middle">GitLab</text>
+<rect x="308" y="164" width="180" height="112" rx="12" fill="#ffc60a"/>
+<text x="398" y="215" fill="#17171a" font-size="16" font-weight="600" text-anchor="middle">Runherd server</text>
+<text x="398" y="239" fill="#17171a" font-size="13" font-weight="400" text-anchor="middle">hands out the jobs</text>
+<path d="M306 196 H222 V162 H142" fill="none" stroke="#77777a" stroke-width="2" marker-end="url(#a)"/>
+<path d="M306 244 H222 V278 H142" fill="none" stroke="#77777a" stroke-width="2" marker-end="url(#a)"/>
+<text x="178" y="216" fill="#5f5f63" font-size="13" font-weight="400" text-anchor="middle">asks for</text>
+<text x="178" y="234" fill="#5f5f63" font-size="13" font-weight="400" text-anchor="middle">jobs</text>
+<rect x="580" y="56" width="350" height="108" rx="12" fill="#ffffff" stroke="#d2d2d0"/>
+<text x="598" y="84" fill="#17171a" font-size="16" font-weight="600" text-anchor="start">Linux server</text>
+<text x="598" y="150" fill="#5f5f63" font-size="13" font-weight="400" text-anchor="start">4 jobs, 4 VMs</text>
+<rect x="598" y="98" width="42" height="30" rx="6" fill="#17171a"/>
+<text x="619" y="118" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">VM</text>
+<rect x="648" y="98" width="42" height="30" rx="6" fill="#17171a"/>
+<text x="669" y="118" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">VM</text>
+<rect x="698" y="98" width="42" height="30" rx="6" fill="#17171a"/>
+<text x="719" y="118" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">VM</text>
+<rect x="748" y="98" width="42" height="30" rx="6" fill="#17171a"/>
+<text x="769" y="118" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">VM</text>
+<rect x="816" y="98" width="96" height="30" rx="6" fill="#e9e9e7"/>
+<text x="864" y="118" fill="#3a3a3d" font-size="13" font-weight="600" text-anchor="middle">Cache</text>
+<rect x="580" y="180" width="350" height="108" rx="12" fill="#ffffff" stroke="#d2d2d0"/>
+<text x="598" y="208" fill="#17171a" font-size="16" font-weight="600" text-anchor="start">Mac mini</text>
+<text x="598" y="274" fill="#5f5f63" font-size="13" font-weight="400" text-anchor="start">2 jobs, 2 VMs</text>
+<rect x="598" y="222" width="42" height="30" rx="6" fill="#17171a"/>
+<text x="619" y="242" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">VM</text>
+<rect x="648" y="222" width="42" height="30" rx="6" fill="#17171a"/>
+<text x="669" y="242" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">VM</text>
+<rect x="816" y="222" width="96" height="30" rx="6" fill="#e9e9e7"/>
+<text x="864" y="242" fill="#3a3a3d" font-size="13" font-weight="600" text-anchor="middle">Cache</text>
+<rect x="580" y="304" width="350" height="108" rx="12" fill="#ffffff" stroke="#d2d2d0"/>
+<text x="598" y="332" fill="#17171a" font-size="16" font-weight="600" text-anchor="start">Office PC</text>
+<text x="598" y="398" fill="#5f5f63" font-size="13" font-weight="400" text-anchor="start">runs jobs while nobody uses it</text>
+<rect x="598" y="346" width="42" height="30" rx="6" fill="#17171a"/>
+<text x="619" y="366" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">VM</text>
+<rect x="816" y="346" width="96" height="30" rx="6" fill="#e9e9e7"/>
+<text x="864" y="366" fill="#3a3a3d" font-size="13" font-weight="600" text-anchor="middle">Cache</text>
+<path d="M490 220 H534 V110 H576" fill="none" stroke="#77777a" stroke-width="2" marker-end="url(#a)"/>
+<path d="M490 220 H576" fill="none" stroke="#77777a" stroke-width="2" marker-end="url(#a)"/>
+<path d="M490 220 H534 V358 H576" fill="none" stroke="#77777a" stroke-width="2" marker-end="url(#a)"/>
+<path d="M864 130 V220" fill="none" stroke="#77777a" stroke-width="2" marker-end="url(#a)" marker-start="url(#a)"/>
+<path d="M864 254 V344" fill="none" stroke="#77777a" stroke-width="2" marker-end="url(#a)" marker-start="url(#a)"/>
 </svg>
