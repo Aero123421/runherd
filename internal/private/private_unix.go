@@ -7,8 +7,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // CheckDir validates path without creating directories or changing permissions.
@@ -34,6 +37,17 @@ func checkNotRootInfo(path string, info fs.FileInfo) error {
 		return err
 	}
 	if os.SameFile(info, root) {
+		return rootError(path)
+	}
+	return nil
+}
+
+func checkNotRootStat(path string, st *unix.Stat_t) error {
+	var root unix.Stat_t
+	if err := unix.Stat("/", &root); err != nil {
+		return err
+	}
+	if st.Dev == root.Dev && st.Ino == root.Ino {
 		return rootError(path)
 	}
 	return nil
@@ -114,24 +128,253 @@ func aliasCollapsesToRoot(path string) (bool, error) {
 	return false, nil
 }
 
+// isAllowedRootAlias reports whether a root-level symlink matches a conventional
+// macOS alias (/var -> /private/var or /tmp -> /private/tmp).
+func isAllowedRootAlias(goos, curPath, seg, target string) bool {
+	if goos != "darwin" || curPath != "/" {
+		return false
+	}
+	if seg != "var" && seg != "tmp" {
+		return false
+	}
+	return target == "private/"+seg || target == "/private/"+seg
+}
+
+type dirEntry struct {
+	fd   int
+	path string
+}
+
+func closeStack(stack []dirEntry) {
+	for i := len(stack) - 1; i >= 0; i-- {
+		_ = unix.Close(stack[i].fd)
+	}
+}
+
+func joinUnix(base, seg string) string {
+	if base == "/" {
+		return "/" + seg
+	}
+	return base + "/" + seg
+}
+
+func splitRawPath(path string) ([]string, error) {
+	if path == "" || strings.ContainsRune(path, 0) {
+		return nil, &os.PathError{Op: "open", Path: path, Err: fs.ErrInvalid}
+	}
+	raw := path
+	if !strings.HasPrefix(raw, "/") {
+		wd, err := os.Getwd()
+		if err != nil {
+			return nil, err
+		}
+		raw = wd + "/" + raw
+	}
+	var parts []string
+	for _, seg := range strings.Split(raw, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		parts = append(parts, seg)
+	}
+	return parts, nil
+}
+
+func openDirAt(parentFD int, seg string) (int, error) {
+	return unix.Openat(parentFD, seg, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+}
+
+func verifyDirFD(fd int, path string, euid uint32, allowRoot bool) error {
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return &os.PathError{Op: "stat", Path: path, Err: err}
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return &os.PathError{Op: "open", Path: path, Err: syscall.ENOTDIR}
+	}
+	if st.Uid != euid && !(allowRoot && st.Uid == 0) {
+		return &os.PathError{Op: "protect", Path: path, Err: errors.New("directory belongs to an untrusted user")}
+	}
+	return nil
+}
+
+func readlinkAt(parentFD int, seg string) (string, error) {
+	buf := make([]byte, 256)
+	for {
+		n, err := unix.Readlinkat(parentFD, seg, buf)
+		if err != nil {
+			return "", err
+		}
+		if n < len(buf) {
+			return string(buf[:n]), nil
+		}
+		if len(buf) >= 4096 {
+			return "", errors.New("symlink target too long")
+		}
+		buf = make([]byte, len(buf)*2)
+	}
+}
+
+func openAllowedRootAlias(rootFD int, seg string, euid uint32) (privFD, targetFD int, err error) {
+	var st unix.Stat_t
+	if err := unix.Fstatat(rootFD, seg, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return -1, -1, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFLNK || st.Uid != 0 {
+		return -1, -1, unix.ELOOP
+	}
+	target, err := readlinkAt(rootFD, seg)
+	if err != nil {
+		return -1, -1, err
+	}
+	if !isAllowedRootAlias(runtime.GOOS, "/", seg, target) {
+		return -1, -1, unix.ELOOP
+	}
+	privFD, err = openDirAt(rootFD, "private")
+	if err != nil {
+		return -1, -1, err
+	}
+	if err := verifyDirFD(privFD, "/private", euid, true); err != nil {
+		_ = unix.Close(privFD)
+		return -1, -1, err
+	}
+	targetFD, err = openDirAt(privFD, seg)
+	if err != nil {
+		_ = unix.Close(privFD)
+		return -1, -1, err
+	}
+	if err := verifyDirFD(targetFD, "/private/"+seg, euid, true); err != nil {
+		_ = unix.Close(targetFD)
+		_ = unix.Close(privFD)
+		return -1, -1, err
+	}
+	return privFD, targetFD, nil
+}
+
+// openDirNoSymlink walks path from "/" using openat with O_NOFOLLOW, checking
+// that every component is a real directory owned by the current user or root
+// (except conventional macOS /var -> /private/var and /tmp -> /private/tmp).
+// When create is true, missing intermediate directories are created with mode
+// 0755 and the target directory with leafMode (via fchmod on the open fd).
+func isSymlinkAt(parentFD int, seg string) bool {
+	var st unix.Stat_t
+	return unix.Fstatat(parentFD, seg, &st, unix.AT_SYMLINK_NOFOLLOW) == nil && st.Mode&unix.S_IFMT == unix.S_IFLNK
+}
+
+func openDirNoSymlink(path string, create bool, leafMode uint32, allowRootOwner bool) (fd int, err error) {
+	parts, err := splitRawPath(path)
+	if err != nil {
+		return -1, err
+	}
+	euid := uint32(os.Geteuid())
+	rootFD, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, &os.PathError{Op: "open", Path: "/", Err: err}
+	}
+	stack := []dirEntry{{fd: rootFD, path: "/"}}
+	defer func() {
+		if err != nil {
+			closeStack(stack)
+		}
+	}()
+	if err = verifyDirFD(rootFD, "/", euid, len(parts) > 0 || allowRootOwner); err != nil {
+		return -1, err
+	}
+	createdAny := false
+	for i, seg := range parts {
+		cur := stack[len(stack)-1]
+		if seg == ".." {
+			if createdAny {
+				return -1, &os.PathError{Op: "protect", Path: path, Err: errors.New("parent directory traversal (..) through a missing directory is not allowed")}
+			}
+			if len(stack) > 1 {
+				_ = unix.Close(cur.fd)
+				stack = stack[:len(stack)-1]
+			}
+			continue
+		}
+		isLast := i == len(parts)-1
+		nextPath := joinUnix(cur.path, seg)
+		allowRoot := !isLast || allowRootOwner
+		childFD, openErr := openDirAt(cur.fd, seg)
+		if errors.Is(openErr, unix.ELOOP) || (errors.Is(openErr, unix.ENOTDIR) && isSymlinkAt(cur.fd, seg)) {
+			if cur.path == "/" {
+				if privFD, targetFD, aliasErr := openAllowedRootAlias(cur.fd, seg, euid); aliasErr == nil {
+					if isLast && !allowRootOwner {
+						_ = unix.Close(targetFD)
+						_ = unix.Close(privFD)
+						return -1, &os.PathError{Op: "protect", Path: nextPath, Err: errors.New("directory belongs to an untrusted user")}
+					}
+					stack = append(stack, dirEntry{fd: privFD, path: "/private"}, dirEntry{fd: targetFD, path: "/private/" + seg})
+					continue
+				}
+			}
+			return -1, &os.PathError{Op: "open", Path: nextPath, Err: errors.New("symlink is not allowed")}
+		}
+		if errors.Is(openErr, unix.ENOENT) {
+			if !create {
+				return -1, &os.PathError{Op: "open", Path: nextPath, Err: fs.ErrNotExist}
+			}
+			if !isLast && parts[i+1] == ".." {
+				return -1, &os.PathError{Op: "protect", Path: path, Err: errors.New("parent directory traversal (..) through a missing directory is not allowed")}
+			}
+			mode := uint32(0o755)
+			if isLast {
+				mode = leafMode
+			}
+			created := true
+			mkErr := unix.Mkdirat(cur.fd, seg, mode)
+			if errors.Is(mkErr, unix.EEXIST) {
+				created = false
+				mkErr = nil
+			}
+			if mkErr != nil {
+				return -1, &os.PathError{Op: "mkdir", Path: nextPath, Err: mkErr}
+			}
+			childFD, openErr = openDirAt(cur.fd, seg)
+			if errors.Is(openErr, unix.ELOOP) || (errors.Is(openErr, unix.ENOTDIR) && isSymlinkAt(cur.fd, seg)) {
+				return -1, &os.PathError{Op: "open", Path: nextPath, Err: errors.New("symlink is not allowed")}
+			}
+			if openErr != nil {
+				return -1, &os.PathError{Op: "open", Path: nextPath, Err: openErr}
+			}
+			if err = verifyDirFD(childFD, nextPath, euid, !created && allowRoot); err != nil {
+				_ = unix.Close(childFD)
+				return -1, err
+			}
+			if created {
+				createdAny = true
+				if err = unix.Fchmod(childFD, mode); err != nil {
+					_ = unix.Close(childFD)
+					return -1, &os.PathError{Op: "chmod", Path: nextPath, Err: err}
+				}
+			}
+			stack = append(stack, dirEntry{fd: childFD, path: nextPath})
+			continue
+		}
+		if openErr != nil {
+			return -1, &os.PathError{Op: "open", Path: nextPath, Err: openErr}
+		}
+		if err = verifyDirFD(childFD, nextPath, euid, allowRoot); err != nil {
+			_ = unix.Close(childFD)
+			return -1, err
+		}
+		stack = append(stack, dirEntry{fd: childFD, path: nextPath})
+	}
+	leaf := stack[len(stack)-1].fd
+	closeStack(stack[:len(stack)-1])
+	return leaf, nil
+}
+
 // Dir makes a directory for the current user only, unless it exists. If those above
 // it are missing as well, everybody may enter them, whatever the umask says: other
 // accounts may get directories of their own there.
 func Dir(path string) error {
-	var above []string
-	for p := filepath.Dir(path); ; p = filepath.Dir(p) {
-		if _, err := os.Stat(p); !errors.Is(err, fs.ErrNotExist) {
-			break
-		}
-		above = append(above, p)
+	fd, err := openDirNoSymlink(path, true, 0o700, true)
+	if err != nil {
+		return err
 	}
-	err := os.MkdirAll(path, 0o700)
-	for _, p := range above {
-		if e := os.Chmod(p, 0o755); err == nil {
-			err = e
-		}
-	}
-	return err
+	return unix.Close(fd)
 }
 
 // Own is like Dir, but for a directory that nobody else has anything to do with. One
@@ -140,20 +383,28 @@ func Own(path string) error {
 	if err := checkNotRoot(path); err != nil {
 		return err
 	}
-	if err := Dir(path); err != nil {
-		return err
-	}
-	info, err := os.Stat(path)
+	fd, err := openDirNoSymlink(path, true, 0o700, false)
 	if err != nil {
 		return err
 	}
-	if err := checkNotRootInfo(path, info); err != nil {
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return &os.PathError{Op: "stat", Path: path, Err: err}
+	}
+	if err := checkNotRootStat(path, &st); err != nil {
 		return err
 	}
-	if info.Mode().Perm()&0o077 == 0 {
+	if st.Uid != uint32(os.Geteuid()) {
+		return &os.PathError{Op: "protect", Path: path, Err: errors.New("directory belongs to an untrusted user")}
+	}
+	if st.Mode&0o077 == 0 {
 		return nil
 	}
-	return os.Chmod(path, 0o700)
+	if err := unix.Fchmod(fd, 0o700); err != nil {
+		return &os.PathError{Op: "chmod", Path: path, Err: err}
+	}
+	return nil
 }
 
 // Ensure is like Own on Unix. On Windows, an existing directory is validated

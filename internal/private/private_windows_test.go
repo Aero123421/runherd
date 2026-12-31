@@ -140,6 +140,54 @@ func TestDir(t *testing.T) {
 	if err := Dir(`X:\is\not\there`); err == nil {
 		t.Error("a drive that is missing cannot have directories")
 	}
+	// Reject regular file, empty path, volume root, and parent traversal.
+	file := filepath.Join(filepath.Dir(shared), "plain.txt")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"", file, filepath.Join(file, "sub"), `C:\`, filepath.Join(shared, "..", "other")} {
+		if err := Dir(bad); err == nil {
+			t.Errorf("Dir(%q) succeeded, want error", bad)
+		}
+	}
+	// Reject junction and path through junction without modifying target.
+	base := filepath.Dir(shared)
+	junction := filepath.Join(base, "dir-junction")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", junction, shared).CombinedOutput(); err != nil {
+		t.Fatalf("mklink /J: %v: %s", err, out)
+	}
+	defer os.Remove(junction)
+	if err := Dir(junction); err == nil {
+		t.Error("Dir succeeded on a junction")
+	}
+	if err := Dir(filepath.Join(junction, "missing")); err == nil {
+		t.Error("Dir succeeded through a junction")
+	}
+	if _, err := os.Lstat(filepath.Join(shared, "missing")); err == nil {
+		t.Error("Dir created a directory through a junction")
+	}
+	// Reject null DACL on existing directory.
+	nullDir := filepath.Join(t.TempDir(), "null-dacl")
+	if err := os.Mkdir(nullDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	setProtectedDACL(t, nullDir, "")
+	if err := Dir(nullDir); err == nil {
+		t.Error("Dir succeeded on a directory with a null DACL")
+	}
+	// Reject untrusted owner on existing directory (when elevated).
+	if windows.GetCurrentProcessToken().IsElevated() {
+		untrusted := filepath.Join(t.TempDir(), "untrusted")
+		if err := os.Mkdir(untrusted, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("icacls", untrusted, "/setowner", "*S-1-5-19").CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		if err := Dir(untrusted); err == nil || !strings.Contains(err.Error(), untrusted+" belongs to ") {
+			t.Errorf("Dir(untrusted) = %v, want untrusted owner error", err)
+		}
+	}
 }
 
 func TestOwn(t *testing.T) {

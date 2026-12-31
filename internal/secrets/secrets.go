@@ -14,7 +14,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"time"
@@ -43,7 +42,7 @@ func Open(ctx context.Context, src config.KeySource, create bool) (*Box, error) 
 		}
 		return parse(out)
 	}
-	data, err := os.ReadFile(src.File)
+	data, err := readKeyFile(src.File)
 	if errors.Is(err, fs.ErrNotExist) && create {
 		return generate(src.File)
 	}
@@ -67,12 +66,8 @@ func generate(path string) (*Box, error) {
 	if err := private.Dir(filepath.Dir(path)); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("master key: %w", err)
-	}
-	_, err = f.WriteString(base64.StdEncoding.EncodeToString(key) + "\n")
-	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
+	data := []byte(base64.StdEncoding.EncodeToString(key) + "\n")
+	if err := writeKeyFile(path, data); err != nil {
 		return nil, fmt.Errorf("master key: %w", err)
 	}
 	return &Box{master: key}, nil

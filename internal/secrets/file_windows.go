@@ -1,0 +1,491 @@
+package secrets
+
+import (
+	"crypto/sha1"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"unicode/utf16"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+const (
+	maxKeyFileSize = 64 << 10
+	serverService  = "runherd-server"
+)
+
+func isDotDot(seg string) bool {
+	return seg == ".." || strings.TrimRight(seg, " ") == ".."
+}
+
+func splitPath(path string) (root string, parts []string, err error) {
+	if path == "" {
+		return "", nil, &os.PathError{Op: "open", Path: path, Err: windows.ERROR_INVALID_NAME}
+	}
+	full := path
+	extended := strings.HasPrefix(full, `\\?\`) || strings.HasPrefix(full, `\\.\`)
+	if !extended && !filepath.IsAbs(full) {
+		if filepath.VolumeName(full) == "" && !strings.HasPrefix(full, `\`) && !strings.HasPrefix(full, `/`) {
+			wd, err := os.Getwd()
+			if err != nil {
+				return "", nil, err
+			}
+			full = wd + `\` + full
+		} else {
+			full, err = filepath.Abs(full)
+			if err != nil {
+				return "", nil, err
+			}
+		}
+		extended = strings.HasPrefix(full, `\\?\`) || strings.HasPrefix(full, `\\.\`)
+	}
+	vol := filepath.VolumeName(full)
+	if vol == "" {
+		return "", nil, &os.PathError{Op: "open", Path: path, Err: windows.ERROR_INVALID_NAME}
+	}
+	rest := full[len(vol):]
+	if extended {
+		rest = strings.TrimLeft(rest, `\`)
+		for _, seg := range strings.Split(rest, `\`) {
+			if seg != "" {
+				parts = append(parts, seg)
+			}
+		}
+	} else {
+		rest = strings.TrimLeft(rest, `\/`)
+		for _, seg := range strings.FieldsFunc(rest, func(r rune) bool { return r == '\\' || r == '/' }) {
+			if seg != "" && seg != "." {
+				parts = append(parts, seg)
+			}
+		}
+	}
+	for _, seg := range parts {
+		if isDotDot(seg) {
+			return "", nil, &os.PathError{Op: "open", Path: path, Err: errors.New("parent directory traversal (..) is not allowed")}
+		}
+	}
+	if len(parts) == 0 {
+		return "", nil, &os.PathError{Op: "open", Path: path, Err: windows.ERROR_INVALID_NAME}
+	}
+	return vol + `\`, parts, nil
+}
+
+func appendUniqueSID(list []*windows.SID, sid *windows.SID) []*windows.SID {
+	if sid == nil || !sid.IsValid() {
+		return list
+	}
+	for _, s := range list {
+		if s.Equals(sid) {
+			return list
+		}
+	}
+	return append(list, sid)
+}
+
+func hasSID(list []*windows.SID, target *windows.SID) bool {
+	for _, s := range list {
+		if s != nil && s.Equals(target) {
+			return true
+		}
+	}
+	return false
+}
+
+func isBroadSID(sid *windows.SID) bool {
+	return sid.IsWellKnown(windows.WinWorldSid) ||
+		sid.IsWellKnown(windows.WinAuthenticatedUserSid) ||
+		sid.IsWellKnown(windows.WinBuiltinUsersSid) ||
+		sid.IsWellKnown(windows.WinAnonymousSid)
+}
+
+func allowedKeySIDs(me *windows.SID) ([]*windows.SID, error) {
+	sy, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
+	if err != nil {
+		return nil, err
+	}
+	ba, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		return nil, err
+	}
+	allowed := appendUniqueSID(nil, sy)
+	allowed = appendUniqueSID(allowed, ba)
+	allowed = appendUniqueSID(allowed, me)
+	if sid := virtualServiceSID(serverService); sid != nil && !isBroadSID(sid) {
+		allowed = appendUniqueSID(allowed, sid)
+	}
+	if sid := configuredServiceSID(serverService); sid != nil && !isBroadSID(sid) {
+		allowed = appendUniqueSID(allowed, sid)
+	}
+	return allowed, nil
+}
+
+func virtualServiceSID(service string) *windows.SID {
+	units := utf16.Encode([]rune(strings.ToUpper(service)))
+	raw := make([]byte, len(units)*2)
+	for i, u := range units {
+		binary.LittleEndian.PutUint16(raw[i*2:], u)
+	}
+	sum := sha1.Sum(raw)
+	s := fmt.Sprintf("S-1-5-80-%d-%d-%d-%d-%d",
+		binary.LittleEndian.Uint32(sum[0:4]),
+		binary.LittleEndian.Uint32(sum[4:8]),
+		binary.LittleEndian.Uint32(sum[8:12]),
+		binary.LittleEndian.Uint32(sum[12:16]),
+		binary.LittleEndian.Uint32(sum[16:20]),
+	)
+	sid, err := windows.StringToSid(s)
+	if err != nil {
+		return nil
+	}
+	return sid
+}
+
+func configuredServiceSID(service string) *windows.SID {
+	scm, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
+	if err != nil {
+		return nil
+	}
+	defer windows.CloseServiceHandle(scm)
+	namePtr, err := windows.UTF16PtrFromString(service)
+	if err != nil {
+		return nil
+	}
+	svc, err := windows.OpenService(scm, namePtr, windows.SERVICE_QUERY_CONFIG)
+	if err != nil {
+		return nil
+	}
+	defer windows.CloseServiceHandle(svc)
+	n := uint32(1024)
+	for {
+		buf := make([]byte, n)
+		cfg := (*windows.QUERY_SERVICE_CONFIG)(unsafe.Pointer(&buf[0]))
+		var needed uint32
+		err = windows.QueryServiceConfig(svc, cfg, n, &needed)
+		if err == nil {
+			start := strings.TrimSpace(windows.UTF16PtrToString(cfg.ServiceStartName))
+			switch {
+			case start == "", strings.EqualFold(start, "LocalSystem"), strings.EqualFold(start, `NT AUTHORITY\SYSTEM`):
+				return nil
+			case strings.EqualFold(start, "LocalService"):
+				start = `NT AUTHORITY\LocalService`
+			case strings.EqualFold(start, "NetworkService"):
+				start = `NT AUTHORITY\NetworkService`
+			}
+			sid, _, _, err := windows.LookupSID("", start)
+			if err != nil && strings.HasPrefix(start, `.\`) {
+				sid, _, _, err = windows.LookupSID("", strings.TrimPrefix(start, `.\`))
+			}
+			if err != nil || sid == nil || !sid.IsValid() {
+				return nil
+			}
+			return sid
+		}
+		if !errors.Is(err, windows.ERROR_INSUFFICIENT_BUFFER) || needed <= n || needed > 64<<10 {
+			return nil
+		}
+		n = needed
+	}
+}
+
+func aceSID(ace *windows.ACCESS_ALLOWED_ACE) (*windows.SID, bool) {
+	sidOffset := unsafe.Offsetof(ace.SidStart)
+	if int(ace.Header.AceSize) < int(sidOffset)+8 {
+		return nil, false
+	}
+	sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+	if !sid.IsValid() || sid.Len() > int(ace.Header.AceSize)-int(sidOffset) {
+		return nil, false
+	}
+	return sid, true
+}
+
+func inspectSD(sd *windows.SECURITY_DESCRIPTOR, path string, allowed []*windows.SID, requireProtected bool) (bool, error) {
+	owner, _, err := sd.Owner()
+	if err != nil {
+		return false, &os.PathError{Op: "inspect owner", Path: path, Err: err}
+	}
+	if owner == nil || !owner.IsValid() || !hasSID(allowed, owner) {
+		return false, fmt.Errorf("%s has an untrusted owner", path)
+	}
+	control, _, err := sd.Control()
+	if err != nil {
+		return false, &os.PathError{Op: "inspect", Path: path, Err: err}
+	}
+	if control&windows.SE_DACL_PRESENT == 0 {
+		return false, fmt.Errorf("%s has no access control list", path)
+	}
+	isProtected := control&windows.SE_DACL_PROTECTED != 0
+	if requireProtected && !isProtected {
+		return false, fmt.Errorf("%s access control list is not protected", path)
+	}
+	dacl, _, err := sd.DACL()
+	if errors.Is(err, windows.ERROR_OBJECT_NOT_FOUND) || (err == nil && (dacl == nil || dacl.AceCount == 0)) {
+		return false, fmt.Errorf("%s has a null or empty access control list", path)
+	}
+	if err != nil {
+		return false, &os.PathError{Op: "inspect", Path: path, Err: err}
+	}
+	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(dacl, i, &ace); err != nil {
+			return false, &os.PathError{Op: "inspect", Path: path, Err: err}
+		}
+		if ace == nil || ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+			return false, fmt.Errorf("%s has an unsupported access control entry", path)
+		}
+		sid, ok := aceSID(ace)
+		if !ok || !hasSID(allowed, sid) {
+			return false, fmt.Errorf("%s grants access to an untrusted account", path)
+		}
+	}
+	return isProtected, nil
+}
+
+func inspectDirNoReparse(path string, access uint32) (windows.Handle, error) {
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return 0, err
+	}
+	const share = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
+	const flags = windows.FILE_FLAG_BACKUP_SEMANTICS | windows.FILE_FLAG_OPEN_REPARSE_POINT
+	h, err := windows.CreateFile(p, access, share, nil, windows.OPEN_EXISTING, flags, 0)
+	if err != nil {
+		return 0, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		windows.CloseHandle(h)
+		return 0, &os.PathError{Op: "stat", Path: path, Err: err}
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		windows.CloseHandle(h)
+		return 0, &os.PathError{Op: "open", Path: path, Err: errors.New("reparse point is not allowed")}
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		windows.CloseHandle(h)
+		return 0, &os.PathError{Op: "open", Path: path, Err: errors.New("not a directory")}
+	}
+	return h, nil
+}
+
+func walkParentDir(path string) (target, parent string, parentHandle windows.Handle, err error) {
+	root, parts, err := splitPath(path)
+	if err != nil {
+		return "", "", 0, err
+	}
+	h, err := inspectDirNoReparse(root, 0)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+			return "", "", 0, &os.PathError{Op: "open", Path: root, Err: fs.ErrNotExist}
+		}
+		return "", "", 0, err
+	}
+	if len(parts) == 1 {
+		windows.CloseHandle(h)
+		h, err = inspectDirNoReparse(root, windows.READ_CONTROL)
+		if err != nil {
+			return "", "", 0, err
+		}
+		return root + parts[0], root, h, nil
+	}
+	windows.CloseHandle(h)
+	cur := root
+	for i, seg := range parts[:len(parts)-1] {
+		if strings.HasSuffix(cur, `\`) {
+			cur += seg
+		} else {
+			cur += `\` + seg
+		}
+		access := uint32(0)
+		if i == len(parts)-2 {
+			access = windows.READ_CONTROL
+		}
+		h, err := inspectDirNoReparse(cur, access)
+		if err != nil {
+			if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+				return "", "", 0, &os.PathError{Op: "open", Path: cur, Err: fs.ErrNotExist}
+			}
+			return "", "", 0, err
+		}
+		if i == len(parts)-2 {
+			return cur + `\` + parts[len(parts)-1], cur, h, nil
+		}
+		windows.CloseHandle(h)
+	}
+	return "", "", 0, &os.PathError{Op: "open", Path: path, Err: windows.ERROR_INVALID_NAME}
+}
+
+func keySDDL(me *windows.SID) string {
+	base := "D:P(A;;FA;;;SY)(A;;FA;;;BA)"
+	if me.IsWellKnown(windows.WinLocalSystemSid) || me.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
+		return base
+	}
+	return base + "(A;;FA;;;" + me.String() + ")"
+}
+
+func readKeyFile(path string) ([]byte, error) {
+	target, _, parentH, err := walkParentDir(path)
+	if err != nil {
+		return nil, err
+	}
+	windows.CloseHandle(parentH)
+
+	me, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return nil, err
+	}
+	allowed, err := allowedKeySIDs(me.User.Sid)
+	if err != nil {
+		return nil, err
+	}
+	p, err := windows.UTF16PtrFromString(target)
+	if err != nil {
+		return nil, err
+	}
+	const share = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
+	const flags = windows.FILE_FLAG_OPEN_REPARSE_POINT | windows.FILE_ATTRIBUTE_NORMAL
+	h, err := windows.CreateFile(p, windows.FILE_READ_DATA|windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL, share, nil, windows.OPEN_EXISTING, flags, 0)
+	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		h, err = windows.CreateFile(p, windows.FILE_READ_DATA|windows.READ_CONTROL, share, nil, windows.OPEN_EXISTING, flags, 0)
+	}
+	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+		return nil, &os.PathError{Op: "open", Path: target, Err: fs.ErrNotExist}
+	}
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: target, Err: err}
+	}
+	defer windows.CloseHandle(h)
+
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		return nil, &os.PathError{Op: "stat", Path: target, Err: err}
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return nil, fmt.Errorf("%s must not be a reparse point", target)
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+		return nil, fmt.Errorf("%s must be a regular file", target)
+	}
+	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return nil, &os.PathError{Op: "inspect", Path: target, Err: err}
+	}
+	if _, err := inspectSD(sd, target, allowed, false); err != nil {
+		return nil, err
+	}
+
+	var out []byte
+	buf := make([]byte, 4096)
+	for {
+		var n uint32
+		err := windows.ReadFile(h, buf, &n, nil)
+		if n > 0 {
+			out = append(out, buf[:n]...)
+			if len(out) > maxKeyFileSize {
+				return nil, fmt.Errorf("%s is too large", target)
+			}
+		}
+		if err != nil {
+			if errors.Is(err, windows.ERROR_HANDLE_EOF) {
+				break
+			}
+			return nil, &os.PathError{Op: "read", Path: target, Err: err}
+		}
+		if n == 0 {
+			break
+		}
+	}
+	return out, nil
+}
+
+func parentIsProtectedPrivate(parentH windows.Handle, parent string, allowed []*windows.SID) bool {
+	sd, err := windows.GetSecurityInfo(parentH, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return false
+	}
+	protected, err := inspectSD(sd, parent, allowed, true)
+	return err == nil && protected
+}
+
+func writeKeyFile(path string, data []byte) error {
+	target, parent, parentH, err := walkParentDir(path)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(parentH)
+
+	me, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return err
+	}
+	allowed, err := allowedKeySIDs(me.User.Sid)
+	if err != nil {
+		return err
+	}
+	var sa *windows.SecurityAttributes
+	// Inherit directly when parent already has a protected private DACL so
+	// service installation can still propagate the server account ACE to
+	// data_dir\master.key created during setup; otherwise protect explicitly.
+	if !parentIsProtectedPrivate(parentH, parent, allowed) {
+		sd, err := windows.SecurityDescriptorFromString(keySDDL(me.User.Sid))
+		if err != nil {
+			return err
+		}
+		sa = &windows.SecurityAttributes{SecurityDescriptor: sd}
+		sa.Length = uint32(unsafe.Sizeof(*sa))
+	}
+	p, err := windows.UTF16PtrFromString(target)
+	if err != nil {
+		return err
+	}
+	const flags = windows.FILE_FLAG_OPEN_REPARSE_POINT | windows.FILE_ATTRIBUTE_NORMAL
+	h, err := windows.CreateFile(p, windows.GENERIC_WRITE|windows.FILE_READ_ATTRIBUTES, 0, sa, windows.CREATE_NEW, flags, 0)
+	if err != nil {
+		return &os.PathError{Op: "open", Path: target, Err: err}
+	}
+	closed := false
+	cleanup := func() {
+		if !closed {
+			_ = windows.CloseHandle(h)
+			closed = true
+		}
+		_ = os.Remove(target)
+	}
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		cleanup()
+		return &os.PathError{Op: "stat", Path: target, Err: err}
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+		cleanup()
+		return fmt.Errorf("%s must be a regular file", target)
+	}
+	for len(data) > 0 {
+		var n uint32
+		if err := windows.WriteFile(h, data, &n, nil); err != nil {
+			cleanup()
+			return &os.PathError{Op: "write", Path: target, Err: err}
+		}
+		if n == 0 {
+			cleanup()
+			return &os.PathError{Op: "write", Path: target, Err: errors.New("short write")}
+		}
+		data = data[n:]
+	}
+	if err := windows.FlushFileBuffers(h); err != nil {
+		cleanup()
+		return &os.PathError{Op: "sync", Path: target, Err: err}
+	}
+	if err := windows.CloseHandle(h); err != nil {
+		_ = os.Remove(target)
+		return &os.PathError{Op: "close", Path: target, Err: err}
+	}
+	closed = true
+	return nil
+}

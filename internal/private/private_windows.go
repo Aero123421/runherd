@@ -29,18 +29,96 @@ func also(who string) string { return "(A;OICI;FA;;;" + who + ")" }
 
 // Dir makes a directory for the current user, the system and administrators only,
 // unless it exists. Those above it that are missing as well become the same: whoever
-// may use a directory gets there without rights to the ones above.
+// may use a directory gets there without rights to the ones above. An existing
+// directory is validated without following reparse points or modifying its ACL.
 func Dir(path string) error {
-	if _, err := os.Stat(path); err == nil {
-		return nil
+	target, err := walkParents(path)
+	if err != nil {
+		return err
 	}
-	if above := filepath.Dir(path); above != path {
-		if err := Dir(above); err != nil {
+	me, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return err
+	}
+	h, err := openDirForInspect(target)
+	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
+		if err := mkdir(target, admins+also("OW")); err != nil && !errors.Is(err, fs.ErrExist) {
 			return err
 		}
+		h, err = openDirForInspect(target)
 	}
-	if err := mkdir(path, admins+also("OW")); !errors.Is(err, fs.ErrExist) {
+	if err != nil {
 		return err
+	}
+	defer windows.CloseHandle(h)
+	return validateDirHandle(h, target, me.User.Sid)
+}
+
+func validateDirHandle(h windows.Handle, path string, me *windows.SID) error {
+	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return &os.PathError{Op: "inspect", Path: path, Err: err}
+	}
+	owner, _, err := sd.Owner()
+	if err != nil {
+		return &os.PathError{Op: "inspect owner", Path: path, Err: err}
+	}
+	if owner == nil || !owner.IsValid() {
+		return fmt.Errorf("%s has no valid owner", path)
+	}
+	if !trustedOwner(owner, me) {
+		return untrustedOwnerError(path, owner)
+	}
+	control, _, err := sd.Control()
+	if err != nil {
+		return &os.PathError{Op: "inspect", Path: path, Err: err}
+	}
+	if control&windows.SE_DACL_PRESENT == 0 {
+		return fmt.Errorf("%s has no valid access control list for a private Runherd directory", path)
+	}
+	dacl, _, err := sd.DACL()
+	if errors.Is(err, windows.ERROR_OBJECT_NOT_FOUND) || (err == nil && dacl == nil) {
+		return fmt.Errorf("%s has a null access control list for a private Runherd directory", path)
+	}
+	if err != nil {
+		return &os.PathError{Op: "inspect", Path: path, Err: err}
+	}
+	return nil
+}
+
+func checkParentsNoReparse(path string) error {
+	root, parts, err := splitPath(path)
+	if err != nil {
+		return err
+	}
+	if err := rejectVolumeRoot(path, parts); err != nil {
+		return err
+	}
+	if err := rejectDotDot(path, parts); err != nil {
+		return err
+	}
+	if len(parts) <= 1 {
+		return nil
+	}
+	if err := inspectDirNoReparse(root); err != nil {
+		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+			return nil
+		}
+		return err
+	}
+	cur := root
+	for _, seg := range parts[:len(parts)-1] {
+		if strings.HasSuffix(cur, `\`) {
+			cur += seg
+		} else {
+			cur += `\` + seg
+		}
+		if err := inspectDirNoReparse(cur); err != nil {
+			if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+				return nil
+			}
+			return err
+		}
 	}
 	return nil
 }
@@ -666,7 +744,7 @@ func daclMatches(sd *windows.SECURITY_DESCRIPTOR, allowed []*windows.SID) (bool,
 // use, or turns one that exists into that. Everybody may make files and directories
 // below ProgramData, so it fails when others have put something there before.
 func Admins(path string) error {
-	if err := CheckDir(path); err != nil {
+	if err := checkParentsNoReparse(path); err != nil {
 		return err
 	}
 	if err := mkdir(path, "O:BA"+admins); !errors.Is(err, fs.ErrExist) {

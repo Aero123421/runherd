@@ -153,3 +153,118 @@ func TestOwnAndEnsureRejectRootAliases(t *testing.T) {
 		t.Errorf("CheckDir created %s: %v", validMissing, err)
 	}
 }
+
+func TestRejectSymlinks(t *testing.T) {
+	base := t.TempDir()
+	target := filepath.Join(base, "target")
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	dangling := filepath.Join(base, "dangling")
+	if err := os.Symlink(filepath.Join(base, "missing-target"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	cases := []string{
+		link,
+		link + "/",
+		filepath.Join(link, "child"),
+		filepath.Join(link, "a", "b"),
+		link + "/../target",
+		dangling,
+		filepath.Join(dangling, "child"),
+	}
+	for _, p := range cases {
+		if err := Dir(p); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Errorf("Dir(%q) = %v, want symlink refusal", p, err)
+		}
+		if err := Own(p); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Errorf("Own(%q) = %v, want symlink refusal", p, err)
+		}
+		if err := Ensure(p, "runherd-server"); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Errorf("Ensure(%q) = %v, want symlink refusal", p, err)
+		}
+	}
+	if st, err := os.Stat(target); err != nil || st.Mode().Perm() != 0o755 {
+		t.Errorf("target modified through symlink: %v, %v", st, err)
+	}
+	if _, err := os.Lstat(filepath.Join(target, "child")); !os.IsNotExist(err) {
+		t.Errorf("created child through symlink: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(base, "missing-target")); !os.IsNotExist(err) {
+		t.Errorf("created dangling symlink target: %v", err)
+	}
+}
+
+func TestDirAndOwnRejectMissingDotDot(t *testing.T) {
+	base := t.TempDir()
+	missing := filepath.Join(base, "does-not-exist")
+	p := missing + "/../sibling"
+	if err := Dir(p); err == nil {
+		t.Errorf("Dir(%q) succeeded, want error", p)
+	}
+	if err := Own(p); err == nil {
+		t.Errorf("Own(%q) succeeded, want error", p)
+	}
+	if _, err := os.Lstat(missing); !os.IsNotExist(err) {
+		t.Errorf("Dir/Own created %s for .. traversal: %v", missing, err)
+	}
+}
+
+func TestAllowedRootAlias(t *testing.T) {
+	for _, tc := range []struct {
+		goos, cur, seg, target string
+		want                   bool
+	}{
+		{"darwin", "/", "var", "private/var", true},
+		{"darwin", "/", "var", "/private/var", true},
+		{"darwin", "/", "tmp", "private/tmp", true},
+		{"darwin", "/", "tmp", "/private/tmp", true},
+		{"darwin", "/", "etc", "private/etc", false},
+		{"darwin", "/", "var", "/other/var", false},
+		{"darwin", "/tmp", "var", "private/var", false},
+		{"linux", "/", "var", "private/var", false},
+		{"linux", "/", "tmp", "private/tmp", false},
+	} {
+		if got := isAllowedRootAlias(tc.goos, tc.cur, tc.seg, tc.target); got != tc.want {
+			t.Errorf("isAllowedRootAlias(%q, %q, %q, %q) = %v, want %v", tc.goos, tc.cur, tc.seg, tc.target, got, tc.want)
+		}
+	}
+}
+
+func TestVerifyDirFDRejectsUntrustedOwner(t *testing.T) {
+	base := t.TempDir()
+	if os.Geteuid() == 0 {
+		other := filepath.Join(base, "other")
+		if err := os.Mkdir(other, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chown(other, 65534, 65534); err != nil {
+			t.Fatal(err)
+		}
+		if err := Dir(other); err == nil || !strings.Contains(err.Error(), "untrusted user") {
+			t.Errorf("Dir(other) = %v, want untrusted user error", err)
+		}
+		if err := Own(other); err == nil || !strings.Contains(err.Error(), "untrusted user") {
+			t.Errorf("Own(other) = %v, want untrusted user error", err)
+		}
+		if err := Dir(filepath.Join(other, "sub")); err == nil || !strings.Contains(err.Error(), "untrusted user") {
+			t.Errorf("Dir(other/sub) = %v, want untrusted user error", err)
+		}
+		if _, err := os.Lstat(filepath.Join(other, "sub")); !os.IsNotExist(err) {
+			t.Errorf("Dir created directory inside untrusted parent: %v", err)
+		}
+		return
+	}
+	// When running unprivileged, verify Own rejects a root-owned directory (e.g. /tmp).
+	if err := Own("/tmp"); err == nil || !strings.Contains(err.Error(), "untrusted user") {
+		t.Errorf("Own(/tmp) = %v, want untrusted user error", err)
+	}
+	// While Dir accepts an existing root-owned directory without modifying it.
+	if err := Dir("/tmp"); err != nil {
+		t.Errorf("Dir(/tmp) = %v, want nil", err)
+	}
+}
