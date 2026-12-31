@@ -353,6 +353,11 @@ func TestAdminSignInFlow(t *testing.T) {
 	var resp *http.Response
 	eventually(t, "the provider", func() bool {
 		resp, _ = b.send("GET", "/auth/start", "")
+		// Discovery briefly caches provider failures. Avoid exhausting the
+		// sign-in burst while the failed response is still cached.
+		if resp.StatusCode == http.StatusBadGateway {
+			time.Sleep(100 * time.Millisecond)
+		}
 		return resp.StatusCode == http.StatusSeeOther
 	})
 	c := resp.Cookies()[0]
@@ -588,7 +593,11 @@ func TestAdminSession(t *testing.T) {
 
 // TestAdminBrowser is about what other web sites can make a browser do.
 func TestAdminBrowser(t *testing.T) {
-	s := startServer(t, uiOn(t))
+	proxy, err := config.ParseNetwork("127.0.0.1")
+	adminCheck(t, err)
+	s := startServer(t, uiOn(t), func(c *config.Server) {
+		c.Auth.TrustedProxies = []config.Network{proxy}
+	})
 	admin := s.person(api.RoleAdmin)
 	b := uiOpen(s)
 	b.use(uiLink(s, admin))
