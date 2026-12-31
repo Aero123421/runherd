@@ -104,8 +104,14 @@ func (b *Backend) Build(ctx context.Context, job vm.Build) (err error) {
 	if job.Platform != (api.Platform{OS: api.Linux, Arch: api.ARM64}) {
 		return vm.ErrUnsupported
 	}
-	b.tidy(ctx)
+	if !validID(job.ID) {
+		return fmt.Errorf("invalid build ID %q", job.ID)
+	}
 	name := workPrefix + "build-" + job.ID
+	if !validWorkName(name) {
+		return fmt.Errorf("invalid build VM name %q", name)
+	}
+	b.tidy(ctx)
 	defer func() { err = errors.Join(err, b.remove(context.WithoutCancel(ctx), name)) }()
 	if err := b.createLinux(ctx, name, job.Disk); err != nil {
 		return err
@@ -140,6 +146,18 @@ func (b *Backend) Build(ctx context.Context, job vm.Build) (err error) {
 		return err
 	}
 	return os.Rename(result, job.Disk)
+}
+
+// DestroyBuild stops and removes a Linux image-build VM (runherd-work-build-<id>).
+func (b *Backend) DestroyBuild(ctx context.Context, id string) error {
+	if !validID(id) {
+		return fmt.Errorf("invalid build ID %q", id)
+	}
+	name := workPrefix + "build-" + id
+	if !validWorkName(name) {
+		return fmt.Errorf("invalid build VM name %q", name)
+	}
+	return b.remove(ctx, name)
 }
 
 // runBuild runs the VM until its guest switches it off.

@@ -276,6 +276,11 @@ func end(ctx context.Context, b vm.Backend) (ran int, err error) {
 		}
 		err = errors.Join(err, b.Destroy(ctx, v.ID))
 	}
+	if cleaner, ok := b.(interface{ Clean(context.Context) (int, error) }); ok {
+		workRan, cleanErr := cleaner.Clean(ctx)
+		ran += workRan
+		err = errors.Join(err, cleanErr)
+	}
 	return ran, err
 }
 

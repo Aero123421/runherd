@@ -88,6 +88,62 @@ func TestEnd(t *testing.T) {
 	}
 }
 
+type cleanableHypervisor struct {
+	hypervisor
+	listErr    error
+	destroyErr error
+	cleanRan   int
+	cleanErr   error
+	cleanCalls atomic.Int32
+}
+
+func (h *cleanableHypervisor) List(context.Context) ([]vm.State, error) {
+	return slices.Clone(h.vms), h.listErr
+}
+
+func (h *cleanableHypervisor) Destroy(ctx context.Context, id string) error {
+	if h.destroyErr != nil {
+		return h.destroyErr
+	}
+	return h.hypervisor.Destroy(ctx, id)
+}
+
+func (h *cleanableHypervisor) Clean(context.Context) (int, error) {
+	h.cleanCalls.Add(1)
+	return h.cleanRan, h.cleanErr
+}
+
+func TestEndCallsOptionalClean(t *testing.T) {
+	h := &cleanableHypervisor{
+		hypervisor: hypervisor{vms: []vm.State{{ID: "one", Running: true}, {ID: "two"}}},
+		cleanRan:   2,
+	}
+	ran, err := end(t.Context(), h)
+	if err != nil || ran != 3 || h.cleanCalls.Load() != 1 || len(h.vms) != 0 {
+		t.Fatalf("ran=%d err=%v cleanCalls=%d left=%v, want 3, nil, 1, []", ran, err, h.cleanCalls.Load(), h.vms)
+	}
+
+	destroyErr := errors.New("guest stuck")
+	cleanErr := errors.New("work stuck")
+	h2 := &cleanableHypervisor{
+		hypervisor: hypervisor{vms: []vm.State{{ID: "one", Running: true}}},
+		destroyErr: destroyErr,
+		cleanRan:   1,
+		cleanErr:   cleanErr,
+	}
+	ran, err = end(t.Context(), h2)
+	if ran != 2 || !errors.Is(err, destroyErr) || !errors.Is(err, cleanErr) {
+		t.Fatalf("ran=%d err=%v, want 2 and joined destroy+clean errors", ran, err)
+	}
+
+	listErr := errors.New("list failed")
+	h3 := &cleanableHypervisor{listErr: listErr, cleanRan: 1}
+	ran, err = end(t.Context(), h3)
+	if ran != 1 || !errors.Is(err, listErr) || h3.cleanCalls.Load() != 1 {
+		t.Fatalf("ran=%d err=%v cleanCalls=%d, want 1, listErr, 1", ran, err, h3.cleanCalls.Load())
+	}
+}
+
 func TestDiskFillsUp(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		disk := hostinfo.Disk{Total: 500 << 30, Free: 120 << 30}

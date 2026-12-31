@@ -457,3 +457,85 @@ func TestRunPreparerRespectsAccepting(t *testing.T) {
 		t.Fatalf("runPreparer() = %v, want nil", err)
 	}
 }
+
+func TestBuildCoordinatorGatesMacOSOnLimitsAndDoesNotSelfCancel(t *testing.T) {
+	var (
+		mu    sync.Mutex
+		state = api.AgentState{
+			Accepting: true,
+			Room:      api.Resources{CPU: 8, MemoryMiB: 16 << 10, DiskGiB: 200},
+			CPURatio:  1,
+			MaxVMs:    2,
+		}
+		used  api.Resources
+		count int
+	)
+	prep := &fakePreparer{}
+	c := newBuildCoordinator(buildOptions{
+		backend: &fakeBuildBackend{name: "tart"},
+		own:     prep,
+		state: func() api.AgentState {
+			mu.Lock()
+			defer mu.Unlock()
+			return state
+		},
+		usage: func() (api.Resources, int) {
+			mu.Lock()
+			defer mu.Unlock()
+			return used, count
+		},
+		vmDir:     "/vms",
+		vmSpace:   roomyDisk,
+		pollEvery: 10 * time.Millisecond,
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- c.runPreparer(ctx) }()
+
+	// Blocked when CPU < 2, memory < 4 GiB, or MaxVMs reached.
+	for _, tc := range []struct {
+		used  api.Resources
+		count int
+	}{
+		{api.Resources{CPU: 7, MemoryMiB: 0}, 1},
+		{api.Resources{CPU: 0, MemoryMiB: 13 << 10}, 1},
+		{api.Resources{}, 2},
+	} {
+		mu.Lock()
+		used, count = tc.used, tc.count
+		mu.Unlock()
+		time.Sleep(40 * time.Millisecond)
+		if prep.runs.Load() != 0 {
+			t.Fatalf("preparer started under limit %+v count=%d", tc.used, tc.count)
+		}
+	}
+
+	// Starts once limits allow.
+	mu.Lock()
+	used, count = api.Resources{CPU: 2, MemoryMiB: 4 << 10}, 1
+	mu.Unlock()
+	waitUntil(t, "preparer started", func() bool { return prep.active.Load() == 1 })
+
+	// Once a macOS build VM is reserved/running, macOSRoom does not self-zero on
+	// own.Building() and runPreparer does not cancel it when limits tighten.
+	prep.setBuilding(api.Resources{CPU: 4, MemoryMiB: 8 << 10, DiskGiB: 100})
+	if got := c.macOSRoom(); got != (api.Resources{CPU: 6, MemoryMiB: 12 << 10, DiskGiB: 200}) {
+		t.Fatalf("macOSRoom() with own building = %+v, want {CPU:6 MemoryMiB:12288 DiskGiB:200}", got)
+	}
+	mu.Lock()
+	count = 2
+	used = api.Resources{CPU: 8, MemoryMiB: 16 << 10}
+	state.Accepting = false
+	mu.Unlock()
+	time.Sleep(50 * time.Millisecond)
+	if prep.active.Load() != 1 {
+		t.Fatal("existing macOS build was canceled when guest usage/Accepting changed")
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("runPreparer() = %v, want nil", err)
+	}
+}

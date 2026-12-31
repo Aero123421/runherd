@@ -310,7 +310,6 @@ func (b *Backend) macOSUsedLocked(exclude string) (int, error) {
 	seen := make(map[string]bool, len(all)+len(b.macOSStarting))
 	var n int
 	for _, name := range all {
-		seen[name] = true
 		if name == exclude {
 			continue
 		}
@@ -321,6 +320,7 @@ func (b *Backend) macOSUsedLocked(exclude string) (int, error) {
 		if err != nil {
 			return 0, fmt.Errorf("could not inspect VM %s: %w", name, err)
 		}
+		seen[name] = true
 		var is struct{ OS string }
 		if err := json.Unmarshal(data, &is); err != nil {
 			n++ // conservative when OS cannot be parsed

@@ -178,7 +178,14 @@ func (i *images) run(ctx context.Context, room func() api.Resources) error {
 		i.clean(ctx)
 		spec, wait := i.next(time.Now())
 		if spec != nil {
-			i.attempt(ctx, *spec, room())
+			if _, err := builderSize(room()); err != nil {
+				i.postpone(spec.Build.ID, err)
+				i.waitRoom(ctx)
+				continue
+			}
+			if !i.attempt(ctx, *spec, room) {
+				i.waitRoom(ctx)
+			}
 			continue
 		}
 		select {
@@ -189,6 +196,20 @@ func (i *images) run(ctx context.Context, room func() api.Resources) error {
 	}
 	return nil
 }
+
+func (i *images) waitRoom(ctx context.Context) {
+	wait := min(5*time.Second, max(i.settle, 10*time.Millisecond))
+	select {
+	case <-ctx.Done():
+	case <-i.wake:
+	case <-time.After(wait):
+	}
+}
+
+type noRoomError struct{ err error }
+
+func (e *noRoomError) Error() string { return e.err.Error() }
+func (e *noRoomError) Unwrap() error { return e.err }
 
 // next returns the first image to prepare now, or else how long to wait.
 func (i *images) next(now time.Time) (*api.ImageSpec, time.Duration) {
@@ -208,11 +229,11 @@ func (i *images) next(now time.Time) (*api.ImageSpec, time.Duration) {
 	return nil, wait
 }
 
-func (i *images) attempt(ctx context.Context, spec api.ImageSpec, room api.Resources) {
+func (i *images) attempt(ctx context.Context, spec api.ImageSpec, room func() api.Resources) bool {
 	id, log := spec.Build.ID, i.b.o.Log.With("image", spec.Name, "build", spec.Build.ID)
 	if _, err := i.b.check(ctx); err != nil {
 		i.fail(id, err, false) // somebody has to do something on this Mac
-		return
+		return true
 	}
 	log.Info("preparing a macOS image", "source", spec.Build.Source)
 	ctx, cancel := context.WithCancel(ctx)
@@ -230,14 +251,43 @@ func (i *images) attempt(ctx context.Context, spec api.ImageSpec, room api.Resou
 		delete(i.progress, id)
 	}
 	i.mu.Unlock()
+	var nr *noRoomError
 	switch {
 	case err == nil:
 		log.Info("the macOS image is ready")
-	case ctx.Err() == nil:
+	case ctx.Err() != nil:
+	case errors.As(err, &nr):
+		log.Info("postponing macOS image build until the Mac has room", "reason", nr.err)
+		i.postpone(id, nr.err)
+		poke(i.changed)
+		return false
+	default:
 		log.Warn("could not prepare a macOS image", "error", err)
 		i.fail(id, err, true)
 	}
 	poke(i.changed)
+	return true
+}
+
+// postpone records that a build is waiting for host resources without entering
+// failure backoff.
+func (i *images) postpone(build string, err error) {
+	msg := "waiting for room: " + err.Error()
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if !slices.ContainsFunc(i.want, func(s api.ImageSpec) bool { return s.Build.ID == build }) {
+		return
+	}
+	p := i.progress[build]
+	if p == nil {
+		p = &progress{}
+		i.progress[build] = p
+	}
+	if p.phase != "missing" || time.Since(i.reported) > 10*time.Second {
+		i.reported = time.Now()
+		poke(i.changed)
+	}
+	p.phase, p.message = "missing", msg
 }
 
 // fail reports why there is no image. The pause before the next attempt can grow
@@ -274,7 +324,7 @@ func (i *images) report(build, phase, message string) {
 	p.phase, p.message = phase, message
 }
 
-func (i *images) prepare(ctx context.Context, spec api.ImageSpec, room api.Resources) error {
+func (i *images) prepare(ctx context.Context, spec api.ImageSpec, room func() api.Resources) error {
 	if !validImage(spec.Name) {
 		return fmt.Errorf("invalid image name %q", spec.Name)
 	}
@@ -284,9 +334,8 @@ func (i *images) prepare(ctx context.Context, spec api.ImageSpec, room api.Resou
 	if err := validateSource(spec.Build.Source); err != nil {
 		return err
 	}
-	size, err := builderSize(room)
-	if err != nil {
-		return err
+	if _, err := builderSize(room()); err != nil {
+		return &noRoomError{err: err}
 	}
 	source := reference(spec.Build.Source)
 	if err := validateSource(source); err != nil {
@@ -295,7 +344,8 @@ func (i *images) prepare(ctx context.Context, spec api.ImageSpec, room api.Resou
 	if err := i.fetch(ctx, spec.Build.ID, source); err != nil {
 		return fmt.Errorf("could not download %s: %w", source, err)
 	}
-	if err := i.reserve(ctx, spec.Build.ID, size); err != nil {
+	size, err := i.reserve(ctx, spec.Build.ID, room)
+	if err != nil {
 		return err
 	}
 	i.report(spec.Build.ID, "building", "starting a VM from "+source)
@@ -377,10 +427,14 @@ func builderSize(room api.Resources) (api.Resources, error) {
 	return api.Resources{CPU: min(4, room.CPU), MemoryMiB: min(8<<10, room.MemoryMiB), DiskGiB: 100}, nil
 }
 
-// reserve waits until one of the two macOS VMs is free and atomically claims the
-// builder slot. The server hears first that there is room for one guest less, so
-// that it does not start one meanwhile.
-func (i *images) reserve(ctx context.Context, build string, size api.Resources) error {
+// reserve rechecks host room and waits until one of the two macOS VMs is free,
+// then atomically claims the builder slot. The server hears first that there is
+// room for one guest less, so that it does not start one meanwhile.
+func (i *images) reserve(ctx context.Context, build string, room func() api.Resources) (api.Resources, error) {
+	size, err := builderSize(room())
+	if err != nil {
+		return api.Resources{}, &noRoomError{err: err}
+	}
 	i.mu.Lock()
 	i.reserved = size
 	i.mu.Unlock()
@@ -389,22 +443,38 @@ func (i *images) reserve(ctx context.Context, build string, size api.Resources) 
 	// Without a finished image there are no guests that could be on their way.
 	finished, err := i.b.vms(macosPrefix)
 	if err != nil {
-		return err
+		return api.Resources{}, err
 	}
 	told := time.Now()
+	first := true
 	for {
+		if !first {
+			next, err := builderSize(room())
+			if err != nil {
+				return api.Resources{}, &noRoomError{err: err}
+			}
+			i.mu.Lock()
+			changed := i.reserved != next
+			i.reserved = next
+			i.mu.Unlock()
+			size = next
+			if changed {
+				poke(i.changed)
+			}
+		}
+		first = false
 		if len(finished) == 0 || time.Since(told) >= i.settle {
 			ok, err := i.b.tryAcquireMacOSBuild()
 			if err != nil {
-				return err
+				return api.Resources{}, err
 			}
 			if ok {
-				return nil
+				return size, nil
 			}
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return api.Resources{}, ctx.Err()
 		case <-time.After(min(5*time.Second, i.settle)):
 		}
 	}
