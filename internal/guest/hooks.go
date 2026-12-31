@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/httpjson"
 )
 
 // Files next to the state file, by which the helper talks to its hooks.

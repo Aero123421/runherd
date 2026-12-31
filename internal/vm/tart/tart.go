@@ -37,12 +37,12 @@ import (
 	"syscall"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/config"
-	"runherd/internal/hostinfo"
-	"runherd/internal/iso"
-	"runherd/internal/private"
-	"runherd/internal/vm"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/hostinfo"
+	"github.com/Aero123421/runherd/internal/iso"
+	"github.com/Aero123421/runherd/internal/private"
+	"github.com/Aero123421/runherd/internal/vm"
 )
 
 // Options say where things live and what guests may do.

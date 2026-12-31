@@ -14,10 +14,10 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil/promlint"
 
-	"runherd/internal/api"
-	"runherd/internal/config"
-	"runherd/internal/fleet"
-	"runherd/internal/store"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/fleet"
+	"github.com/Aero123421/runherd/internal/store"
 )
 
 func TestMetrics(t *testing.T) {

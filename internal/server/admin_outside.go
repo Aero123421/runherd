@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/api"
 )
 
 // adminOutside watches the requests to GitHub: how many fail, and whether the

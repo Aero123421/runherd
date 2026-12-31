@@ -23,9 +23,9 @@ import (
 	"golang.org/x/net/ipv4"
 	"golang.org/x/sys/unix"
 
-	"runherd/internal/api"
-	"runherd/internal/config"
-	"runherd/internal/vm"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/vm"
 )
 
 // listen starts the machine's side with an agent that echoes.

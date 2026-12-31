@@ -17,8 +17,8 @@ import (
 	"github.com/miekg/dns"
 	"golang.org/x/sys/unix"
 
-	"runherd/internal/api"
-	"runherd/internal/netiso/netisotest"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/netiso/netisotest"
 )
 
 // zone is a DNS server that knows a few names. It counts the queries.

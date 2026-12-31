@@ -14,8 +14,8 @@ import (
 	"slices"
 	"strings"
 
-	"runherd/internal/api"
-	"runherd/internal/vm"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/vm"
 )
 
 // Server is server.yaml.

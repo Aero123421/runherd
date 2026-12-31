@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/vm"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/vm"
 )
 
 // network is the name of the switch of the guests and of their NAT.

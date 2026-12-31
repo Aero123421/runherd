@@ -13,9 +13,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
-	"runherd/internal/api"
-	"runherd/internal/auth"
-	"runherd/internal/store"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/auth"
+	"github.com/Aero123421/runherd/internal/store"
 )
 
 // metricsPart keeps the numbers for Prometheus. Every value of a label costs

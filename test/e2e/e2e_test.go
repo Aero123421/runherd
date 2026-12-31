@@ -23,18 +23,18 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"runherd/internal/agent"
-	"runherd/internal/api"
-	"runherd/internal/blob"
-	"runherd/internal/cache"
-	"runherd/internal/client"
-	"runherd/internal/config"
-	"runherd/internal/github/githubtest"
-	"runherd/internal/hostinfo"
-	"runherd/internal/server"
-	"runherd/internal/store/storetest"
-	"runherd/internal/vm"
-	"runherd/internal/vm/vmtest"
+	"github.com/Aero123421/runherd/internal/agent"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/blob"
+	"github.com/Aero123421/runherd/internal/cache"
+	"github.com/Aero123421/runherd/internal/client"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/github/githubtest"
+	"github.com/Aero123421/runherd/internal/hostinfo"
+	"github.com/Aero123421/runherd/internal/server"
+	"github.com/Aero123421/runherd/internal/store/storetest"
+	"github.com/Aero123421/runherd/internal/vm"
+	"github.com/Aero123421/runherd/internal/vm/vmtest"
 )
 
 var bin string // directory with runherd-guest and the runner
@@ -47,7 +47,7 @@ func TestMain(m *testing.M) {
 		}
 		defer os.RemoveAll(dir)
 		bin = dir
-		for name, p := range map[string]string{"runherd-guest": "runherd/cmd/runherd-guest", "runner/Runner.Listener": "runherd/test/e2e/fakerunner"} {
+		for name, p := range map[string]string{"runherd-guest": "github.com/Aero123421/runherd/cmd/runherd-guest", "runner/Runner.Listener": "github.com/Aero123421/runherd/test/e2e/fakerunner"} {
 			if out, err := exec.Command("go", "build", "-o", filepath.Join(dir, name), p).CombinedOutput(); err != nil {
 				panic(string(out))
 			}

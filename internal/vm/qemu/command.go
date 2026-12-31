@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/api"
 )
 
 // machine is a VM as QEMU gets to see it. QEMU's user may not open any of these

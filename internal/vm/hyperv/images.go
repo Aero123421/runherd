@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/disk"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/disk"
 )
 
 // images prepares the files of vm.ImageFiles as the parents of differencing disks:

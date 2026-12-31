@@ -19,11 +19,11 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"runherd/internal/api"
-	"runherd/internal/config"
-	"runherd/internal/disk"
-	"runherd/internal/netiso/netisotest"
-	"runherd/internal/vm"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/disk"
+	"github.com/Aero123421/runherd/internal/netiso/netisotest"
+	"github.com/Aero123421/runherd/internal/vm"
 )
 
 // bootSector is a guest system: it writes its own sector to the next one, prints a

@@ -10,8 +10,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"runherd/internal/id"
-	"runherd/internal/store"
+	"github.com/Aero123421/runherd/internal/id"
+	"github.com/Aero123421/runherd/internal/store"
 )
 
 // PostgresEnv names the variable with the address of a PostgreSQL server that

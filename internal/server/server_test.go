@@ -15,16 +15,16 @@ import (
 	"testing"
 	"time"
 
-	"runherd/internal/agent"
-	"runherd/internal/api"
-	"runherd/internal/config"
-	"runherd/internal/fleet"
-	"runherd/internal/httpjson"
-	"runherd/internal/id"
-	"runherd/internal/pki"
-	"runherd/internal/secrets"
-	"runherd/internal/store"
-	"runherd/internal/vm/vmtest"
+	"github.com/Aero123421/runherd/internal/agent"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/fleet"
+	"github.com/Aero123421/runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/id"
+	"github.com/Aero123421/runherd/internal/pki"
+	"github.com/Aero123421/runherd/internal/secrets"
+	"github.com/Aero123421/runherd/internal/store"
+	"github.com/Aero123421/runherd/internal/vm/vmtest"
 )
 
 // TestMain lets this program take the place of others that only have to be there: the

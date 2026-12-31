@@ -15,12 +15,12 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
-	"runherd/internal/api"
-	"runherd/internal/auth"
-	"runherd/internal/fleet"
-	"runherd/internal/gitlab"
-	"runherd/internal/httpjson"
-	"runherd/internal/store"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/auth"
+	"github.com/Aero123421/runherd/internal/fleet"
+	"github.com/Aero123421/runherd/internal/gitlab"
+	"github.com/Aero123421/runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/store"
 )
 
 const (

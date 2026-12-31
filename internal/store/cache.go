@@ -11,7 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/api"
 )
 
 const schemaCache = `

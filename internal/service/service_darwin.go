@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"runherd/internal/private"
+	"github.com/Aero123421/runherd/internal/private"
 )
 
 // Both parts are launch agents of the person who installs them and start at login.

@@ -13,10 +13,10 @@ import (
 	"sync"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/httpjson"
-	"runherd/internal/secrets"
-	"runherd/internal/vm"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/secrets"
+	"github.com/Aero123421/runherd/internal/vm"
 )
 
 // A job may do what it likes in its VM, so what it can ask of this machine has

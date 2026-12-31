@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/api"
 )
 
 // What the VM does by itself: it takes the place of an image, and serves two
@@ -153,7 +153,7 @@ func TestInVM(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	build := exec.Command("go", "build", "-o", filepath.Join(cd, "runherd-guest"), "runherd/cmd/runherd-guest")
+	build := exec.Command("go", "build", "-o", filepath.Join(cd, "runherd-guest"), "github.com/Aero123421/runherd/cmd/runherd-guest")
 	build.Env = append(os.Environ(), "CGO_ENABLED=0")
 	run(t, build)
 	dist, err := filepath.Abs("../../actions/cache/dist")

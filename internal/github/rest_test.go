@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"runherd/internal/github/githubtest"
+	"github.com/Aero123421/runherd/internal/github/githubtest"
 )
 
 func TestCommandSigner(t *testing.T) {

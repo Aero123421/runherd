@@ -5,7 +5,7 @@ version: ${NUMBER}
 section: devel
 priority: optional
 maintainer: The Runherd authors
-homepage: https://github.com/runherd/runherd
+homepage: https://github.com/Aero123421/runherd
 license: Apache-2.0
 # The first line is the summary in lists of packages.
 description: |

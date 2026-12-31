@@ -14,7 +14,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"runherd/internal/vm"
+	"github.com/Aero123421/runherd/internal/vm"
 )
 
 // monitor is a connection to a running QEMU, see "QEMU QMP Reference Manual".

@@ -15,11 +15,11 @@ import (
 	"syscall"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/config"
-	"runherd/internal/httpjson"
-	"runherd/internal/pki"
-	"runherd/internal/private"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/pki"
+	"github.com/Aero123421/runherd/internal/private"
 )
 
 // Client is a connection to one installation.

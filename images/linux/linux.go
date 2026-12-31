@@ -11,8 +11,8 @@ import (
 	"fmt"
 	"strings"
 
-	"runherd/internal/api"
-	"runherd/internal/iso"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/iso"
 )
 
 //go:embed provision.sh

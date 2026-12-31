@@ -4,8 +4,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"runherd/internal/api"
-	"runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
 )
 
 func TestRead(t *testing.T) {

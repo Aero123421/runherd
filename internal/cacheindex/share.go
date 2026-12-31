@@ -5,7 +5,7 @@ import (
 	"slices"
 	"strings"
 
-	"runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/config"
 )
 
 // Shares reports whether jobs of the repository reader may read what the default

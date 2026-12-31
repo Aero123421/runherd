@@ -18,10 +18,10 @@ import (
 	"testing"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/config"
-	"runherd/internal/disk"
-	"runherd/internal/vm"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/disk"
+	"github.com/Aero123421/runherd/internal/vm"
 )
 
 // machineForTest answers for Windows. Its network of guests lies in 127.0.0.0/8,

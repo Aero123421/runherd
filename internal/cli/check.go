@@ -12,13 +12,13 @@ import (
 	"github.com/spf13/cobra"
 	"go.yaml.in/yaml/v3"
 
-	"runherd/internal/agent"
-	"runherd/internal/api"
-	"runherd/internal/client"
-	"runherd/internal/config"
-	"runherd/internal/host"
-	"runherd/internal/hostinfo"
-	"runherd/internal/service"
+	"github.com/Aero123421/runherd/internal/agent"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/client"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/host"
+	"github.com/Aero123421/runherd/internal/hostinfo"
+	"github.com/Aero123421/runherd/internal/service"
 )
 
 func (c *cli) configCommand() *cobra.Command {

@@ -8,11 +8,11 @@ import (
 	"strings"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/auth"
-	"runherd/internal/fleet"
-	"runherd/internal/store"
-	"runherd/internal/version"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/auth"
+	"github.com/Aero123421/runherd/internal/fleet"
+	"github.com/Aero123421/runherd/internal/store"
+	"github.com/Aero123421/runherd/internal/version"
 )
 
 func (a adminAPI) overview(r *http.Request, who auth.Identity) (any, error) {

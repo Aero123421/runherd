@@ -16,7 +16,7 @@ fresh VM, from the same pool as the jobs of GitHub.
 
    ```bash
    sudo curl -fsSL -o /usr/local/bin/fleeting-plugin-runherd \
-     https://github.com/runherd/runherd/releases/latest/download/fleeting-plugin-runherd-linux-x64
+     https://github.com/Aero123421/runherd/releases/latest/download/fleeting-plugin-runherd-linux-x64
    ```
 
    ```bash

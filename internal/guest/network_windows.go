@@ -12,7 +12,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
-	"runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/api"
 )
 
 // The functions of the IP helper that golang.org/x/sys does not have. All return

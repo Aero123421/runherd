@@ -15,8 +15,8 @@ import (
 	"strings"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/id"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/id"
 )
 
 // ConnectOptions say which GitHub App to make.

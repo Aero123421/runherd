@@ -1,6 +1,6 @@
 # Installs or updates Runherd on Windows. Run it in a terminal that was opened with "Run as administrator":
 #
-#   irm https://raw.githubusercontent.com/runherd/runherd/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/Aero123421/runherd/main/install.ps1 | iex
 #
 # $env:RUNHERD_VERSION = 'v1.2.3' picks a release.
 
@@ -17,7 +17,7 @@
     }
 
     $file = 'runherd-windows-x64.exe'
-    $releases = 'https://github.com/runherd/runherd/releases'
+    $releases = 'https://github.com/Aero123421/runherd/releases'
     $from = if ($env:RUNHERD_VERSION) { "$releases/download/$env:RUNHERD_VERSION" } else { "$releases/latest/download" }
     $dir = Join-Path $env:ProgramFiles 'Runherd'
     $program = Join-Path $dir 'runherd.exe'

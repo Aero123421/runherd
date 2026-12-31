@@ -16,10 +16,10 @@ import (
 	"sync"
 	"time"
 
-	"runherd/images/macos"
-	"runherd/internal/api"
-	"runherd/internal/config"
-	"runherd/internal/hostinfo"
+	"github.com/Aero123421/runherd/images/macos"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/hostinfo"
 )
 
 // images looks after what VMs boot from. It prepares macOS images itself, one at a

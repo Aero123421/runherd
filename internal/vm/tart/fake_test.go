@@ -22,9 +22,9 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"runherd/internal/api"
-	"runherd/internal/hostinfo"
-	"runherd/internal/vm"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/hostinfo"
+	"github.com/Aero123421/runherd/internal/vm"
 )
 
 // The test binary also plays Tart, because a shell script cannot take the kind of

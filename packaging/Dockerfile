@@ -2,7 +2,7 @@
 # need the hardware of their machine and do not belong in a container.
 #
 #   docker run -d --name runherd -p 7443:7443 -v runherd:/var/lib/runherd \
-#     -v ./server.yaml:/etc/runherd/server.yaml:ro ghcr.io/runherd/runherd
+#     -v ./server.yaml:/etc/runherd/server.yaml:ro ghcr.io/aero123421/runherd
 FROM --platform=$BUILDPLATFORM alpine:3.24 AS files
 RUN mkdir -p /var/lib/runherd/server && chown 65532:65532 /var/lib/runherd/server
 

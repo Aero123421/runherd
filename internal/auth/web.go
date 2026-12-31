@@ -16,12 +16,12 @@ import (
 
 	"golang.org/x/time/rate"
 
-	"runherd/internal/api"
-	"runherd/internal/config"
-	"runherd/internal/httpjson"
-	"runherd/internal/id"
-	"runherd/internal/secrets"
-	"runherd/internal/store"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/id"
+	"github.com/Aero123421/runherd/internal/secrets"
+	"github.com/Aero123421/runherd/internal/store"
 )
 
 // Config is what Web needs.

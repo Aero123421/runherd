@@ -11,8 +11,8 @@ import (
 
 	"gitlab.com/gitlab-org/fleeting/fleeting/plugin"
 
-	"runherd/internal/gitlab"
-	"runherd/internal/version"
+	"github.com/Aero123421/runherd/internal/gitlab"
+	"github.com/Aero123421/runherd/internal/version"
 )
 
 func main() {

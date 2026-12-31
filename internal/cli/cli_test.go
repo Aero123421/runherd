@@ -17,12 +17,12 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"runherd/internal/api"
-	"runherd/internal/client"
-	"runherd/internal/config"
-	"runherd/internal/hostinfo"
-	"runherd/internal/httpjson"
-	"runherd/internal/service"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/client"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/hostinfo"
+	"github.com/Aero123421/runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/service"
 )
 
 // To stand by is no failure, except for a program that wants to see the state.

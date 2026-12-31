@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/github/githubtest"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/github/githubtest"
 )
 
 // For an hour everything goes wrong at random: requests to GitHub fail, or only

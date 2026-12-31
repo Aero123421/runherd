@@ -30,7 +30,7 @@ jobs:
 最初の1台(Linux か Mac)で:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/runherd/runherd/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Aero123421/runherd/main/install.sh | sh
 ```
 
 ```bash
@@ -91,7 +91,7 @@ VM の大きさは[サイズ](docs/configuration.md#sizes-images-and-warm-vms)�
 | 試したこと(Linux) | 本物の仮想マシンでジョブを最初から最後まで(キャッシュ、ボリューム、Docker、途中での各部品の再起動)、インストールと更新。`actions/cache`、BuildKit、gitlab-runner は本物、GitHub と GitLab 自体は代役 |
 | まだ試していないこと | 本物の GitHub と GitLab のジョブ、Mac、Windows、Kubernetes でのサーバー、実機での速さ |
 
-動かなかったときも、動いたときも、[Issue](https://github.com/runherd/runherd/issues) で教えてもらえると助かります。
+動かなかったときも、動いたときも、[Issue](https://github.com/Aero123421/runherd/issues) で教えてもらえると助かります。
 
 ## ドキュメント(英語)
 

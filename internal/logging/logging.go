@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"runherd/internal/config"
-	"runherd/internal/private"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/private"
 )
 
 // Open returns the logger for a configuration.

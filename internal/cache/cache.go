@@ -20,10 +20,10 @@ import (
 	"time"
 	"unicode"
 
-	"runherd/internal/api"
-	"runherd/internal/blob"
-	"runherd/internal/config"
-	"runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/blob"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/httpjson"
 )
 
 const (

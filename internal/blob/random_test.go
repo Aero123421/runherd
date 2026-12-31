@@ -19,8 +19,8 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 
-	"runherd/internal/api"
-	"runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
 )
 
 // consistent checks that the index, its sums and the files on the disks agree. It

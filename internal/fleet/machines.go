@@ -6,10 +6,10 @@ import (
 	"slices"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/config"
-	"runherd/internal/scheduler"
-	"runherd/internal/store"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/scheduler"
+	"github.com/Aero123421/runherd/internal/store"
 )
 
 // AddAgent makes a newly enrolled machine known.

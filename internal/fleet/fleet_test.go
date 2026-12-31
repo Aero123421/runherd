@@ -9,11 +9,11 @@ import (
 	"testing"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/config"
-	"runherd/internal/secrets"
-	"runherd/internal/store"
-	"runherd/internal/store/storetest"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/secrets"
+	"github.com/Aero123421/runherd/internal/store"
+	"github.com/Aero123421/runherd/internal/store/storetest"
 )
 
 // pool is a fleet with a clock and machines that do at once what they are told.

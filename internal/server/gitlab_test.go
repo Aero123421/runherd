@@ -25,15 +25,15 @@ import (
 	"gitlab.com/gitlab-org/fleeting/fleeting/provider"
 	"golang.org/x/crypto/ssh"
 
-	"runherd/internal/agent"
-	"runherd/internal/api"
-	"runherd/internal/config"
-	"runherd/internal/fleet"
-	"runherd/internal/gitlab"
-	"runherd/internal/httpjson"
-	"runherd/internal/pki"
-	"runherd/internal/store"
-	"runherd/internal/vm/vmtest"
+	"github.com/Aero123421/runherd/internal/agent"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/fleet"
+	"github.com/Aero123421/runherd/internal/gitlab"
+	"github.com/Aero123421/runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/pki"
+	"github.com/Aero123421/runherd/internal/store"
+	"github.com/Aero123421/runherd/internal/vm/vmtest"
 )
 
 // gitlabVMs plays the helper inside of every VM, and the SSH server as well. All

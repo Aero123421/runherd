@@ -3,9 +3,9 @@ package host
 import (
 	"log/slog"
 
-	"runherd/internal/config"
-	"runherd/internal/vm"
-	"runherd/internal/vm/hyperv"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/vm"
+	"github.com/Aero123421/runherd/internal/vm/hyperv"
 )
 
 func openBackend(cfg config.Agent, images vm.ImageFiles, _ spaceFunc, log *slog.Logger) (backend, error) {

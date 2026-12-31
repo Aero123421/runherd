@@ -23,12 +23,12 @@ import (
 	"gitlab.com/gitlab-org/fleeting/fleeting/provider"
 	"golang.org/x/crypto/ssh"
 
-	"runherd/internal/api"
-	"runherd/internal/config"
-	"runherd/internal/httpjson"
-	"runherd/internal/pki"
-	"runherd/internal/secrets"
-	"runherd/internal/store"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/pki"
+	"github.com/Aero123421/runherd/internal/secrets"
+	"github.com/Aero123421/runherd/internal/store"
 )
 
 // fake is a Runherd installation with a few servers, one of which leads. VMs only

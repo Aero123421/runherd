@@ -22,14 +22,14 @@ import (
 	"github.com/go-jose/go-jose/v4"
 	"github.com/google/go-cmp/cmp"
 
-	"runherd/internal/agent"
-	"runherd/internal/api"
-	"runherd/internal/cacheindex/cachetest"
-	"runherd/internal/config"
-	"runherd/internal/fleet"
-	"runherd/internal/httpjson"
-	"runherd/internal/store"
-	"runherd/internal/store/storetest"
+	"github.com/Aero123421/runherd/internal/agent"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/cacheindex/cachetest"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/fleet"
+	"github.com/Aero123421/runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/store"
+	"github.com/Aero123421/runherd/internal/store/storetest"
 )
 
 // cacheServer is a server together with a GitHub that signs tokens. Its machines

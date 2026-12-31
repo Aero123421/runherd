@@ -5,7 +5,7 @@ import (
 	"context"
 	"os"
 
-	"runherd/internal/cli"
+	"github.com/Aero123421/runherd/internal/cli"
 )
 
 func main() {

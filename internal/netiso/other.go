@@ -7,7 +7,7 @@ import (
 	"errors"
 	"log/slog"
 
-	"runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/config"
 )
 
 // Network is empty on this system.

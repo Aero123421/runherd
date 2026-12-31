@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"runherd/internal/api"
-	"runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
 )
 
 func networks(list ...string) (out []netip.Prefix) {

@@ -8,8 +8,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"runherd/internal/api"
-	"runherd/internal/client"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/client"
 )
 
 const standsBy = "This server stands by: another one leads, and this one takes over when that one ends."

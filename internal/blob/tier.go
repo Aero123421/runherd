@@ -18,9 +18,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"runherd/internal/config"
-	"runherd/internal/hostinfo"
-	"runherd/internal/private"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/hostinfo"
+	"github.com/Aero123421/runherd/internal/private"
 )
 
 // tier is a directory on one disk.

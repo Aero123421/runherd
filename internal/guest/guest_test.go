@@ -25,7 +25,7 @@ import (
 	"testing"
 	"time"
 
-	"runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/api"
 )
 
 // The test program doubles as the launcher, as the real one does.

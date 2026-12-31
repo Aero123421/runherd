@@ -7,7 +7,7 @@ import (
 	"strings"
 	"text/template"
 
-	"runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/api"
 )
 
 // RunnerOptions is what RunnerConfig has to know.

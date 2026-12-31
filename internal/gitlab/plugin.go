@@ -21,9 +21,9 @@ import (
 	"gitlab.com/gitlab-org/fleeting/fleeting/provider"
 	"golang.org/x/crypto/ssh"
 
-	"runherd/internal/api"
-	"runherd/internal/pki"
-	"runherd/internal/version"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/pki"
+	"github.com/Aero123421/runherd/internal/version"
 )
 
 // InstanceGroup makes VMs for gitlab-runner. Its exported fields are the

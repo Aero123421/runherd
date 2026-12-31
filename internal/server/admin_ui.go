@@ -15,10 +15,10 @@ import (
 	"sync"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/auth"
-	"runherd/internal/httpjson"
-	"runherd/internal/ui"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/auth"
+	"github.com/Aero123421/runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/ui"
 )
 
 // openUI prepares the web interface.

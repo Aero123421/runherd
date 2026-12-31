@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"runherd/internal/config"
-	"runherd/internal/secrets"
-	"runherd/internal/store/storetest"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/secrets"
+	"github.com/Aero123421/runherd/internal/store/storetest"
 )
 
 func newCA(t *testing.T) *CA {

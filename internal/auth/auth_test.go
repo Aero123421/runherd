@@ -18,9 +18,9 @@ import (
 
 	"github.com/coreos/go-oidc/v3/oidc"
 
-	"runherd/internal/api"
-	"runherd/internal/config"
-	"runherd/internal/secrets"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/secrets"
 )
 
 func TestSees(t *testing.T) {

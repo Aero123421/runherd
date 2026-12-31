@@ -13,7 +13,7 @@ import (
 	"strings"
 	"syscall"
 
-	"runherd/internal/private"
+	"github.com/Aero123421/runherd/internal/private"
 )
 
 const (

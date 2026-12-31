@@ -14,8 +14,8 @@ import (
 	"slices"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/blob"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/blob"
 )
 
 const (

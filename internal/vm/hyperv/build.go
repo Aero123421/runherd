@@ -11,9 +11,9 @@ import (
 	"sync"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/disk"
-	"runherd/internal/vm"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/disk"
+	"github.com/Aero123421/runherd/internal/vm"
 )
 
 // maxConsole bounds what a build can print into its file.

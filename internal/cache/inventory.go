@@ -7,7 +7,7 @@ import (
 	"slices"
 	"time"
 
-	"runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/api"
 )
 
 const (

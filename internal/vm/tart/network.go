@@ -18,8 +18,8 @@ import (
 	"sync"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/vm"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/vm"
 )
 
 // policy is what Softnet lets a guest do, in the language of its options --allow

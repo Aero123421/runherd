@@ -105,7 +105,7 @@ and 4 GiB. What the image needs is described in [images/macos](../images/macos/R
 ## Windows
 
 You need installation media and a licence for Windows 11 or Windows Server, and a machine with Hyper-V. On that machine,
-download *Source code (zip)* of the newest [release](https://github.com/runherd/runherd/releases/latest), unpack it, and
+download *Source code (zip)* of the newest [release](https://github.com/Aero123421/runherd/releases/latest), unpack it, and
 open PowerShell as an administrator in its folder `images\windows`. Then it is one script, which runs for an hour or two
 without questions:
 

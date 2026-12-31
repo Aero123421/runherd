@@ -18,13 +18,13 @@ import (
 	"sync"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/blob"
-	"runherd/internal/config"
-	"runherd/internal/hostinfo"
-	"runherd/internal/httpjson"
-	"runherd/internal/pki"
-	"runherd/internal/vm"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/blob"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/hostinfo"
+	"github.com/Aero123421/runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/pki"
+	"github.com/Aero123421/runherd/internal/vm"
 )
 
 // Options are the parts a Manager is made of.

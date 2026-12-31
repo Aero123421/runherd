@@ -21,8 +21,8 @@ import (
 	"testing"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
 )
 
 // jsBlockID is what @azure/storage-blob sends: a UUID and twelve digits.

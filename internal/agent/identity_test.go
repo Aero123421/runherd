@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/config"
-	"runherd/internal/httpjson"
-	"runherd/internal/server"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/server"
 )
 
 // join starts a server and adds a machine to it.

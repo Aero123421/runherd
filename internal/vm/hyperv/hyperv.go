@@ -29,12 +29,12 @@ import (
 	"sync"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/config"
-	"runherd/internal/disk"
-	"runherd/internal/iso"
-	"runherd/internal/private"
-	"runherd/internal/vm"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/disk"
+	"github.com/Aero123421/runherd/internal/iso"
+	"github.com/Aero123421/runherd/internal/private"
+	"github.com/Aero123421/runherd/internal/vm"
 )
 
 // Options are what a Backend needs.

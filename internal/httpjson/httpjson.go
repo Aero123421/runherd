@@ -13,8 +13,8 @@ import (
 	"net/http"
 	"strings"
 
-	"runherd/internal/api"
-	"runherd/internal/version"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/version"
 )
 
 // MaxBody bounds request and response bodies.

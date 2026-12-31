@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 
-	"runherd/internal/api"
-	"runherd/internal/netiso/netisotest"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/netiso/netisotest"
 )
 
 func TestMain(m *testing.M) { netisotest.Main(m) }

@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"runtime"
 
-	"runherd/internal/api"
-	"runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
 )
 
 // Info is what does not change while the agent runs.

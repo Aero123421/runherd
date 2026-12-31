@@ -9,8 +9,8 @@ import (
 	"testing/synctest"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/vm/vmtest"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/vm/vmtest"
 )
 
 // strict remembers what guests may reach.

@@ -13,8 +13,8 @@ import (
 
 	"google.golang.org/protobuf/encoding/protowire"
 
-	"runherd/internal/api"
-	"runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/httpjson"
 )
 
 // ServeGuest speaks both versions of GitHub's cache protocol.

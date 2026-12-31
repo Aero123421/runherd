@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/config"
 )
 
 // Judge decides whether a machine takes new jobs. The reason is for people and

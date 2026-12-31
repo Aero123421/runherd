@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	"runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/api"
 )
 
 // facts are what the script finds out about this machine.

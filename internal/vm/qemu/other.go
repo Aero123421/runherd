@@ -7,8 +7,8 @@ import (
 	"errors"
 	"log/slog"
 
-	"runherd/internal/config"
-	"runherd/internal/vm"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/vm"
 )
 
 // Options for New.

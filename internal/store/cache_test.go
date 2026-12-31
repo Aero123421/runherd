@@ -10,9 +10,9 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 
-	"runherd/internal/api"
-	"runherd/internal/store"
-	"runherd/internal/store/storetest"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/store"
+	"github.com/Aero123421/runherd/internal/store/storetest"
 )
 
 // clock is the time of a store under test. Entries are ordered by milliseconds.

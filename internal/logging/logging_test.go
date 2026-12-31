@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/config"
 )
 
 func TestOpen(t *testing.T) {

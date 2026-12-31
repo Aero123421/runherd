@@ -13,7 +13,7 @@ import (
 	"github.com/go-jose/go-jose/v4"
 	"github.com/google/go-cmp/cmp"
 
-	"runherd/internal/cacheindex/cachetest"
+	"github.com/Aero123421/runherd/internal/cacheindex/cachetest"
 )
 
 func TestVerifyToken(t *testing.T) {

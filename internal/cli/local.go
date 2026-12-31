@@ -18,17 +18,17 @@ import (
 	"github.com/spf13/cobra"
 	"go.yaml.in/yaml/v3"
 
-	"runherd/internal/agent"
-	"runherd/internal/api"
-	"runherd/internal/client"
-	"runherd/internal/config"
-	"runherd/internal/github"
-	"runherd/internal/host"
-	"runherd/internal/logging"
-	"runherd/internal/private"
-	"runherd/internal/scheduler"
-	"runherd/internal/server"
-	"runherd/internal/service"
+	"github.com/Aero123421/runherd/internal/agent"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/client"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/github"
+	"github.com/Aero123421/runherd/internal/host"
+	"github.com/Aero123421/runherd/internal/logging"
+	"github.com/Aero123421/runherd/internal/private"
+	"github.com/Aero123421/runherd/internal/scheduler"
+	"github.com/Aero123421/runherd/internal/server"
+	"github.com/Aero123421/runherd/internal/service"
 )
 
 // --- running

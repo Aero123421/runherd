@@ -20,7 +20,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/api"
 )
 
 // These tests need root. They leave the machine as it is: what they configure and
@@ -111,7 +111,7 @@ func TestJobUser(t *testing.T) {
 	}
 	newRunner(t, dir)
 	program := filepath.Join(t.TempDir(), "runherd-guest") // where only root can read it
-	build := exec.Command("go", "build", "-o", program, "runherd/cmd/runherd-guest")
+	build := exec.Command("go", "build", "-o", program, "github.com/Aero123421/runherd/cmd/runherd-guest")
 	build.Env = append(os.Environ(), "CGO_ENABLED=0")
 	run(t, build)
 

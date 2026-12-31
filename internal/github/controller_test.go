@@ -11,11 +11,11 @@ import (
 	"testing/synctest"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/config"
-	"runherd/internal/fleet"
-	"runherd/internal/github/githubtest"
-	"runherd/internal/store"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/fleet"
+	"github.com/Aero123421/runherd/internal/github/githubtest"
+	"github.com/Aero123421/runherd/internal/store"
 )
 
 func (w *world) sets(want ...string) func() bool {

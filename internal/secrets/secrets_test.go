@@ -6,7 +6,7 @@ import (
 	"runtime"
 	"testing"
 
-	"runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/config"
 )
 
 func TestBox(t *testing.T) {

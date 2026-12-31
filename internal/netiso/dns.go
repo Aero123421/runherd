@@ -17,8 +17,8 @@ import (
 	"github.com/miekg/dns"
 	"golang.org/x/time/rate"
 
-	"runherd/internal/api"
-	"runherd/internal/vm"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/vm"
 )
 
 // Bounds for what guests can make the resolver do.

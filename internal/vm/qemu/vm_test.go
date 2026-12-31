@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/disk"
-	"runherd/internal/iso"
-	"runherd/internal/vm"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/disk"
+	"github.com/Aero123421/runherd/internal/iso"
+	"github.com/Aero123421/runherd/internal/vm"
 )
 
 // userData prepares the image as a real provisioning script does: afterwards it

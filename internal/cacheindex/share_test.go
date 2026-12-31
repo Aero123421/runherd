@@ -3,7 +3,7 @@ package cacheindex
 import (
 	"testing"
 
-	"runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/config"
 )
 
 func TestShares(t *testing.T) {

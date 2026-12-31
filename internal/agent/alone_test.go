@@ -15,11 +15,11 @@ import (
 	"testing/synctest"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/hostinfo"
-	"runherd/internal/httpjson"
-	"runherd/internal/secrets"
-	"runherd/internal/vm"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/hostinfo"
+	"github.com/Aero123421/runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/secrets"
+	"github.com/Aero123421/runherd/internal/vm"
 )
 
 // herd has VMs that run and take up disk space until they are destroyed.

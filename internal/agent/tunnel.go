@@ -12,8 +12,8 @@ import (
 	"net/url"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/version"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/version"
 )
 
 // dialTunnel opens /agent/v1/tunnels/{id} and returns the raw connection behind

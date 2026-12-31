@@ -7,8 +7,8 @@ import (
 	"log/slog"
 	"runtime"
 
-	"runherd/internal/api"
-	"runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/httpjson"
 )
 
 type volumes struct{ unusable error }

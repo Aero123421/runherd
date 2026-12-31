@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/api"
 )
 
 // runGitLab opens this VM for whoever holds the key. GitLab's runner then does the

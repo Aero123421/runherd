@@ -14,13 +14,13 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 
-	"runherd/internal/agent"
-	"runherd/internal/api"
-	"runherd/internal/config"
-	"runherd/internal/fleet"
-	"runherd/internal/httpjson"
-	"runherd/internal/pki"
-	"runherd/internal/store"
+	"github.com/Aero123421/runherd/internal/agent"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/fleet"
+	"github.com/Aero123421/runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/pki"
+	"github.com/Aero123421/runherd/internal/store"
 )
 
 func adminCheck(t *testing.T, err error) {

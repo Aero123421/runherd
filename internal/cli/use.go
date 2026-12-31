@@ -14,8 +14,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"runherd/internal/api"
-	"runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
 )
 
 func ratio(a, b int64) string { return fmt.Sprintf("%d/%d", a, b) }

@@ -25,8 +25,8 @@ import (
 	"sync"
 	"time"
 
-	"runherd/internal/secrets"
-	"runherd/internal/store"
+	"github.com/Aero123421/runherd/internal/secrets"
+	"github.com/Aero123421/runherd/internal/store"
 )
 
 const (

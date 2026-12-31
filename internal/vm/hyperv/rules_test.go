@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/api"
 )
 
 // packet is one that passes the port of a guest. local is the guest's side.

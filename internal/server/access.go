@@ -8,11 +8,11 @@ import (
 	"strings"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/auth"
-	"runherd/internal/httpjson"
-	"runherd/internal/secrets"
-	"runherd/internal/store"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/auth"
+	"github.com/Aero123421/runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/secrets"
+	"github.com/Aero123421/runherd/internal/store"
 )
 
 type handler = func(r *http.Request, who auth.Identity) (any, error)

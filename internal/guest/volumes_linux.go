@@ -25,8 +25,8 @@ import (
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sys/unix"
 
-	"runherd/internal/api"
-	"runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/httpjson"
 )
 
 const blockSize = 8 << 20

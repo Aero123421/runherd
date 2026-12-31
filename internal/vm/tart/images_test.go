@@ -16,9 +16,9 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 
-	"runherd/images/macos"
-	"runherd/internal/api"
-	"runherd/internal/hostinfo"
+	"github.com/Aero123421/runherd/images/macos"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/hostinfo"
 )
 
 const base = "ghcr.io/cirruslabs/macos-tahoe-base:latest"

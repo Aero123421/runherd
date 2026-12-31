@@ -14,7 +14,7 @@ import (
 	"runtime"
 	"time"
 
-	"runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/api"
 )
 
 // gatewayHost stands in agent_url for the default gateway. Hosts that leave the

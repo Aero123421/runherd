@@ -12,8 +12,8 @@ import (
 	"runtime"
 	"syscall"
 
-	"runherd/internal/guest"
-	"runherd/internal/version"
+	"github.com/Aero123421/runherd/internal/guest"
+	"github.com/Aero123421/runherd/internal/version"
 )
 
 func main() {

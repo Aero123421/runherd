@@ -10,7 +10,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
-	"runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/config"
 )
 
 func TestLetUse(t *testing.T) {

@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-Please report it [privately at GitHub](https://github.com/runherd/runherd/security/advisories/new), not in a public
+Please report it [privately at GitHub](https://github.com/Aero123421/runherd/security/advisories/new), not in a public
 issue. Say which version you used, what an attacker needs, and how to see the problem. You get an answer as soon as we
 have looked at it, and credit in the advisory if you like.
 

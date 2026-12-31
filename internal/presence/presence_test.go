@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/config"
 )
 
 func TestJudge(t *testing.T) {

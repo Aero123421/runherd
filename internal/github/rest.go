@@ -26,7 +26,7 @@ import (
 
 	"github.com/actions/scaleset"
 
-	"runherd/internal/version"
+	"github.com/Aero123421/runherd/internal/version"
 )
 
 // App is one GitHub App and how to sign as it.

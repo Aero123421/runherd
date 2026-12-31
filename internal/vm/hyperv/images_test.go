@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/disk"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/disk"
 )
 
 func TestImages(t *testing.T) {

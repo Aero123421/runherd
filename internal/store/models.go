@@ -5,7 +5,7 @@ import (
 	"strings"
 	"time"
 
-	"runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/api"
 )
 
 // Agent is an enrolled machine.

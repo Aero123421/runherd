@@ -4,8 +4,8 @@ import (
 	"slices"
 	"strings"
 
-	"runherd/internal/api"
-	"runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
 )
 
 // roleOrder is from the least to the most.

@@ -12,12 +12,12 @@ import (
 	"strconv"
 	"strings"
 
-	"runherd/internal/api"
-	"runherd/internal/auth"
-	"runherd/internal/config"
-	"runherd/internal/httpjson"
-	"runherd/internal/scheduler"
-	"runherd/internal/store"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/auth"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/scheduler"
+	"github.com/Aero123421/runherd/internal/store"
 )
 
 // adminView is the part of the installation that one caller may see. Everything

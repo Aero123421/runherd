@@ -13,7 +13,7 @@ import (
 	"text/template"
 	"time"
 
-	"runherd/internal/vm"
+	"github.com/Aero123421/runherd/internal/vm"
 )
 
 // noRules deletes both tables, whether they are there or not. A table of the family

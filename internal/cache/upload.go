@@ -14,9 +14,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/blob"
-	"runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/blob"
+	"github.com/Aero123421/runherd/internal/httpjson"
 )
 
 // loneWait is how long a block waits for a second one to compare sizes with.

@@ -19,15 +19,15 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"runherd/internal/api"
-	"runherd/internal/client"
-	"runherd/internal/config"
-	"runherd/internal/github"
-	"runherd/internal/gitlab"
-	"runherd/internal/host"
-	"runherd/internal/image"
-	"runherd/internal/pki"
-	"runherd/internal/store"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/client"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/github"
+	"github.com/Aero123421/runherd/internal/gitlab"
+	"github.com/Aero123421/runherd/internal/host"
+	"github.com/Aero123421/runherd/internal/image"
+	"github.com/Aero123421/runherd/internal/pki"
+	"github.com/Aero123421/runherd/internal/store"
 )
 
 // --- images

@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 
-	"runherd/internal/api"
-	"runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/httpjson"
 )
 
 const signed = "?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=5d41402abc4b2a76b9719d911017c592"

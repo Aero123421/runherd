@@ -105,21 +105,21 @@ unless power and a display are connected. Time Machine leaves out the agent's di
 Linux and macOS:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/runherd/runherd/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Aero123421/runherd/main/install.sh | sh
 ```
 
 Windows, in a terminal with administrator rights:
 
 ```powershell
-irm https://raw.githubusercontent.com/runherd/runherd/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/Aero123421/runherd/main/install.ps1 | iex
 ```
 
 Both check the download against the checksums of the release. The
-[releases](https://github.com/runherd/runherd/releases) also contain `.deb` and `.rpm` packages, and every file carries
+[releases](https://github.com/Aero123421/runherd/releases) also contain `.deb` and `.rpm` packages, and every file carries
 a signed statement about where it was built:
 
 ```bash
-gh attestation verify runherd-linux-x64 --repo runherd/runherd
+gh attestation verify runherd-linux-x64 --repo Aero123421/runherd
 ```
 
 ## The first machine

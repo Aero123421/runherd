@@ -9,10 +9,10 @@ import (
 	"strings"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/cacheindex"
-	"runherd/internal/httpjson"
-	"runherd/internal/store"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/cacheindex"
+	"github.com/Aero123421/runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/store"
 )
 
 // cacheJob is a running GitHub job that has proven which repository it belongs

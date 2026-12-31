@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs or updates Runherd on Linux and macOS:
 #
-#   curl -fsSL https://raw.githubusercontent.com/runherd/runherd/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/Aero123421/runherd/main/install.sh | sh
 #
 # RUNHERD_VERSION=v1.2.3 picks a release, RUNHERD_DIR another directory than
 # /usr/local/bin.
@@ -22,7 +22,7 @@ main() {
 	*) fail "There is no Runherd for $(uname -s) on $(uname -m)." ;;
 	esac
 
-	releases=https://github.com/runherd/runherd/releases
+	releases=https://github.com/Aero123421/runherd/releases
 	if [ -n "${RUNHERD_VERSION:-}" ]; then
 		from=$releases/download/$RUNHERD_VERSION
 	else

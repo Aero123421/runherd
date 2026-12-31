@@ -16,7 +16,7 @@ import (
 
 	"github.com/actions/scaleset"
 
-	"runherd/internal/store"
+	"github.com/Aero123421/runherd/internal/store"
 )
 
 // problem is an error that is already written for people.

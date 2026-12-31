@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/api"
 )
 
 func TestRunnerConfig(t *testing.T) {

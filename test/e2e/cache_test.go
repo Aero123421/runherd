@@ -16,11 +16,11 @@ import (
 	"testing"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/client"
-	"runherd/internal/config"
-	"runherd/internal/github/githubtest"
-	"runherd/internal/store"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/client"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/github/githubtest"
+	"github.com/Aero123421/runherd/internal/store"
 )
 
 // save is a step that makes a file of random bytes and saves it, see fakerunner.

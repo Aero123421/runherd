@@ -10,9 +10,9 @@ import (
 	"os"
 	"path/filepath"
 
-	"runherd/internal/api"
-	"runherd/internal/disk"
-	"runherd/internal/vm"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/disk"
+	"github.com/Aero123421/runherd/internal/vm"
 )
 
 // linuxImage returns the VM to clone for a guest with a Linux image. Tart cannot

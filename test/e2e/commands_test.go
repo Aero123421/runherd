@@ -17,11 +17,11 @@ import (
 	"testing"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/cli"
-	"runherd/internal/client"
-	"runherd/internal/config"
-	"runherd/internal/github/githubtest"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/cli"
+	"github.com/Aero123421/runherd/internal/client"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/github/githubtest"
 )
 
 // token makes an access token. Whoever may open the server's socket is an

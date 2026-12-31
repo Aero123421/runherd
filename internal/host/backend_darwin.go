@@ -3,9 +3,9 @@ package host
 import (
 	"log/slog"
 
-	"runherd/internal/config"
-	"runherd/internal/vm"
-	"runherd/internal/vm/tart"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/vm"
+	"github.com/Aero123421/runherd/internal/vm/tart"
 )
 
 var _ preparer = (*tart.Backend)(nil)

@@ -26,7 +26,7 @@ compile() { # GOOS GOARCH OUTPUT PACKAGE [FLAGS]
 	system=$1 processor=$2 output=$3 package=$4
 	shift 4
 	CGO_ENABLED=0 GOOS=$system GOARCH=$processor go build -trimpath \
-		-ldflags "-s -w -X runherd/internal/version.Version=$version" -o "$output" "$@" "$package"
+		-ldflags "-s -w -X github.com/Aero123421/runherd/internal/version.Version=$version" -o "$output" "$@" "$package"
 }
 
 # The helpers appear in the source tree only for the compiler.

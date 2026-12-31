@@ -11,12 +11,12 @@ import (
 	"strings"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/hostinfo"
-	"runherd/internal/id"
-	"runherd/internal/private"
-	"runherd/internal/secrets"
-	"runherd/internal/vm"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/hostinfo"
+	"github.com/Aero123421/runherd/internal/id"
+	"github.com/Aero123421/runherd/internal/private"
+	"github.com/Aero123421/runherd/internal/secrets"
+	"github.com/Aero123421/runherd/internal/vm"
 )
 
 // instance is one VM on this machine. Agent.mu guards it.

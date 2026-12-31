@@ -5,7 +5,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"runherd/internal/presence"
+	"github.com/Aero123421/runherd/internal/presence"
 )
 
 // platformCommands adds what the service starts in the session of the person at

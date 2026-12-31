@@ -15,11 +15,11 @@ import (
 	"testing/synctest"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/config"
-	"runherd/internal/hostinfo"
-	"runherd/internal/presence"
-	"runherd/internal/vm"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/hostinfo"
+	"github.com/Aero123421/runherd/internal/presence"
+	"github.com/Aero123421/runherd/internal/vm"
 )
 
 func TestTiers(t *testing.T) {

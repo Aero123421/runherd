@@ -6,7 +6,7 @@ import (
 	"slices"
 	"strings"
 
-	"runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/api"
 )
 
 // Identity is a person or a program.

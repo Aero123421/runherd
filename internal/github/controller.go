@@ -17,12 +17,12 @@ import (
 	"github.com/actions/scaleset"
 	"golang.org/x/sync/errgroup"
 
-	"runherd/internal/config"
-	"runherd/internal/fleet"
-	"runherd/internal/id"
-	"runherd/internal/secrets"
-	"runherd/internal/store"
-	"runherd/internal/version"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/fleet"
+	"github.com/Aero123421/runherd/internal/id"
+	"github.com/Aero123421/runherd/internal/secrets"
+	"github.com/Aero123421/runherd/internal/store"
+	"github.com/Aero123421/runherd/internal/version"
 )
 
 const (

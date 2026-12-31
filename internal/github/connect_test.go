@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/github/githubtest"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/github/githubtest"
 )
 
 // browser follows GitHub's App manifest flow as a person's browser does, and

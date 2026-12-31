@@ -15,9 +15,9 @@ import (
 	"testing/synctest"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/httpjson"
-	"runherd/internal/vm"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/vm"
 )
 
 // slowBackend takes its time, as those on Macs and Windows do.

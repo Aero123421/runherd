@@ -16,11 +16,11 @@ import (
 	"testing"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/config"
-	"runherd/internal/pki"
-	"runherd/internal/secrets"
-	"runherd/internal/store/storetest"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/pki"
+	"github.com/Aero123421/runherd/internal/secrets"
+	"github.com/Aero123421/runherd/internal/store/storetest"
 )
 
 // newAgents returns a function that makes TLS settings for one more agent.

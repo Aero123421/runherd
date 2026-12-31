@@ -5,8 +5,8 @@ import (
 	"errors"
 	"net/http"
 
-	"runherd/internal/api"
-	"runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/httpjson"
 )
 
 // A volume is a cached directory in the form of an EROFS image. The agent plugs

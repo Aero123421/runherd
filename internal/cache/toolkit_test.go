@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/api"
 )
 
 // job is a directory in which GitHub's own client saves and restores a tree of

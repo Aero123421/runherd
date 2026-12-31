@@ -10,11 +10,11 @@ import (
 	"testing"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/config"
-	"runherd/internal/github"
-	"runherd/internal/github/githubtest"
-	"runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/github"
+	"github.com/Aero123421/runherd/internal/github/githubtest"
+	"github.com/Aero123421/runherd/internal/httpjson"
 )
 
 // appsStart starts a server that trusts the fake GitHub.

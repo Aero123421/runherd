@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/disk"
-	"runherd/internal/hostinfo"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/disk"
+	"github.com/Aero123421/runherd/internal/hostinfo"
 )
 
 const partial = ".part" // the ending of a file that is still being copied

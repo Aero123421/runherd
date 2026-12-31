@@ -21,7 +21,7 @@ import (
 
 	"crypto/tls"
 
-	"runherd/internal/github/githubtest"
+	"github.com/Aero123421/runherd/internal/github/githubtest"
 )
 
 func main() {

@@ -15,8 +15,8 @@ import (
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 
-	"runherd/internal/config"
-	"runherd/internal/private"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/private"
 )
 
 const prefix = "runherd-"

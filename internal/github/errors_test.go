@@ -15,8 +15,8 @@ import (
 
 	"github.com/actions/scaleset"
 
-	"runherd/internal/github/githubtest"
-	"runherd/internal/store"
+	"github.com/Aero123421/runherd/internal/github/githubtest"
+	"github.com/Aero123421/runherd/internal/store"
 )
 
 // TestExplain lets GitHub's client fail in the ways it can, because its errors

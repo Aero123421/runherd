@@ -5,7 +5,7 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/api"
 )
 
 func TestExtract(t *testing.T) {

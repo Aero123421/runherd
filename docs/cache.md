@@ -23,7 +23,7 @@ directory into the VM as a disk.
 
 ```yaml
 - uses: actions/checkout@v7
-- uses: runherd/runherd/actions/cache@v0
+- uses: Aero123421/runherd/actions/cache@v0
   id: modules
   with:
     path: node_modules

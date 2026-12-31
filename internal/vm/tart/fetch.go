@@ -17,7 +17,7 @@ import (
 	"syscall"
 	"time"
 
-	"runherd/internal/private"
+	"github.com/Aero123421/runherd/internal/private"
 )
 
 // What `tart pull` prints, one line each.

@@ -6,8 +6,8 @@ import (
 	"slices"
 	"strconv"
 
-	"runherd/internal/api"
-	"runherd/internal/vm"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/vm"
 )
 
 // rule is an extended port ACL on the network adapter of a VM. The names are those

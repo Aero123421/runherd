@@ -15,8 +15,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"runherd/internal/client"
-	"runherd/internal/version"
+	"github.com/Aero123421/runherd/internal/client"
+	"github.com/Aero123421/runherd/internal/version"
 )
 
 // cli is what all commands share.

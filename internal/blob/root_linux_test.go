@@ -17,7 +17,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"runherd/internal/hostinfo"
+	"github.com/Aero123421/runherd/internal/hostinfo"
 )
 
 func run(t *testing.T, args ...string) {

@@ -1,4 +1,4 @@
-module runherd
+module github.com/Aero123421/runherd
 
 go 1.27.3
 

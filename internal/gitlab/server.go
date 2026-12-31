@@ -15,10 +15,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"runherd/internal/api"
-	"runherd/internal/httpjson"
-	"runherd/internal/pki"
-	"runherd/internal/version"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/pki"
+	"github.com/Aero123421/runherd/internal/version"
 )
 
 // server reaches whichever of an installation's servers leads.

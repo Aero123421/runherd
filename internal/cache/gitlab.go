@@ -6,9 +6,9 @@ import (
 	"net/http"
 	"strings"
 
-	"runherd/internal/api"
-	"runherd/internal/blob"
-	"runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/blob"
+	"github.com/Aero123421/runherd/internal/httpjson"
 )
 
 // object answers the presigned S3 requests of GitLab's runner. The server has the
