@@ -115,9 +115,13 @@ func newRunner(t *testing.T, dir string) {
 		if err := errors.Join(
 			os.MkdirAll(filepath.Join(externals, "bin"), 0o755),
 			os.Symlink(node, filepath.Join(externals, "bin", "node")),
-			os.Symlink(filepath.Join(node, "../../lib"), filepath.Join(externals, "lib")), // Homebrew's node looks here for its library
 		); err != nil {
 			t.Fatal(err)
+		}
+		if runtime.GOOS == "darwin" { // Homebrew's node looks here for its library
+			if err := os.Symlink(filepath.Join(node, "../../lib"), filepath.Join(externals, "lib")); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 }

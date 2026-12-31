@@ -356,7 +356,7 @@ func TestConnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.change(func() { f.refused["vm1"] = true })
-	if _, err := reach("vm1"); !errors.Is(err, io.EOF) && !strings.Contains(fmt.Sprint(err), "reset") {
+	if _, err := reach("vm1"); !errors.Is(err, io.EOF) && !strings.Contains(fmt.Sprint(err), "reset") && !strings.Contains(fmt.Sprint(err), "forcibly closed") {
 		t.Error("a VM that cannot be reached answers", err)
 	}
 	f.change(func() { f.refused["vm1"], f.leader = false, 1 })

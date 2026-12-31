@@ -165,7 +165,7 @@ func TestInVM(t *testing.T) {
 		cp "$mkfs" .
 		ldd "$mkfs" | grep -o '/[^ ]*/lib\(lz4\|deflate\)[^ ]*' | xargs -I% cp -L % lib/
 		cp -r '`+dist+`' runner/_work/_actions/cache/
-		genisoimage -quiet -follow-links -R -J -V RUNHERD -o ../cd.iso .
+		genisoimage -quiet -follow-links -R -V RUNHERD -o ../cd.iso .
 		genisoimage -quiet -R -J -V cidata -o ../seed.iso ../seed
 		qemu-img create -q -f qcow2 -F qcow2 -b '`+image+`' ../disk.qcow2 20G`)
 

@@ -492,13 +492,15 @@ func TestRoom(t *testing.T) {
 	}
 }
 
-// nothingLeft wants no file of an unfinished upload.
+// nothingLeft wants no file of an unfinished upload. A blob may still be on its way
+// from an SSD to an HDD.
 func (m *machine) nothingLeft() {
 	m.t.Helper()
 	for _, tier := range m.blobs.Tiers() {
-		if files, err := filepath.Glob(filepath.Join(tier.Path, "tmp", "blob-*")); err != nil || len(files) > 0 {
-			m.t.Errorf("left behind: %q, %v", files, err)
-		}
+		eventually(m.t, "the end of all unfinished files in "+tier.Path, func() bool {
+			files, err := filepath.Glob(filepath.Join(tier.Path, "tmp", "blob-*"))
+			return err == nil && len(files) == 0
+		})
 	}
 }
 
