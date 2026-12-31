@@ -565,8 +565,10 @@ func TestQMPAlreadyAttachedAndLateTransportDrop(t *testing.T) {
 				s.mu.Lock()
 				s.peripherals[id] = true
 				s.mu.Unlock()
-				writeQMP(conn, `{"return":{}}`)
+				// Cancel after the device is attached, before the client can
+				// finish successfully on another CPU.
 				cancel()
+				writeQMP(conn, `{"return":{}}`)
 				return true
 			}
 			return false

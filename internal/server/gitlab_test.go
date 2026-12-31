@@ -40,6 +40,7 @@ import (
 // VMs share one, which lets in the keys that any helper was given.
 type gitlabVMs struct {
 	*vmtest.Backend
+	recordDir string
 
 	mu   sync.Mutex
 	keys map[string]bool
@@ -81,8 +82,9 @@ func gitlabStart(t *testing.T, edit ...func(*config.Server)) (*testServer, *gitl
 		return api.Facts{Hostname: "one", Platform: api.HostPlatform(), Backends: []api.BackendFacts{f}}, err
 	}
 	f, _ := facts(t.Context())
+	v.recordDir = t.TempDir()
 	a, err := agent.New(ctx, agent.Options{
-		Link: s.machine("one", f), VMDir: t.TempDir(), Backend: v.Backend, Facts: facts, Log: s.log,
+		Link: s.machine("one", f), VMDir: v.recordDir, Backend: v.Backend, Facts: facts, Log: s.log,
 		GuestBinary: func(api.Platform) (string, error) { return guest, nil },
 		State: func() api.AgentState {
 			return api.AgentState{Accepting: true, Room: api.Resources{CPU: 64, MemoryMiB: 256 << 10, DiskGiB: 5000}, CPURatio: 1}
@@ -358,7 +360,7 @@ func TestGitLabTakeOver(t *testing.T) {
 }
 
 func TestGitLabRules(t *testing.T) {
-	s, _ := gitlabStart(t, func(c *config.Server) { c.GitLab.MaxVMs = 3 })
+	s, v := gitlabStart(t, func(c *config.Server) { c.GitLab.MaxVMs = 3 })
 	c, key := s.person(api.RoleGitLab), gitlabKey(t)
 	want := func(code string, in api.GitLabInstancesRequest) []api.GitLabInstance {
 		t.Helper()
@@ -458,6 +460,12 @@ func TestGitLabRules(t *testing.T) {
 	if len(did) > 0 {
 		t.Errorf("the audit log is filled with daily work: %q", did)
 	}
+	// The pause ends the idle VMs. Keep the server and agent running until
+	// the last asynchronous record write and removal have finished.
+	eventually(t, "paused VMs and their records to disappear", func() bool {
+		records, err := os.ReadDir(v.recordDir)
+		return err == nil && len(records) == 0 && v.Count() == 0 && len(s.fleet.Instances(nil)) == 0
+	})
 }
 
 func TestGitLabUpkeep(t *testing.T) {
