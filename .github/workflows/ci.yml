@@ -96,6 +96,7 @@ jobs:
       - run: make release
       - name: Install the package, set up a server, update it and remove it
         run: |
+          sudo apt-get update
           sudo apt-get install -y ./dist/release/runherd-linux-x64.deb
           sudo runherd setup --server-only --no-github
           sudo runherd machine add
