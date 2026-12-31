@@ -51,9 +51,13 @@ const (
 	// hyperVReadMask permits only read access (mapped or generic) for S-1-5-83-0.
 	hyperVReadMask = fileGenericReadMask | windows.GENERIC_READ
 	// hyperVVMDiskMask permits read/write access (mapped or generic) for per-VM
-	// SIDs (S-1-5-83-1-...) on agent-owned Hyper-V disk files, excluding delete,
-	// execute, WRITE_DAC, WRITE_OWNER, and full-control rights.
+	// SIDs (S-1-5-83-1-...) on agent-owned shared Hyper-V base disk files,
+	// excluding delete, execute, WRITE_DAC, WRITE_OWNER, and full-control rights.
 	hyperVVMDiskMask = fileGenericReadMask | fileGenericWriteMask | windows.GENERIC_READ | windows.GENERIC_WRITE
+	// hyperVVMFullMask permits Hyper-V per-VM SIDs (S-1-5-83-1-...) up to
+	// Modify or Full Control (mapped or generic) on managed per-VM directories,
+	// config/state files, and disk files under agent/vms/hyperv/vms/<id>/.
+	hyperVVMFullMask = fileAllAccess | windows.GENERIC_ALL | windows.GENERIC_READ | windows.GENERIC_WRITE | windows.GENERIC_EXECUTE
 )
 
 type fileAttributeTagInfo struct {
@@ -927,7 +931,7 @@ func Admins(path string) error {
 	if err != nil {
 		return err
 	}
-	return sanitizeAdminsDir(rootH, target, me.User.Sid, svcOwners, trustedACEs, 0)
+	return sanitizeAdminsDir(rootH, target, nil, me.User.Sid, svcOwners, trustedACEs, 0)
 }
 
 func adminsAllowedACESIDs(svcSIDs []*windows.SID) ([]*windows.SID, error) {
@@ -986,6 +990,134 @@ func isHyperVDiskFile(name string) bool {
 	}
 }
 
+func isHyperVVMConfigFile(name string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".vmcx", ".vmrs", ".vmgs":
+		return true
+	default:
+		return false
+	}
+}
+
+func isHyperVVMID(s string) bool {
+	if len(s) == 0 || len(s) > 64 {
+		return false
+	}
+	isAlnum := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+	}
+	s = strings.ToLower(s)
+	if !isAlnum(s[0]) || !isAlnum(s[len(s)-1]) {
+		return false
+	}
+	for i := 1; i < len(s)-1; i++ {
+		b := s[i]
+		if !isAlnum(b) && b != '.' && b != '_' && b != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isHyperVGUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		switch i {
+		case 8, 13, 18, 23:
+			if s[i] != '-' {
+				return false
+			}
+		default:
+			b := s[i]
+			if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+type hyperVAccessScope uint8
+
+const (
+	hyperVScopeNone hyperVAccessScope = iota
+	hyperVScopeSharedDisk
+	hyperVScopePerVMFile
+	hyperVScopePerVMConfigFile
+	hyperVScopePerVMDir
+)
+
+// hyperVAccessScopeFor classifies relative path segments under the Runherd
+// Admins root against the managed Hyper-V layouts created by internal/vm/hyperv:
+//   - agent/vms/hyperv/images/<disk>
+//   - agent/vms/hyperv/vms/<id>/<disk>
+//   - agent/vms/hyperv/vms/<id>/[runherd-<id>/]Virtual Machines/[<guid>/][<config|disk>]
+func hyperVAccessScopeFor(rel []string, isDir bool) hyperVAccessScope {
+	if len(rel) < 5 ||
+		!strings.EqualFold(rel[0], "agent") ||
+		!strings.EqualFold(rel[1], "vms") ||
+		!strings.EqualFold(rel[2], "hyperv") {
+		return hyperVScopeNone
+	}
+	switch {
+	case strings.EqualFold(rel[3], "images"):
+		if len(rel) == 5 && !isDir && isHyperVDiskFile(rel[4]) {
+			return hyperVScopeSharedDisk
+		}
+		return hyperVScopeNone
+	case strings.EqualFold(rel[3], "vms"):
+		if len(rel) < 6 || !isHyperVVMID(rel[4]) {
+			return hyperVScopeNone
+		}
+		vmRel := rel[5:]
+		if len(vmRel) == 1 {
+			if !isDir && isHyperVDiskFile(vmRel[0]) {
+				return hyperVScopePerVMFile
+			}
+			if isDir && strings.EqualFold(vmRel[0], "Virtual Machines") {
+				return hyperVScopePerVMDir
+			}
+			return hyperVScopeNone
+		}
+		if strings.EqualFold(vmRel[0], "runherd-"+rel[4]) {
+			vmRel = vmRel[1:]
+		}
+		if len(vmRel) == 0 || !strings.EqualFold(vmRel[0], "Virtual Machines") {
+			return hyperVScopeNone
+		}
+		switch len(vmRel) {
+		case 1:
+			if isDir {
+				return hyperVScopePerVMDir
+			}
+		case 2:
+			if isDir {
+				if isHyperVGUID(vmRel[1]) {
+					return hyperVScopePerVMDir
+				}
+			} else if isHyperVVMConfigFile(vmRel[1]) {
+				return hyperVScopePerVMConfigFile
+			} else if isHyperVDiskFile(vmRel[1]) {
+				return hyperVScopePerVMFile
+			}
+		case 3:
+			if !isDir && isHyperVGUID(vmRel[1]) {
+				if isHyperVVMConfigFile(vmRel[2]) {
+					return hyperVScopePerVMConfigFile
+				}
+				if isHyperVDiskFile(vmRel[2]) {
+					return hyperVScopePerVMFile
+				}
+			}
+		}
+		return hyperVScopeNone
+	default:
+		return hyperVScopeNone
+	}
+}
+
 func isHyperVAllVMsSID(sid *windows.SID) bool {
 	return sid != nil && sid.IsValid() && sid.String() == "S-1-5-83-0"
 }
@@ -1019,29 +1151,49 @@ func isAgentDiskOwner(owner, me *windows.SID) bool {
 		(me != nil && owner.Equals(me))
 }
 
-func isAllowedHyperVACE(ace *windows.ACCESS_ALLOWED_ACE, sid *windows.SID) bool {
-	if ace == nil || ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE || ace.Mask == 0 {
+func isAllowedHyperVACEFor(ace *windows.ACCESS_ALLOWED_ACE, sid *windows.SID, scope hyperVAccessScope) bool {
+	if ace == nil || ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE || ace.Mask == 0 || scope == hyperVScopeNone {
 		return false
 	}
-	const inheritFlags = windows.OBJECT_INHERIT_ACE | windows.CONTAINER_INHERIT_ACE | windows.INHERIT_ONLY_ACE | windows.NO_PROPAGATE_INHERIT_ACE
-	if ace.Header.AceFlags&inheritFlags != 0 {
-		return false
-	}
+	const dirInheritFlags = windows.OBJECT_INHERIT_ACE | windows.CONTAINER_INHERIT_ACE | windows.INHERIT_ONLY_ACE | windows.NO_PROPAGATE_INHERIT_ACE
 	switch {
 	case isHyperVAllVMsSID(sid):
+		if scope != hyperVScopeSharedDisk && scope != hyperVScopePerVMFile {
+			return false
+		}
+		if ace.Header.AceFlags&^windows.INHERITED_ACE != 0 {
+			return false
+		}
 		return uint32(ace.Mask)&^uint32(hyperVReadMask) == 0
 	case isHyperVPerVMSID(sid):
-		return uint32(ace.Mask)&^uint32(hyperVVMDiskMask) == 0
+		switch scope {
+		case hyperVScopeSharedDisk:
+			if ace.Header.AceFlags&^windows.INHERITED_ACE != 0 {
+				return false
+			}
+			return uint32(ace.Mask)&^uint32(hyperVVMDiskMask) == 0
+		case hyperVScopePerVMFile, hyperVScopePerVMConfigFile:
+			if ace.Header.AceFlags&^windows.INHERITED_ACE != 0 {
+				return false
+			}
+			return uint32(ace.Mask)&^uint32(hyperVVMFullMask) == 0
+		case hyperVScopePerVMDir:
+			if ace.Header.AceFlags&^(dirInheritFlags|windows.INHERITED_ACE) != 0 {
+				return false
+			}
+			return uint32(ace.Mask)&^uint32(hyperVVMFullMask) == 0
+		}
+		return false
 	default:
 		return false
 	}
 }
 
 func isCleanAdminsDACL(sd *windows.SECURITY_DESCRIPTOR, allowedACEs []*windows.SID) (bool, error) {
-	return isCleanAdminsDACLFor(sd, allowedACEs, true, "", nil, nil)
+	return isCleanAdminsDACLFor(sd, allowedACEs, true, nil, nil, nil)
 }
 
-func isCleanAdminsDACLFor(sd *windows.SECURITY_DESCRIPTOR, allowedACEs []*windows.SID, isDir bool, leaf string, owner, me *windows.SID) (bool, error) {
+func isCleanAdminsDACLFor(sd *windows.SECURITY_DESCRIPTOR, allowedACEs []*windows.SID, isDir bool, rel []string, owner, me *windows.SID) (bool, error) {
 	control, _, err := sd.Control()
 	if err != nil {
 		return false, err
@@ -1056,7 +1208,10 @@ func isCleanAdminsDACLFor(sd *windows.SECURITY_DESCRIPTOR, allowedACEs []*window
 	if err != nil {
 		return false, err
 	}
-	allowHyperV := !isDir && isHyperVDiskFile(leaf) && isAgentDiskOwner(owner, me)
+	hyperVScope := hyperVScopeNone
+	if isAgentDiskOwner(owner, me) {
+		hyperVScope = hyperVAccessScopeFor(rel, isDir)
+	}
 	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
 		var ace *windows.ACCESS_ALLOWED_ACE
 		if err := windows.GetAce(dacl, i, &ace); err != nil {
@@ -1072,7 +1227,7 @@ func isCleanAdminsDACLFor(sd *windows.SECURITY_DESCRIPTOR, allowedACEs []*window
 		if hasSID(allowedACEs, sid) {
 			continue
 		}
-		if allowHyperV && isAllowedHyperVACE(ace, sid) {
+		if hyperVScope != hyperVScopeNone && isAllowedHyperVACEFor(ace, sid, hyperVScope) {
 			continue
 		}
 		return false, nil
@@ -1099,9 +1254,9 @@ func aceFlagsSDDL(flags uint8) string {
 
 // buildSanitizedAdminsSDDL constructs a protected baseline DACL for a directory
 // or file while preserving narrow runherd-server service ACEs (and service
-// owner rights), plus narrow Hyper-V VM SID ACEs on agent-owned disk files.
+// owner rights), plus appropriate Hyper-V VM SID ACEs on managed Hyper-V paths.
 // All untrusted, deny, or overly wide Hyper-V ACEs are dropped.
-func buildSanitizedAdminsSDDL(base string, sd *windows.SECURITY_DESCRIPTOR, owner *windows.SID, isDir bool, leaf string, me *windows.SID, svcOwners []*windows.SID) (string, error) {
+func buildSanitizedAdminsSDDL(base string, sd *windows.SECURITY_DESCRIPTOR, owner *windows.SID, isDir bool, rel []string, me *windows.SID, svcOwners []*windows.SID) (string, error) {
 	control, _, err := sd.Control()
 	if err != nil {
 		return "", err
@@ -1116,7 +1271,10 @@ func buildSanitizedAdminsSDDL(base string, sd *windows.SECURITY_DESCRIPTOR, owne
 	if err != nil {
 		return "", err
 	}
-	allowHyperV := !isDir && isHyperVDiskFile(leaf) && isAgentDiskOwner(owner, me)
+	hyperVScope := hyperVScopeNone
+	if isAgentDiskOwner(owner, me) {
+		hyperVScope = hyperVAccessScopeFor(rel, isDir)
+	}
 	ownerIsService := owner != nil && owner.IsValid() && hasSID(svcOwners, owner)
 	const dirInheritMask = windows.OBJECT_INHERIT_ACE | windows.CONTAINER_INHERIT_ACE | windows.NO_PROPAGATE_INHERIT_ACE | windows.INHERIT_ONLY_ACE
 
@@ -1143,7 +1301,7 @@ func buildSanitizedAdminsSDDL(base string, sd *windows.SECURITY_DESCRIPTOR, owne
 		case hasSID(svcOwners, sid):
 		case ownerIsService && sid.IsWellKnown(windows.WinCreatorOwnerRightsSid) && ace.Header.AceFlags&windows.INHERIT_ONLY_ACE == 0:
 			keepSID = owner
-		case allowHyperV && isAllowedHyperVACE(ace, sid):
+		case hyperVScope != hyperVScopeNone && isAllowedHyperVACEFor(ace, sid, hyperVScope):
 		default:
 			continue
 		}
@@ -1497,7 +1655,7 @@ func listDirHandle(h windows.Handle, path string) ([]adminsDirEntry, error) {
 	}
 }
 
-func sanitizeAdminsDir(dirH windows.Handle, dirPath string, me *windows.SID, svcOwners, trustedACEs []*windows.SID, depth int) error {
+func sanitizeAdminsDir(dirH windows.Handle, dirPath string, rel []string, me *windows.SID, svcOwners, trustedACEs []*windows.SID, depth int) error {
 	if depth > maxAdminsWalkDepth {
 		return &os.PathError{Op: "inspect", Path: dirPath, Err: errors.New("directory nesting exceeds limit")}
 	}
@@ -1507,24 +1665,25 @@ func sanitizeAdminsDir(dirH windows.Handle, dirPath string, me *windows.SID, svc
 	}
 	for _, entry := range entries {
 		childPath := joinWindows(dirPath, entry.name)
+		childRel := append(rel, entry.name)
 		if entry.attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 			if entry.attrs&windows.FILE_ATTRIBUTE_DIRECTORY != 0 || !strings.EqualFold(entry.name, adminSocketName) {
 				return &os.PathError{Op: "open", Path: childPath, Err: errors.New("reparse point is not allowed")}
 			}
 		} else if entry.attrs&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
-			if err := sanitizeAdminsChildDir(dirH, entry.name, childPath, me, svcOwners, trustedACEs, depth+1); err != nil {
+			if err := sanitizeAdminsChildDir(dirH, entry.name, childPath, childRel, me, svcOwners, trustedACEs, depth+1); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := sanitizeAdminsChildFile(dirH, entry.name, childPath, me, svcOwners, trustedACEs); err != nil {
+		if err := sanitizeAdminsChildFile(dirH, entry.name, childPath, childRel, me, svcOwners, trustedACEs); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func sanitizeAdminsChildDir(parentH windows.Handle, leaf, childPath string, me *windows.SID, svcOwners, trustedACEs []*windows.SID, depth int) error {
+func sanitizeAdminsChildDir(parentH windows.Handle, leaf, childPath string, rel []string, me *windows.SID, svcOwners, trustedACEs []*windows.SID, depth int) error {
 	h, canList, access, err := openAdminsDirHandle(parentH, leaf, childPath)
 	if err != nil {
 		return err
@@ -1546,14 +1705,14 @@ func sanitizeAdminsChildDir(parentH windows.Handle, leaf, childPath string, me *
 	if err != nil {
 		return err
 	}
-	clean, err := isCleanAdminsDACLFor(sd, trustedACEs, true, leaf, owner, me)
+	clean, err := isCleanAdminsDACLFor(sd, trustedACEs, true, rel, owner, me)
 	if err != nil {
 		return &os.PathError{Op: "inspect", Path: childPath, Err: err}
 	}
 	if !clean || claimOwner {
 		sddl := admins
 		if !clean {
-			sddl, err = buildSanitizedAdminsSDDL(admins, sd, owner, true, leaf, me, svcOwners)
+			sddl, err = buildSanitizedAdminsSDDL(admins, sd, owner, true, rel, me, svcOwners)
 			if err != nil {
 				return &os.PathError{Op: "build ACL", Path: childPath, Err: err}
 			}
@@ -1569,10 +1728,10 @@ func sanitizeAdminsChildDir(parentH windows.Handle, leaf, childPath string, me *
 		}
 		h = reopened
 	}
-	return sanitizeAdminsDir(h, childPath, me, svcOwners, trustedACEs, depth)
+	return sanitizeAdminsDir(h, childPath, rel, me, svcOwners, trustedACEs, depth)
 }
 
-func sanitizeAdminsChildFile(parentH windows.Handle, leaf, childPath string, me *windows.SID, svcOwners, trustedACEs []*windows.SID) error {
+func sanitizeAdminsChildFile(parentH windows.Handle, leaf, childPath string, rel []string, me *windows.SID, svcOwners, trustedACEs []*windows.SID) error {
 	h, _, access, err := openAdminsFileHandle(parentH, leaf, childPath)
 	if err != nil {
 		return err
@@ -1590,14 +1749,14 @@ func sanitizeAdminsChildFile(parentH windows.Handle, leaf, childPath string, me 
 	if err != nil {
 		return err
 	}
-	clean, err := isCleanAdminsDACLFor(sd, trustedACEs, false, leaf, owner, me)
+	clean, err := isCleanAdminsDACLFor(sd, trustedACEs, false, rel, owner, me)
 	if err != nil {
 		return &os.PathError{Op: "inspect", Path: childPath, Err: err}
 	}
 	if !clean || claimOwner {
 		sddl := adminsFile
 		if !clean {
-			sddl, err = buildSanitizedAdminsSDDL(adminsFile, sd, owner, false, leaf, me, svcOwners)
+			sddl, err = buildSanitizedAdminsSDDL(adminsFile, sd, owner, false, rel, me, svcOwners)
 			if err != nil {
 				return &os.PathError{Op: "build ACL", Path: childPath, Err: err}
 			}

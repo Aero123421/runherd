@@ -1011,7 +1011,10 @@ func TestAdminsHyperVDiskPermissionsAndSanitization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const vmSID = "S-1-5-83-1-123456-234567-345678-456789"
+	const (
+		vmSID  = "S-1-5-83-1-123456-234567-345678-456789"
+		vmGUID = "12345678-90AB-CDEF-1234-567890ABCDEF"
+	)
 	mustSD := func(sddl string) *windows.SECURITY_DESCRIPTOR {
 		t.Helper()
 		sd, err := windows.SecurityDescriptorFromString(sddl)
@@ -1028,51 +1031,106 @@ func TestAdminsHyperVDiskPermissionsAndSanitization(t *testing.T) {
 		}
 		return o
 	}
+	rel := func(p string) []string {
+		if p == "" {
+			return nil
+		}
+		return strings.Split(p, "/")
+	}
 
 	for _, tc := range []struct {
 		name      string
 		sddl      string
 		isDir     bool
-		leaf      string
+		path      string
 		wantClean bool
 	}{
-		{"all_vms_gr_on_vhdx_sy", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)(A;;GR;;;S-1-5-83-0)", false, "base.vhdx", true},
-		{"all_vms_fgr_on_vhdx_ba", "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x120089;;;S-1-5-83-0)", false, "DISK.VHDX", true},
-		{"per_vm_rw_on_vhdx", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x12019f;;;" + vmSID + ")", false, "disk.vhdx", true},
-		{"per_vm_rw_on_avhdx", "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x12019f;;;" + vmSID + ")", false, "snap.avhdx", true},
-		{"per_vm_read_on_iso", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x120089;;;" + vmSID + ")", false, "medium.iso", true},
-		{"all_vms_gw_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GW;;;S-1-5-83-0)", false, "base.vhdx", false},
-		{"all_vms_fa_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;S-1-5-83-0)", false, "base.vhdx", false},
-		{"per_vm_fa_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + vmSID + ")", false, "disk.vhdx", false},
-		{"per_vm_delete_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;SD;;;" + vmSID + ")", false, "disk.vhdx", false},
-		{"per_vm_write_dac_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;WD;;;" + vmSID + ")", false, "disk.vhdx", false},
-		{"all_vms_oici_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;OICI;GR;;;S-1-5-83-0)", false, "base.vhdx", false},
-		{"all_vms_on_dir_rejected", "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;GR;;;S-1-5-83-0)", true, "vms", false},
+		// Shared base image files under agent/vms/hyperv/images/.
+		{"all_vms_gr_on_shared_vhdx_sy", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)(A;;GR;;;S-1-5-83-0)", false, "agent/vms/hyperv/images/base.vhdx", true},
+		{"all_vms_fgr_on_shared_vhdx_ba", "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x120089;;;S-1-5-83-0)", false, "AGENT/VMS/HYPERV/IMAGES/DISK.VHDX", true},
+		{"per_vm_rw_on_shared_vhdx", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x12019f;;;" + vmSID + ")", false, "agent/vms/hyperv/images/base.vhdx", true},
+		{"per_vm_modify_on_shared_vhdx_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1301bf;;;" + vmSID + ")", false, "agent/vms/hyperv/images/base.vhdx", false},
+		{"per_vm_fa_on_shared_vhdx_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + vmSID + ")", false, "agent/vms/hyperv/images/base.vhdx", false},
+		{"all_vms_gw_on_shared_vhdx_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GW;;;S-1-5-83-0)", false, "agent/vms/hyperv/images/base.vhdx", false},
+		{"all_vms_fa_on_shared_vhdx_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;S-1-5-83-0)", false, "agent/vms/hyperv/images/base.vhdx", false},
+		{"all_vms_oici_on_shared_vhdx_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;OICI;GR;;;S-1-5-83-0)", false, "agent/vms/hyperv/images/base.vhdx", false},
+		{"all_vms_on_images_yaml_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GR;;;S-1-5-83-0)", false, "agent/vms/hyperv/images/agent.yaml", false},
+		{"all_vms_on_service_owned_vhdx_rejected", "O:" + svcSID.String() + "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GR;;;S-1-5-83-0)", false, "agent/vms/hyperv/images/base.vhdx", false},
+
+		// Per-VM disk and ISO files under agent/vms/hyperv/vms/<id>/.
+		{"per_vm_rw_on_vm_vhdx", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x12019f;;;" + vmSID + ")", false, "agent/vms/hyperv/vms/vm-1/disk.vhdx", true},
+		{"per_vm_modify_on_vm_vhdx", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1301bf;;;" + vmSID + ")", false, "agent/vms/hyperv/vms/vm-1/disk.vhdx", true},
+		{"per_vm_fa_on_vm_vhdx", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + vmSID + ")", false, "agent/vms/hyperv/vms/vm-1/disk.vhdx", true},
+		{"per_vm_ga_on_vm_vhdx", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GA;;;" + vmSID + ")", false, "agent/vms/hyperv/vms/vm-1/disk.vhdx", true},
+		{"per_vm_inherited_modify_on_vm_vhdx", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;ID;0x1301bf;;;" + vmSID + ")", false, "agent/vms/hyperv/vms/vm-1/disk.vhdx", true},
+		{"per_vm_rw_on_vm_avhdx", "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x12019f;;;" + vmSID + ")", false, "agent/vms/hyperv/vms/vm-1/snap.avhdx", true},
+		{"per_vm_read_on_vm_iso", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x120089;;;" + vmSID + ")", false, "agent/vms/hyperv/vms/vm-1/medium.iso", true},
+		{"per_vm_rx_on_vm_iso", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;" + vmSID + ")", false, "agent/vms/hyperv/vms/vm-1/medium.iso", true},
+		{"per_vm_oici_on_vm_vhdx_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;OICI;0x1301bf;;;" + vmSID + ")", false, "agent/vms/hyperv/vms/vm-1/disk.vhdx", false},
+		{"per_vm_sacl_bit_on_vm_vhdx_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x011f01ff;;;" + vmSID + ")", false, "agent/vms/hyperv/vms/vm-1/disk.vhdx", false},
+		{"all_vms_gr_on_vm_vhdx", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GR;;;S-1-5-83-0)", false, "agent/vms/hyperv/vms/vm-1/disk.vhdx", true},
+		{"all_vms_modify_on_vm_vhdx_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1301bf;;;S-1-5-83-0)", false, "agent/vms/hyperv/vms/vm-1/disk.vhdx", false},
+		{"all_vms_fa_on_vm_vhdx_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;S-1-5-83-0)", false, "agent/vms/hyperv/vms/vm-1/disk.vhdx", false},
+
+		// Managed Hyper-V Virtual Machines directories and config/state files.
+		{"per_vm_modify_oici_on_vm_dir", "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;" + vmSID + ")", true, "agent/vms/hyperv/vms/vm-1/runherd-vm-1/Virtual Machines", true},
+		{"per_vm_fa_oici_on_vm_dir", "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + vmSID + ")", true, "agent/vms/hyperv/vms/vm-1/runherd-vm-1/Virtual Machines", true},
+		{"per_vm_oiciio_on_vm_dir", "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1301bf;;;" + vmSID + ")(A;OICIIO;FA;;;" + vmSID + ")", true, "agent/vms/hyperv/vms/vm-1/runherd-vm-1/Virtual Machines", true},
+		{"per_vm_np_on_vm_dir", "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICINP;0x1301bf;;;" + vmSID + ")", true, "agent/vms/hyperv/vms/vm-1/runherd-vm-1/Virtual Machines", true},
+		{"per_vm_case_insensitive_vm_dir", "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + vmSID + ")", true, "AGENT/VMS/HYPERV/VMS/VM-1/RUNHERD-VM-1/VIRTUAL MACHINES", true},
+		{"per_vm_direct_vm_dir", "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + vmSID + ")", true, "agent/vms/hyperv/vms/vm-1/Virtual Machines", true},
+		{"per_vm_guid_subdir", "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIID;FA;;;" + vmSID + ")", true, "agent/vms/hyperv/vms/vm-1/runherd-vm-1/Virtual Machines/" + vmGUID, true},
+		{"per_vm_vmcx_modify", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1301bf;;;" + vmSID + ")", false, "agent/vms/hyperv/vms/vm-1/runherd-vm-1/Virtual Machines/" + vmGUID + ".vmcx", true},
+		{"per_vm_vmrs_full", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + vmSID + ")", false, "agent/vms/hyperv/vms/vm-1/runherd-vm-1/Virtual Machines/" + vmGUID + ".VMRS", true},
+		{"per_vm_vmgs_inherited_full", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;ID;FA;;;" + vmSID + ")", false, "agent/vms/hyperv/vms/vm-1/runherd-vm-1/Virtual Machines/" + vmGUID + ".vmgs", true},
+		{"per_vm_guid_subdir_vmrs", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;ID;0x1301bf;;;" + vmSID + ")", false, "agent/vms/hyperv/vms/vm-1/runherd-vm-1/Virtual Machines/" + vmGUID + "/" + vmGUID + ".vmrs", true},
+		{"per_vm_direct_layout_vmcx", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1301bf;;;" + vmSID + ")", false, "agent/vms/hyperv/vms/vm-1/Virtual Machines/" + vmGUID + ".vmcx", true},
+		{"per_vm_oici_on_vmcx_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;OICI;0x1301bf;;;" + vmSID + ")", false, "agent/vms/hyperv/vms/vm-1/runherd-vm-1/Virtual Machines/" + vmGUID + ".vmcx", false},
+		{"all_vms_gr_on_vm_dir_rejected", "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;GR;;;S-1-5-83-0)", true, "agent/vms/hyperv/vms/vm-1/runherd-vm-1/Virtual Machines", false},
+		{"all_vms_gr_on_vmcx_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GR;;;S-1-5-83-0)", false, "agent/vms/hyperv/vms/vm-1/runherd-vm-1/Virtual Machines/" + vmGUID + ".vmcx", false},
+		{"all_vms_gr_on_vmrs_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GR;;;S-1-5-83-0)", false, "agent/vms/hyperv/vms/vm-1/runherd-vm-1/Virtual Machines/" + vmGUID + ".vmrs", false},
+		{"all_vms_gr_on_vmgs_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GR;;;S-1-5-83-0)", false, "agent/vms/hyperv/vms/vm-1/runherd-vm-1/Virtual Machines/" + vmGUID + ".vmgs", false},
+		{"per_vm_on_service_owned_vm_dir_rejected", "O:" + svcSID.String() + "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + vmSID + ")", true, "agent/vms/hyperv/vms/vm-1/runherd-vm-1/Virtual Machines", false},
+		{"per_vm_on_vm_dir_as_file_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + vmSID + ")", false, "agent/vms/hyperv/vms/vm-1/runherd-vm-1/Virtual Machines", false},
+
+		// Unrelated, config, mismatched, and arbitrary locations must remain rejected.
+		{"per_vm_on_vm_json_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x120089;;;" + vmSID + ")", false, "agent/vms/hyperv/vms/vm-1/vm.json", false},
+		{"per_vm_on_vm_root_dir_rejected", "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;" + vmSID + ")", true, "agent/vms/hyperv/vms/vm-1", false},
+		{"per_vm_on_runherd_wrapper_dir_rejected", "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;" + vmSID + ")", true, "agent/vms/hyperv/vms/vm-1/runherd-vm-1", false},
+		{"per_vm_on_mismatched_runherd_dir_rejected", "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + vmSID + ")", true, "agent/vms/hyperv/vms/vm-1/runherd-other/Virtual Machines", false},
+		{"per_vm_on_non_guid_vm_subdir_rejected", "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + vmSID + ")", true, "agent/vms/hyperv/vms/vm-1/runherd-vm-1/Virtual Machines/not-a-guid", false},
+		{"per_vm_on_yaml_in_vm_dir_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + vmSID + ")", false, "agent/vms/hyperv/vms/vm-1/runherd-vm-1/Virtual Machines/server.yaml", false},
+		{"per_vm_on_non_hyperv_vm_dir_rejected", "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + vmSID + ")", true, "agent/vms/runherd-vm-1/Virtual Machines", false},
+		{"per_vm_on_non_hyperv_vhdx_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x12019f;;;" + vmSID + ")", false, "agent/vms/disk.vhdx", false},
+		{"per_vm_on_arbitrary_prefix_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + vmSID + ")", false, "custom/agent/vms/hyperv/vms/vm-1/disk.vhdx", false},
+		{"all_vms_on_dir_rejected", "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;GR;;;S-1-5-83-0)", true, "agent/vms", false},
+		{"all_vms_on_server_vhdx_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GR;;;S-1-5-83-0)", false, "server/disk.vhdx", false},
 		{"all_vms_on_yaml_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GR;;;S-1-5-83-0)", false, "agent.yaml", false},
 		{"all_vms_on_key_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GR;;;S-1-5-83-0)", false, "master.key", false},
-		{"all_vms_on_service_owned_vhdx_rejected", "O:" + svcSID.String() + "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GR;;;S-1-5-83-0)", false, "base.vhdx", false},
-		{"invalid_vm_sid_prefix_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GR;;;S-1-5-83-2-1-2-3-4)", false, "disk.vhdx", false},
-		{"invalid_vm_sid_length_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GR;;;S-1-5-83-1-1-2-3)", false, "disk.vhdx", false},
+		{"all_vms_on_server_vm_dir_rejected", "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + vmSID + ")", true, "server/Virtual Machines", false},
+		{"all_vms_on_root_vhdx_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GR;;;S-1-5-83-0)", false, "base.vhdx", false},
+		{"invalid_vm_sid_prefix_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GR;;;S-1-5-83-2-1-2-3-4)", false, "agent/vms/hyperv/vms/vm-1/disk.vhdx", false},
+		{"invalid_vm_sid_length_rejected", "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GR;;;S-1-5-83-1-1-2-3)", false, "agent/vms/hyperv/vms/vm-1/disk.vhdx", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sd := mustSD(tc.sddl)
-			got, err := isCleanAdminsDACLFor(sd, allowedACEs, tc.isDir, tc.leaf, ownerOf(sd), adminSID)
+			got, err := isCleanAdminsDACLFor(sd, allowedACEs, tc.isDir, rel(tc.path), ownerOf(sd), adminSID)
 			if err != nil {
 				t.Fatalf("isCleanAdminsDACLFor: %v", err)
 			}
 			if got != tc.wantClean {
-				t.Errorf("isCleanAdminsDACLFor = %v, want %v (%s)", got, tc.wantClean, tc.sddl)
+				t.Errorf("isCleanAdminsDACLFor(%s) = %v, want %v (%s)", tc.path, got, tc.wantClean, tc.sddl)
 			}
 		})
 	}
 
-	// Sanitization of mixed ACLs preserves narrow service and Hyper-V ACEs while dropping untrusted/wide entries.
+	// Sanitization of mixed ACLs preserves narrow service and appropriate Hyper-V ACEs while dropping untrusted/wide entries.
 	sanitizeCases := []struct {
 		name    string
 		base    string
 		sddl    string
 		isDir   bool
-		leaf    string
+		path    string
 		wantSub []string
 		forbid  []string
 	}{
@@ -1081,7 +1139,7 @@ func TestAdminsHyperVDiskPermissionsAndSanitization(t *testing.T) {
 			base:    adminsFile,
 			sddl:    "O:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;0x120089;;;" + svcSID.String() + ")(A;;FR;;;BU)",
 			isDir:   false,
-			leaf:    "server.yaml",
+			path:    "server/server.yaml",
 			wantSub: []string{"(A;;0x120089;;;" + svcSID.String() + ")"},
 			forbid:  []string{";;;BU)", ";ID;", "OICI"},
 		},
@@ -1090,7 +1148,7 @@ func TestAdminsHyperVDiskPermissionsAndSanitization(t *testing.T) {
 			base:    admins,
 			sddl:    "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;" + svcSID.String() + ")(A;OICI;FRFX;;;BU)",
 			isDir:   true,
-			leaf:    "logs",
+			path:    "server/logs",
 			wantSub: []string{"(A;OICI;0x1301bf;;;" + svcSID.String() + ")"},
 			forbid:  []string{";;;BU)"},
 		},
@@ -1099,34 +1157,79 @@ func TestAdminsHyperVDiskPermissionsAndSanitization(t *testing.T) {
 			base:    adminsFile,
 			sddl:    "O:" + svcSID.String() + "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x120089;;;OW)(A;;FR;;;WD)",
 			isDir:   false,
-			leaf:    "admin.sock",
+			path:    "server/admin.sock",
 			wantSub: []string{"(A;;0x120089;;;" + svcSID.String() + ")"},
 			forbid:  []string{";;;WD)", ";;;OW)"},
 		},
 		{
-			name:    "mixed_vhdx_preserves_all_vms_read_drops_bu",
+			name:    "mixed_shared_vhdx_preserves_all_vms_read_drops_bu",
 			base:    adminsFile,
 			sddl:    "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x120089;;;S-1-5-83-0)(A;;FR;;;BU)",
 			isDir:   false,
-			leaf:    "base.vhdx",
+			path:    "agent/vms/hyperv/images/base.vhdx",
 			wantSub: []string{"(A;;0x120089;;;S-1-5-83-0)"},
 			forbid:  []string{";;;BU)"},
 		},
 		{
-			name:    "mixed_vhdx_drops_wide_hyperv_and_bu",
+			name:    "mixed_shared_vhdx_drops_wide_hyperv_and_bu",
 			base:    adminsFile,
-			sddl:    "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;S-1-5-83-0)(A;;FR;;;BU)",
+			sddl:    "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;S-1-5-83-0)(A;;FA;;;" + vmSID + ")(A;;FR;;;BU)",
 			isDir:   false,
-			leaf:    "base.vhdx",
+			path:    "agent/vms/hyperv/images/base.vhdx",
 			wantSub: nil,
+			forbid:  []string{";;;S-1-5-83-0)", ";;;" + vmSID + ")", ";;;BU)"},
+		},
+		{
+			name:    "mixed_vm_dir_preserves_per_vm_oici_drops_all_vms_and_bu",
+			base:    admins,
+			sddl:    "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1f01ff;;;" + vmSID + ")(A;OICIIO;0x1301bf;;;" + vmSID + ")(A;;GR;;;S-1-5-83-0)(A;OICI;FRFX;;;BU)",
+			isDir:   true,
+			path:    "agent/vms/hyperv/vms/vm-1/runherd-vm-1/Virtual Machines",
+			wantSub: []string{"(A;OICI;0x1f01ff;;;" + vmSID + ")", "(A;OICIIO;0x1301bf;;;" + vmSID + ")"},
 			forbid:  []string{";;;S-1-5-83-0)", ";;;BU)"},
+		},
+		{
+			name:    "mixed_vmcx_preserves_per_vm_modify_drops_all_vms_and_bu",
+			base:    adminsFile,
+			sddl:    "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;ID;0x1301bf;;;" + vmSID + ")(A;;GR;;;S-1-5-83-0)(A;;FR;;;BU)",
+			isDir:   false,
+			path:    "agent/vms/hyperv/vms/vm-1/runherd-vm-1/Virtual Machines/" + vmGUID + ".vmcx",
+			wantSub: []string{"(A;;0x1301bf;;;" + vmSID + ")"},
+			forbid:  []string{";;;S-1-5-83-0)", ";;;BU)", ";ID;"},
+		},
+		{
+			name:    "mixed_vm_vhdx_preserves_per_vm_full_drops_bu",
+			base:    adminsFile,
+			sddl:    "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1f01ff;;;" + vmSID + ")(A;;FR;;;BU)",
+			isDir:   false,
+			path:    "agent/vms/hyperv/vms/vm-1/disk.vhdx",
+			wantSub: []string{"(A;;0x1f01ff;;;" + vmSID + ")"},
+			forbid:  []string{";;;BU)"},
+		},
+		{
+			name:    "mixed_vm_json_drops_per_vm_and_all_vms",
+			base:    adminsFile,
+			sddl:    "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + vmSID + ")(A;;GR;;;S-1-5-83-0)(A;;FR;;;BU)",
+			isDir:   false,
+			path:    "agent/vms/hyperv/vms/vm-1/vm.json",
+			wantSub: nil,
+			forbid:  []string{";;;" + vmSID + ")", ";;;S-1-5-83-0)", ";;;BU)"},
+		},
+		{
+			name:    "mixed_non_hyperv_vm_dir_drops_per_vm",
+			base:    admins,
+			sddl:    "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + vmSID + ")(A;OICI;FRFX;;;BU)",
+			isDir:   true,
+			path:    "agent/vms/runherd-vm-1/Virtual Machines",
+			wantSub: nil,
+			forbid:  []string{";;;" + vmSID + ")", ";;;BU)"},
 		},
 		{
 			name:    "mixed_yaml_drops_hyperv_keeps_service",
 			base:    adminsFile,
 			sddl:    "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x120089;;;S-1-5-83-0)(A;;0x120089;;;" + svcSID.String() + ")(A;;FR;;;BU)",
 			isDir:   false,
-			leaf:    "server.yaml",
+			path:    "server/server.yaml",
 			wantSub: []string{"(A;;0x120089;;;" + svcSID.String() + ")"},
 			forbid:  []string{";;;S-1-5-83-0)", ";;;BU)"},
 		},
@@ -1135,7 +1238,7 @@ func TestAdminsHyperVDiskPermissionsAndSanitization(t *testing.T) {
 			base:    adminsFile,
 			sddl:    "O:BAD:P(D;;FW;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x120089;;;" + svcSID.String() + ")(A;;0x120089;;;" + svcSID.String() + ")",
 			isDir:   false,
-			leaf:    "ui.key",
+			path:    "server/ui.key",
 			wantSub: []string{"(A;;0x120089;;;" + svcSID.String() + ")"},
 			forbid:  []string{"(D;", ";;;WD)"},
 		},
@@ -1143,7 +1246,7 @@ func TestAdminsHyperVDiskPermissionsAndSanitization(t *testing.T) {
 	for _, tc := range sanitizeCases {
 		t.Run(tc.name, func(t *testing.T) {
 			sd := mustSD(tc.sddl)
-			got, err := buildSanitizedAdminsSDDL(tc.base, sd, ownerOf(sd), tc.isDir, tc.leaf, adminSID, svcOwners)
+			got, err := buildSanitizedAdminsSDDL(tc.base, sd, ownerOf(sd), tc.isDir, rel(tc.path), adminSID, svcOwners)
 			if err != nil {
 				t.Fatalf("buildSanitizedAdminsSDDL: %v", err)
 			}
@@ -1332,6 +1435,40 @@ func TestAdmins(t *testing.T) {
 	}
 	setProtectedDACL(t, mixedSvcDir, admins+"(A;OICI;0x1301bf;;;"+svcSID.String()+")(A;OICI;FRFX;;;BU)")
 
+	// Managed Hyper-V VM subtree preserves per-VM SID Modify/Full Control (with
+	// standard directory inheritance on Virtual Machines/), while stripping BU
+	// and dropping per-VM SID ACEs from vm.json and server files.
+	const (
+		vmSID  = "S-1-5-83-1-123456-234567-345678-456789"
+		vmGUID = "12345678-90AB-CDEF-1234-567890ABCDEF"
+	)
+	vmRoot := filepath.Join(dir, "agent", "vms", "hyperv", "vms", "vm-1")
+	vmConfigDir := filepath.Join(vmRoot, "runherd-vm-1", "Virtual Machines")
+	if err := os.MkdirAll(vmConfigDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	setProtectedDACL(t, vmConfigDir, admins+"(A;OICI;0x1f01ff;;;"+vmSID+")(A;OICI;FRFX;;;BU)")
+	vmcx := filepath.Join(vmConfigDir, vmGUID+".vmcx")
+	if err := os.WriteFile(vmcx, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setProtectedDACL(t, vmcx, adminsFile+"(A;;0x1301bf;;;"+vmSID+")")
+	vmDisk := filepath.Join(vmRoot, "disk.vhdx")
+	if err := os.WriteFile(vmDisk, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setProtectedDACL(t, vmDisk, adminsFile+"(A;;0x1f01ff;;;"+vmSID+")(A;;FR;;;BU)")
+	vmJSON := filepath.Join(vmRoot, "vm.json")
+	if err := os.WriteFile(vmJSON, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setProtectedDACL(t, vmJSON, adminsFile+"(A;;FA;;;"+vmSID+")")
+	serverYAML := filepath.Join(inner, "server.yaml")
+	if err := os.WriteFile(serverYAML, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setProtectedDACL(t, serverYAML, adminsFile+"(A;;FA;;;"+vmSID+")")
+
 	fresh := filepath.Join(t.TempDir(), "fresh")
 	for range 2 {
 		for _, d := range []string{fresh, dir} {
@@ -1365,6 +1502,20 @@ func TestAdmins(t *testing.T) {
 	}
 	if got := rights(t, mixedSvcDir); strings.Contains(got, ";;;BU)") || !strings.Contains(got, ";;;"+svcSID.String()+")") || strings.Contains(got, ";FA;;;"+svcSID.String()+")") {
 		t.Errorf("mixed service dir did not drop BU and keep narrow service ACE: %s", got)
+	}
+	if got := rights(t, vmConfigDir); strings.Contains(got, ";;;BU)") || !strings.Contains(got, "(A;OICI;FA;;;"+vmSID+")") && !strings.Contains(got, "(A;OICI;0x1f01ff;;;"+vmSID+")") {
+		t.Errorf("Virtual Machines dir did not preserve per-VM SID with OICI and drop BU: %s", got)
+	}
+	if got := rights(t, vmcx); !strings.Contains(got, ";;;"+vmSID+")") {
+		t.Errorf("vmcx did not preserve per-VM SID ACE: %s", got)
+	}
+	if got := rights(t, vmDisk); strings.Contains(got, ";;;BU)") || !strings.Contains(got, ";;;"+vmSID+")") {
+		t.Errorf("VM disk did not preserve per-VM SID ACE and drop BU: %s", got)
+	}
+	for _, stripped := range []string{vmJSON, serverYAML} {
+		if got := rights(t, stripped); strings.Contains(got, ";;;"+vmSID+")") {
+			t.Errorf("%s unexpectedly retained per-VM SID ACE: %s", stripped, got)
+		}
 	}
 	// Reparse point child must be rejected without modifying its target.
 	outside, _ := open(t)
