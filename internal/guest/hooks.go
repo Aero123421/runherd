@@ -1,7 +1,6 @@
 package guest
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -36,13 +35,19 @@ func (h *Helper) writeHooks() (hookPaths, error) {
 	if err := replaceFile(filepath.Join(h.StateDir, problemsFile), []byte(problems), 0o644); err != nil {
 		return hookPaths{}, err
 	}
-	name, body := "%s.sh", "#!/bin/sh\nexec '%s' hook %s --state '%s'\n"
-	if api.HostPlatform().OS == api.Windows {
-		name, body = "%s.ps1", "& '%s' hook %s --state '%s'\r\nexit $LASTEXITCODE\r\n"
+	name, body, quote := "%s.sh", "#!/bin/sh\nexec '%s' hook %s --state '%s'\n", func(s string) string {
+		return strings.ReplaceAll(s, "'", `'\''`)
 	}
+	if api.HostPlatform().OS == api.Windows {
+		name, body, quote = "%s.ps1", "& '%s' hook %s --state '%s'\r\nexit $LASTEXITCODE\r\n", func(s string) string {
+			return strings.ReplaceAll(s, "'", "''")
+		}
+	}
+	program := h.hookProgram()
+	state := h.statePath()
 	write := func(event string) (string, error) {
 		path := filepath.Join(h.StateDir, fmt.Sprintf(name, event))
-		return path, replaceFile(path, fmt.Appendf(nil, body, h.program, event, h.statePath()), 0o755)
+		return path, replaceFile(path, fmt.Appendf(nil, body, quote(program), event, quote(state)), 0o755)
 	}
 	var p hookPaths
 	var err error
@@ -109,14 +114,96 @@ func Hook(ctx context.Context, event, statePath string, out io.Writer) error {
 
 const unknownRepository = "unknown"
 
-// eventNeedsHeadRepo reports whether the GitHub event can run code from a fork
-// or carries a head repository in its webhook payload.
-func eventNeedsHeadRepo(event, ref string) bool {
+// baseOnlyEvents lists GitHub Actions events that execute workflow code from
+// the base repository and do not reference a pull request or fork head. All
+// other events fail closed unless their payload proves the head repository
+// matches the base repository.
+var baseOnlyEvents = map[string]bool{
+	"branch_protection_rule": true,
+	"create":                 true,
+	"delete":                 true,
+	"deployment":             true,
+	"deployment_status":      true,
+	"discussion":             true,
+	"discussion_comment":     true,
+	"fork":                   true,
+	"gollum":                 true,
+	"issues":                 true,
+	"label":                  true,
+	"member":                 true,
+	"membership":             true,
+	"milestone":              true,
+	"page_build":             true,
+	"project":                true,
+	"project_card":           true,
+	"project_column":         true,
+	"public":                 true,
+	"push":                   true,
+	"registry_package":       true,
+	"release":                true,
+	"repository_dispatch":    true,
+	"schedule":               true,
+	"watch":                  true,
+	"workflow_dispatch":      true,
+}
+
+func isBaseOnlyEvent(event, ref string) bool {
 	if strings.HasPrefix(ref, "refs/pull/") {
-		return true
+		return false
 	}
-	name := strings.ToLower(strings.TrimSpace(event))
-	return strings.HasPrefix(name, "pull_request") || name == "workflow_run"
+	return baseOnlyEvents[strings.ToLower(strings.TrimSpace(event))]
+}
+
+type eventRepo struct {
+	ID       *int64 `json:"id"`
+	FullName string `json:"full_name"`
+}
+
+type eventPullRef struct {
+	Head *struct {
+		Repo *eventRepo `json:"repo"`
+	} `json:"head"`
+}
+
+func repoIdentity(repo *eventRepo, r *api.JobReport) string {
+	if repo == nil {
+		return unknownRepository
+	}
+	baseName := strings.TrimSpace(r.Repository)
+	baseID := strings.TrimSpace(r.RepositoryID)
+	full := strings.TrimSpace(repo.FullName)
+	var idMatch bool
+	if repo.ID != nil {
+		if *repo.ID <= 0 {
+			return unknownRepository
+		}
+		if baseID != "" {
+			if strconv.FormatInt(*repo.ID, 10) != baseID {
+				return unknownRepository
+			}
+			idMatch = true
+		} else if full == "" {
+			return unknownRepository
+		}
+	}
+	if full != "" {
+		return full
+	}
+	if idMatch && baseName != "" {
+		return baseName
+	}
+	return unknownRepository
+}
+
+func appendPullRefHeads(heads []string, prs []*eventPullRef, r *api.JobReport) []string {
+	for _, pr := range prs {
+		if pr == nil || pr.Head == nil {
+			heads = append(heads, unknownRepository)
+			continue
+		}
+		heads = append(heads, repoIdentity(pr.Head.Repo, r))
+	}
+	return heads
 }
 
 // jobReport reads what the runner tells hooks about the job.
@@ -161,46 +248,69 @@ func applyJobEvent(r *api.JobReport, eventPath string) {
 func applyJobEventLimit(r *api.JobReport, eventPath string, limit int64) {
 	var event struct {
 		Repository struct {
+			ID            *int64 `json:"id"`
+			FullName      string `json:"full_name"`
 			DefaultBranch string `json:"default_branch"`
 		} `json:"repository"`
-		PullRequest *struct {
-			Head *struct {
-				Repo *struct {
-					FullName string `json:"full_name"`
-				} `json:"repo"`
-			} `json:"head"`
-		} `json:"pull_request"`
-		WorkflowRun *struct {
-			HeadRepository *struct {
-				FullName string `json:"full_name"`
-			} `json:"head_repository"`
+		Issue *struct {
+			PullRequest *json.RawMessage `json:"pull_request"`
+		} `json:"issue"`
+		PullRequest  *eventPullRef   `json:"pull_request"`
+		PullRequests []*eventPullRef `json:"pull_requests"`
+		WorkflowRun  *struct {
+			HeadRepository *eventRepo      `json:"head_repository"`
+			PullRequests   []*eventPullRef `json:"pull_requests"`
 		} `json:"workflow_run"`
+		CheckRun *struct {
+			PullRequests []*eventPullRef `json:"pull_requests"`
+		} `json:"check_run"`
+		CheckSuite *struct {
+			PullRequests []*eventPullRef `json:"pull_requests"`
+		} `json:"check_suite"`
 	}
 	name := strings.ToLower(strings.TrimSpace(r.Event))
-	needsHead := eventNeedsHeadRepo(name, r.Ref)
+	baseOnly := isBaseOnlyEvent(name, r.Ref)
 	data, err := readBoundedFile(eventPath, limit)
 	if err != nil || !strings.HasPrefix(strings.TrimSpace(string(data)), "{") || json.Unmarshal(data, &event) != nil {
-		if needsHead || name == "" {
+		if !baseOnly {
 			r.HeadRepository = unknownRepository
 		}
 		return
 	}
 	r.DefaultBranch = event.Repository.DefaultBranch
+	baseName := strings.TrimSpace(r.Repository)
+	baseID := strings.TrimSpace(r.RepositoryID)
+	if evRepo := strings.TrimSpace(event.Repository.FullName); evRepo != "" {
+		if baseName == "" || !strings.EqualFold(evRepo, baseName) {
+			r.HeadRepository = unknownRepository
+			return
+		}
+	}
+	if event.Repository.ID != nil {
+		if *event.Repository.ID <= 0 || (baseID != "" && strconv.FormatInt(*event.Repository.ID, 10) != baseID) {
+			r.HeadRepository = unknownRepository
+			return
+		}
+	}
 	var heads []string
 	if event.PullRequest != nil {
-		var head string
-		if event.PullRequest.Head != nil && event.PullRequest.Head.Repo != nil {
-			head = strings.TrimSpace(event.PullRequest.Head.Repo.FullName)
+		var repo *eventRepo
+		if event.PullRequest.Head != nil {
+			repo = event.PullRequest.Head.Repo
 		}
 		// There is no repository when somebody has deleted their fork since.
-		heads = append(heads, cmp.Or(head, unknownRepository))
+		heads = append(heads, repoIdentity(repo, r))
 	}
+	heads = appendPullRefHeads(heads, event.PullRequests, r)
 	if event.WorkflowRun != nil {
-		var head string
-		if event.WorkflowRun.HeadRepository != nil {
-			head = strings.TrimSpace(event.WorkflowRun.HeadRepository.FullName)
-		}
-		heads = append(heads, cmp.Or(head, unknownRepository))
+		heads = append(heads, repoIdentity(event.WorkflowRun.HeadRepository, r))
+		heads = appendPullRefHeads(heads, event.WorkflowRun.PullRequests, r)
+	}
+	if event.CheckRun != nil {
+		heads = appendPullRefHeads(heads, event.CheckRun.PullRequests, r)
+	}
+	if event.CheckSuite != nil {
+		heads = appendPullRefHeads(heads, event.CheckSuite.PullRequests, r)
 	}
 	if (strings.HasPrefix(name, "pull_request") || strings.HasPrefix(r.Ref, "refs/pull/")) && event.PullRequest == nil {
 		r.HeadRepository = unknownRepository
@@ -210,12 +320,25 @@ func applyJobEventLimit(r *api.JobReport, eventPath string, limit int64) {
 		r.HeadRepository = unknownRepository
 		return
 	}
+	if name == "issue_comment" {
+		if event.Issue == nil {
+			r.HeadRepository = unknownRepository
+			return
+		}
+		if event.Issue.PullRequest != nil && len(heads) == 0 {
+			r.HeadRepository = unknownRepository
+			return
+		}
+	}
 	if len(heads) == 0 {
+		if !baseOnly && name != "issue_comment" {
+			r.HeadRepository = unknownRepository
+		}
 		return
 	}
 	r.HeadRepository = heads[0]
 	for _, h := range heads[1:] {
-		if strings.EqualFold(h, unknownRepository) || !strings.EqualFold(h, strings.TrimSpace(r.Repository)) {
+		if strings.EqualFold(h, unknownRepository) || !strings.EqualFold(h, baseName) {
 			r.HeadRepository = h
 			break
 		}

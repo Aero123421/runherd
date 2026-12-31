@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -26,6 +27,12 @@ import (
 	"github.com/Aero123421/runherd/internal/api"
 	"github.com/Aero123421/runherd/internal/httpjson"
 	"github.com/Aero123421/runherd/internal/version"
+)
+
+const (
+	exitReportTimeout  = 10 * time.Second
+	stdoutFlushTimeout = 2 * time.Second
+	maxRunnerOutBuf    = 256 << 10
 )
 
 // Helper runs in one VM.
@@ -137,8 +144,10 @@ func (h *Helper) Run(ctx context.Context) error {
 		go h.watchMemory(ctx)
 		out := &runnerOutput{listening: func() { go h.listening(ctx) }}
 		code := h.runGitHub(ctx, a.Assignment.GitHub.JITConfig, out)
-		return h.retry(ctx, "report the end", func() error {
-			_, err := h.agent.Do(ctx, http.MethodPost, "/guest/v1/exited", api.RunnerExitedRequest{ExitCode: code, PeakMemoryMiB: h.peak.Load(), Output: string(out.last)}, nil)
+		exitCtx, exitCancel := context.WithTimeout(context.WithoutCancel(ctx), exitReportTimeout)
+		defer exitCancel()
+		return h.retry(exitCtx, "report the end", func() error {
+			_, err := h.agent.Do(exitCtx, http.MethodPost, "/guest/v1/exited", api.RunnerExitedRequest{ExitCode: code, PeakMemoryMiB: h.peak.Load(), Output: out.tail()}, nil)
 			return err
 		})
 	case a.Assignment.GitLab != nil:
@@ -169,10 +178,9 @@ func (h *Helper) prepare(ctx context.Context, f *forwarder) {
 	}
 	if f != nil {
 		step("redirect the cache", func() error {
-			program, err := h.installLauncher(f.forwarding)
-			if err == nil && program != "" {
-				h.program = program
-			}
+			// Hooks must keep running from the helper's own immutable path, never
+			// from runner/externals (/__e), which jobs and containers can write to.
+			_, err := h.installLauncher(f.forwarding)
 			return err
 		})
 	}
@@ -248,6 +256,66 @@ func (h *Helper) runnerVersion() string {
 
 func (h *Helper) statePath() string { return filepath.Join(h.StateDir, "bootstrap.json") }
 
+// hookProgram returns the path hooks invoke. It prefers the helper's own
+// executable (read-only medium on VMs) and never selects runner/externals. When
+// running as root for a separate job user whose executable lives in a directory
+// that user cannot traverse, it installs a root-owned copy under StateDir/bin.
+func (h *Helper) hookProgram() string {
+	prog := h.program
+	externals := filepath.Join(h.RunnerDir, "externals")
+	if h.account == nil {
+		return prog
+	}
+	if !pathWithin(prog, externals) && worldExecutable(prog) {
+		return prog
+	}
+	binDir := filepath.Join(h.StateDir, "bin")
+	dst := filepath.Join(binDir, exe("runherd-guest"))
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		h.Log.Warn("could not create hook binary directory", "error", err)
+		return prog
+	}
+	_ = os.Chmod(binDir, 0o755)
+	if err := copyProgram(prog, dst); err != nil {
+		h.Log.Warn("could not copy hook binary outside runner externals", "error", err)
+		return prog
+	}
+	return dst
+}
+
+func pathWithin(path, dir string) bool {
+	if path == "" || dir == "" {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(dir), filepath.Clean(path))
+	if err != nil {
+		return false
+	}
+	return rel == "." || (!strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != "..")
+}
+
+func worldExecutable(path string) bool {
+	clean := filepath.Clean(path)
+	if !filepath.IsAbs(clean) {
+		return false
+	}
+	info, err := os.Stat(clean)
+	if err != nil || info.IsDir() || info.Mode().Perm()&0o001 == 0 {
+		return false
+	}
+	for dir := filepath.Dir(clean); ; dir = filepath.Dir(dir) {
+		di, err := os.Stat(dir)
+		if err != nil || !di.IsDir() || di.Mode().Perm()&0o001 == 0 {
+			return false
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+	}
+	return true
+}
+
 // saveState leaves the agent's address and the VM's token for the hooks, which
 // run as separate processes and as the job's user.
 func (h *Helper) saveState() error {
@@ -287,12 +355,22 @@ func (h *Helper) runGitHub(ctx context.Context, config api.Secret, out *runnerOu
 	if h.account != nil {
 		h.account.use(cmd)
 	}
+	cleanup, attach := prepareRunnerCmd(cmd)
+	defer cleanup()
 	cmd.Env = append(cmd.Env,
 		"ACTIONS_RUNNER_INPUT_JITCONFIG="+config.Reveal(),
 		"ACTIONS_RUNNER_HOOK_JOB_STARTED="+hooks.started,
 		"ACTIONS_RUNNER_HOOK_JOB_COMPLETED="+hooks.completed,
 	)
-	err = cmd.Run()
+	if err = cmd.Start(); err != nil {
+		h.Log.Error("could not run the runner", "error", err)
+		return 1
+	}
+	attach(cmd.Process)
+	err = cmd.Wait()
+	if out != nil {
+		out.flush(stdoutFlushTimeout)
+	}
 	var exit *exec.ExitError
 	switch {
 	case err == nil || errors.Is(err, exec.ErrWaitDelay):
@@ -314,18 +392,110 @@ func (h *Helper) listening(ctx context.Context) error {
 
 // runnerOutput passes on what the runner says and waits for the words that mean
 // that GitHub has accepted it. Until then the runner tries without end.
+// Forwarding to stdout happens asynchronously via a bounded buffer so a stalled
+// console cannot block cmd.Run() from exiting and reporting /exited.
 type runnerOutput struct {
 	listening func() // nil once they came
 	last      []byte // the end of what it said
+	sink      io.Writer
+
+	mu      sync.Mutex
+	buf     []byte
+	notify  chan struct{}
+	done    chan struct{}
+	closed  bool
+	started bool
 }
 
 func (o *runnerOutput) Write(b []byte) (int, error) {
+	o.mu.Lock()
 	o.last = append(o.last, b...)
+	var notifyListening func()
 	if o.listening != nil && bytes.Contains(o.last, []byte("Listening for Jobs")) {
-		o.listening()
+		notifyListening = o.listening
 		o.listening = nil
 	}
-	o.last = o.last[max(0, len(o.last)-1000):]
-	_, _ = os.Stdout.Write(b)
+	if len(o.last) > 1000 {
+		trimmed := make([]byte, 1000)
+		copy(trimmed, o.last[len(o.last)-1000:])
+		o.last = trimmed
+	}
+	if len(b) > 0 && !o.closed {
+		if !o.started {
+			o.started = true
+			o.notify = make(chan struct{}, 1)
+			o.done = make(chan struct{})
+			sink := o.sink
+			if sink == nil {
+				sink = os.Stdout
+			}
+			go o.drain(sink, o.notify, o.done)
+		}
+		if len(o.buf) < maxRunnerOutBuf {
+			n := min(len(b), maxRunnerOutBuf-len(o.buf))
+			o.buf = append(o.buf, b[:n]...)
+			select {
+			case o.notify <- struct{}{}:
+			default:
+			}
+		}
+	}
+	o.mu.Unlock()
+	if notifyListening != nil {
+		notifyListening()
+	}
 	return len(b), nil // the runner must not get stuck when nobody takes our output
+}
+
+func (o *runnerOutput) drain(sink io.Writer, notify <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
+	for {
+		o.mu.Lock()
+		if len(o.buf) == 0 {
+			if o.closed {
+				o.mu.Unlock()
+				return
+			}
+			o.mu.Unlock()
+			<-notify
+			continue
+		}
+		chunk := make([]byte, len(o.buf))
+		copy(chunk, o.buf)
+		o.buf = o.buf[:0]
+		o.mu.Unlock()
+		_, _ = sink.Write(chunk)
+	}
+}
+
+func (o *runnerOutput) flush(timeout time.Duration) {
+	o.mu.Lock()
+	if !o.started {
+		o.closed = true
+		o.mu.Unlock()
+		return
+	}
+	o.closed = true
+	notify := o.notify
+	done := o.done
+	o.mu.Unlock()
+	select {
+	case notify <- struct{}{}:
+	default:
+	}
+	if timeout <= 0 {
+		return
+	}
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	select {
+	case <-done:
+	case <-t.C:
+	}
+}
+
+func (o *runnerOutput) tail() string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return string(o.last)
 }

@@ -1,0 +1,546 @@
+package guest
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Aero123421/runherd/internal/api"
+)
+
+func TestApplyJobEventAllowlistAndPayloads(t *testing.T) {
+	write := func(t *testing.T, body string) string {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), "event.json")
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	for _, tc := range []struct {
+		name      string
+		event     string
+		repo      string
+		repoID    string
+		ref       string
+		eventPath func(t *testing.T) string
+		wantHead  string
+		wantFork  bool
+	}{
+		// Legitimate base-only events remain allowed even without event JSON.
+		{
+			name:      "schedule missing event file allowed",
+			event:     "schedule",
+			repo:      "MyOrg/Repo",
+			ref:       "refs/heads/main",
+			eventPath: func(t *testing.T) string { return "" },
+			wantHead:  "",
+			wantFork:  false,
+		},
+		{
+			name:  "release valid allowed",
+			event: "release",
+			repo:  "MyOrg/Repo",
+			ref:   "refs/tags/v1.0.0",
+			eventPath: func(t *testing.T) string {
+				return write(t, `{"repository":{"full_name":"myorg/repo","default_branch":"main"}}`)
+			},
+			wantHead: "",
+			wantFork: false,
+		},
+		{
+			name:      "repository_dispatch allowed",
+			event:     "repository_dispatch",
+			repo:      "MyOrg/Repo",
+			ref:       "refs/heads/main",
+			eventPath: func(t *testing.T) string { return write(t, `{"repository":{"full_name":"MyOrg/Repo"}}`) },
+			wantHead:  "",
+			wantFork:  false,
+		},
+		// Unknown/unlisted events fail closed unless payload proves base repo.
+		{
+			name:      "unknown event missing file fails closed",
+			event:     "future_github_event",
+			repo:      "MyOrg/Repo",
+			ref:       "refs/heads/main",
+			eventPath: func(t *testing.T) string { return "" },
+			wantHead:  "unknown",
+			wantFork:  true,
+		},
+		{
+			name:      "unknown event empty object fails closed",
+			event:     "future_github_event",
+			repo:      "MyOrg/Repo",
+			ref:       "refs/heads/main",
+			eventPath: func(t *testing.T) string { return write(t, `{"repository":{"full_name":"MyOrg/Repo"}}`) },
+			wantHead:  "unknown",
+			wantFork:  true,
+		},
+		{
+			name:      "merge_group without head proof fails closed",
+			event:     "merge_group",
+			repo:      "MyOrg/Repo",
+			ref:       "refs/heads/gh-readonly-queue/main/pr-1",
+			eventPath: func(t *testing.T) string { return write(t, `{"repository":{"full_name":"MyOrg/Repo"}}`) },
+			wantHead:  "unknown",
+			wantFork:  true,
+		},
+		// issue_comment distinguishes plain issue vs PR comment.
+		{
+			name:  "issue_comment on plain issue allowed",
+			event: "issue_comment",
+			repo:  "MyOrg/Repo",
+			ref:   "refs/heads/main",
+			eventPath: func(t *testing.T) string {
+				return write(t, `{"repository":{"full_name":"MyOrg/Repo"},"issue":{"number":12}}`)
+			},
+			wantHead: "",
+			wantFork: false,
+		},
+		{
+			name:  "issue_comment on PR without head repo fails closed",
+			event: "issue_comment",
+			repo:  "MyOrg/Repo",
+			ref:   "refs/heads/main",
+			eventPath: func(t *testing.T) string {
+				return write(t, `{"repository":{"full_name":"MyOrg/Repo"},"issue":{"number":12,"pull_request":{"url":"https://api.github.com/repos/MyOrg/Repo/pulls/12"}}}`)
+			},
+			wantHead: "unknown",
+			wantFork: true,
+		},
+		{
+			name:      "issue_comment missing issue object fails closed",
+			event:     "issue_comment",
+			repo:      "MyOrg/Repo",
+			ref:       "refs/heads/main",
+			eventPath: func(t *testing.T) string { return write(t, `{"repository":{"full_name":"MyOrg/Repo"}}`) },
+			wantHead:  "unknown",
+			wantFork:  true,
+		},
+		{
+			name:      "issue_comment invalid json fails closed",
+			event:     "issue_comment",
+			repo:      "MyOrg/Repo",
+			ref:       "refs/heads/main",
+			eventPath: func(t *testing.T) string { return write(t, `{broken`) },
+			wantHead:  "unknown",
+			wantFork:  true,
+		},
+		{
+			name:  "issue_comment on PR with base pull_request head allowed",
+			event: "issue_comment",
+			repo:  "MyOrg/Repo",
+			ref:   "refs/heads/main",
+			eventPath: func(t *testing.T) string {
+				return write(t, `{"repository":{"full_name":"MyOrg/Repo"},"issue":{"number":12,"pull_request":{}},"pull_request":{"head":{"repo":{"full_name":"myorg/repo"}}}}`)
+			},
+			wantHead: "myorg/repo",
+			wantFork: false,
+		},
+		// workflow_run.pull_requests[] checks every entry.
+		{
+			name:  "workflow_run pull_requests fork detected despite base head_repository",
+			event: "workflow_run",
+			repo:  "MyOrg/Repo",
+			ref:   "refs/heads/main",
+			eventPath: func(t *testing.T) string {
+				return write(t, `{"repository":{"full_name":"MyOrg/Repo"},"workflow_run":{"head_repository":{"full_name":"MyOrg/Repo"},"pull_requests":[{"head":{"repo":{"full_name":"MyOrg/Repo"}}},{"head":{"repo":{"full_name":"attacker/fork"}}}]}}`)
+			},
+			wantHead: "attacker/fork",
+			wantFork: true,
+		},
+		{
+			name:  "workflow_run pull_requests null entry fails closed",
+			event: "workflow_run",
+			repo:  "MyOrg/Repo",
+			ref:   "refs/heads/main",
+			eventPath: func(t *testing.T) string {
+				return write(t, `{"workflow_run":{"head_repository":{"full_name":"MyOrg/Repo"},"pull_requests":[null]}}`)
+			},
+			wantHead: "unknown",
+			wantFork: true,
+		},
+		{
+			name:   "workflow_run pull_requests matching repo id allowed",
+			event:  "workflow_run",
+			repo:   "MyOrg/Repo",
+			repoID: "42",
+			ref:    "refs/heads/main",
+			eventPath: func(t *testing.T) string {
+				return write(t, `{"repository":{"id":42,"full_name":"MyOrg/Repo"},"workflow_run":{"head_repository":{"id":42,"full_name":"MyOrg/Repo"},"pull_requests":[{"head":{"repo":{"id":42}}}]}}`)
+			},
+			wantHead: "MyOrg/Repo",
+			wantFork: false,
+		},
+		{
+			name:   "workflow_run pull_requests mismatched repo id fails closed",
+			event:  "workflow_run",
+			repo:   "MyOrg/Repo",
+			repoID: "42",
+			ref:    "refs/heads/main",
+			eventPath: func(t *testing.T) string {
+				return write(t, `{"repository":{"id":42,"full_name":"MyOrg/Repo"},"workflow_run":{"head_repository":{"id":42,"full_name":"MyOrg/Repo"},"pull_requests":[{"head":{"repo":{"id":99}}}]}}`)
+			},
+			wantHead: "unknown",
+			wantFork: true,
+		},
+		{
+			name:   "pull_request matching name but mismatched id fails closed",
+			event:  "pull_request",
+			repo:   "MyOrg/Repo",
+			repoID: "42",
+			ref:    "refs/pull/1/merge",
+			eventPath: func(t *testing.T) string {
+				return write(t, `{"pull_request":{"head":{"repo":{"id":99,"full_name":"MyOrg/Repo"}}}}`)
+			},
+			wantHead: "unknown",
+			wantFork: true,
+		},
+		// repository.full_name and repository.id consistency.
+		{
+			name:      "push with mismatched repository.full_name fails closed",
+			event:     "push",
+			repo:      "MyOrg/Repo",
+			ref:       "refs/heads/main",
+			eventPath: func(t *testing.T) string { return write(t, `{"repository":{"full_name":"other/repo"}}`) },
+			wantHead:  "unknown",
+			wantFork:  true,
+		},
+		{
+			name:      "push with mismatched repository.id fails closed",
+			event:     "push",
+			repo:      "MyOrg/Repo",
+			repoID:    "42",
+			ref:       "refs/heads/main",
+			eventPath: func(t *testing.T) string { return write(t, `{"repository":{"id":99,"full_name":"MyOrg/Repo"}}`) },
+			wantHead:  "unknown",
+			wantFork:  true,
+		},
+		// check_run / check_suite with pull_requests[].
+		{
+			name:      "check_run empty pull_requests fails closed",
+			event:     "check_run",
+			repo:      "MyOrg/Repo",
+			ref:       "refs/heads/main",
+			eventPath: func(t *testing.T) string { return write(t, `{"check_run":{"pull_requests":[]}}`) },
+			wantHead:  "unknown",
+			wantFork:  true,
+		},
+		{
+			name:  "check_suite fork pull_request detected",
+			event: "check_suite",
+			repo:  "MyOrg/Repo",
+			ref:   "refs/heads/main",
+			eventPath: func(t *testing.T) string {
+				return write(t, `{"check_suite":{"pull_requests":[{"head":{"repo":{"full_name":"fork/repo"}}}]}}`)
+			},
+			wantHead: "fork/repo",
+			wantFork: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := api.JobReport{Repository: tc.repo, RepositoryID: tc.repoID, Event: tc.event, Ref: tc.ref}
+			applyJobEvent(&r, tc.eventPath(t))
+			if r.HeadRepository != tc.wantHead || r.Fork() != tc.wantFork {
+				t.Errorf("got head=%q fork=%v; want head=%q fork=%v", r.HeadRepository, r.Fork(), tc.wantHead, tc.wantFork)
+			}
+		})
+	}
+}
+
+func TestWriteHooksAvoidsRunnerExternalsAndQuotesPaths(t *testing.T) {
+	dir := t.TempDir()
+	runnerDir := filepath.Join(dir, "runner")
+	stateDir := filepath.Join(dir, "state'dir")
+	externals := filepath.Join(runnerDir, "externals")
+	if err := os.MkdirAll(filepath.Join(externals, "node24", "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nodePath := filepath.Join(externals, "node24", "bin", exe("node"))
+	if err := os.WriteFile(nodePath, []byte("node"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &Helper{
+		Boot:      api.Bootstrap{Version: 1, Instance: "i", AgentURL: "http://127.0.0.1:1", Token: "tok"},
+		RunnerDir: runnerDir,
+		StateDir:  stateDir,
+		Log:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		program:   self,
+	}
+	f := &forwarder{forwarding: forwarding{URL: "http://127.0.0.1:1", Key: "k"}}
+	// Prepare must NOT point h.program at runner/externals.
+	h.prepare(t.Context(), f)
+	if h.program != self {
+		t.Fatalf("prepare overwrote h.program to %q, want %q", h.program, self)
+	}
+	if pathWithin(h.program, externals) {
+		t.Fatalf("hook program %q must not be under externals %q", h.program, externals)
+	}
+	hooks, err := h.writeHooks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(hooks.started)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), externals) {
+		t.Fatalf("started hook references runner/externals: %s", body)
+	}
+	if runtime.GOOS == "windows" {
+		if !strings.Contains(string(body), "state''dir") {
+			t.Fatalf("started hook did not escape single quote for PowerShell: %s", body)
+		}
+	} else {
+		if !strings.Contains(string(body), `state'\''dir`) {
+			t.Fatalf("started hook did not escape single quote for sh: %s", body)
+		}
+	}
+}
+
+func TestHookProgramCopiesWhenSeparateUserCannotTraverse(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("separate job user is Linux-only")
+	}
+	dir := t.TempDir()
+	privDir := filepath.Join(dir, "priv")
+	stateDir := filepath.Join(dir, "state")
+	runnerDir := filepath.Join(dir, "runner")
+	if err := os.MkdirAll(privDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(runnerDir, "externals"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	privBin := filepath.Join(privDir, exe("runherd-guest"))
+	if err := os.WriteFile(privBin, []byte("fake-bin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h := &Helper{
+		RunnerDir: runnerDir,
+		StateDir:  stateDir,
+		Log:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		program:   privBin,
+		account:   &account{},
+	}
+	got := h.hookProgram()
+	want := filepath.Join(stateDir, "bin", exe("runherd-guest"))
+	if got != want {
+		t.Fatalf("hookProgram() = %q, want %q", got, want)
+	}
+	if pathWithin(got, filepath.Join(runnerDir, "externals")) {
+		t.Fatalf("hookProgram() returned path inside externals: %q", got)
+	}
+	info, err := os.Stat(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o755 {
+		t.Fatalf("copied hook binary mode = %o, want 0755", info.Mode().Perm())
+	}
+}
+
+type blockingWriter struct {
+	block   chan struct{}
+	entered chan struct{}
+	once    atomic.Bool
+}
+
+func (w *blockingWriter) Write(p []byte) (int, error) {
+	if w.once.CompareAndSwap(false, true) {
+		close(w.entered)
+	}
+	<-w.block
+	return len(p), nil
+}
+
+func TestRunnerOutputNonBlockingWhenSinkStalls(t *testing.T) {
+	bw := &blockingWriter{block: make(chan struct{}), entered: make(chan struct{})}
+	defer close(bw.block)
+
+	o := &runnerOutput{sink: bw}
+	if _, err := o.Write([]byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-bw.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background writer never started")
+	}
+
+	// Write well beyond maxRunnerOutBuf while sink is completely stalled; Write must not block.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		chunk := bytes.Repeat([]byte("a"), 64<<10)
+		for range 8 {
+			if _, err := o.Write(chunk); err != nil {
+				t.Errorf("Write error: %v", err)
+			}
+		}
+		_, _ = o.Write([]byte("final-words"))
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("runnerOutput.Write blocked while sink stalled")
+	}
+	if !strings.HasSuffix(o.tail(), "final-words") {
+		t.Fatalf("tail missing final output: %q", o.tail())
+	}
+
+	// flush must return promptly once its timeout elapses.
+	start := time.Now()
+	o.flush(100 * time.Millisecond)
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("flush blocked too long: %v", time.Since(start))
+	}
+}
+
+func TestRefuseForStateNotifiesAgentWhenStopFails(t *testing.T) {
+	var calls atomic.Int32
+	exited := make(chan api.RunnerExitedRequest, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/guest/v1/exited" {
+			http.NotFound(w, r)
+			return
+		}
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		var exit api.RunnerExitedRequest
+		if err := json.NewDecoder(r.Body).Decode(&exit); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		select {
+		case exited <- exit:
+		case <-r.Context().Done():
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	statePath := filepath.Join(t.TempDir(), "bootstrap.json")
+	b, _ := json.Marshal(api.Bootstrap{Version: 1, Instance: "i", AgentURL: srv.URL, Token: "tok"})
+	if err := os.WriteFile(statePath, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var logBuf bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		done <- refuseWith(ctx, &logBuf, statePath, errors.New("agent timeout"), func(context.Context) error {
+			return errors.New("no runner")
+		}, 50*time.Millisecond)
+	}()
+
+	select {
+	case gotExit := <-exited:
+		if gotExit.ExitCode != 1 || !strings.Contains(gotExit.Output, "agent timeout") {
+			t.Fatalf("unexpected exited payload: %+v", gotExit)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("expected retry on /guest/v1/exited, got %d calls", calls.Load())
+	}
+	// Still stays alive after reporting until ctx is canceled so always() steps do not run.
+	select {
+	case err := <-done:
+		t.Fatalf("refuseWith exited early before ctx cancel: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("refuseWith did not return after ctx cancel")
+	}
+}
+
+func TestRefuseForStateFallsBackWhenBootstrapUnreadable(t *testing.T) {
+	var logBuf bytes.Buffer
+	start := time.Now()
+	err := refuseWith(t.Context(), &logBuf, filepath.Join(t.TempDir(), "missing.json"), errors.New("boom"), func(context.Context) error {
+		return errors.New("no runner")
+	}, 50*time.Millisecond)
+	if err == nil {
+		t.Fatal("expected non-nil error")
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("refuseWith hung on unreadable bootstrap: %v", time.Since(start))
+	}
+}
+
+func TestSSHProbeAddressesAndWaitForSSHAddrs(t *testing.T) {
+	h := &Helper{
+		Boot: api.Bootstrap{
+			AgentURL: "http://10.213.0.1:7470",
+			Network:  &api.GuestNetwork{Address: "10.213.7.9/24"},
+		},
+	}
+	if got := h.sshProbeAddresses(); len(got) != 1 || got[0] != "10.213.7.9:22" {
+		t.Fatalf("static network probe = %v, want [10.213.7.9:22]", got)
+	}
+
+	h6 := &Helper{
+		Boot: api.Bootstrap{
+			AgentURL: "http://[fd00::1]:7470",
+			Network:  &api.GuestNetwork{Address: "fd00::9/64"},
+		},
+	}
+	if got := h6.sshProbeAddresses(); len(got) != 1 || got[0] != "[fd00::9]:22" {
+		t.Fatalf("static ipv6 probe = %v, want [[fd00::9]:22]", got)
+	}
+
+	hLoop := &Helper{
+		Boot: api.Bootstrap{AgentURL: "http://127.0.0.1:7470"},
+	}
+	gotLoop := hLoop.sshProbeAddresses()
+	if len(gotLoop) != 2 || gotLoop[0] != "127.0.0.1:22" || gotLoop[1] != "[::1]:22" {
+		t.Fatalf("loopback probe = %v, want [127.0.0.1:22 [::1]:22]", gotLoop)
+	}
+
+	// waitForSSHAddrs succeeds even when the first candidate is unreachable.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		if c, err := l.Accept(); err == nil {
+			_, _ = io.WriteString(c, "SSH-2.0-OpenSSH_9.8\r\n")
+			_ = c.Close()
+		}
+	}()
+	if err := waitForSSHAddrs(t.Context(), []string{"127.0.0.1:1", l.Addr().String()}); err != nil {
+		t.Fatalf("waitForSSHAddrs failed: %v", err)
+	}
+}

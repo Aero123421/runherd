@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -54,10 +56,42 @@ func (h *Helper) setupGitLabSSH(ctx context.Context, authorizedKey string) error
 	if err := startSSH(setupCtx); err != nil {
 		return fmt.Errorf("start the SSH server: %w", err)
 	}
-	if err := waitForSSH(setupCtx, "127.0.0.1:22"); err != nil {
+	if err := waitForSSHAddrs(setupCtx, h.sshProbeAddresses()); err != nil {
 		return err
 	}
 	return nil
+}
+
+// sshProbeAddresses returns the SSH endpoint(s) matching how the agent reaches
+// this VM, avoiding false failures or false positives when a custom image sets
+// ListenAddress in sshd_config.
+func (h *Helper) sshProbeAddresses() []string {
+	if h.Boot.Network != nil && strings.TrimSpace(h.Boot.Network.Address) != "" {
+		raw := strings.TrimSpace(h.Boot.Network.Address)
+		var addr netip.Addr
+		if p, err := netip.ParsePrefix(raw); err == nil {
+			addr = p.Addr()
+		} else if a, err := netip.ParseAddr(raw); err == nil {
+			addr = a
+		}
+		if addr.IsValid() && !addr.IsLoopback() && !addr.IsUnspecified() {
+			return []string{net.JoinHostPort(addr.Unmap().String(), "22")}
+		}
+	}
+	if u, err := url.Parse(h.Boot.AgentURL); err == nil {
+		if agentAddr, err := netip.ParseAddr(u.Hostname()); err == nil && !agentAddr.IsLoopback() && !agentAddr.IsUnspecified() {
+			if c, err := net.Dial("udp", net.JoinHostPort(agentAddr.Unmap().String(), "1")); err == nil {
+				local := c.LocalAddr()
+				_ = c.Close()
+				if ua, ok := local.(*net.UDPAddr); ok {
+					if la := ua.AddrPort().Addr(); la.IsValid() && !la.IsLoopback() && !la.IsUnspecified() {
+						return []string{net.JoinHostPort(la.Unmap().String(), "22")}
+					}
+				}
+			}
+		}
+	}
+	return []string{"127.0.0.1:22", "[::1]:22"}
 }
 
 // reportGitLabFailure tells the agent that SSH setup failed so the VM ends
@@ -111,16 +145,31 @@ func (h *Helper) authorize(key string) error {
 
 // waitForSSH waits until the server introduces itself.
 func waitForSSH(ctx context.Context, address string) error {
+	return waitForSSHAddrs(ctx, []string{address})
+}
+
+// waitForSSHAddrs waits until any candidate address introduces itself as SSH.
+func waitForSSHAddrs(ctx context.Context, addresses []string) error {
+	if len(addresses) == 0 {
+		return errors.New("the SSH server of this VM has no address to check")
+	}
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	for {
-		err := greet(ctx, address)
-		if err == nil {
-			return nil
+		var lastErr error
+		for _, address := range addresses {
+			err := greet(ctx, address)
+			if err == nil {
+				return nil
+			}
+			lastErr = err
+			if ctx.Err() != nil {
+				break
+			}
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("the SSH server of this VM does not answer: %w", err)
+			return fmt.Errorf("the SSH server of this VM does not answer: %w", lastErr)
 		case <-time.After(20 * time.Millisecond):
 		}
 	}

@@ -65,7 +65,7 @@ func run(ctx context.Context, args []string) error {
 		}
 		err := guest.Hook(ctx, args[1], *state, os.Stdout)
 		if err != nil && args[1] == "started" {
-			return guest.Refuse(ctx, os.Stdout, err)
+			return guest.RefuseForState(ctx, os.Stdout, *state, err)
 		}
 		return err
 	case "version":
