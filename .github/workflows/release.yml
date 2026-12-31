@@ -17,26 +17,23 @@ env:
 jobs:
   prepare:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write # A publisher can see unfinished drafts in the release list.
     outputs:
       published: ${{ steps.check.outputs.published }}
     steps:
       - id: check
         name: Check whether this version is already published
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if draft=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$VERSION" --jq .draft 2>&1); then
-            if [[ "$draft" != false ]]; then
-              echo "Check the existing draft release before retrying." >&2
-              exit 1
-            fi
-            echo "published=true" >> "$GITHUB_OUTPUT"
-          elif [[ "$draft" == *"HTTP 404"* ]]; then
-            echo "published=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "$draft" >&2
-            exit 1
-          fi
+          published=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -r --arg tag "$VERSION" '
+              [.[][] | select(.tag_name == $tag)] |
+              if any(.[]; .draft) then error("Check the existing draft release before retrying.")
+              else length > 0 end')
+          echo "published=$published" >> "$GITHUB_OUTPUT"
 
   release:
     needs: prepare
