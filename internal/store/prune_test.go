@@ -226,6 +226,10 @@ func seedPruneFixture(t *testing.T, s *Store, before, now time.Time, eligible in
 			{ID: "ins-keep-ending", State: api.InstanceEnding, CreatedAt: oldTime},
 			{ID: "ins-keep-created-eq", State: api.InstanceGone, CreatedAt: before},
 			{ID: "ins-keep-created-new", State: api.InstanceGone, CreatedAt: before.Add(time.Second)},
+			{ID: "ins-keep-finished-eq", State: api.InstanceGone, CreatedAt: oldTime, FinishedAt: before},
+			{ID: "ins-keep-finished-new", State: api.InstanceGone, CreatedAt: oldTime, FinishedAt: before.Add(time.Second)},
+			{ID: "ins-keep-gone-eq", State: api.InstanceGone, CreatedAt: oldTime, FinishedAt: oldTime, GoneAt: before},
+			{ID: "ins-keep-gone-new", State: api.InstanceGone, CreatedAt: oldTime, FinishedAt: oldTime, GoneAt: before.Add(time.Second)},
 		}
 		for _, ins := range keepInstances {
 			if err := instances.put(t.Context(), s, q, ins); err != nil {
@@ -289,7 +293,7 @@ func assertRetainedOnly(t *testing.T, s *Store) {
 	t.Helper()
 	checks := map[string][]string{
 		"jobs":        {"job-keep-finished-eq", "job-keep-finished-new", "job-keep-queued", "job-keep-queued-eq", "job-keep-running"},
-		"instances":   {"ins-keep-created-eq", "ins-keep-created-new", "ins-keep-ending", "ins-keep-running"},
+		"instances":   {"ins-keep-created-eq", "ins-keep-created-new", "ins-keep-ending", "ins-keep-finished-eq", "ins-keep-finished-new", "ins-keep-gone-eq", "ins-keep-gone-new", "ins-keep-running"},
 		"join_tokens": {"jt-keep-eq", "jt-keep-new"},
 		"sessions":    {"ses-keep-eq", "ses-keep-new"},
 		"tokens":      {"tok-keep"},
@@ -324,17 +328,21 @@ func TestPruneBatchesAndRetention(t *testing.T) {
 	}
 	wantQueries := map[string]string{
 		"jobs":        "DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE state = ? AND queued_at < ? AND finished_at < ? LIMIT ?) AND state = ? AND queued_at < ? AND finished_at < ?",
-		"instances":   "DELETE FROM instances WHERE id IN (SELECT id FROM instances WHERE state = ? AND leftover = 0 AND created_at < ? LIMIT ?) AND state = ? AND leftover = 0 AND created_at < ?",
 		"join_tokens": "DELETE FROM join_tokens WHERE id IN (SELECT id FROM join_tokens WHERE expires_at < ? LIMIT ?) AND expires_at < ?",
 		"sessions":    "DELETE FROM sessions WHERE id IN (SELECT id FROM sessions WHERE expires_at < ? LIMIT ?) AND expires_at < ?",
 	}
 	byTable := map[string][]int64{}
+	var instanceRows []int64
 	for _, d := range deletes {
 		if !d.inTx {
 			t.Errorf("DELETE ran outside transaction: %s", d.query)
 		}
 		if d.rows > pruneBatch {
 			t.Errorf("DELETE affected %d rows (> pruneBatch %d): %s", d.rows, pruneBatch, d.query)
+		}
+		if strings.HasPrefix(d.query, "DELETE FROM instances WHERE state = ? AND leftover = ? AND id IN (") {
+			instanceRows = append(instanceRows, d.rows)
+			continue
 		}
 		matched := ""
 		for table, want := range wantQueries {
@@ -355,19 +363,25 @@ func TestPruneBatchesAndRetention(t *testing.T) {
 			t.Errorf("%s batch rows = %v, want %v", table, byTable[table], wantRows)
 		}
 	}
+	wantInstRows := []int64{pruneBatch, pruneBatch, tail}
+	if !slices.Equal(instanceRows, wantInstRows) {
+		t.Errorf("instances batch rows = %v, want %v", instanceRows, wantInstRows)
+	}
+	// The final instances batch reads the tail eligible rows alongside the kept old-created rows (< pruneBatch),
+	// so it deletes the tail and finishes in 3 transactions without an extra empty pass.
 	if begins != len(deletes) || commits != len(deletes) {
 		t.Errorf("tx counts: begins=%d commits=%d deletes=%d, want all equal", begins, commits, len(deletes))
 	}
 	assertRetainedOnly(t, s)
 
-	// Rerun is idempotent and runs one empty confirmation batch per table.
+	// Rerun is idempotent and runs one empty confirmation batch per pruneTable table plus one instances scan.
 	rec.reset()
 	if err := s.Prune(t.Context(), before); err != nil {
 		t.Fatal(err)
 	}
 	begins, commits, rollbacks, deletes = rec.snapshot()
-	if begins != 4 || commits != 4 || rollbacks != 0 || len(deletes) != 4 {
-		t.Errorf("idempotent rerun tx stats: begins=%d commits=%d rollbacks=%d deletes=%d, want 4/4/0/4", begins, commits, rollbacks, len(deletes))
+	if begins != 4 || commits != 4 || rollbacks != 0 || len(deletes) != 3 {
+		t.Errorf("idempotent rerun tx stats: begins=%d commits=%d rollbacks=%d deletes=%d, want 4/4/0/3", begins, commits, rollbacks, len(deletes))
 	}
 	for _, d := range deletes {
 		if d.rows != 0 {
@@ -425,7 +439,7 @@ func TestPruneCancellation(t *testing.T) {
 		if got, want := countTableRows(t, s, "jobs"), eligible-pruneBatch+5; got != want {
 			t.Fatalf("jobs after cancel = %d, want %d", got, want)
 		}
-		if got, want := countTableRows(t, s, "instances"), eligible+4; got != want {
+		if got, want := countTableRows(t, s, "instances"), eligible+8; got != want {
 			t.Fatalf("instances after cancel = %d, want %d", got, want)
 		}
 		if got, want := countTableRows(t, s, "join_tokens"), eligible+2; got != want {
@@ -465,8 +479,8 @@ func TestPruneCancellation(t *testing.T) {
 		if got := countTableRows(t, s, "jobs"); got != 5 {
 			t.Fatalf("jobs after cancel = %d, want 5", got)
 		}
-		if got := countTableRows(t, s, "instances"); got != 4 {
-			t.Fatalf("instances after cancel = %d, want 4", got)
+		if got := countTableRows(t, s, "instances"); got != 8 {
+			t.Fatalf("instances after cancel = %d, want 8", got)
 		}
 		if got, want := countTableRows(t, s, "join_tokens"), eligible-pruneBatch+2; got != want {
 			t.Fatalf("join_tokens after cancel = %d, want %d", got, want)
@@ -656,4 +670,63 @@ func TestPrunePostgresLive(t *testing.T) {
 		t.Fatalf("idempotent rerun: %v", err)
 	}
 	assertRetainedOnly(t, s)
+}
+
+func TestPruneInstancesSkipsRecentlyEndedAcrossBatches(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	before := now.Add(-30 * 24 * time.Hour)
+	old := before.Add(-2 * time.Hour)
+	rec := &pruneRecorder{}
+	s, _ := openRecordedSQLite(t, rec)
+	s.SetNow(func() time.Time { return now })
+
+	ctx := t.Context()
+	// More than one batch of old-created instances whose FinishedAt/GoneAt are still retained.
+	keepCount := pruneBatch + 10
+	for i := range keepCount {
+		ins := &Instance{
+			ID:        fmt.Sprintf("ins-stay-%04d", i),
+			State:     api.InstanceGone,
+			CreatedAt: old.Add(time.Duration(i) * time.Millisecond),
+		}
+		if i%2 == 0 {
+			ins.FinishedAt = before.Add(time.Minute)
+		} else {
+			ins.GoneAt = before.Add(time.Minute)
+		}
+		if err := s.PutInstance(ctx, ins); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Eligible instances placed after the retained ones by created_at.
+	dropCreated := old.Add(time.Duration(keepCount+10) * time.Millisecond)
+	for _, ins := range []*Instance{
+		{ID: "ins-drop-legacy", State: api.InstanceGone, CreatedAt: dropCreated},
+		{ID: "ins-drop-ended", State: api.InstanceGone, CreatedAt: dropCreated, FinishedAt: before.Add(-time.Hour), GoneAt: before.Add(-time.Millisecond)},
+		{ID: "ins-drop-tz", State: api.InstanceGone, CreatedAt: dropCreated, FinishedAt: before.Add(-time.Hour).In(time.FixedZone("JST", 9*3600))},
+		{ID: "ins-keep-leftover", State: api.InstanceGone, Runner: "r1", CreatedAt: dropCreated, FinishedAt: before.Add(-time.Hour)},
+		{ID: "ins-keep-boundary", State: api.InstanceGone, CreatedAt: dropCreated, FinishedAt: before.Add(-time.Hour), GoneAt: before},
+	} {
+		if err := s.PutInstance(ctx, ins); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := s.Prune(ctx, before); err != nil {
+		t.Fatal(err)
+	}
+	remaining := tableIDs(t, s, "instances")
+	if got, want := len(remaining), keepCount+2; got != want {
+		t.Fatalf("remaining count = %d, want %d", got, want)
+	}
+	for _, id := range []string{"ins-drop-legacy", "ins-drop-ended", "ins-drop-tz"} {
+		if slices.Contains(remaining, id) {
+			t.Errorf("expected %s to be pruned", id)
+		}
+	}
+	for _, id := range []string{"ins-keep-leftover", "ins-keep-boundary"} {
+		if !slices.Contains(remaining, id) {
+			t.Errorf("expected %s to be kept", id)
+		}
+	}
 }

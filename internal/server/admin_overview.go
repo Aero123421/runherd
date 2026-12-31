@@ -27,19 +27,56 @@ func (a adminAPI) overview(r *http.Request, who auth.Identity) (any, error) {
 	if out.Targets, err = a.targetList(ctx, v); err != nil {
 		return nil, err
 	}
-	for _, t := range out.Targets {
-		out.Queued += t.Queued
-		out.Running += t.Running
+	running := map[string]int{}
+	for _, i := range a.fleet.Instances(nil) {
+		if i.JobID != "" && i.State == api.InstanceRunning && !i.RunnerDone {
+			running[i.TargetID]++
+		}
 	}
-	jobs, err := a.singleJobs(ctx, v, store.JobFilter{States: []api.JobState{api.JobQueued, api.JobAssigned, api.JobRunning}, Limit: 1000})
-	if err != nil {
-		return nil, err
+	for k := range out.Targets {
+		out.Targets[k].Running = running[out.Targets[k].ID]
+		out.Queued += out.Targets[k].Queued
+		out.Running += out.Targets[k].Running
 	}
-	for _, j := range jobs {
-		if j.State != api.JobRunning {
-			out.Queued++
-		} else if i, ok := a.fleet.Instance(j.InstanceID); ok && i.State == api.InstanceRunning {
-			out.Running++
+	var singleRepos []string
+	for _, name := range v.who.Targets {
+		if strings.Contains(name, "/") {
+			singleRepos = append(singleRepos, name)
+		}
+	}
+	if len(singleRepos) > 0 {
+		counts, err := a.db.CountRepoJobs(ctx, singleRepos)
+		if err != nil {
+			return nil, err
+		}
+		targetBySet := map[string]string{}
+		for targetID, sets := range v.sets {
+			for _, set := range sets {
+				targetBySet[set.ID] = targetID
+			}
+		}
+		visible := func(scaleSetID string) bool {
+			targetID := targetBySet[scaleSetID]
+			if targetID == "" {
+				return true
+			}
+			if v.targets[targetID] != nil {
+				return false
+			}
+			return v.all[targetID] == nil || !v.all[targetID].Gone
+		}
+		for setID, n := range counts.Queued {
+			if visible(setID) {
+				out.Queued += n
+			}
+		}
+		for _, j := range counts.Running {
+			if !visible(j.ScaleSetID) {
+				continue
+			}
+			if i, ok := a.fleet.Instance(j.InstanceID); ok && i.State == api.InstanceRunning && !i.RunnerDone {
+				out.Running++
+			}
 		}
 	}
 	cache, err := a.cacheFor(ctx, who)
@@ -192,6 +229,9 @@ func (a adminAPI) stuckJobs(ctx context.Context, v *adminView) ([]api.Problem, e
 	}
 	var out []api.Problem
 	for id := range v.targets {
+		if v.targets[id].Gone {
+			continue
+		}
 		for _, set := range v.sets[id] {
 			n := counts[set.ID][api.JobQueued] + counts[set.ID][api.JobAssigned]
 			if n == 0 {

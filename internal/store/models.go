@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -383,7 +384,10 @@ func (s *Store) PutJob(ctx context.Context, j *Job) error { return jobs.put(ctx,
 
 // CountJobs counts jobs that are not completed, by scale set and state.
 func (s *Store) CountJobs(ctx context.Context) (map[string]map[api.JobState]int, error) {
-	rows, err := s.db.QueryContext(ctx, s.sql("SELECT scale_set_id, state, COUNT(*) FROM jobs WHERE state <> ? GROUP BY scale_set_id, state"), string(api.JobCompleted))
+	rows, err := s.db.QueryContext(ctx,
+		s.sql("SELECT scale_set_id, state, COUNT(*) FROM jobs WHERE state IN (?, ?, ?) GROUP BY scale_set_id, state"),
+		string(api.JobQueued), string(api.JobAssigned), string(api.JobRunning),
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -401,6 +405,100 @@ func (s *Store) CountJobs(ctx context.Context) (map[string]map[api.JobState]int,
 		out[set][api.JobState(state)] = n
 	}
 	return out, rows.Err()
+}
+
+// RepoJobCounts summarizes open jobs for a set of repositories without a row limit.
+type RepoJobCounts struct {
+	// Queued counts queued and assigned jobs by scale set ID.
+	Queued map[string]int
+	// Running lists distinct running (scale_set_id, instance_id) pairs.
+	Running []RepoRunningJob
+}
+
+// RepoRunningJob identifies a running job's scale set and VM.
+type RepoRunningJob struct {
+	ScaleSetID string
+	InstanceID string
+}
+
+const repoQueryChunk = 500
+
+// CountRepoJobs counts queued/assigned jobs and lists running VM references for
+// the named repositories (case-insensitive, deduplicated) without capping rows.
+func (s *Store) CountRepoJobs(ctx context.Context, repos []string) (RepoJobCounts, error) {
+	out := RepoJobCounts{Queued: map[string]int{}}
+	seenRepo := make(map[string]bool, len(repos))
+	norm := make([]string, 0, len(repos))
+	for _, r := range repos {
+		key := strings.ToLower(r)
+		if key == "" || seenRepo[key] {
+			continue
+		}
+		seenRepo[key] = true
+		norm = append(norm, key)
+	}
+	seenRunning := map[RepoRunningJob]bool{}
+	for start := 0; start < len(norm); start += repoQueryChunk {
+		chunk := norm[start:min(start+repoQueryChunk, len(norm))]
+		in := marks(len(chunk))
+
+		qArgs := make([]any, 0, 2+len(chunk))
+		qArgs = append(qArgs, string(api.JobQueued), string(api.JobAssigned))
+		for _, r := range chunk {
+			qArgs = append(qArgs, r)
+		}
+		rows, err := s.db.QueryContext(ctx,
+			s.sql("SELECT scale_set_id, COUNT(*) FROM jobs WHERE state IN (?, ?) AND LOWER(repo) IN ("+in+") GROUP BY scale_set_id"),
+			qArgs...,
+		)
+		if err != nil {
+			return RepoJobCounts{}, err
+		}
+		for rows.Next() {
+			var setID string
+			var n int
+			if err := rows.Scan(&setID, &n); err != nil {
+				rows.Close()
+				return RepoJobCounts{}, err
+			}
+			out.Queued[setID] += n
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return RepoJobCounts{}, err
+		}
+		rows.Close()
+
+		rArgs := make([]any, 0, 1+len(chunk))
+		rArgs = append(rArgs, string(api.JobRunning))
+		for _, r := range chunk {
+			rArgs = append(rArgs, r)
+		}
+		rows, err = s.db.QueryContext(ctx,
+			s.sql("SELECT DISTINCT scale_set_id, instance_id FROM jobs WHERE state = ? AND LOWER(repo) IN ("+in+") AND instance_id <> ''"),
+			rArgs...,
+		)
+		if err != nil {
+			return RepoJobCounts{}, err
+		}
+		for rows.Next() {
+			var item RepoRunningJob
+			if err := rows.Scan(&item.ScaleSetID, &item.InstanceID); err != nil {
+				rows.Close()
+				return RepoJobCounts{}, err
+			}
+			if !seenRunning[item] {
+				seenRunning[item] = true
+				out.Running = append(out.Running, item)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return RepoJobCounts{}, err
+		}
+		rows.Close()
+	}
+	return out, nil
 }
 
 // Instances.
@@ -439,8 +537,9 @@ func (s *Store) Prune(ctx context.Context, before time.Time) error {
 	if err := s.pruneTable(ctx, jobs.name, "state = ? AND queued_at < ? AND finished_at < ?", string(api.JobCompleted), ms(before), ms(before)); err != nil {
 		return err
 	}
-	// The worker still needs the runner name until GitHub confirms removal.
-	if err := s.pruneTable(ctx, instances.name, "state = ? AND leftover = 0 AND created_at < ?", string(api.InstanceGone), ms(before)); err != nil {
+	// The worker still needs the runner name until GitHub confirms removal,
+	// and retention follows the latest lifecycle timestamp rather than creation.
+	if err := s.pruneInstances(ctx, before); err != nil {
 		return err
 	}
 	now := ms(s.now())
@@ -448,6 +547,109 @@ func (s *Store) Prune(ctx context.Context, before time.Time) error {
 		return err
 	}
 	return s.pruneTable(ctx, sessions.name, "expires_at < ?", now)
+}
+
+func instanceEndedBefore(doc string, cutoff int64) (bool, error) {
+	var times struct {
+		CreatedAt  time.Time
+		FinishedAt time.Time
+		GoneAt     time.Time
+	}
+	if err := json.Unmarshal([]byte(doc), &times); err != nil {
+		return false, err
+	}
+	last := times.CreatedAt
+	if !times.FinishedAt.IsZero() && times.FinishedAt.After(last) {
+		last = times.FinishedAt
+	}
+	if !times.GoneAt.IsZero() && times.GoneAt.After(last) {
+		last = times.GoneAt
+	}
+	return ms(last) < cutoff, nil
+}
+
+// pruneInstances deletes gone, non-leftover instances whose latest known
+// timestamp (CreatedAt, FinishedAt, GoneAt) is strictly before before.
+// It scans in bounded keyset batches so rows retained due to a recent finish or
+// gone time do not stall progress.
+func (s *Store) pruneInstances(ctx context.Context, before time.Time) error {
+	cutoff := ms(before)
+	var cursorAt int64
+	var cursorID string
+	hasCursor := false
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		done := false
+		err := s.tx(ctx, func(q querier) error {
+			where := "state = ? AND leftover = 0 AND created_at < ?"
+			args := []any{string(api.InstanceGone), cutoff}
+			if hasCursor {
+				where += " AND (created_at > ? OR (created_at = ? AND id > ?))"
+				args = append(args, cursorAt, cursorAt, cursorID)
+			}
+			query := "SELECT id, doc, created_at FROM instances WHERE " + where + " ORDER BY created_at, id LIMIT ?"
+			if s.postgres {
+				query += " FOR UPDATE"
+			}
+			args = append(args, pruneBatch)
+			rows, err := q.QueryContext(ctx, s.sql(query), args...)
+			if err != nil {
+				return s.wrap(err)
+			}
+			scanned := 0
+			var toDelete []string
+			var lastAt int64
+			var lastID string
+			for rows.Next() {
+				var rowID, doc string
+				var createdAt int64
+				if err := rows.Scan(&rowID, &doc, &createdAt); err != nil {
+					rows.Close()
+					return s.wrap(err)
+				}
+				scanned++
+				lastAt, lastID = createdAt, rowID
+				drop, err := instanceEndedBefore(doc, cutoff)
+				if err != nil {
+					rows.Close()
+					return fmt.Errorf("instance %s: %w", rowID, err)
+				}
+				if drop {
+					toDelete = append(toDelete, rowID)
+				}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return s.wrap(err)
+			}
+			rows.Close()
+			if len(toDelete) > 0 {
+				delArgs := make([]any, 0, 2+len(toDelete))
+				delArgs = append(delArgs, string(api.InstanceGone), 0)
+				for _, rowID := range toDelete {
+					delArgs = append(delArgs, rowID)
+				}
+				delSQL := s.sql("DELETE FROM instances WHERE state = ? AND leftover = ? AND id IN (" + marks(len(toDelete)) + ")")
+				if _, err := q.ExecContext(ctx, delSQL, delArgs...); err != nil {
+					return s.wrap(err)
+				}
+			}
+			if scanned < pruneBatch {
+				done = true
+				return nil
+			}
+			cursorAt, cursorID, hasCursor = lastAt, lastID, true
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if done {
+			return nil
+		}
+	}
 }
 
 func (s *Store) pruneTable(ctx context.Context, name, where string, args ...any) error {

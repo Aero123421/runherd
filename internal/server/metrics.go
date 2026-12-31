@@ -214,14 +214,14 @@ func (m metricsNow) stored(ctx context.Context, ch chan<- prometheus.Metric) err
 
 	// Old days are dropped after some months, and a sum over all of them would
 	// then shrink.
-	cache, err := m.db.CacheSummary(ctx, 1)
+	entries, bytes, hits, misses, err := m.db.CacheTotals(ctx, 1)
 	if err != nil {
 		return err
 	}
-	metricsEntries.send(ch, float64(cache.Entries))
-	metricsBytes.send(ch, float64(cache.Bytes))
-	metricsHits.send(ch, float64(cache.Hits))
-	metricsMisses.send(ch, float64(cache.Misses))
+	metricsEntries.send(ch, float64(entries))
+	metricsBytes.send(ch, float64(bytes))
+	metricsHits.send(ch, float64(hits))
+	metricsMisses.send(ch, float64(misses))
 
 	images, err := m.db.Images(ctx)
 	if err != nil {

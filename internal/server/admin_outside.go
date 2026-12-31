@@ -4,7 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"net"
 	"net/http"
+	"net/url"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,7 +21,11 @@ import (
 type adminOutside struct {
 	count func(code string) // "2xx" and so on, or "error" without an answer
 
-	mu    sync.Mutex
+	mu     sync.Mutex
+	clocks map[string]*adminClock // keyed by normalized host
+}
+
+type adminClock struct {
 	off   int           // answers in a row that had another time
 	ahead time.Duration // by how much our clock is ahead, in the last one
 	since time.Time
@@ -47,43 +56,75 @@ func (o adminWatched) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	o.count(fmt.Sprintf("%dxx", resp.StatusCode/100))
 	if date, err := http.ParseTime(resp.Header.Get("Date")); err == nil {
-		o.compare(date, sent, time.Now())
+		o.compareHost(adminClockHost(r.URL), date, sent, time.Now())
 	}
 	return resp, nil
+}
+
+func adminClockHost(u *url.URL) string {
+	if u == nil || u.Host == "" {
+		return ""
+	}
+	h := strings.ToLower(u.Host)
+	if host, port, err := net.SplitHostPort(h); err == nil {
+		if (strings.EqualFold(u.Scheme, "https") && port == "443") || (strings.EqualFold(u.Scheme, "http") && port == "80") {
+			if strings.Contains(host, ":") {
+				return "[" + host + "]"
+			}
+			return host
+		}
+	}
+	return h
 }
 
 // compare notes when the date of an answer cannot be right. It was written at
 // some time between sent and received, which is long for some requests.
 func (o *adminOutside) compare(date, sent, received time.Time) {
+	o.compareHost("", date, sent, received)
+}
+
+func (o *adminOutside) compareHost(host string, date, sent, received time.Time) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	var ahead time.Duration
 	switch {
 	case date.Before(sent.Add(-adminClockTolerance)):
-		o.ahead = sent.Sub(date)
+		ahead = sent.Sub(date)
 	case date.After(received.Add(adminClockTolerance)):
-		o.ahead = received.Sub(date)
+		ahead = received.Sub(date)
 	default:
-		o.off = 0
+		delete(o.clocks, host)
 		return
 	}
-	if o.off == 0 {
-		o.since = received.UTC()
+	if o.clocks == nil {
+		o.clocks = map[string]*adminClock{}
 	}
-	o.off++
+	c := o.clocks[host]
+	if c == nil {
+		c = &adminClock{since: received.UTC()}
+		o.clocks[host] = c
+	}
+	c.ahead = ahead
+	c.off++
 }
 
 func (o *adminOutside) problems() []api.Problem {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.off < adminClockAnswers {
-		return nil
+	var out []api.Problem
+	for _, host := range slices.Sorted(maps.Keys(o.clocks)) {
+		c := o.clocks[host]
+		if c.off < adminClockAnswers {
+			continue
+		}
+		how := "ahead"
+		if c.ahead < 0 {
+			how = "behind"
+		}
+		out = append(out, api.Problem{
+			Subject: "clock", Message: fmt.Sprintf("The clock of this server is %v %s of GitHub's.", c.ahead.Abs().Round(time.Second), how), Since: c.since,
+			Fix: "Turn on time synchronization on this server. GitHub refuses the App when the clocks differ too much, and certificates seem invalid.",
+		})
 	}
-	how := "ahead"
-	if o.ahead < 0 {
-		how = "behind"
-	}
-	return []api.Problem{{
-		Subject: "clock", Message: fmt.Sprintf("The clock of this server is %v %s of GitHub's.", o.ahead.Abs().Round(time.Second), how), Since: o.since,
-		Fix: "Turn on time synchronization on this server. GitHub refuses the App when the clocks differ too much, and certificates seem invalid.",
-	}}
+	return out
 }
