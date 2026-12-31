@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -134,8 +135,14 @@ func TestDeleteIfUnchanged(t *testing.T) {
 func TestDemoteOldSkipsWhenNoHDDOrFull(t *testing.T) {
 	t.Parallel()
 
-	t.Run("SSD-only tidy and demoteOld do not open old blobs", func(t *testing.T) {
-		t.Parallel()
+	run := func(name string, test func(*testing.T)) {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, test)
+		})
+	}
+
+	run("SSD-only tidy and demoteOld do not open old blobs", func(t *testing.T) {
 		dir := t.TempDir()
 		now := time.Unix(1_700_000_000, 0)
 		var logs bytes.Buffer
@@ -144,10 +151,11 @@ func TestDemoteOldSkipsWhenNoHDDOrFull(t *testing.T) {
 			logTo(&logs)(s)
 		}, ssd(dir, 64*mib))
 		d := add(t, s, content(1, 2*mib))
+		// Wait for the background rename before replacing the file. A second
+		// settleAll could see an empty queue while the first is still working.
+		synctest.Wait()
 		now = now.Add(s.o.DemoteAfter + time.Hour)
 
-		// Settle first so the background settler does not rename the file concurrently.
-		s.settleAll(s.tiers[0])
 		s.mu.Lock()
 		pName := s.blobs[d].ssd.name()
 		s.mu.Unlock()
@@ -181,21 +189,20 @@ func TestDemoteOldSkipsWhenNoHDDOrFull(t *testing.T) {
 		}
 	})
 
-	t.Run("full HDD skips blobs without HDD peer without opening them", func(t *testing.T) {
-		t.Parallel()
+	run("full HDD skips blobs without HDD peer without opening them", func(t *testing.T) {
 		fast, slow := t.TempDir(), t.TempDir()
 		now := time.Unix(1_700_000_000, 0)
 		s, _ := open(t, func(s *Store) {
 			s.now = func() time.Time { return now }
 		}, ssd(fast, 64*mib), hdd(slow, 4*mib))
 		d := add(t, s, content(2, 2*mib))
+		synctest.Wait()
 		// Fill the HDD past its 90% threshold so no new demotion fits.
 		s.mu.Lock()
 		s.tiers[1].used = s.tiers[1].limit
 		s.mu.Unlock()
 		now = now.Add(s.o.DemoteAfter + time.Hour)
 
-		s.settleAll(s.tiers[0])
 		s.mu.Lock()
 		pName := s.blobs[d].ssd.name()
 		s.mu.Unlock()
@@ -213,8 +220,7 @@ func TestDemoteOldSkipsWhenNoHDDOrFull(t *testing.T) {
 		}
 	})
 
-	t.Run("full HDD still drops SSD copy when HDD peer already exists", func(t *testing.T) {
-		t.Parallel()
+	run("full HDD still drops SSD copy when HDD peer already exists", func(t *testing.T) {
 		fast, slow := t.TempDir(), t.TempDir()
 		now := time.Unix(1_700_000_000, 0)
 		s, _ := open(t, func(s *Store) {
@@ -226,6 +232,7 @@ func TestDemoteOldSkipsWhenNoHDDOrFull(t *testing.T) {
 		ssdPlace := s.blobs[d].ssd
 		s.mu.Unlock()
 		check(t, s.demote(t.Context(), ssdPlace, false))
+		synctest.Wait()
 		// Mark HDD full so no new blob would fit, while d already has an HDD copy.
 		s.mu.Lock()
 		s.tiers[1].used = s.tiers[1].limit
@@ -243,8 +250,7 @@ func TestDemoteOldSkipsWhenNoHDDOrFull(t *testing.T) {
 		}
 	})
 
-	t.Run("partial HDD room skips oversized blob and demotes fitting blob", func(t *testing.T) {
-		t.Parallel()
+	run("partial HDD room skips oversized blob and demotes fitting blob", func(t *testing.T) {
 		fast, slow := t.TempDir(), t.TempDir()
 		now := time.Unix(1_700_000_000, 0)
 		s, _ := open(t, func(s *Store) {
@@ -252,13 +258,13 @@ func TestDemoteOldSkipsWhenNoHDDOrFull(t *testing.T) {
 		}, ssd(fast, 64*mib), hdd(slow, 10*mib))
 		big := add(t, s, content(4, 4*mib))
 		small := add(t, s, content(5, 2*mib))
+		synctest.Wait()
 		// Leave only 3 MiB below the 90% (9 MiB) mark.
 		s.mu.Lock()
 		s.tiers[1].used = 6 * mib
 		s.mu.Unlock()
 		now = now.Add(s.o.DemoteAfter + time.Hour)
 
-		s.settleAll(s.tiers[0])
 		s.mu.Lock()
 		bigName := s.blobs[big].ssd.name()
 		s.mu.Unlock()
