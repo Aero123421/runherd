@@ -1349,3 +1349,63 @@ func TestCacheStatsUTCDayBoundary(t *testing.T) {
 		}
 	})
 }
+
+func TestCacheLookupOnlyCounts(t *testing.T) {
+	t.Parallel()
+	cacheTest(t, func(t *testing.T, s *cacheServer) {
+		ctx := t.Context()
+		one, token := s.cacheMachine("one", ""), s.github.Token(t, nil)
+		vm := one.confirmed(cachePush("my-org/site", "1001"))
+		one.save(vm, token, "deps-1", "payload")
+
+		probe := func(key string) (api.CacheLookupResponse, error) {
+			var out api.CacheLookupResponse
+			_, err := one.Do(ctx, http.MethodPost, "/agent/v1/cache/lookup",
+				api.CacheLookupRequest{Instance: vm, Kind: api.CacheActions, RuntimeToken: api.Secret(token), Keys: []string{key}, Version: "v", LookupOnly: true}, &out)
+			return out, err
+		}
+
+		// Metadata-only probes return hit/miss accurately without counting.
+		if got, err := probe("deps-1"); err != nil || got.Entry == nil || got.Entry.Key != "deps-1" {
+			t.Fatalf("probe hit = %+v, %v", got, err)
+		}
+		if got, err := probe("missing"); err != nil || got.Entry != nil {
+			t.Fatalf("probe miss = %+v, %v", got, err)
+		}
+		s.cache.write(ctx, s.Server)
+		if n := s.counted(); n != (store.CacheCount{Hits: 0, Misses: 0}) {
+			t.Fatalf("after probes only: counted %+v, want {Hits:0 Misses:0}", n)
+		}
+
+		// Two-phase restore: probe then real lookup counts exactly once.
+		if got, err := probe("deps-1"); err != nil || got.Entry == nil {
+			t.Fatalf("second probe hit = %+v, %v", got, err)
+		}
+		one.finds("restore after probe", vm, token, "payload", "deps-1")
+		if got, err := probe("missing"); err != nil || got.Entry != nil {
+			t.Fatalf("second probe miss = %+v, %v", got, err)
+		}
+		one.finds("lookup after probe miss", vm, token, "", "missing")
+		s.cache.write(ctx, s.Server)
+		if n := s.counted(); n != (store.CacheCount{Hits: 1, Misses: 1}) {
+			t.Fatalf("after two-phase lookups: counted %+v, want {Hits:1 Misses:1}", n)
+		}
+
+		// Backward compatibility: omitting lookup_only counts normally.
+		var rawOut api.CacheLookupResponse
+		_, err := one.Do(ctx, http.MethodPost, "/agent/v1/cache/lookup", map[string]any{
+			"instance":      vm,
+			"kind":          api.CacheActions,
+			"runtime_token": token,
+			"keys":          []string{"deps-1"},
+			"version":       "v",
+		}, &rawOut)
+		if err != nil || rawOut.Entry == nil {
+			t.Fatalf("legacy lookup = %+v, %v", rawOut, err)
+		}
+		s.cache.write(ctx, s.Server)
+		if n := s.counted(); n != (store.CacheCount{Hits: 2, Misses: 1}) {
+			t.Fatalf("after legacy lookup: counted %+v, want {Hits:2 Misses:1}", n)
+		}
+	})
+}

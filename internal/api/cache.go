@@ -58,6 +58,9 @@ type CacheLookupRequest struct {
 	// entry first, exactly as actions/cache documents it.
 	Keys    []string `json:"keys"`
 	Version string   `json:"version"`
+	// LookupOnly marks a metadata-only probe that will not transfer bytes and
+	// must not be counted in cache hit/miss statistics.
+	LookupOnly bool `json:"lookup_only,omitempty"`
 }
 
 // CacheLookupResponse has a nil Entry on a miss.

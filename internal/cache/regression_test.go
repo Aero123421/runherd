@@ -3,6 +3,7 @@ package cache
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -183,6 +184,99 @@ func TestAzureDuplicateBlockOverwrite(t *testing.T) {
 			t.Errorf("leaked room=%v extra=%v", v.room, v.extra)
 		}
 	})
+
+	t.Run("duplicate retry keeps extra budget separate from room", func(t *testing.T) {
+		t.Parallel()
+		const mib = 1 << 20
+		s := newServer()
+		s.max = 20 * mib
+		m := newMachineWith(t, s, nil, config.Tier{Kind: "ssd", Max: 100 * mib})
+		const most = 25 * mib
+
+		addrA := m.create("a")
+		aFirst := bytes.Repeat([]byte("A"), 20*mib)
+		aSecond := bytes.Repeat([]byte("B"), 20*mib)
+		if st := m.putBlock(addrA, jsBlockID(0), aFirst); st != http.StatusCreated {
+			t.Fatal(st)
+		}
+
+		// Hold a 20 MiB duplicate retry in flight on upload A.
+		conn := m.begin(addrA, jsBlockID(0), aSecond[:10*mib], len(aSecond))
+		defer conn.Close()
+		v := m.vm(guestVM)
+		eventually(t, "duplicate retry in flight", func() bool {
+			v.mu.Lock()
+			defer v.mu.Unlock()
+			return v.extra[""] == 20*mib
+		})
+		v.mu.Lock()
+		roomDuring, extraDuring := v.room[""], v.extra[""]
+		v.mu.Unlock()
+		if roomDuring != 20*mib || extraDuring != 20*mib {
+			t.Fatalf("during retry: room=%d extra=%d, want 20MiB each", roomDuring, extraDuring)
+		}
+
+		// Concurrent upload B using the remaining 5 MiB of room must succeed.
+		addrB := m.create("b")
+		bFirst := bytes.Repeat([]byte("C"), 5*mib)
+		bSecond := bytes.Repeat([]byte("D"), 5*mib)
+		if st := m.putBlock(addrB, jsBlockID(0), bFirst); st != http.StatusCreated {
+			t.Fatalf("concurrent upload B rejected: %d", st)
+		}
+		v.mu.Lock()
+		roomWithB, extraWithB := v.room[""], v.extra[""]
+		v.mu.Unlock()
+		if roomWithB != most || extraWithB != 20*mib {
+			t.Fatalf("with B: room=%d extra=%d, want room=%d extra=%d", roomWithB, extraWithB, most, 20*mib)
+		}
+
+		// Strict room ceiling is still enforced.
+		addrC := m.create("c")
+		if st := m.putBlock(addrC, jsBlockID(0), []byte("x")); st != http.StatusBadRequest {
+			t.Fatalf("upload C above room ceiling: got %d, want 400", st)
+		}
+
+		// Strict extra ceiling is still enforced.
+		uB := client{vm: v, kind: api.CacheActions}.find("b", "v")
+		if err := uB.occupyExtra(m.blobs, 5*mib+1); err == nil {
+			uB.releaseExtra(5*mib + 1)
+			t.Fatal("occupyExtra exceeded ceiling")
+		}
+		// A 5 MiB duplicate retry on B fits exactly in the remaining extra budget.
+		if st := m.putBlock(addrB, jsBlockID(0), bSecond); st != http.StatusCreated {
+			t.Fatalf("duplicate retry on B within extra ceiling: %d", st)
+		}
+
+		// Finish upload A's duplicate retry and finalize both A and B.
+		if _, err := conn.Write(aSecond[10*mib:]); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatalf("reading duplicate retry response: %v", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("duplicate retry status: %d", resp.StatusCode)
+		}
+		for _, tc := range []struct {
+			key, addr string
+			want      []byte
+		}{{"a", addrA, aSecond}, {"b", addrB, bSecond}} {
+			if st, body := m.putList(tc.addr, jsBlockID(0)); st != http.StatusCreated {
+				t.Fatalf("%s blocklist: %d %s", tc.key, st, body)
+			}
+			if a := m.finalize(tc.key, len(tc.want)); !a.OK {
+				t.Fatalf("%s finalize: %s", tc.key, a.Message)
+			}
+			equal(t, tc.key, m.restore(tc.key), tc.want)
+		}
+		v.mu.Lock()
+		defer v.mu.Unlock()
+		if len(v.room) != 0 || len(v.extra) != 0 || v.blocks != 0 {
+			t.Errorf("leaked room=%v extra=%v blocks=%d", v.room, v.extra, v.blocks)
+		}
+	})
 }
 
 // TestVersion1ReservedSize verifies B-H21: when GitHub Cache v1 reserves a
@@ -325,9 +419,31 @@ func TestUnauthenticatedRejections(t *testing.T) {
 		t.Fatalf("forged Strict PUT: status=%d close=%v body=%s", resp.StatusCode, resp.Close, body)
 	}
 
-	// Validly signed Strict URL for an ended VM still returns 201 without draining a large body.
+	// Validly signed non-strict URL for an ended VM still fails fast without draining a large body.
+	signedNonStrict := m.create("nonstrict-end", "User-Agent", "actions/cache-6.3.0")
+	// Validly signed Strict URL for an ended VM drains a legitimate large block cleanly.
 	signedStrict := m.create("strict-end", "User-Agent", "buildkit/v0.26")
 	m.Ended(guestVM)
+
+	nsu, _ := url.Parse(signedNonStrict)
+	connNS, err := net.Dial("tcp", nsu.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connNS.Close()
+	_ = connNS.SetDeadline(time.Now().Add(5 * time.Second))
+	fmt.Fprintf(connNS, "PUT %s HTTP/1.1\r\nHost: %s\r\nContent-Length: %d\r\n\r\n", nsu.RequestURI(), nsu.Host, 10<<20)
+	_, _ = connNS.Write(bytes.Repeat([]byte("x"), 1024))
+	respNS, err := http.ReadResponse(bufio.NewReader(connNS), nil)
+	if err != nil {
+		t.Fatalf("ended-VM signed non-strict PUT did not fail fast: %v", err)
+	}
+	respNS.Body.Close()
+	if respNS.StatusCode != http.StatusForbidden || !respNS.Close {
+		t.Fatalf("ended-VM signed non-strict PUT: status=%d close=%v", respNS.StatusCode, respNS.Close)
+	}
+
+	// Send two legitimate 1 MiB (> smallDrain) PUTs on one keep-alive connection.
 	su, _ := url.Parse(signedStrict)
 	conn2, err := net.Dial("tcp", su.Host)
 	if err != nil {
@@ -335,15 +451,31 @@ func TestUnauthenticatedRejections(t *testing.T) {
 	}
 	defer conn2.Close()
 	_ = conn2.SetDeadline(time.Now().Add(5 * time.Second))
-	fmt.Fprintf(conn2, "PUT %s HTTP/1.1\r\nHost: %s\r\nContent-Length: %d\r\n\r\n", su.RequestURI(), su.Host, 10<<20)
-	_, _ = conn2.Write(bytes.Repeat([]byte("x"), 1024))
-	resp2, err := http.ReadResponse(bufio.NewReader(conn2), nil)
-	if err != nil {
-		t.Fatalf("ended-VM signed Strict PUT hung: %v", err)
+	br := bufio.NewReader(conn2)
+	bigBlock := bytes.Repeat([]byte("s"), 1<<20)
+	for i := range 2 {
+		fmt.Fprintf(conn2, "PUT %s HTTP/1.1\r\nHost: %s\r\nContent-Length: %d\r\n\r\n", su.RequestURI(), su.Host, len(bigBlock))
+		if _, err := conn2.Write(bigBlock); err != nil {
+			t.Fatalf("write %d failed: %v", i, err)
+		}
+		resp2, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("ended-VM signed Strict PUT %d reset or failed: %v", i, err)
+		}
+		_, _ = io.Copy(io.Discard, resp2.Body)
+		resp2.Body.Close()
+		if resp2.StatusCode != http.StatusCreated || resp2.Close {
+			t.Fatalf("ended-VM signed Strict PUT %d: status=%d close=%v", i, resp2.StatusCode, resp2.Close)
+		}
 	}
-	resp2.Body.Close()
-	if resp2.StatusCode != http.StatusCreated || !resp2.Close {
-		t.Fatalf("ended-VM signed Strict PUT: status=%d close=%v", resp2.StatusCode, resp2.Close)
+
+	// Oversized validly signed Strict PUT marks Connection: close and bounds reads.
+	overReq := httptest.NewRequest(http.MethodPut, signedStrict, strings.NewReader("short"))
+	overReq.ContentLength = maxDrain + 1
+	overRW := httptest.NewRecorder()
+	m.ServeHTTP(overRW, overReq)
+	if overRW.Code != http.StatusCreated || overRW.Header().Get("Connection") != "close" {
+		t.Fatalf("oversized signed Strict PUT: code=%d conn=%q", overRW.Code, overRW.Header().Get("Connection"))
 	}
 
 	// Unauthenticated S3 path is rate-limited by enter() before checking signature.
@@ -498,6 +630,21 @@ func TestDelayedFinalizeProtectsRereservedUpload(t *testing.T) {
 	}
 }
 
+type recordingLookupServer struct {
+	*fakeServer
+	mu      sync.Mutex
+	lookups []api.CacheLookupRequest
+}
+
+func (s *recordingLookupServer) Do(ctx context.Context, method, path string, in, out any) (bool, error) {
+	if req, ok := in.(api.CacheLookupRequest); ok {
+		s.mu.Lock()
+		s.lookups = append(s.lookups, req)
+		s.mu.Unlock()
+	}
+	return s.fakeServer.Do(ctx, method, path, in, out)
+}
+
 // TestLookupOnlySkipsTransferAndHold verifies B-M42 agent support: requests
 // carrying X-Runherd-Lookup-Only: 1 return metadata without starting a peer
 // transfer or holding the blob in v.held.
@@ -505,7 +652,9 @@ func TestLookupOnlySkipsTransferAndHold(t *testing.T) {
 	t.Parallel()
 	conf := newAgents(t)
 	s := newServer()
+	rec := &recordingLookupServer{fakeServer: s}
 	m := newMachine(t, s, conf())
+	m.o.Server = rec
 	payload := randomBytes(64 << 10)
 	digest := digestOf(payload)
 
@@ -567,6 +716,20 @@ func TestLookupOnlySkipsTransferAndHold(t *testing.T) {
 	}
 	if peerHits.Load() == 0 {
 		t.Fatal("normal lookup did not contact peer")
+	}
+
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if len(rec.lookups) != 4 {
+		t.Fatalf("recorded %d lookups, want 4", len(rec.lookups))
+	}
+	for i := range 3 {
+		if !rec.lookups[i].LookupOnly {
+			t.Errorf("lookup %d: LookupOnly = false, want true", i)
+		}
+	}
+	if rec.lookups[3].LookupOnly {
+		t.Errorf("normal lookup: LookupOnly = true, want false")
 	}
 }
 

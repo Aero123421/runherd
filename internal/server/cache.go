@@ -225,9 +225,13 @@ func (s *Server) cacheLookup(r *http.Request, a *store.Agent) (any, error) {
 		if local {
 			s.fleet.NoteCache(in.Instance, a.ID)
 		}
-		s.cache.count(j.Report.Repository, 1, 0)
+		if !in.LookupOnly {
+			s.cache.count(j.Report.Repository, 1, 0)
+		}
 	case errors.Is(err, store.ErrNotFound):
-		s.cache.count(j.Report.Repository, 0, 1)
+		if !in.LookupOnly {
+			s.cache.count(j.Report.Repository, 0, 1)
+		}
 	default:
 		return nil, err
 	}

@@ -88,7 +88,9 @@ func (c *Cache) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if v == nil {
 		// Only trust Strict after the signature has been verified.
 		if sigOK && r.Method == http.MethodPut && g.Strict {
-			drainSmall(w, r)
+			// The agent may have restarted or the VM ended since signing; drain
+			// legitimate large blocks so the client reads 201 without a reset.
+			drain(w, r)
 			created(w, r)
 			return
 		}
@@ -150,6 +152,9 @@ func drainSmall(w http.ResponseWriter, r *http.Request) {
 
 // drain reads a body that is of no use, up to the most that Azure's SDKs send at once.
 func drain(w http.ResponseWriter, r *http.Request) {
+	if r.Body == nil || r.ContentLength == 0 {
+		return
+	}
 	if r.ContentLength < 0 || r.ContentLength > maxDrain {
 		w.Header().Set("Connection", "close")
 	}
@@ -283,7 +288,7 @@ func (v *vm) holding(digest string) (h *held, ok bool) {
 // lookupOnly finds an entry's metadata without starting a peer transfer or
 // holding the blob. It returns nil on a miss.
 func (c *Cache) lookupOnly(ctx context.Context, j client, keys []string, version string) *api.CacheEntry {
-	e, _ := c.find(ctx, j.vm, api.CacheLookupRequest{Kind: j.kind, RuntimeToken: j.token, Keys: keys, Version: version})
+	e, _ := c.find(ctx, j.vm, api.CacheLookupRequest{Kind: j.kind, RuntimeToken: j.token, Keys: keys, Version: version, LookupOnly: true})
 	return e
 }
 

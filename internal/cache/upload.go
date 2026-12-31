@@ -542,7 +542,7 @@ func (u *upload) occupy(blobs *blob.Store, room int64) error {
 	most := u.roomLimit(blobs)
 	u.vm.mu.Lock()
 	defer u.vm.mu.Unlock()
-	if u.vm.room[u.from]+room-u.room > most {
+	if room-u.room > most-u.vm.room[u.from] {
 		return httpjson.Errorf(api.CodeForbidden, "this job saves too much at the same time")
 	}
 	u.vm.room[u.from] += room - u.room
@@ -554,11 +554,10 @@ func (u *upload) occupyExtra(blobs *blob.Store, size int64) error {
 	most := u.roomLimit(blobs)
 	u.vm.mu.Lock()
 	defer u.vm.mu.Unlock()
-	if u.vm.extra[u.from]+size > most {
+	if size > most-u.vm.extra[u.from] {
 		return httpjson.Errorf(api.CodeForbidden, "this job saves too much at the same time")
 	}
 	u.vm.extra[u.from] += size
-	u.vm.room[u.from] += size
 	return nil
 }
 
@@ -567,9 +566,6 @@ func (u *upload) releaseExtra(size int64) {
 	defer u.vm.mu.Unlock()
 	if u.vm.extra[u.from] -= size; u.vm.extra[u.from] == 0 {
 		delete(u.vm.extra, u.from)
-	}
-	if u.vm.room[u.from] -= size; u.vm.room[u.from] == 0 {
-		delete(u.vm.room, u.from)
 	}
 }
 
