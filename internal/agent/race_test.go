@@ -1178,6 +1178,25 @@ func TestAdoptRetainsUnreadableRecordAndRetriesOrphan(t *testing.T) {
 				t.Fatalf("orphan was not retried/destroyed or Cache.Ended not called, VMs=%d ended=%d", a.VMs(), endedLen)
 			}
 		}
+		// Even after cleanup finishes, a repeated desired ID must return
+		// the terminal status until a sync acknowledges its removal.
+		a.apply(t.Context(), &api.SyncResponse{
+			Revision: "rev-2", Instances: []api.InstanceSpec{{ID: "ins-orphan", BootSeconds: 60}},
+		})
+		req, err = a.request(t.Context())
+		if err != nil || a.VMs() != 0 || len(req.Instances) != 1 || req.Instances[0].Phase != api.PhaseFailed {
+			t.Fatalf("repeated sync revived orphan: req=%+v err=%v", req.Instances, err)
+		}
+		a.apply(t.Context(), &api.SyncResponse{Revision: "rev-3", Instances: []api.InstanceSpec{}})
+		for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			req, err = a.request(t.Context())
+			if err == nil && len(req.Instances) == 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("acknowledged orphan still tracked: req=%+v err=%v", req.Instances, err)
+			}
+		}
 		b.mu.Lock()
 		started := slices.Clone(b.started)
 		destroyed := slices.Clone(b.destroyed)
