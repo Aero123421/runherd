@@ -685,3 +685,16 @@ func TestUISSHForward(t *testing.T) {
 		}
 	}
 }
+
+func TestJobStateDuringRetry(t *testing.T) {
+	for _, state := range []api.JobState{api.JobAssigned, api.JobRunning, api.JobCompleted} {
+		j := api.Job{State: state, Result: "failed"}
+		want := string(state)
+		if state == api.JobCompleted {
+			want = "failed"
+		}
+		if got := jobState(j); got != want {
+			t.Errorf("jobState(%s) = %q, want %q", state, got, want)
+		}
+	}
+}

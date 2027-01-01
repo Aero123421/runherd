@@ -198,6 +198,14 @@ func (c *cli) act(ctx context.Context, path, reason, done string) error {
 	}{true, done}, func() { c.line("%s", done) })
 }
 
+// Older servers may retain a previous attempt's result during a retry.
+func jobState(j api.Job) string {
+	if j.State == api.JobCompleted && j.Result != "" {
+		return j.Result
+	}
+	return string(j.State)
+}
+
 // jobTime says how long a job has been in its state, or how long it took.
 func jobTime(j api.Job) string {
 	switch {
@@ -214,13 +222,13 @@ func jobTime(j api.Job) string {
 func (c *cli) jobs(list []api.Job) {
 	rows := make([][]string, 0, len(list))
 	for _, j := range list {
-		rows = append(rows, []string{j.ID, cmp.Or(j.Result, string(j.State)), jobTime(j), j.Repo, j.Name, j.Label, j.Machine})
+		rows = append(rows, []string{j.ID, jobState(j), jobTime(j), j.Repo, j.Name, j.Label, j.Machine})
 	}
 	c.table("ID STATE TIME REPOSITORY JOB SIZE MACHINE", rows)
 }
 
 func (c *cli) job(j api.JobDetail) {
-	c.line("%s in %s: %s, %s", j.Name, j.Repo, cmp.Or(j.Result, string(j.State)), jobTime(j.Job))
+	c.line("%s in %s: %s, %s", j.Name, j.Repo, jobState(j.Job), jobTime(j.Job))
 	if j.URL != "" {
 		c.line("  %s", j.URL)
 	}
