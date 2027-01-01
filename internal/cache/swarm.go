@@ -173,7 +173,7 @@ func sourceKey(src api.BlobSource) string {
 	return src.Agent + "\n" + src.URL
 }
 
-func (c *Cache) openWithBlacklist(ctx context.Context, digest string, size int64, sources []api.BlobSource, streaming bool, recipeBad map[string]bool) (f *blob.File, from, recipeFrom string, err error) {
+func (c *Cache) openWithBlacklist(ctx context.Context, digest string, size int64, sources []api.BlobSource, streaming bool, recipeBad map[string]bool) (f *blob.File, from string, err error) {
 	if f, err := c.o.Blobs.OpenContext(ctx, digest); err == nil {
 		switch f.Kind() {
 		case "ssd":
@@ -183,21 +183,25 @@ func (c *Cache) openWithBlacklist(ctx context.Context, digest string, size int64
 		default:
 			from = "another machine"
 		}
-		return f, from, "", nil
+		return f, from, nil
 	}
 	if err := context.Cause(ctx); err != nil {
-		return nil, "", "", err
+		return nil, "", err
 	}
 	if c.peerTLS == nil || len(sources) == 0 {
-		return nil, "", "", errors.New("no other machine has it")
+		return nil, "", errors.New("no other machine has it")
 	}
 
-	// Small or single-block blobs bypass recipe/range overhead and use the
+	// Small blobs bypass recipe/range overhead and use the
 	// existing sequential path (exact retry/error semantics, zero extra RTT).
 	// A background copy uses one low-priority stream even for a large
 	// object. Blob transfers run on a separate context from the caller.
 	background := isBackgroundPriority(ctx)
-	if size <= parallelMinSize || background {
+	if size < parallelMinSize || background {
+		sources = slices.DeleteFunc(slices.Clone(sources), func(s api.BlobSource) bool { return s.Partial })
+		if len(sources) == 0 {
+			return nil, "", errors.New("no full source has it")
+		}
 		fctx, cancel := context.WithTimeout(ctx, startTimeout)
 		defer cancel()
 		f, err = c.o.Blobs.Fetch(fctx, digest, size, func(ctx context.Context) (io.ReadCloser, error) {
@@ -206,19 +210,20 @@ func (c *Cache) openWithBlacklist(ctx context.Context, digest string, size int64
 			}
 			return c.fetch(ctx, size, sources)
 		})
-		return f, "another machine", "", err
+		return f, "another machine", err
 	}
 
 	// Prefer full sources for range fallback; partial sources only participate
 	// in chunk swarm assembly.
 	hasFull := slices.ContainsFunc(sources, func(s api.BlobSource) bool { return !s.Partial })
 	if !hasFull {
-		return nil, "", "", errors.New("no full source has it")
+		return nil, "", errors.New("no full source has it")
 	}
 
 	if recipeBad == nil {
 		recipeBad = map[string]bool{}
 	}
+	c.stats.rejectedRecipes(digest, sources, recipeBad)
 	var lastErr error
 	// Step 1: Try delta chunk assembly using a peer recipe and local donor reuse.
 	for range 2 {
@@ -228,32 +233,21 @@ func (c *Cache) openWithBlacklist(ctx context.Context, digest string, size int64
 		if !other {
 			break
 		}
-		f, fromPeer, asmErr := c.tryAssemble(ctx, digest, size, sources, streaming, recipeBad)
+		f, asmErr := c.tryAssemble(ctx, digest, size, sources, streaming, recipeBad)
 		if asmErr == nil {
-			return f, "another machine", fromPeer, nil
+			return f, "another machine", nil
 		}
 		if ctx.Err() != nil {
-			return nil, "", "", ctx.Err()
+			return nil, "", ctx.Err()
 		}
 		if errors.Is(asmErr, errNoRecipe) {
 			break
 		}
-		if errors.Is(asmErr, blob.ErrBadRecipe) && fromPeer != "" {
-			recipeBad[fromPeer] = true
-			c.stats.recordFailure(fromPeer, time.Now())
+		if errors.Is(asmErr, blob.ErrBadRecipe) && c.stats.rejectedRecipes(digest, sources, recipeBad) {
 			lastErr = asmErr
-			other = slices.ContainsFunc(sources, func(s api.BlobSource) bool {
-				return !s.Partial && !recipeBad[s.Agent]
-			})
-			if !other {
-				break
-			}
 			continue
 		}
-		if errors.Is(asmErr, blob.ErrFull) || errors.Is(asmErr, blob.ErrDigest) {
-			return nil, "", "", asmErr
-		}
-		return nil, "", "", asmErr
+		return nil, "", asmErr
 	}
 
 	// Step 2: Bounded parallel HTTP Range striping across full seeds.
@@ -265,21 +259,14 @@ func (c *Cache) openWithBlacklist(ctx context.Context, digest string, size int64
 	}
 	if len(filtered) == 0 {
 		if lastErr != nil {
-			return nil, "", "", lastErr
+			return nil, "", lastErr
 		}
-		for _, s := range sources {
-			if !s.Partial {
-				filtered = append(filtered, s)
-			}
-		}
+		return nil, "", blob.ErrBadRecipe
 	}
-	if len(filtered) == 0 {
-		if lastErr != nil {
-			return nil, "", "", lastErr
-		}
-		return nil, "", "", errors.New("no other machine has it")
+	err = errNoRange
+	if size > rangeBlockSmall {
+		f, err = c.fetchParallel(ctx, digest, size, filtered)
 	}
-	f, err = c.fetchParallel(ctx, digest, size, filtered)
 	if errors.Is(err, errNoRange) {
 		fctx, cancel := context.WithTimeout(ctx, startTimeout)
 		defer cancel()
@@ -287,49 +274,34 @@ func (c *Cache) openWithBlacklist(ctx context.Context, digest string, size int64
 			return c.fetch(ctx, size, filtered)
 		})
 	}
-	return f, "another machine", "", err
+	return f, "another machine", err
 }
 
-func (c *Cache) tryAssemble(ctx context.Context, digest string, size int64, sources []api.BlobSource, streaming bool, recipeBad map[string]bool) (*blob.File, string, error) {
-	var recipeFromMu sync.Mutex
+func (c *Cache) tryAssemble(ctx context.Context, digest string, size int64, sources []api.BlobSource, streaming bool, recipeBad map[string]bool) (*blob.File, error) {
+	// Store invokes these callbacks sequentially on the transfer goroutine.
 	var recipeFrom string
-	skipPeers := map[string]bool{}
-	setRecipeResult := func(id string, skip map[string]bool) {
-		recipeFromMu.Lock()
-		recipeFrom = id
-		for k, v := range skip {
-			skipPeers[k] = v
-		}
-		recipeFromMu.Unlock()
-	}
-	getRecipeFrom := func() string {
-		recipeFromMu.Lock()
-		defer recipeFromMu.Unlock()
-		return recipeFrom
-	}
-	getSkip := func() map[string]bool {
-		recipeFromMu.Lock()
-		defer recipeFromMu.Unlock()
-		cp := make(map[string]bool, len(skipPeers))
-		for k, v := range skipPeers {
-			cp[k] = v
-		}
-		return cp
-	}
-
-	f, err := c.o.Blobs.Assemble(ctx, blob.AssembleOptions{
+	var skip map[string]bool
+	return c.o.Blobs.Assemble(ctx, blob.AssembleOptions{
 		Digest: digest,
 		Size:   size,
 		FetchRecipe: func(rctx context.Context) ([]byte, error) {
-			raw, peerID, skip, err := c.fetchRecipe(rctx, digest, size, sources, recipeBad)
-			setRecipeResult(peerID, skip)
+			var raw []byte
+			var err error
+			raw, recipeFrom, skip, err = c.fetchRecipe(rctx, digest, size, sources, recipeBad)
 			return raw, err
 		},
+		OnBadRecipe: func() {
+			c.stats.rejectRecipe(recipeFrom, digest, time.Now())
+		},
 		FetchChunks: func(fctx context.Context, missing []blob.ChunkRange, put func(idx int, r io.Reader) error) error {
-			return c.fetchChunksSwarm(fctx, digest, size, sources, missing, streaming, getSkip(), put)
+			for _, src := range sources {
+				if recipeBad[src.Agent] {
+					skip[sourceKey(src)] = true
+				}
+			}
+			return c.fetchChunksSwarm(fctx, digest, size, sources, missing, streaming, skip, put)
 		},
 	})
-	return f, getRecipeFrom(), err
 }
 
 func (c *Cache) fetchRecipe(ctx context.Context, digest string, size int64, sources []api.BlobSource, recipeBad map[string]bool) ([]byte, string, map[string]bool, error) {
@@ -356,6 +328,10 @@ func (c *Cache) fetchRecipe(ctx context.Context, digest string, size int64, sour
 			if ctx.Err() != nil {
 				return nil, "", skip, ctx.Err()
 			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				// A pre-upgrade blob may still be building its index.
+				sawNoRecipe = true
+			}
 			skip[sk] = true
 			c.stats.recordFailure(src.Agent, time.Now())
 			hardErrs = append(hardErrs, fmt.Errorf("%s: %w", src.Agent, err))
@@ -373,7 +349,7 @@ func (c *Cache) fetchRecipe(ctx context.Context, digest string, size int64, sour
 			_ = resp.Body.Close()
 			cancel()
 			c.stats.recordFailure(src.Agent, time.Now())
-			hardErrs = append(hardErrs, fmt.Errorf("%s: %w", src.Agent, errBusy))
+			sawNoRecipe = true // let the bounded whole-blob path retry a busy peer
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
@@ -398,12 +374,19 @@ func (c *Cache) fetchRecipe(ctx context.Context, digest string, size int64, sour
 		_ = resp.Body.Close()
 		cancel()
 		if err != nil || len(raw) > api.MaxRecipeSize {
+			if errors.Is(err, context.DeadlineExceeded) {
+				sawNoRecipe = true
+			}
 			skip[sk] = true
 			c.stats.recordFailure(src.Agent, time.Now())
 			hardErrs = append(hardErrs, fmt.Errorf("%s: invalid recipe body", src.Agent))
 			continue
 		}
 		if _, _, err := blob.DecodeRecipe(raw, size); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				// A pre-upgrade blob may still be building its index.
+				sawNoRecipe = true
+			}
 			skip[sk] = true
 			c.stats.recordFailure(src.Agent, time.Now())
 			hardErrs = append(hardErrs, fmt.Errorf("%s: %w", src.Agent, err))
@@ -453,13 +436,14 @@ type chunkCoord struct {
 	deadline     time.Time
 	durations    []time.Duration
 	remaining    int
+	lastErr      error
 	err          error
 	doneCh       chan struct{}
 }
 
 func (co *chunkCoord) hasChunk(src api.BlobSource, idx int) bool {
 	sk := sourceKey(src)
-	if co.peerDead[sk] {
+	if co.peerDead[sk] || co.chunkFails[idx] >= maxTries {
 		return false
 	}
 	if badAt, bad := co.chunkBadPeer[idx][sk]; bad && time.Now().Before(badAt) {
@@ -533,6 +517,12 @@ func (co *chunkCoord) pickLocked(c *Cache, now time.Time) (api.BlobSource, []blo
 		return api.BlobSource{}, nil, co.streaming && len(co.inFlight) > 0, false
 	}
 
+	for _, idx := range cands {
+		if co.chunkFails[idx] >= maxTries || co.chunkFails[idx] > 0 && !now.Before(co.deadline) {
+			co.err = fmt.Errorf("chunk %d of %s: gave up after %d attempts: %w", idx, co.digest, co.chunkFails[idx], co.lastErr)
+			return api.BlobSource{}, nil, false, false
+		}
+	}
 	// Count peers holding at least one candidate chunk (for per-peer cap).
 	var eligiblePeers []api.BlobSource
 	for _, s := range co.sources {
@@ -573,7 +563,7 @@ func (co *chunkCoord) pickLocked(c *Cache, now time.Time) (api.BlobSource, []blo
 	var chosen api.BlobSource
 	foundPeer := false
 	for _, s := range ranked {
-		if len(ranked) >= 2 && co.peerBusy[sourceKey(s)] >= maxWorkersPerPeer {
+		if len(ranked) >= 2 && co.peerBusy[s.Agent] >= maxWorkersPerPeer {
 			continue
 		}
 		chosen = s
@@ -702,6 +692,9 @@ func (c *Cache) fetchChunksSwarm(ctx context.Context, digest string, size int64,
 	// Straggler hedger goroutine: when <= 2 chunks remain in flight and one
 	// stalls past max(3*median, hedgeAfterMin), launch 1 hedged request to an
 	// idle alternate peer.
+	// Only the hedger adds speculative requests. Stop it before waiting
+	// for these requests, independently of the ordinary worker group.
+	var hedges sync.WaitGroup
 	hedgeDone := make(chan struct{})
 	go func() {
 		defer close(hedgeDone)
@@ -732,7 +725,7 @@ func (c *Cache) fetchChunksSwarm(ctx context.Context, digest string, size int64,
 					var alts []api.BlobSource
 					for _, s := range co.sources {
 						sk := sourceKey(s)
-						if s.Agent == inf.agent || co.peerDead[sk] || co.peerBusy[sk] > 0 {
+						if s.Agent == inf.agent || co.peerDead[sk] || co.peerBusy[s.Agent] > 0 {
 							continue
 						}
 						if co.hasChunk(s, idx) {
@@ -750,11 +743,12 @@ func (c *Cache) fetchChunksSwarm(ctx context.Context, digest string, size int64,
 					break
 				}
 				if found {
-					tsk := sourceKey(targetPeer)
+					tsk := targetPeer.Agent
 					co.peerBusy[tsk]++
 					cr := co.byIndex[targetIdx]
+					original := co.inFlight[targetIdx]
 					co.mu.Unlock()
-					wg.Go(func() {
+					hedges.Go(func() {
 						defer func() {
 							co.mu.Lock()
 							co.peerBusy[tsk]--
@@ -770,7 +764,7 @@ func (c *Cache) fetchChunksSwarm(ctx context.Context, digest string, size int64,
 						defer hcancel()
 						if err := c.fetchChunkBatch(hctx, co, targetPeer, []blob.ChunkRange{cr}, put); err == nil {
 							co.mu.Lock()
-							if old := co.inFlight[cr.Index]; old != nil && old.agent != targetPeer.Agent {
+							if old := co.inFlight[cr.Index]; co.done[cr.Index] && old == original {
 								old.cancel()
 							}
 							co.mu.Unlock()
@@ -799,8 +793,7 @@ func (c *Cache) fetchChunksSwarm(ctx context.Context, digest string, size int64,
 					if ok {
 						bctx, bcancel := context.WithCancel(tctx)
 						now := time.Now()
-						sk := sourceKey(src)
-						co.peerBusy[sk]++
+						co.peerBusy[src.Agent]++
 						for _, cr := range batch {
 							co.inFlight[cr.Index] = &inflightChunk{
 								agent:   src.Agent,
@@ -812,13 +805,16 @@ func (c *Cache) fetchChunksSwarm(ctx context.Context, digest string, size int64,
 
 						rel, err := c.acquireOutbound(bctx)
 						if err == nil {
-							_ = c.fetchChunkBatch(bctx, co, src, batch, put)
+							err = c.fetchChunkBatch(bctx, co, src, batch, put)
 							rel()
 						}
 						bcancel()
 
 						co.mu.Lock()
-						co.peerBusy[sk]--
+						if err != nil && !errors.Is(err, context.Canceled) {
+							co.lastErr = err
+						}
+						co.peerBusy[src.Agent]--
 						for _, cr := range batch {
 							if inf := co.inFlight[cr.Index]; inf != nil && inf.agent == src.Agent {
 								delete(co.inFlight, cr.Index)
@@ -868,6 +864,8 @@ func (c *Cache) fetchChunksSwarm(ctx context.Context, digest string, size int64,
 	wg.Wait()
 	close(co.doneCh)
 	<-hedgeDone
+	cancelAll()
+	hedges.Wait()
 
 	co.mu.Lock()
 	err := co.err
@@ -1152,7 +1150,9 @@ func (co *chunkCoord) markDone(idx int, dur time.Duration) {
 
 func (co *chunkCoord) penalizeBatch(sk string, batch []blob.ChunkRange) {
 	co.mu.Lock()
-	delay := maxPeerCooldown
+	// Peer ranking prefers healthy alternatives. When all seeds are
+	// temporarily busy, allow another attempt within the idle budget.
+	delay := basePeerCooldown
 	if co.numFull <= 1 {
 		delay = 500 * time.Millisecond
 	}

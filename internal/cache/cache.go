@@ -446,7 +446,7 @@ func (c *Cache) Bring(ctx context.Context, digest string, size int64, sources []
 func (c *Cache) bring(ctx context.Context, digest string, size int64, sources []api.BlobSource) (from string, err error) {
 	recipeBad := map[string]bool{}
 	for {
-		f, from, recipeFrom, err := c.openWithBlacklist(ctx, digest, size, sources, false, recipeBad)
+		f, from, err := c.openWithBlacklist(ctx, digest, size, sources, false, recipeBad)
 		if err != nil {
 			return "", err
 		}
@@ -466,9 +466,7 @@ func (c *Cache) bring(ctx context.Context, digest string, size int64, sources []
 			return "", ctx.Err()
 		}
 		f.Close()
-		if errors.Is(err, blob.ErrBadRecipe) && recipeFrom != "" && !recipeBad[recipeFrom] {
-			recipeBad[recipeFrom] = true
-			c.stats.recordFailure(recipeFrom, time.Now())
+		if errors.Is(err, blob.ErrBadRecipe) && c.stats.rejectedRecipes(digest, sources, recipeBad) {
 			continue
 		}
 		return from, err
@@ -478,8 +476,7 @@ func (c *Cache) bring(ctx context.Context, digest string, size int64, sources []
 // open returns a blob that is here, or one that is arriving from another machine,
 // and says which for the job's log. Its content is certain to come.
 func (c *Cache) open(ctx context.Context, digest string, size int64, sources []api.BlobSource) (f *blob.File, from string, err error) {
-	f, from, _, err = c.openWithBlacklist(ctx, digest, size, sources, true, nil)
-	return f, from, err
+	return c.openWithBlacklist(ctx, digest, size, sources, true, nil)
 }
 
 // entry is something that the job's log tells about.

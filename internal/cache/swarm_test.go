@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -378,6 +379,32 @@ func TestSwarmForgedRecipeFallback(t *testing.T) {
 	got, _ := io.ReadAll(f)
 	f.Close()
 	equal(t, "honest fallback", got, honest)
+
+	// A streaming lookup returns before final verification. A subsequent
+	// lookup must retain the first transfer's rejection across callers.
+	stream := newMachine(t, s, conf())
+	f, _, err = stream.open(t.Context(), digest, int64(len(honest)), sources[:1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = io.Copy(io.Discard, f)
+	f.Close()
+	if !errors.Is(err, blob.ErrBadRecipe) {
+		t.Fatalf("stream completion = %v, want bad recipe", err)
+	}
+	if !stream.stats.rejectedRecipes(digest, sources, map[string]bool{}) {
+		t.Fatal("stream did not remember the rejected recipe")
+	}
+	f, _, err = stream.open(t.Context(), digest, int64(len(honest)), sources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = io.ReadAll(f)
+	f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	equal(t, "stream retry", got, honest)
 }
 
 // TestSwarmCorruptChunkRetry verifies that a single corrupt chunk from peer A
@@ -763,5 +790,82 @@ func TestSwarmRepeatedChunks(t *testing.T) {
 	got, err := io.ReadAll(f)
 	if err != nil || !bytes.Equal(got, data) {
 		t.Fatalf("sparse image read %d bytes, want %d: %v", len(got), len(data), err)
+	}
+}
+
+func TestSwarmBusyPeer(t *testing.T) {
+	for _, stage := range []string{"recipe", "chunks"} {
+		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
+			data := deterministicBytes(91, blob.MinChunkedBlob)
+			digest := digestOf(data)
+			_, descs, err := blob.IndexCDC(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := blob.EncodeRecipe(int64(len(data)), descs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			conf := newAgents(t)
+			seedConf := conf()
+			var recipes, batches, whole atomic.Int32
+			url := badPeer(t, seedConf, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case api.PeerBlobPath + digest + api.PeerRecipeSuffix:
+					recipes.Add(1)
+					if stage == "recipe" {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					w.Header().Set("Content-Type", api.PeerRecipeContentType)
+					_, _ = w.Write(raw)
+				case api.PeerChunksPath:
+					if batches.Add(1) == 1 {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					writeChunkBatch(t, w, r, data, descs)
+				default:
+					whole.Add(1)
+					http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
+				}
+			})
+			recv := newMachine(t, newServer(), conf())
+			sources := []api.BlobSource{{Agent: peerAgentID(t, seedConf), URL: url + digest}}
+			start := time.Now()
+			if err := recv.Bring(t.Context(), digest, int64(len(data)), sources); err != nil {
+				t.Fatal(err)
+			}
+			if recipes.Load() != 1 || stage == "recipe" && whole.Load() != 1 ||
+				stage == "chunks" && (batches.Load() < 2 || time.Since(start) < 400*time.Millisecond || whole.Load() != 0) {
+				t.Fatalf("recipes=%d batches=%d whole=%d elapsed=%v", recipes.Load(), batches.Load(), whole.Load(), time.Since(start))
+			}
+		})
+	}
+}
+
+func writeChunkBatch(t *testing.T, w http.ResponseWriter, r *http.Request, data []byte, descs []blob.ChunkDesc) {
+	t.Helper()
+	var req api.PeerChunksRequest
+	if err := decodeJSONBody(r.Body, &req); err != nil {
+		t.Error(err)
+		return
+	}
+	offs := blob.RecipeOffsets(descs)
+	w.Header().Set("Content-Type", api.PeerChunksContentType)
+	for _, name := range req.Chunks {
+		d, ok := blob.ParseChunkDigest(name)
+		i := slices.IndexFunc(descs, func(c blob.ChunkDesc) bool { return c.Digest == d })
+		if !ok || i < 0 {
+			t.Errorf("unexpected chunk %q", name)
+			return
+		}
+		var h [37]byte
+		h[0] = api.PeerChunkOK
+		copy(h[1:], d[:])
+		binary.BigEndian.PutUint32(h[33:], descs[i].Size)
+		_, _ = w.Write(h[:])
+		_, _ = w.Write(data[offs[i] : offs[i]+int64(descs[i].Size)])
 	}
 }

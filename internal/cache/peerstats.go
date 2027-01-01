@@ -25,16 +25,18 @@ const (
 )
 
 type peerStat struct {
-	lastUsed      time.Time
-	hasRTT        bool
-	ewmaRTT       time.Duration
-	hasBW         bool
-	ewmaBW        float64 // bytes/sec
-	remoteActive  int
-	remoteMax     int
-	remoteAt      time.Time
-	fails         int
-	cooldownUntil time.Time
+	lastUsed       time.Time
+	hasRTT         bool
+	ewmaRTT        time.Duration
+	hasBW          bool
+	ewmaBW         float64 // bytes/sec
+	remoteActive   int
+	remoteMax      int
+	remoteAt       time.Time
+	fails          int
+	cooldownUntil  time.Time
+	badRecipe      string
+	badRecipeUntil time.Time
 }
 
 // peerStats tracks passive RTT, throughput, X-Runherd-Peer-Load, and error
@@ -151,6 +153,36 @@ func (ps *peerStats) recordFailure(agentID string, now time.Time) {
 	st.fails++
 	delay := min(basePeerCooldown<<min(st.fails-1, 4), maxPeerCooldown)
 	st.cooldownUntil = now.Add(delay)
+}
+
+// A verified chunk can still belong to the wrong whole blob. Keep the
+// last bad recipe per peer separate from ordinary network backoff, so an
+// unrelated successful request does not restore it on the next job retry.
+func (ps *peerStats) rejectRecipe(agentID, digest string, now time.Time) {
+	if agentID == "" {
+		return
+	}
+	ps.recordFailure(agentID, now)
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	st := ps.entryLocked(agentID, now)
+	st.badRecipe = digest
+	st.badRecipeUntil = now.Add(peerTransportTTL)
+}
+
+func (ps *peerStats) rejectedRecipes(digest string, sources []api.BlobSource, exclude map[string]bool) bool {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	added := false
+	now := time.Now()
+	for _, src := range sources {
+		st := ps.peers[src.Agent]
+		if st != nil && st.badRecipe == digest && now.Before(st.badRecipeUntil) && !exclude[src.Agent] {
+			exclude[src.Agent] = true
+			added = true
+		}
+	}
+	return added
 }
 
 func (ps *peerStats) inCooldown(agentID string, now time.Time) bool {

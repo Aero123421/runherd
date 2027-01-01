@@ -32,7 +32,10 @@ type AssembleOptions struct {
 	// each chunk directly into the target file. Verified chunks are preserved
 	// if put returns an error for another chunk, so callers can retry safely.
 	FetchChunks func(ctx context.Context, missing []ChunkRange, put func(idx int, r io.Reader) error) error
-	// Optional callbacks invoked once before Assemble returns (for metrics/tests).
+	// OnBadRecipe runs before followers see a final digest mismatch, even
+	// if the initiating caller has already started streaming.
+	OnBadRecipe func()
+	// OnStats reports bytes reused and fetched after a successful publish.
 	OnStats func(reusedBytes, fetchedBytes int64)
 }
 
@@ -364,6 +367,9 @@ func (s *Store) runAssemble(ctx context.Context, t *transfer, o AssembleOptions)
 	}
 	gotDigest := "sha256:" + hex.EncodeToString(whole.Sum(nil))
 	if gotDigest != o.Digest {
+		if o.OnBadRecipe != nil {
+			o.OnBadRecipe()
+		}
 		return fmt.Errorf("%w: assembled blob digest %s does not match %s", ErrBadRecipe, gotDigest, o.Digest)
 	}
 	if !w.stop(nil) {
