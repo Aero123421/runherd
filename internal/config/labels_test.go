@@ -8,7 +8,7 @@ import (
 func TestBlankMachineLabelsRejected(t *testing.T) {
 	for name, tt := range map[string]struct{ yaml, want string }{
 		"warm empty value":       {"warm: {runherd-linux: {count: 1, machines: {gpu: ''}}}\n", "warm.runherd-linux.machines.gpu: label value must not be empty"},
-		"warm null value":        {"warm: {runherd-linux: {count: 1, machines: {gpu: null}}}\n", "warm.runherd-linux.machines.gpu: label value must not be empty"},
+		"warm null value":        {"warm: {runherd-linux: {count: 1, machines: {gpu: null}}}\n", "must be a string"},
 		"github empty key":       {"github: [{name: a, machines: {'': web}}]\n", "github[0].machines: label key must not be empty"},
 		"github empty value":     {"github: [{name: a, machines: {gpu: ''}}]\n", "github[0].machines.gpu: label value must not be empty"},
 		"gitlab empty key":       {"gitlab: {machines: {'': web}}\n", "gitlab.machines: label key must not be empty"},

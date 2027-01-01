@@ -167,7 +167,7 @@ func checkYAMLNode(n *yaml.Node, t reflect.Type, depth int) error {
 			return at(n, fmt.Errorf("must be true or false, got %q", n.Value))
 		}
 	case reflect.String:
-		if n.Kind != yaml.ScalarNode {
+		if n.Kind != yaml.ScalarNode || n.Tag != "!!str" {
 			return at(n, errors.New("must be a string"))
 		}
 	}

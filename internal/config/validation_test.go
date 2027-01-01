@@ -177,6 +177,9 @@ func TestAgentSubnetFullRFC1918(t *testing.T) {
 
 func TestYAMLStrictTypesAndHours(t *testing.T) {
 	for name, tt := range map[string]struct{ yaml, want string }{
+		"numeric name":      {"name: 123\n", "must be a string"},
+		"boolean name":      {"name: false\n", "must be a string"},
+		"null name":         {"name: null\n", "must be a string"},
 		"hours sequence":    {"hours: ['mon-fri 19:00-08:00']\n", "schedule string"},
 		"hours map":         {"hours: {mon: '08:00-20:00'}\n", "schedule string"},
 		"hours int":         {"hours: 123\n", "schedule string"},
@@ -197,6 +200,10 @@ func TestYAMLStrictTypesAndHours(t *testing.T) {
 				t.Errorf("LoadAgent(%q) error = %v, want %q", tt.yaml, err, tt.want)
 			}
 		})
+	}
+
+	if a, err := LoadAgent(write(t, "name: '123'\n")); err != nil || a.Name != "123" {
+		t.Fatalf("quoted name: got %q, error %v", a.Name, err)
 	}
 
 	// Direct NaN/Inf and negative limits bypassing YAML.
