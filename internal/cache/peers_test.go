@@ -342,11 +342,14 @@ func TestNoPeerHasIt(t *testing.T) {
 	if a := m.lookup2("k"); a.OK {
 		resp, err := http.Get(a.DownloadURL)
 		if err == nil {
-			_, err = io.Copy(io.Discard, resp.Body)
+			n, readErr := io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
-		}
-		if err == nil {
-			t.Error("a job got wrong content")
+			// A failed digest can prevent opening the blob (403), fail
+			// ServeContent's initial seek (500), or interrupt a 200 body.
+			rejected := resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusInternalServerError
+			if n >= int64(len(content)) || (!rejected && readErr == nil) {
+				t.Errorf("wrong content was not rejected: HTTP %d, %d bytes, read error %v", resp.StatusCode, n, readErr)
+			}
 		}
 	}
 	if err := m.Bring(t.Context(), digestOf(content), int64(len(content)), s.sources); err == nil {
