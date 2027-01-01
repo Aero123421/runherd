@@ -343,6 +343,7 @@ func (s *Store) put(t *tier, digest string, size int64, used time.Time, synced b
 
 // take forgets one copy of a blob. mu is held.
 func (s *Store) take(p *place) {
+	delete(p.t.indexQueue, p)
 	b := p.b
 	if b.best() == p {
 		s.changed(b.digest)

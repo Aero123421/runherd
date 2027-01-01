@@ -440,8 +440,12 @@ func (w *Writer) publishStopped(digest string, size int64, copied bool, recipeRa
 		s.settleLater(p)
 		if len(recipeDescs) > 0 {
 			s.registerDonorsLocked(digest, recipeDescs)
-		} else if !copied && size >= MinChunkedBlob {
-			s.indexBlobLater(digest, size)
+		} else if !copied && !s.stopped && size >= MinChunkedBlob {
+			// settleAll starts the scan after flushing pending writes.
+			if t.indexQueue == nil {
+				t.indexQueue = make(map[*place]struct{})
+			}
+			t.indexQueue[p] = struct{}{}
 		}
 	}
 	var state api.BlobState

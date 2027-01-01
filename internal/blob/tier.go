@@ -39,7 +39,9 @@ type tier struct {
 	failed atomic.Bool // set under Store.mu, when all blobs leave the tier
 
 	// Guarded by Store.mu.
-	unsynced              []*place // for settle
+	unsynced              []*place            // for settle
+	indexQueue            map[*place]struct{} // new uploads awaiting a background recipe scan
+	indexRunning          bool
 	settling              bool
 	quarantined           map[quarantineKey]int64 // unreadable copies left on disk until replaced or verified
 	quarantineDirty       bool                    // quarantined changed since quarantine.json was written
@@ -1007,6 +1009,10 @@ func (s *Store) settleAll(t *tier) {
 		s.mu.Lock()
 	}
 	t.settling = false
+	if !s.stopped && !t.indexRunning && len(t.indexQueue) > 0 {
+		t.indexRunning = true
+		s.work.Go(func() { s.indexQueued(t) })
+	}
 }
 
 // remove deletes files. t.mu is held.

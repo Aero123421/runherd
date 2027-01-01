@@ -258,6 +258,43 @@ func TestDonorIndexRefTrackingAndTierDrop(t *testing.T) {
 	s.mu.Unlock()
 }
 
+func TestRecipeIndexYieldsToWrites(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := open(t, nil, ssd(dir, 16*mib))
+	disk := s.tiers[0]
+	// Hold the flush pass until requested, as in TestPinNewBlob.
+	s.mu.Lock()
+	disk.settling = true
+	s.mu.Unlock()
+	first := writeBlob(t, s, content(41, 2*mib))
+	removed := writeBlob(t, s, content(42, 2*mib))
+	last := writeBlob(t, s, content(43, 2*mib))
+	s.Delete(removed)
+	s.work.Wait()
+	manifest := func(d string) string { return filepath.Join(dir, filepath.FromSlash(manifestName(d))) }
+	if _, err := os.Stat(manifest(first)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("background scan ran before flush: %v", err)
+	}
+	if len(disk.indexQueue) != 2 {
+		t.Fatalf("expected only the two live uploads in the queue, got %d", len(disk.indexQueue))
+	}
+	// An explicit peer request for a queued upload can run right away.
+	_, err := s.Recipe(t.Context(), first)
+	check(t, err)
+	_, err = os.Stat(manifest(first))
+	check(t, err)
+	s.settleAll(disk)
+	s.work.Wait()
+	_, err = os.Stat(manifest(last))
+	check(t, err)
+	if _, err := os.Stat(manifest(removed)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("manifest of evicted blob: %v", err)
+	}
+	if disk.indexRunning || len(disk.indexQueue) != 0 {
+		t.Fatal("indexer did not drain the queue")
+	}
+}
+
 func TestStoreRecipeConcurrentShutdown(t *testing.T) {
 	t.Parallel()
 

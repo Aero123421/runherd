@@ -209,6 +209,28 @@ func (s *Store) saveManifest(t *tier, digest string, raw []byte) {
 	}
 }
 
+// indexQueued scans one file at a time per tier, yielding to pending
+// writes. Otherwise evicted files can keep most of a full disk allocated
+// through open scan handles. Explicit Recipe requests bypass the queue.
+func (s *Store) indexQueued(t *tier) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for len(t.indexQueue) > 0 && !s.stopped && !t.settling {
+		var p *place
+		for p = range t.indexQueue {
+			break
+		}
+		delete(t.indexQueue, p)
+		s.indexBlobLater(p.b.digest, p.size)
+		if call := s.indexing[p.b.digest]; call != nil {
+			s.mu.Unlock()
+			<-call.done
+			s.mu.Lock()
+		}
+	}
+	t.indexRunning = false
+}
+
 // indexBlobLater computes and saves a sidecar recipe for a newly committed flat
 // blob in the background. mu is held.
 func (s *Store) indexBlobLater(digest string, size int64) {
@@ -265,8 +287,8 @@ func (s *Store) computeRecipe(ctx context.Context, digest string) ([]byte, error
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
 	if ctx.Err() != nil {
+		_ = f.Close()
 		return nil, context.Cause(ctx)
 	}
 	whole := sha256.New()
@@ -283,6 +305,9 @@ func (s *Store) computeRecipe(ctx context.Context, digest string) ([]byte, error
 		descs = append(descs, ChunkDesc{Digest: cd, Size: uint32(len(data))})
 		return nil
 	})
+	// An evicted file still occupies disk space until its last reader
+	// closes. Do not keep the blob open while syncing its sidecar.
+	_ = f.Close()
 	if err != nil {
 		return nil, err
 	}

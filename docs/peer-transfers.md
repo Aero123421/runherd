@@ -9,6 +9,10 @@ This document describes Runherd's foreground machine-to-machine blob transfer pr
 - **Zero DB schema changes**: The server database continues to store only whole-blob digests (`cache_entries`, `cache_blobs`, `images`).
 - **Background copies**: [Replication](replication.md) uses a single low-priority stream so foreground transfers can take precedence.
 
+After a burst of uploads, each disk flushes pending writes before indexing one file at a time.
+This limits how much space deleted files can occupy while a scan still has them open.
+A peer requesting a recipe can start it immediately or join a scan already in progress.
+
 ## Peer Endpoints (`7444/tcp`, TLS 1.3 mTLS)
 
 All endpoints enforce live membership verification (`POST /agent/v1/cache/peer` via `allowPeer`) **before** claiming a transfer slot and fail closed (`403` / `503`) on revoked machines, expired certificates, or server outages. Client requests pin the expected peer agent ID and require `ExtKeyUsageServerAuth` via `pki.PinPeerTLS`.
