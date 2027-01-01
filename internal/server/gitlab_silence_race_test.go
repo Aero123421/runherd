@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/auth"
 	"github.com/Aero123421/runherd/internal/httpjson"
 	"github.com/Aero123421/runherd/internal/store"
 )
@@ -49,6 +50,22 @@ func TestGitLabSilenceRecheckUnderFleetLock(t *testing.T) {
 		})
 		return insts
 	}
+
+	t.Run("connection opened after takeover planned", func(t *testing.T) {
+		i := newVMs(t, "taking-over", 1)[0]
+		s.gitlab.mu.Lock()
+		s.gitlab.conns[i.ID]++
+		s.gitlab.groupConns[i.Group]++
+		s.gitlab.mu.Unlock()
+		defer s.gitlab.hangUp(i.ID, i.Group)
+		err := s.gitlab.takeOver(t.Context(), auth.Identity{Name: "runner", Role: api.RoleGitLab}, i.Group, []string{i.ID})
+		if !httpjson.IsCode(err, api.CodeConflict) {
+			t.Fatalf("takeover with open connection: %v", err)
+		}
+		if got, ok := s.fleet.Instance(i.ID); !ok || got.State != api.InstanceAssigned {
+			t.Fatal("takeover interrupted an active VM")
+		}
+	})
 
 	t.Run("still silent ends VM", func(t *testing.T) {
 		inst := newVMs(t, "sil-end", 1)[0]

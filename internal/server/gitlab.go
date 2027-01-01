@@ -332,14 +332,23 @@ func (p *gitlabPart) list(r *http.Request, who auth.Identity) (any, error) {
 	if err := gitlabMay(who, group); err != nil {
 		return nil, err
 	}
+	// Renew before taking the snapshot. A concurrent silence check must
+	// either see this heartbeat or finish ending the VM before we list it.
+	p.mu.Lock()
+	p.touchHeardLocked(group, time.Now())
+	gen := p.heardGen[group]
+	p.mu.Unlock()
 	out := []api.GitLabInstance{}
 	for _, i := range p.vms(group) {
 		out = append(out, gitlabView(&i))
 	}
-	if len(out) > 0 {
+	if len(out) == 0 {
 		p.mu.Lock()
-		defer p.mu.Unlock()
-		p.touchHeardLocked(group, time.Now())
+		if p.heardGen[group] == gen {
+			delete(p.heard, group)
+			delete(p.heardGen, group)
+		}
+		p.mu.Unlock()
 	}
 	return out, nil
 }
@@ -452,7 +461,17 @@ func (p *gitlabPart) takeOver(ctx context.Context, who auth.Identity, group stri
 		return err
 	}
 	for _, id := range vms {
-		if err := p.s.fleet.End(ctx, id, "its gitlab-runner has started anew"); err != nil && !errors.Is(err, store.ErrNotFound) {
+		err := p.s.fleet.EndIf(ctx, id, "its gitlab-runner has started anew", func(live *store.Instance) bool {
+			if live.Purpose != api.PurposeGitLab || live.Group != group || !p.mu.TryLock() {
+				return false
+			}
+			defer p.mu.Unlock()
+			return p.conns[live.ID] == 0
+		})
+		if errors.Is(err, fleet.ErrState) {
+			return httpjson.Errorf(api.CodeConflict, "the group %s is busy, retry the takeover later", group)
+		}
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return err
 		}
 	}
