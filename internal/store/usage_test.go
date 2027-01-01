@@ -59,7 +59,7 @@ func TestUsageIndexesAndQueries(t *testing.T) {
 			t.Fatalf("truncated UsageJobs = (%+v, %v, %v)", got, trunc, cov)
 		}
 
-		// Instances including NUL in Reason.
+		// Instances including NUL in Reason, plus a future-clock instance and an ending instance.
 		ins := &store.Instance{
 			ID: "ins_1", Purpose: api.PurposeGitHub, Size: "linux", TargetID: "t1",
 			State: api.InstanceGone, Reason: "exit\x00ok",
@@ -67,12 +67,68 @@ func TestUsageIndexesAndQueries(t *testing.T) {
 			CreatedAt: base.Add(-2 * time.Hour), PlacedAt: base.Add(-2 * time.Hour),
 			FinishedAt: base.Add(-1 * time.Hour), GoneAt: base.Add(-59 * time.Minute),
 		}
-		if err := s.PutInstance(ctx, ins); err != nil {
-			t.Fatal(err)
+		insFuture := &store.Instance{
+			ID: "ins_future", Purpose: api.PurposeGitHub, Size: "linux", TargetID: "t1",
+			State: api.InstanceGone, Reason: "future",
+			CreatedAt: base.Add(2 * time.Hour), PlacedAt: base.Add(2 * time.Hour),
+			FinishedAt: base.Add(3 * time.Hour), GoneAt: base.Add(3 * time.Hour),
 		}
-		gotIns, iTrunc, _, err := s.UsageInstances(ctx, base.Add(-3*time.Hour), 10)
-		if err != nil || iTrunc || len(gotIns) != 1 || gotIns[0].ID != "ins_1" || gotIns[0].Repository != "acme/a" {
+		insEnding := &store.Instance{
+			ID: "ins_ending", Purpose: api.PurposeGitHub, Size: "linux", TargetID: "t1",
+			State: api.InstanceEnding, Reason: "stopping",
+			Report:    &api.JobReport{Repository: "acme/a", Refused: "fork"},
+			CreatedAt: base.Add(-30 * time.Minute), PlacedAt: base.Add(-30 * time.Minute),
+			FinishedAt: base.Add(-25 * time.Minute),
+		}
+		insGL := &store.Instance{
+			ID: "ins_gl", Purpose: api.PurposeGitLab, Size: "linux", Group: "acme/runners",
+			State:     api.InstanceGone,
+			CreatedAt: base.Add(-40 * time.Minute), PlacedAt: base.Add(-40 * time.Minute),
+			FinishedAt: base.Add(-35 * time.Minute), GoneAt: base.Add(-35 * time.Minute),
+		}
+		for _, v := range []*store.Instance{ins, insFuture, insEnding, insGL} {
+			if err := s.PutInstance(ctx, v); err != nil {
+				t.Fatal(err)
+			}
+		}
+		gotIns, iTrunc, _, err := s.UsageInstances(ctx, base.Add(-3*time.Hour), base, 10)
+		if err != nil || iTrunc || len(gotIns) != 2 || gotIns[0].ID != "ins_gl" || gotIns[1].ID != "ins_1" || gotIns[1].Repository != "acme/a" {
 			t.Fatalf("UsageInstances = (%+v, %v, %v)", gotIns, iTrunc, err)
+		}
+
+		// Scoped queries filter in SQL and avoid global truncation.
+		sJobs, sTrunc, _, err := s.UsageJobsFor(ctx, base.Add(-24*time.Hour), base, 1, nil, []string{"acme/a"}, nil)
+		if err != nil || sTrunc || len(sJobs) != 1 || sJobs[0].ID != "job_in1" {
+			t.Fatalf("UsageJobsFor = (%+v, %v, %v)", sJobs, sTrunc, err)
+		}
+		sIns, siTrunc, _, err := s.UsageInstancesFor(ctx, base.Add(-3*time.Hour), base, 1, nil, []string{"acme/a"}, nil)
+		if err != nil || siTrunc || len(sIns) != 1 || sIns[0].ID != "ins_1" {
+			t.Fatalf("UsageInstancesFor repo = (%+v, %v, %v)", sIns, siTrunc, err)
+		}
+		sGL, sglTrunc, _, err := s.UsageInstancesFor(ctx, base.Add(-3*time.Hour), base, 1, nil, nil, []string{"acme"})
+		// Two gone instances match account "acme" (ins_gl and ins_1), so limit=1 truncates.
+		if err != nil || !sglTrunc || len(sGL) != 1 || sGL[0].ID != "ins_gl" {
+			t.Fatalf("UsageInstancesFor account = (%+v, %v, %v)", sGL, sglTrunc, err)
+		}
+		// Specific group name matches only the GitLab VM.
+		sGLOnly, sglOnlyTrunc, _, err := s.UsageInstancesFor(ctx, base.Add(-3*time.Hour), base, 1, nil, []string{"acme/runners"}, nil)
+		if err != nil || sglOnlyTrunc || len(sGLOnly) != 1 || sGLOnly[0].ID != "ins_gl" {
+			t.Fatalf("UsageInstancesFor group = (%+v, %v, %v)", sGLOnly, sglOnlyTrunc, err)
+		}
+
+		// UsageInstancesByIDs finds non-gone instances and future/old instances.
+		byIDs, err := s.UsageInstancesByIDs(ctx, []string{"ins_ending", "ins_future", "missing"})
+		if err != nil || len(byIDs) != 2 {
+			t.Fatalf("UsageInstancesByIDs = (%+v, %v)", byIDs, err)
+		}
+		seenEnd := false
+		for _, v := range byIDs {
+			if v.ID == "ins_ending" && v.State == api.InstanceEnding && v.Refused == "fork" {
+				seenEnd = true
+			}
+		}
+		if !seenEnd {
+			t.Fatalf("missing ending refused instance in %+v", byIDs)
 		}
 	})
 }

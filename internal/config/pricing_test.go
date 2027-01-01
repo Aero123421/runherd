@@ -115,6 +115,9 @@ func TestPricingValidation(t *testing.T) {
 	}{
 		{"missing currency", func(p *Pricing) { p.Rates = map[string]Rate{"runherd-linux": 1} }, "pricing.currency"},
 		{"currency without rates", func(p *Pricing) { p.Currency = "USD" }, "pricing.rates"},
+		{"round_to without rates", func(p *Pricing) { p.RoundTo = Duration(30 * time.Second) }, "pricing.round_to: requires pricing.rates"},
+		{"min_duration without rates", func(p *Pricing) { d := Duration(0); p.MinDuration = &d }, "pricing.min_duration: requires pricing.rates"},
+		{"exclude without rates", func(p *Pricing) { p.Exclude = []string{"acme/docs"} }, "pricing.exclude: requires pricing.rates"},
 		{"lowercase currency", func(p *Pricing) { p.Currency = "usd"; p.Rates = map[string]Rate{"runherd-linux": 1} }, "ISO 4217"},
 		{"unknown size", func(p *Pricing) { p.Currency = "USD"; p.Rates = map[string]Rate{"nope": 1} }, "no size"},
 		{"round_to too small", func(p *Pricing) {
@@ -199,6 +202,11 @@ func TestPricingArithmeticAndFormatting(t *testing.T) {
 	if !ok || bm != 60_000 || cm != 16_000 {
 		t.Fatalf("12s @1m = (%d, %d, %v)", bm, cm, ok)
 	}
+	// Known-zero execution duration on a started job bills min_duration.
+	bm, cm, ok = p.BillJob(0, 16_000)
+	if !ok || bm != 60_000 || cm != 16_000 {
+		t.Fatalf("0s @1m min 1m = (%d, %d, %v)", bm, cm, ok)
+	}
 	bm, cm, ok = p.BillJob(61_000, 16_000)
 	if !ok || bm != 120_000 || cm != 32_000 {
 		t.Fatalf("61s @1m = (%d, %d, %v)", bm, cm, ok)
@@ -209,6 +217,10 @@ func TestPricingArithmeticAndFormatting(t *testing.T) {
 	bm, cm, ok = p2.BillJob(12_000, 10_000)
 	if !ok || bm != 12_000 || cm != 2_000 {
 		t.Fatalf("12s @1s min 0s = (%d, %d, %v)", bm, cm, ok)
+	}
+	bm, cm, ok = p2.BillJob(0, 10_000)
+	if !ok || bm != 0 || cm != 0 {
+		t.Fatalf("0s @1s min 0s = (%d, %d, %v)", bm, cm, ok)
 	}
 
 	p3 := Pricing{Exclude: []string{"Acme", "other/Public-Docs"}}

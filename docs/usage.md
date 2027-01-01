@@ -19,14 +19,15 @@ The API accepts `viewer`, `operator`, and `admin` roles. Target-scoped callers s
 
 ## What is measured
 
-- **GitHub job count and execution time**: completed jobs in `[from, to]`, preferring server-clock `vm.FinishedAt - vm.StartedAt` and falling back to GitHub-clock `job.FinishedAt - job.StartedAt` when clocks match and the job was not lost (`gone`). Inverted timestamps are clamped to `0`.
-- **Dedicated VM time**: for each placed GitHub VM, `boot (ReadyAt - PlacedAt) + active (end - AssignedAt)`, where `end` is `GoneAt` when present and not before `FinishedAt`. Pre-assignment warm-pool idle time (`AssignedAt - ReadyAt`) is excluded from repository totals and reported under fleet overhead for unscoped callers.
+- **GitHub job count and execution time**: completed jobs in `[from, to]`, preferring server-clock `vm.FinishedAt - vm.StartedAt` and falling back to GitHub-clock `job.FinishedAt - job.StartedAt` when clocks match and the job was not lost (`gone`). Inverted timestamps are clamped to `0`. Completed jobs whose VMs are still `running` or `ending` (or older than the instance scan window) are still joined against live in-memory and stored instance records so refusals, `StartLocal` durations, and available VM end times are reflected before teardown completes.
+- **Dedicated VM time**: for each placed GitHub VM, `boot (ReadyAt - PlacedAt) + active (end - AssignedAt)`, where `end` is `GoneAt` when present and not before `FinishedAt`. Pre-assignment warm-pool idle time (`AssignedAt - ReadyAt`, or `end - ReadyAt` when unassigned) is excluded from repository totals and reported under fleet `overhead.warm_idle_seconds` for unscoped callers.
 - **Edge cases**:
-  - Hook-refused fork jobs count under `refused_jobs` with `0` execution time, `0` billed time, and `0` cost; their VM time goes to unassigned overhead.
-  - Unstarted canceled jobs count under `canceled_jobs` with `0` execution time and `0` cost.
-  - Earlier failed VM attempts of a reopened job contribute to `vms` and `vm_seconds` for that repository without double-counting completed `jobs` or reference cost.
+  - Hook-refused fork jobs count under `refused_jobs` with `0` execution time, `0` billed time, and `0` cost; any pre-assignment warm idle goes to `warm_idle_seconds`, and boot/active time goes to `unassigned_vm_seconds`.
+  - Unstarted canceled or `gone` jobs count under `canceled_jobs` with `0` execution time and `0` cost. Repositories with only refused or unstarted jobs (`jobs == 0 && vms == 0`) are omitted from `repos` and `total.repos` while keeping `total.refused_jobs` and `total.canceled_jobs` accurate.
+  - Earlier failed VM attempts of a reopened job contribute to `vms` and `vm_seconds` for that repository without double-counting completed `jobs` or reference cost, matching by `Report.Repository` or by the loaded job's `JobID` when the agent exited before reporting `JobReport`.
+  - Legacy jobs without `TargetID` merge with the installation's GitHub origin host when only one GitHub host is configured, and remain separate when multiple hosts exist.
 - **GitLab VMs**: `gitlab-runner` does not report project names or job boundaries to Runherd, so GitLab usage is reported strictly as VM count and total VM wall-time per `(group, size)`.
-- **Retention and scan cap**: completed jobs and ended VMs are kept for 30 days. Each table scan is capped at `100,000` newest rows; if the cap is reached, `truncated: true` and `covered_from` are returned. Cache key/hit totals live on `#/overview` and `#/cache` because `cache_days` is bucketed by UTC calendar day rather than rolling windows.
+- **Retention and scan cap**: completed jobs and ended VMs are kept for 30 days. Each table scan is bounded to `[from, to]` (or `[createdFrom, to]` for instances, excluding future-clock rows) and capped at `100,000` newest rows; if the cap is reached, `truncated: true` and `covered_from` are returned. When the global scan hits the cap, target-scoped callers re-query using SQL scope predicates matching `#/jobs` (`jobs_target` expressions) so another tenant's traffic cannot starve their history or leak global truncation metadata. Cache key/hit totals live on `#/overview` and `#/cache` because `cache_days` is bucketed by UTC calendar day rather than rolling windows.
 
 ## Optional reference costs
 
@@ -45,9 +46,9 @@ pricing:
 ```
 
 - `currency`: required 3-letter uppercase ISO 4217 code (for example `USD`, `JPY`, `EUR`). Display rounding follows ISO 4217 minor units (`0` decimals for `JPY`, `3` for `KWD`, `2` otherwise).
-- `rates`: per-minute rates by configured size name, parsed as exact fixed-point micro-units (up to 6 decimal places, max `10000` per minute, no `float64` parsing). An omitted size is treated as **unpriced** (`unpriced_jobs`); an explicit `"0"` is treated as **priced at 0**.
+- `rates`: per-minute rates by configured size name, parsed as exact fixed-point micro-units (up to 6 decimal places, max `10000` per minute, no `float64` parsing). An omitted size or a started job with unknown execution duration is treated as **unpriced** (`unpriced_jobs`); an explicit `"0"` is treated as **priced at 0**. Repositories with unpriced jobs are labeled as unpriced (or show the unpriced job count alongside partial cost) instead of displaying a misleading `0.00`. Setting `currency`, `round_to`, `min_duration`, or `exclude` without `rates` is rejected by configuration validation.
 - `round_to`: per-job ceiling unit, whole seconds from `1s` to `1h` (default `1m`).
-- `min_duration`: minimum billed duration per started job, whole seconds from `0s` to `1h` (default `round_to`; set `0s` to disable).
+- `min_duration`: minimum billed duration per started job (including started jobs with known zero duration such as same-second timestamps), whole seconds from `0s` to `1h` (default `round_to`; set `0s` to disable).
 - `exclude`: case-insensitive `owner` or `owner/repo` entries omitted from cost calculations (raw entries are never exposed by the API to callers).
 
 > **Important**: figures shown as *Hosted equivalent* / *Reference cost* multiply completed GitHub job execution durations by the rates you configure. They are **not** actual billing savings and do not account for free public repositories, included plan minutes, Enterprise discounts, or host hardware, power, and network costs.

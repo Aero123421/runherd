@@ -39,11 +39,23 @@ func TestUsageCommand(t *testing.T) {
 			BilledSeconds: 71 * 3600, CostMicros: 8520_000_000, Cost: "8520",
 			UnpricedJobs: 1,
 		},
-		Repos: []api.UsageRepo{{
-			Repo: "acme/web", Host: "https://github.com", Jobs: 3, VMs: 3,
-			ExecutionSeconds: 71 * 3600, VMSeconds: 72 * 3600, AvgWaitSeconds: 15,
-			BilledSeconds: 71 * 3600, CostMicros: 8520_000_000, Cost: "8520",
-		}},
+		Repos: []api.UsageRepo{
+			{
+				Repo: "acme/web", Host: "https://github.com", Jobs: 3, VMs: 3,
+				ExecutionSeconds: 71 * 3600, VMSeconds: 72 * 3600, AvgWaitSeconds: 15,
+				BilledSeconds: 71 * 3600, CostMicros: 8520_000_000, Cost: "8520",
+			},
+			{
+				Repo: "acme/free-unknown", Host: "https://github.com", Jobs: 1, VMs: 1,
+				ExecutionSeconds: 60, VMSeconds: 70, AvgWaitSeconds: 5,
+				BilledSeconds: 0, Cost: "0", UnpricedJobs: 1,
+			},
+			{
+				Repo: "acme/partial", Host: "https://github.com", Jobs: 2, VMs: 2,
+				ExecutionSeconds: 120, VMSeconds: 140, AvgWaitSeconds: 5,
+				BilledSeconds: 60, Cost: "2", UnpricedJobs: 1,
+			},
+		},
 		Sizes:  []api.UsageSize{{Size: "linux", Jobs: 3, VMs: 3, ExecutionSeconds: 71 * 3600, VMSeconds: 72 * 3600, Priced: true, Rate: "2", BilledSeconds: 71 * 3600, Cost: "8520"}},
 		GitLab: []api.UsageGitLabGroup{{Group: "team/gl", Size: "linux", VMs: 2, VMSeconds: 1200}},
 	}
@@ -65,7 +77,7 @@ func TestUsageCommand(t *testing.T) {
 		t.Fatalf("query = %q", gotQuery)
 	}
 	text := out.String()
-	for _, want := range []string{"71 h", "8520 JPY", "acme/web", "team/gl", "Reference cost only", "1 unpriced jobs"} {
+	for _, want := range []string{"71 h", "8520 JPY", "acme/web", "unpriced", "2 JPY (1 unpriced)", "team/gl", "Reference cost only", "1 unpriced jobs"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("missing %q in:\n%s", want, text)
 		}

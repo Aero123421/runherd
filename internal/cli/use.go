@@ -526,8 +526,13 @@ func (c *cli) usage(u api.UsageResponse) {
 		row := []string{name, strconv.Itoa(r.Jobs), strconv.Itoa(r.VMs), usageDuration(r.ExecutionSeconds), usageDuration(r.VMSeconds), usageDuration(r.AvgWaitSeconds)}
 		if u.Pricing != nil {
 			cost := r.Cost + " " + u.Pricing.Currency
-			if r.PricingExcluded {
+			switch {
+			case r.PricingExcluded:
 				cost = "excluded"
+			case r.Jobs > 0 && r.UnpricedJobs >= r.Jobs:
+				cost = "unpriced"
+			case r.UnpricedJobs > 0:
+				cost = fmt.Sprintf("%s %s (%d unpriced)", r.Cost, u.Pricing.Currency, r.UnpricedJobs)
 			}
 			row = append(row, usageDuration(r.BilledSeconds), cost)
 		}
@@ -536,7 +541,14 @@ func (c *cli) usage(u api.UsageResponse) {
 	if u.OtherRepos != nil {
 		row := []string{fmt.Sprintf("Other (%s)", count(u.OtherRepos.Repos, "repo", "repos")), strconv.Itoa(u.OtherRepos.Jobs), strconv.Itoa(u.OtherRepos.VMs), usageDuration(u.OtherRepos.ExecutionSeconds), usageDuration(u.OtherRepos.VMSeconds), "-"}
 		if u.Pricing != nil {
-			row = append(row, usageDuration(u.OtherRepos.BilledSeconds), u.OtherRepos.Cost+" "+u.Pricing.Currency)
+			cost := u.OtherRepos.Cost + " " + u.Pricing.Currency
+			switch {
+			case u.OtherRepos.Jobs > 0 && u.OtherRepos.UnpricedJobs >= u.OtherRepos.Jobs:
+				cost = "unpriced"
+			case u.OtherRepos.UnpricedJobs > 0:
+				cost = fmt.Sprintf("%s %s (%d unpriced)", u.OtherRepos.Cost, u.Pricing.Currency, u.OtherRepos.UnpricedJobs)
+			}
+			row = append(row, usageDuration(u.OtherRepos.BilledSeconds), cost)
 		}
 		rows = append(rows, row)
 	}

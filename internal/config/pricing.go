@@ -221,9 +221,9 @@ func MulDivRoundHalfUp(a, b, denom int64) (int64, bool) {
 }
 
 // BillJob calculates the rounded billed duration (ms) and cost in micro-units
-// for a started job with executionMS > 0 and rate per minute.
+// for a started job with known executionMS >= 0 and rate per minute.
 func (p Pricing) BillJob(executionMS int64, rate Rate) (billedMS int64, costMicros int64, ok bool) {
-	if executionMS <= 0 {
+	if executionMS < 0 {
 		return 0, 0, true
 	}
 	roundMS := p.EffectiveRoundTo().Milliseconds()
@@ -249,8 +249,19 @@ func (c *Server) validatePricing(bad func(string, ...any)) {
 	if hasRates && p.Currency == "" {
 		bad("pricing.currency: is required when pricing.rates is set")
 	}
-	if p.Currency != "" && !hasRates {
-		bad("pricing.rates: is required when pricing.currency is set")
+	if !hasRates {
+		if p.Currency != "" {
+			bad("pricing.rates: is required when pricing.currency is set")
+		}
+		if p.RoundTo != 0 {
+			bad("pricing.round_to: requires pricing.rates")
+		}
+		if p.MinDuration != nil {
+			bad("pricing.min_duration: requires pricing.rates")
+		}
+		if len(p.Exclude) > 0 {
+			bad("pricing.exclude: requires pricing.rates")
+		}
 	}
 	if p.Currency != "" && !currencyPattern.MatchString(p.Currency) {
 		bad("pricing.currency: %q must be a 3-letter uppercase ISO 4217 code (e.g. USD, JPY, EUR)", p.Currency)

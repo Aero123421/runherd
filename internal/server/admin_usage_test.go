@@ -297,3 +297,159 @@ func TestAdminUsageCoalescedCacheAndCachePrefix(t *testing.T) {
 		t.Fatalf("long prefix err = %v, want bad_request", err)
 	}
 }
+
+func TestAdminUsageReviewFixes(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+
+	s := startServer(t, func(c *config.Server) {
+		c.Sizes = map[string]config.Size{
+			"rh-linux": {CPU: 2, Memory: 4 * config.GiB, Disk: 64 * config.GiB},
+			"unknown":  {CPU: 2, Memory: 4 * config.GiB, Disk: 64 * config.GiB},
+		}
+		c.Pricing = config.Pricing{
+			Currency: "USD",
+			RoundTo:  config.Duration(time.Minute),
+			Rates:    map[string]config.Rate{"rh-linux": 16_000}, // $0.016/min
+		}
+	})
+	s.admin.usage.now = func() time.Time { return now }
+	adminCheck(t, s.db.PutTarget(ctx, &store.Target{ID: "tgt_acme", Kind: "github", Name: "acme", URL: "https://github.com/acme"}))
+
+	// Finding 3: completed refused fork job & StartLocal job whose VMs are still ending (GoneAt zero).
+	adminCheck(t, s.db.PutInstance(ctx, &store.Instance{
+		ID: "ins_end_refused", Purpose: api.PurposeGitHub, Size: "rh-linux", TargetID: "tgt_acme",
+		State: api.InstanceEnding, Report: &api.JobReport{Repository: "acme/only-refused", Refused: "fork"},
+		CreatedAt: now.Add(-3 * time.Hour), PlacedAt: now.Add(-3 * time.Hour),
+		ReadyAt:    now.Add(-3*time.Hour + 10*time.Second),
+		AssignedAt: now.Add(-1*time.Hour + 10*time.Second), // 2h warm idle
+		FinishedAt: now.Add(-1*time.Hour + 25*time.Second), // 10s boot + 15s active
+	}))
+	adminCheck(t, s.db.PutJob(ctx, &store.Job{
+		ID: "job_end_refused", ScaleSetID: "s1", TargetID: "tgt_acme", RequestID: 1,
+		Label: "rh-linux", Repo: "acme/only-refused", State: api.JobCompleted, Result: "failed",
+		InstanceID: "ins_end_refused", QueuedAt: now.Add(-1 * time.Hour),
+		StartedAt: now.Add(-1*time.Hour + 12*time.Second), FinishedAt: now.Add(-1*time.Hour + 25*time.Second),
+	}))
+	adminCheck(t, s.db.PutInstance(ctx, &store.Instance{
+		ID: "ins_end_local", Purpose: api.PurposeGitHub, Size: "rh-linux", TargetID: "tgt_acme",
+		State: api.InstanceEnding, Report: &api.JobReport{Repository: "acme/website"},
+		CreatedAt: now.Add(-50 * time.Minute), PlacedAt: now.Add(-50 * time.Minute),
+		ReadyAt:    now.Add(-50*time.Minute + 5*time.Second),
+		AssignedAt: now.Add(-50*time.Minute + 5*time.Second),
+		StartedAt:  now.Add(-50*time.Minute + 6*time.Second),
+		FinishedAt: now.Add(-50*time.Minute + 36*time.Second), // 30s server-clock exec -> 1m billed ($0.016)
+	}))
+	adminCheck(t, s.db.PutJob(ctx, &store.Job{
+		ID: "job_end_local", ScaleSetID: "s1", TargetID: "tgt_acme", RequestID: 2,
+		Label: "rh-linux", Repo: "acme/website", State: api.JobCompleted, Result: "succeeded",
+		InstanceID: "ins_end_local", StartLocal: true,
+		QueuedAt: now.Add(-50 * time.Minute), FinishedAt: now.Add(-50*time.Minute + 36*time.Second),
+	}))
+
+	// Finding 4a: reopened job where attempt 1 VM has JobID set and Report == nil.
+	adminCheck(t, s.db.PutInstance(ctx, &store.Instance{
+		ID: "ins_retry_no_report", Purpose: api.PurposeGitHub, Size: "rh-linux", TargetID: "tgt_acme",
+		State: api.InstanceGone, Failed: true, JobID: "job_end_local",
+		CreatedAt: now.Add(-55 * time.Minute), PlacedAt: now.Add(-55 * time.Minute),
+		ReadyAt:    now.Add(-55*time.Minute + 4*time.Second),
+		AssignedAt: now.Add(-55*time.Minute + 4*time.Second),
+		FinishedAt: now.Add(-55*time.Minute + 24*time.Second),
+		GoneAt:     now.Add(-55*time.Minute + 24*time.Second),
+	}))
+
+	// Finding 4c: repo with only an unstarted "gone" job -> omitted from Repos and Total.Repos.
+	adminCheck(t, s.db.PutJob(ctx, &store.Job{
+		ID: "job_unstarted_gone", ScaleSetID: "s1", TargetID: "tgt_acme", RequestID: 3,
+		Label: "rh-linux", Repo: "acme/only-canceled", State: api.JobCompleted, Result: "gone",
+		QueuedAt: now.Add(-45 * time.Minute), FinishedAt: now.Add(-44 * time.Minute),
+	}))
+
+	// Finding 5: legacy TargetID=="" job for same single-host repo merges cleanly with deterministic casing.
+	adminCheck(t, s.db.PutJob(ctx, &store.Job{
+		ID: "job_legacy_same_sec", ScaleSetID: "s_old", TargetID: "", RequestID: 4,
+		Label: "rh-linux", Repo: "Acme/Website", State: api.JobCompleted, Result: "succeeded",
+		QueuedAt: now.Add(-40 * time.Minute), StartedAt: now.Add(-39 * time.Minute), FinishedAt: now.Add(-39 * time.Minute), // Finding 6a: same-second -> min_duration 60s
+	}))
+
+	// Finding 6a: unknown-duration StartLocal started job with no VM -> unpriced_jobs == 1.
+	adminCheck(t, s.db.PutJob(ctx, &store.Job{
+		ID: "job_local_no_vm", ScaleSetID: "s1", TargetID: "tgt_acme", RequestID: 5,
+		Label: "rh-linux", Repo: "acme/website", State: api.JobCompleted, Result: "succeeded",
+		StartLocal: true, QueuedAt: now.Add(-35 * time.Minute),
+		StartedAt: now.Add(-34*time.Minute - 20*time.Second), FinishedAt: now.Add(-34 * time.Minute),
+	}))
+
+	admin := s.person(api.RoleAdmin)
+	scoped := s.person(api.RoleViewer, "acme/website")
+
+	u := adminGet[api.UsageResponse](t, admin, "usage?window=24h")
+	// Only acme/website has jobs > 0 or vms > 0; only-refused and only-canceled are omitted.
+	if u.Total.Repos != 1 || len(u.Repos) != 1 {
+		t.Fatalf("total.repos = %d, repos = %+v, want 1 (Acme/Website)", u.Total.Repos, u.Repos)
+	}
+	if u.Total.RefusedJobs != 1 || u.Total.CanceledJobs != 1 {
+		t.Fatalf("refused/canceled = %d/%d, want 1/1", u.Total.RefusedJobs, u.Total.CanceledJobs)
+	}
+	// Warm idle from ending refused VM (2h = 7200s) goes to WarmIdleSeconds; boot (10s) + active (15s) to UnassignedVMSeconds.
+	if u.Overhead == nil || u.Overhead.WarmIdleSeconds != 7200 || u.Overhead.UnassignedVMSeconds != 25 || u.Overhead.UnassignedVMs != 1 {
+		t.Fatalf("overhead = %+v, want warm=7200 unassigned=25s/1vm", u.Overhead)
+	}
+	web := u.Repos[0]
+	// Merged legacy TargetID=="" ("Acme/Website", -39m) + current ("acme/website", newest at -34m) -> "acme/website" on github.com.
+	if web.Repo != "acme/website" || web.Host != "https://github.com" {
+		t.Fatalf("merged web repo = %q host = %q, want acme/website https://github.com", web.Repo, web.Host)
+	}
+	// 3 started jobs: job_end_local (30s -> 1m billed), job_legacy_same_sec (0s known -> 1m billed), job_local_no_vm (unknown -> unpriced).
+	// 2 VMs: ins_end_local (36s) + ins_retry_no_report (24s) = 60s.
+	if web.Jobs != 3 || web.VMs != 2 || web.ExecutionSeconds != 30 || web.VMSeconds != 60 || web.BilledSeconds != 120 || web.CostMicros != 32_000 || web.Cost != "0.03" || web.UnpricedJobs != 1 {
+		t.Fatalf("web = %+v", web)
+	}
+	su := adminGet[api.UsageResponse](t, scoped, "usage?window=24h")
+	if su.Total.Repos != 1 || su.Repos[0].VMs != 2 || su.Repos[0].VMSeconds != 60 || su.Total.RefusedJobs != 0 || su.Total.CanceledJobs != 0 {
+		t.Fatalf("scoped = %+v", su)
+	}
+}
+
+func TestAdminUsageScopedNotStarvedByGlobalCap(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+
+	s := startServer(t)
+	s.admin.usage.now = func() time.Time { return now }
+	s.admin.usage.scanLimit = 2
+
+	adminCheck(t, s.db.PutTarget(ctx, &store.Target{ID: "tgt_acme", Kind: "github", Name: "acme", URL: "https://github.com/acme"}))
+	adminCheck(t, s.db.PutTarget(ctx, &store.Target{ID: "tgt_other", Kind: "github", Name: "other", URL: "https://github.com/other"}))
+
+	// Older job for acme/website inside the window.
+	adminCheck(t, s.db.PutJob(ctx, &store.Job{
+		ID: "job_web", ScaleSetID: "s1", TargetID: "tgt_acme", RequestID: 1,
+		Label: "linux", Repo: "acme/website", State: api.JobCompleted, Result: "succeeded",
+		QueuedAt: now.Add(-2 * time.Hour), StartedAt: now.Add(-2 * time.Hour), FinishedAt: now.Add(-110 * time.Minute),
+	}))
+	// Flood other/noise past scanLimit=2 with newer jobs.
+	for i := 1; i <= 4; i++ {
+		adminCheck(t, s.db.PutJob(ctx, &store.Job{
+			ID: fmt.Sprintf("job_other_%d", i), ScaleSetID: "s2", TargetID: "tgt_other", RequestID: int64(i),
+			Label: "linux", Repo: "other/noise", State: api.JobCompleted, Result: "succeeded",
+			QueuedAt: now.Add(-time.Duration(i*5) * time.Minute), StartedAt: now.Add(-time.Duration(i*5) * time.Minute),
+			FinishedAt: now.Add(-time.Duration(i*4) * time.Minute),
+		}))
+	}
+
+	admin := s.person(api.RoleAdmin)
+	scoped := s.person(api.RoleViewer, "acme/website")
+
+	au := adminGet[api.UsageResponse](t, admin, "usage?window=24h")
+	if !au.Truncated || au.CoveredFrom.IsZero() {
+		t.Fatalf("admin should see truncated snapshot: %+v", au)
+	}
+	su := adminGet[api.UsageResponse](t, scoped, "usage?window=24h")
+	if su.Truncated || !su.CoveredFrom.IsZero() {
+		t.Fatalf("scoped caller leaked truncation: %+v", su)
+	}
+	if su.Total.Repos != 1 || su.Total.Jobs != 1 || su.Repos[0].Repo != "acme/website" {
+		t.Fatalf("scoped caller starved: %+v", su)
+	}
+}

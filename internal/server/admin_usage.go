@@ -30,11 +30,12 @@ var usageWindows = map[string]time.Duration{
 }
 
 type usageCache struct {
-	mu       sync.Mutex
-	entries  map[string]cachedUsage
-	inflight map[string]*usageCall
-	ttl      time.Duration
-	now      func() time.Time
+	mu        sync.Mutex
+	entries   map[string]cachedUsage
+	inflight  map[string]*usageCall
+	ttl       time.Duration
+	now       func() time.Time
+	scanLimit int // 0 defaults to store.MaxUsageScan
 }
 
 type cachedUsage struct {
@@ -63,12 +64,6 @@ func (c *usageCache) init() {
 	if c.now == nil {
 		c.now = func() time.Time { return time.Now().UTC() }
 	}
-}
-
-func (c *usageCache) reset() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	clear(c.entries)
 }
 
 func (c *usageCache) load(ctx context.Context, window string, fn func(context.Context, time.Time) (*usageSnapshot, error)) (*usageSnapshot, error) {
@@ -122,6 +117,7 @@ type usageSnapshot struct {
 	to          time.Time
 	truncated   bool
 	coveredFrom time.Time
+	singleHost  string
 	repos       []usageRepoBucket
 	gitlab      []api.UsageGitLabGroup
 	overhead    api.UsageOverhead
@@ -146,6 +142,7 @@ type usageRepoBucket struct {
 	targetID        string
 	host            string
 	repo            string
+	latestAt        time.Time
 	jobs            int
 	succeededJobs   int
 	failedJobs      int
@@ -205,22 +202,54 @@ func (a adminAPI) showUsage(r *http.Request, who auth.Identity) (any, error) {
 		return nil, err
 	}
 	snap, err := a.admin.usage.load(ctx, window, func(loadCtx context.Context, now time.Time) (*usageSnapshot, error) {
-		return a.buildUsageSnapshot(loadCtx, window, now.Add(-dur), now)
+		return a.buildUsageSnapshot(loadCtx, window, now.Add(-dur), now, nil)
 	})
 	if err != nil {
 		return nil, err
 	}
+	if snap.truncated && !v.everything() {
+		snap, err = a.buildUsageSnapshot(ctx, window, snap.from, snap.to, v)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return a.filterUsage(snap, v, sortBy, int(limit)), nil
 }
 
-func (a adminAPI) buildUsageSnapshot(ctx context.Context, window string, from, to time.Time) (*usageSnapshot, error) {
+func viewScopeTerms(v *adminView) (targetIDs, repos, accounts []string) {
+	targetIDs = make([]string, 0, len(v.targets))
+	for id := range v.targets {
+		targetIDs = append(targetIDs, id)
+	}
+	for _, name := range v.who.Targets {
+		if strings.Contains(name, "/") {
+			repos = append(repos, name)
+		} else if name != "" {
+			accounts = append(accounts, name)
+		}
+	}
+	return targetIDs, repos, accounts
+}
+
+func (a adminAPI) buildUsageSnapshot(ctx context.Context, window string, from, to time.Time, scope *adminView) (*usageSnapshot, error) {
 	targets, err := a.db.Targets(ctx)
 	if err != nil {
 		return nil, err
 	}
 	targetHost := make(map[string]string, len(targets))
+	hostSet := map[string]bool{}
 	for _, t := range targets {
-		targetHost[t.ID] = targetOriginHost(t.URL)
+		h := targetOriginHost(t.URL)
+		targetHost[t.ID] = h
+		if h != "" && (t.Kind == "github" || t.Kind == "") {
+			hostSet[h] = true
+		}
+	}
+	var singleHost string
+	if len(hostSet) == 1 {
+		for h := range hostSet {
+			singleHost = h
+		}
 	}
 
 	maxJob := max(a.cfg.Jobs.MaxDuration.D(), 24*time.Hour)
@@ -229,20 +258,46 @@ func (a adminAPI) buildUsageSnapshot(ctx context.Context, window string, from, t
 		createdFrom = clamp
 	}
 
-	jobs, jobsTrunc, jobsCovered, err := a.db.UsageJobs(ctx, from, to, store.MaxUsageScan)
-	if err != nil {
-		return nil, err
+	scanLimit := a.admin.usage.scanLimit
+	if scanLimit <= 0 {
+		scanLimit = store.MaxUsageScan
 	}
-	instances, instTrunc, instCovered, err := a.db.UsageInstances(ctx, createdFrom, store.MaxUsageScan)
-	if err != nil {
-		return nil, err
+
+	var (
+		jobs        []store.UsageJob
+		jobsTrunc   bool
+		jobsCovered time.Time
+		instances   []store.UsageInstance
+		instTrunc   bool
+		instCovered time.Time
+	)
+	if scope != nil && !scope.everything() {
+		targetIDs, repos, accounts := viewScopeTerms(scope)
+		jobs, jobsTrunc, jobsCovered, err = a.db.UsageJobsFor(ctx, from, to, scanLimit, targetIDs, repos, accounts)
+		if err != nil {
+			return nil, err
+		}
+		instances, instTrunc, instCovered, err = a.db.UsageInstancesFor(ctx, createdFrom, to, scanLimit, targetIDs, repos, accounts)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		jobs, jobsTrunc, jobsCovered, err = a.db.UsageJobs(ctx, from, to, scanLimit)
+		if err != nil {
+			return nil, err
+		}
+		instances, instTrunc, instCovered, err = a.db.UsageInstances(ctx, createdFrom, to, scanLimit)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	snap := &usageSnapshot{
-		window:    window,
-		from:      from,
-		to:        to,
-		truncated: jobsTrunc || instTrunc,
+		window:     window,
+		from:       from,
+		to:         to,
+		truncated:  jobsTrunc || instTrunc,
+		singleHost: singleHost,
 	}
 	if jobsTrunc && instTrunc {
 		if jobsCovered.After(instCovered) {
@@ -260,6 +315,37 @@ func (a adminAPI) buildUsageSnapshot(ctx context.Context, window string, from, t
 	for i := range instances {
 		byID[instances[i].ID] = &instances[i]
 	}
+	// Completed jobs may still reference running/ending VMs (not in the gone
+	// scan) or older VMs outside createdFrom/scanLimit. Check the in-memory
+	// fleet first, then fetch remaining IDs in bounded chunks.
+	var missingIDs []string
+	seenMissing := map[string]bool{}
+	for _, job := range jobs {
+		if job.InstanceID == "" || byID[job.InstanceID] != nil || seenMissing[job.InstanceID] {
+			continue
+		}
+		seenMissing[job.InstanceID] = true
+		if live, ok := a.fleet.Instance(job.InstanceID); ok {
+			ui := store.UsageInstanceFromStore(live)
+			byID[ui.ID] = &ui
+			continue
+		}
+		missingIDs = append(missingIDs, job.InstanceID)
+	}
+	if len(missingIDs) > 0 {
+		extra, err := a.db.UsageInstancesByIDs(ctx, missingIDs)
+		if err != nil {
+			return nil, err
+		}
+		for i := range extra {
+			byID[extra[i].ID] = &extra[i]
+		}
+	}
+
+	jobsByID := make(map[string]*store.UsageJob, len(jobs))
+	for i := range jobs {
+		jobsByID[jobs[i].ID] = &jobs[i]
+	}
 	consumed := make(map[string]bool, len(jobs))
 	repoMap := map[usageRepoKey]*usageRepoBucket{}
 	gitlabMap := map[usageGitLabKey]usageGitLabAgg{}
@@ -269,7 +355,7 @@ func (a adminAPI) buildUsageSnapshot(ctx context.Context, window string, from, t
 	pricing := a.cfg.Pricing
 	pricingEnabled := pricing.Enabled()
 
-	getBucket := func(targetID, repo string) *usageRepoBucket {
+	getBucket := func(targetID, repo string, at time.Time) *usageRepoBucket {
 		host := targetHost[targetID]
 		key := usageRepoKey{targetID: targetID, host: host, lowerRepo: strings.ToLower(repo)}
 		b := repoMap[key]
@@ -278,10 +364,14 @@ func (a adminAPI) buildUsageSnapshot(ctx context.Context, window string, from, t
 				targetID:        targetID,
 				host:            host,
 				repo:            repo,
+				latestAt:        at,
 				pricingExcluded: pricingEnabled && pricing.ExcludesRepo(repo),
 				sizes:           map[string]usageSizeAgg{},
 			}
 			repoMap[key] = b
+		} else if at.After(b.latestAt) || (at.Equal(b.latestAt) && repo < b.repo) {
+			b.repo = repo
+			b.latestAt = at
 		}
 		return b
 	}
@@ -315,13 +405,17 @@ func (a adminAPI) buildUsageSnapshot(ctx context.Context, window string, from, t
 			sizeName = vm.Size
 		}
 
-		b := getBucket(targetID, job.Repo)
+		b := getBucket(targetID, job.Repo, job.FinishedAt)
 
 		if vm != nil && vm.Refused != "" {
 			b.refusedJobs++
 			if !vm.PlacedAt.IsZero() {
-				unassignedVMMS += intervalMS(vm.PlacedAt, vmEndTime(*vm))
-				unassignedVMs++
+				bootMS, idleMS, activeMS := partitionVM(*vm)
+				if bootMS+idleMS+activeMS > 0 {
+					warmIdleMS += idleMS
+					unassignedVMMS += bootMS + activeMS
+					unassignedVMs++
+				}
 			}
 			continue
 		}
@@ -331,10 +425,12 @@ func (a adminAPI) buildUsageSnapshot(ctx context.Context, window string, from, t
 			b.canceledJobs++
 			if vm != nil && !vm.PlacedAt.IsZero() {
 				bootMS, idleMS, activeMS := partitionVM(*vm)
-				b.vms++
-				b.vmMS += bootMS + activeMS
-				warmIdleMS += idleMS
-				addSize(b, sizeName, usageSizeAgg{vms: 1, vmMS: bootMS + activeMS})
+				if bootMS+idleMS+activeMS > 0 {
+					b.vms++
+					b.vmMS += bootMS + activeMS
+					warmIdleMS += idleMS
+					addSize(b, sizeName, usageSizeAgg{vms: 1, vmMS: bootMS + activeMS})
+				}
 			}
 			continue
 		}
@@ -350,10 +446,13 @@ func (a adminAPI) buildUsageSnapshot(ctx context.Context, window string, from, t
 		}
 
 		var execMS int64
+		var execKnown bool
 		if vm != nil && !vm.StartedAt.IsZero() && !vm.FinishedAt.IsZero() && !vm.FinishedAt.Before(vm.StartedAt) {
 			execMS = intervalMS(vm.StartedAt, vm.FinishedAt)
-		} else if !job.StartLocal && job.Result != "gone" {
+			execKnown = true
+		} else if !job.StartLocal && job.Result != "gone" && !job.StartedAt.IsZero() && !job.FinishedAt.IsZero() && !job.FinishedAt.Before(job.StartedAt) {
 			execMS = intervalMS(job.StartedAt, job.FinishedAt)
+			execKnown = true
 		}
 
 		var waitMS int64
@@ -367,18 +466,22 @@ func (a adminAPI) buildUsageSnapshot(ctx context.Context, window string, from, t
 		var vmCount int
 		if vm != nil && !vm.PlacedAt.IsZero() {
 			bootMS, idleMS, activeMS := partitionVM(*vm)
-			vmDedicatedMS = bootMS + activeMS
-			vmCount = 1
-			warmIdleMS += idleMS
+			if bootMS+idleMS+activeMS > 0 {
+				vmDedicatedMS = bootMS + activeMS
+				vmCount = 1
+				warmIdleMS += idleMS
+			}
 		}
 
 		var billedMS, costMicros int64
-		if pricingEnabled && execMS > 0 {
+		if pricingEnabled {
 			if b.pricingExcluded {
 				b.excludedJobs++
 			} else if rate, hasRate := pricing.Rates[sizeName]; !hasRate {
 				b.unpricedJobs++
 				b.unpricedExecMS += execMS
+			} else if !execKnown {
+				b.unpricedJobs++
 			} else if bm, cm, ok := pricing.BillJob(execMS, rate); ok {
 				billedMS, costMicros = bm, cm
 			} else {
@@ -407,7 +510,7 @@ func (a adminAPI) buildUsageSnapshot(ctx context.Context, window string, from, t
 	// Process unmatched ended VMs whose end timestamp falls inside [from, to].
 	for i := range instances {
 		vm := instances[i]
-		if consumed[vm.ID] || vm.PlacedAt.IsZero() {
+		if vm.State != api.InstanceGone || consumed[vm.ID] || vm.PlacedAt.IsZero() {
 			continue
 		}
 		end := vmEndTime(vm)
@@ -425,15 +528,26 @@ func (a adminAPI) buildUsageSnapshot(ctx context.Context, window string, from, t
 			agg.vmMS += intervalMS(vm.PlacedAt, end)
 			gitlabMap[key] = agg
 		case api.PurposeGitHub:
-			if vm.Repository != "" && vm.Refused == "" {
-				bootMS, idleMS, activeMS := partitionVM(vm)
-				b := getBucket(vm.TargetID, vm.Repository)
+			repo := vm.Repository
+			targetID := vm.TargetID
+			if repo == "" && vm.Refused == "" && vm.JobID != "" {
+				if j := jobsByID[vm.JobID]; j != nil {
+					repo = j.Repo
+					if targetID == "" {
+						targetID = j.TargetID
+					}
+				}
+			}
+			bootMS, idleMS, activeMS := partitionVM(vm)
+			if repo != "" && vm.Refused == "" {
+				b := getBucket(targetID, repo, end)
 				b.vms++
 				b.vmMS += bootMS + activeMS
 				warmIdleMS += idleMS
 				addSize(b, vm.Size, usageSizeAgg{vms: 1, vmMS: bootMS + activeMS})
 			} else {
-				unassignedVMMS += intervalMS(vm.PlacedAt, end)
+				warmIdleMS += idleMS
+				unassignedVMMS += bootMS + activeMS
 				unassignedVMs++
 				if vm.Failed {
 					failedBeforeJobVMs++
@@ -506,14 +620,22 @@ func (a adminAPI) filterUsage(snap *usageSnapshot, v *adminView, sortBy string, 
 		if !v.everything() && v.targets[b.targetID] == nil && !v.who.Sees(b.repo) {
 			continue
 		}
-		mkey := usageRepoKey{host: b.host, lowerRepo: strings.ToLower(b.repo)}
+		host := b.host
+		if host == "" && snap.singleHost != "" {
+			host = snap.singleHost
+		}
+		mkey := usageRepoKey{host: host, lowerRepo: strings.ToLower(b.repo)}
 		dst := merged[mkey]
 		if dst == nil {
 			cp := b
+			cp.host = host
 			cp.sizes = nil
 			merged[mkey] = &cp
 		} else {
-			dst.repo = b.repo
+			if b.latestAt.After(dst.latestAt) || (b.latestAt.Equal(dst.latestAt) && b.repo < dst.repo) {
+				dst.repo = b.repo
+				dst.latestAt = b.latestAt
+			}
 			dst.jobs += b.jobs
 			dst.succeededJobs += b.succeededJobs
 			dst.failedJobs += b.failedJobs
@@ -559,6 +681,9 @@ func (a adminAPI) filterUsage(snap *usageSnapshot, v *adminView, sortBy string, 
 	}
 	visible := make([]usageRepoBucket, 0, len(merged))
 	for _, b := range merged {
+		if b.jobs == 0 && b.vms == 0 {
+			continue
+		}
 		visible = append(visible, *b)
 	}
 	res.Total.Repos = len(visible)

@@ -1287,14 +1287,22 @@ test('usage page renders EN/JA metrics, notices, scoped view, and repo click-thr
               unpriced_jobs: priced ? 2 : 0,
               excluded_jobs: priced ? 1 : 0,
             },
-            repos: [{
-              repo: 'acme/web', host: 'https://github.com',
-              jobs: 4, vms: 5, execution_seconds: 71 * 3600, vm_seconds: 72 * 3600,
-              avg_wait_seconds: 120, billed_seconds: priced ? 71 * 3600 : 0,
-              cost: priced ? '124.50' : '', pricing_excluded: false,
-            }],
+            repos: [
+              {
+                repo: 'acme/web', host: 'https://github.com',
+                jobs: 4, vms: 5, execution_seconds: 71 * 3600, vm_seconds: 72 * 3600,
+                avg_wait_seconds: 120, billed_seconds: priced ? 71 * 3600 : 0,
+                cost: priced ? '124.50' : '', pricing_excluded: false,
+              },
+              {
+                repo: 'acme/unpriced-only', host: 'https://github.com',
+                jobs: 2, vms: 2, execution_seconds: 120, vm_seconds: 140,
+                avg_wait_seconds: 10, billed_seconds: 0,
+                cost: priced ? '0.00' : '', unpriced_jobs: priced ? 2 : 0, pricing_excluded: false,
+              },
+            ],
             other_repos: { repos: 1, jobs: 1, vms: 1, execution_seconds: 60, vm_seconds: 70, billed_seconds: 60, cost: '0.00' },
-            sizes: [{ size: 'runherd-linux', jobs: 4, vms: 5, execution_seconds: 71 * 3600, vm_seconds: 72 * 3600, priced, rate: priced ? '0.016' : '', cost: priced ? '124.50' : '' }],
+            sizes: [{ size: 'runherd-linux', jobs: 4, vms: 5, execution_seconds: 71 * 3600, vm_seconds: 72 * 3600, billed_seconds: priced ? 71 * 3600 : 0, priced, rate: priced ? '0.016' : '', cost: priced ? '124.50' : '' }],
             gitlab: [{ group: 'acme/gl', size: 'runherd-linux', vms: 2, vm_seconds: 3600 }],
           };
           if (priced) {
@@ -1313,18 +1321,24 @@ test('usage page renders EN/JA metrics, notices, scoped view, and repo click-thr
       assert.match(text, /71 h/);
       assert.doesNotMatch(text, /2 days/);
       assert.match(text, /124\.50/);
+      assert.match(text, /Unpriced/);
       assert.match(text, /Warm & idle VMs/);
       assert.match(text, /2 unpriced jobs and 1 excluded jobs/);
       assert.match(text, /Scan limit reached/);
       assert.match(text, /VM time only; GitLab jobs are not reported/);
+      assert.match(text, /Billed time/);
     } else {
       assert.match(text, /71 時間/);
       assert.match(text, /124\.50/);
+      assert.match(text, /単価未設定/);
       assert.match(text, /待機・未割当 VM/);
       assert.match(text, /単価未設定ジョブ 2 件と対象外ジョブ 1 件/);
       assert.match(text, /集計上限に達しました/);
       assert.match(text, /VM 時間のみ/);
+      assert.match(text, /換算時間/);
     }
+    const tables = h.byId.get('main').querySelectorAll('table');
+    assert.match(tables[1].textContent, lang === 'en' ? /Billed time/ : /換算時間/);
 
     // Cost sort option is present when priced.
     const sortSel = h.byId.get('main').querySelectorAll('select')[1];

@@ -151,6 +151,7 @@ export const texts = {
   "The latest {0}": "最新の {0} 件",
   "The server answers {0}.": "サーバーがエラー {0} を返しました。",
   "The server does not answer.": "サーバーが応答しません。",
+  "Unpriced": "単価未設定",
   "Usage": "利用状況",
   "Use": "使用する",
   "Use it with": "ワークフローでの指定",
@@ -195,6 +196,7 @@ export const texts = {
   "{0} s": "{0} 秒",
   "{0} unpriced jobs and {1} excluded jobs are omitted from the hosted equivalent total.": "単価未設定ジョブ {0} 件と対象外ジョブ {1} 件はホスト換算額の合計から除外されています。",
   "{0} vCPUs": "{0} vCPU",
+  "{0} {1} ({2} unpriced)": "{0} {1}（単価未設定 {2} 件）",
   "{0}, started by {1}": "{0}（{1} で開始）",
   "{0}, {1} CPUs, {2} GiB of memory": "{0}、CPU {1} 個、メモリ {2} GiB",
 };

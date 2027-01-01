@@ -541,7 +541,13 @@ const pages = {
         },
       }, label);
     };
-    const costText = (cost, excluded) => excluded ? t('Excluded') : `${cost || '0'} ${u.pricing.currency}`;
+    const costText = r => {
+      if (r.pricing_excluded) return t('Excluded');
+      const unpriced = r.unpriced_jobs ?? 0;
+      if (r.jobs > 0 && unpriced >= r.jobs) return t('Unpriced');
+      if (unpriced > 0) return t('{0} {1} ({2} unpriced)', r.cost || '0', u.pricing.currency, unpriced);
+      return `${r.cost || '0'} ${u.pricing.currency}`;
+    };
     const repoRows = [
       ...u.repos.map(r => ({ ...r, other: false })),
       ...(u.other_repos ? [{
@@ -553,6 +559,7 @@ const pages = {
         vm_seconds: u.other_repos.vm_seconds,
         billed_seconds: u.other_repos.billed_seconds,
         cost: u.other_repos.cost,
+        unpriced_jobs: u.other_repos.unpriced_jobs ?? 0,
         pricing_excluded: false,
       }] : []),
     ];
@@ -564,8 +571,8 @@ const pages = {
       [t('VM time'), r => usageTime(r.vm_seconds), 'number'],
       [t('Avg wait'), r => r.other ? '–' : usageTime(r.avg_wait_seconds), 'number'],
       ...(priced ? [
-        [t('Billed time'), r => r.pricing_excluded ? '–' : usageTime(r.billed_seconds ?? 0), 'number'],
-        [t('Hosted equivalent'), r => costText(r.cost, r.pricing_excluded), 'number'],
+        [t('Billed time'), r => r.pricing_excluded || (r.jobs > 0 && (r.unpriced_jobs ?? 0) >= r.jobs) ? '–' : usageTime(r.billed_seconds ?? 0), 'number'],
+        [t('Hosted equivalent'), r => costText(r), 'number'],
       ] : []),
     ];
     const sizeCols = [
@@ -576,6 +583,7 @@ const pages = {
       [t('VM time'), s => usageTime(s.vm_seconds), 'number'],
       ...(priced ? [
         [t('Rate'), s => s.priced ? t('{0} / min', s.rate) : t('No rate'), 'number'],
+        [t('Billed time'), s => s.priced ? usageTime(s.billed_seconds ?? 0) : '–', 'number'],
         [t('Hosted equivalent'), s => s.priced ? `${s.cost || '0'} ${u.pricing.currency}` : '–', 'number'],
       ] : []),
     ];
