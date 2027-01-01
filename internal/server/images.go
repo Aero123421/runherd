@@ -512,7 +512,7 @@ func (p *imagesPart) follow(ctx context.Context, s *Server, name string, able []
 	}
 	s.log.Warn("building an image failed", "image", name, "machine", imagesMachine(able, w.Machine), "error", problem)
 	w.fail(now, problem)
-	return p.prune(ctx, s, name)
+	return p.prune(ctx, s, name, "")
 }
 
 // use makes a build the one that new VMs start from. When cancelWork is true,
@@ -549,21 +549,27 @@ func (p *imagesPart) use(ctx context.Context, s *Server, b *store.Image, cancelW
 	if err := p.load(ctx, s); err != nil {
 		return err
 	}
-	return p.prune(ctx, s, b.Name)
+	return p.prune(ctx, s, b.Name, "")
 }
 
 // prune keeps what somebody may still want: the active build, the one before it
 // for a rollback, the last one that was imported and waits for its activation, and
 // one that has just been reported.
-func (p *imagesPart) prune(ctx context.Context, s *Server, name string) error {
+func (p *imagesPart) prune(ctx context.Context, s *Server, name, recordedID string) error {
 	builds := p.builds(name)
 	var before, imported *store.Image
 	for _, b := range builds {
 		switch {
 		case !b.RetiredAt.IsZero() && (before == nil || b.RetiredAt.After(before.RetiredAt)):
 			before = b
-		case b.RetiredAt.IsZero() && !b.Active && b.Recipe == "" && imported == nil:
-			imported = b
+		case b.RetiredAt.IsZero() && !b.Active && b.Recipe == "":
+			// The SQL order only resolves milliseconds. Prefer the import
+			// just accepted under p.mu, even if the clock moved backwards.
+			// After a restart the document retains the full timestamp.
+			if imported == nil || b.ID == recordedID ||
+				(imported.ID != recordedID && b.CreatedAt.After(imported.CreatedAt)) {
+				imported = b
+			}
 		}
 	}
 	for _, b := range builds {

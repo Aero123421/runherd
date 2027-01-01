@@ -146,7 +146,7 @@ func (p *imagesPart) record(ctx context.Context, s *Server, a *store.Agent, name
 	if err := p.load(ctx, s); err != nil {
 		return nil, err
 	}
-	return b, p.prune(ctx, s, name)
+	return b, p.prune(ctx, s, name, b.ID)
 }
 
 // ask starts a new build as soon as a machine can do it.

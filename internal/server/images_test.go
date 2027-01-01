@@ -25,6 +25,7 @@ import (
 	"github.com/Aero123421/runherd/internal/image"
 	"github.com/Aero123421/runherd/internal/pki"
 	"github.com/Aero123421/runherd/internal/store"
+	"github.com/Aero123421/runherd/internal/store/storetest"
 )
 
 var (
@@ -880,6 +881,47 @@ func TestImagesPeerOrigin(t *testing.T) {
 	if got := peerBlobURL("https://[2001:db8::1]:7471/", "sha256:abc"); got != "https://[2001:db8::1]:7471"+api.PeerBlobPath+"sha256:abc" {
 		t.Errorf("peer URL = %q", got)
 	}
+}
+
+func TestPruneKeepsLatestImageImport(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, db *store.Store) {
+		ctx := t.Context()
+		s := &Server{db: db}
+		at := time.Now().UTC().Truncate(time.Millisecond)
+		for _, tc := range []struct {
+			name     string
+			delta    time.Duration
+			reloaded bool
+		}{
+			{"same-time", 0, false},
+			{"clock-went-back", -time.Hour, false},
+			{"restart-within-millisecond", time.Microsecond, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				old := &store.Image{Name: tc.name, ID: tc.name + "-old", CreatedAt: at}
+				next := &store.Image{Name: tc.name, ID: tc.name + "-new", CreatedAt: at.Add(tc.delta)}
+				active := &store.Image{Name: tc.name, ID: tc.name + "-active", Active: true, CreatedAt: at}
+				// Force the old row to appear first, as either database
+				// can do when the created_at millisecond is the same.
+				p := imagesPart{all: []*store.Image{old, next, active}, work: make(map[string]*imagesWork)}
+				for _, b := range p.all {
+					if err := db.PutImage(ctx, b); err != nil {
+						t.Fatal(err)
+					}
+				}
+				recordedID := next.ID
+				if tc.reloaded {
+					recordedID = ""
+				}
+				if err := p.prune(ctx, s, tc.name, recordedID); err != nil {
+					t.Fatal(err)
+				}
+				if p.build(next.ID) == nil || p.build(old.ID) != nil || p.build(active.ID) == nil {
+					t.Fatalf("retained builds: active=%t, previous import=%t, new import=%t", p.build(active.ID) != nil, p.build(old.ID) != nil, p.build(next.ID) != nil)
+				}
+			})
+		}
+	})
 }
 
 func TestImagesSourceDigest(t *testing.T) {
