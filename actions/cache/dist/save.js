@@ -667,7 +667,8 @@ async function save() {
     })
   );
   let normal = paths.filter((p) => !done.has(p));
-  if (normal.length === 0 || isSameKey(restKey, key) && normal.length === rest.length) {
+  const sameRest = Array.isArray(savedPaths) && Array.isArray(rest) && normal.length === rest.length && normal.every((p, i) => p === rest[i]);
+  if (normal.length === 0 || isSameKey(restKey, key) && sameRest) {
     if (!directories.some((p) => done.has(p))) info(`Cache hit occurred on the primary key ${key}, not saving cache.`);
     return;
   }

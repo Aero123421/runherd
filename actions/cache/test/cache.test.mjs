@@ -2536,4 +2536,317 @@ exec ${JSON.stringify(realTar)} "$@"
     assert.deepEqual(mixed.state.volumes, {a: 'deps-v1', b: 'deps-v1'})
     assert.equal(mixed.outputs['cache-hit'], 'false')
   })
+
+  it('#10: save falls back to normal cache when saved normal path set swaps at the same length and next restore hits', async () => {
+    const runCase = async ({name, order, volSaveResult, restKey, omittedSavedPaths = false, expectNormalSaves, expectSavedPaths, expectNextHit}) => {
+      const root = makeTemp()
+      const ws = path.join(root, 'ws')
+      const tmp = path.join(root, 'tmp')
+      fs.mkdirSync(ws, {recursive: true})
+      fs.mkdirSync(tmp, {recursive: true})
+      const normalEntries = new Map() // `${key}|${version}` -> Buffer
+      const uploads = [] // {key, version, bytes}
+      let nextId = 1
+      const idToEntry = new Map()
+      let phase = 'restore1'
+
+      const server = http.createServer((req, res) => {
+        const chunks = []
+        req.on('data', c => chunks.push(c))
+        req.on('end', () => {
+          const body = Buffer.concat(chunks)
+          const url = new URL(req.url, 'http://127.0.0.1')
+          if (url.pathname === '/_runherd/volumes/restore') {
+            const q = JSON.parse(body.toString())
+            const dir = path.basename(q.path)
+            if (phase === 'restore1') {
+              // First job: A hits old prefix volume, B misses volume (restored from normal cache).
+              if (dir === 'A') {
+                res.writeHead(200, {'Content-Type': 'application/json'})
+                res.end(JSON.stringify({hit: true, matched_key: 'old-prefix', size: 100, scope: 'refs/heads/main'}))
+              } else {
+                res.writeHead(200, {'Content-Type': 'application/json'})
+                res.end(JSON.stringify({hit: false}))
+              }
+              return
+            }
+            // Second job: B is now an exact volume hit if its volume save succeeded; A is still old-prefix.
+            if (dir === 'B' && volSaveResult.B === 'ok') {
+              res.writeHead(200, {'Content-Type': 'application/json'})
+              res.end(JSON.stringify({hit: true, matched_key: 'k-1', size: 100, scope: 'refs/heads/main'}))
+            } else if (dir === 'A' && volSaveResult.A === 'ok') {
+              res.writeHead(200, {'Content-Type': 'application/json'})
+              res.end(JSON.stringify({hit: true, matched_key: 'k-1', size: 100, scope: 'refs/heads/main'}))
+            } else if (dir === 'A') {
+              res.writeHead(200, {'Content-Type': 'application/json'})
+              res.end(JSON.stringify({hit: true, matched_key: 'old-prefix', size: 100, scope: 'refs/heads/main'}))
+            } else {
+              res.writeHead(200, {'Content-Type': 'application/json'})
+              res.end(JSON.stringify({hit: false}))
+            }
+            return
+          }
+          if (url.pathname === '/_runherd/volumes/save') {
+            const q = JSON.parse(body.toString())
+            const dir = path.basename(q.path)
+            const outcome = volSaveResult[dir]
+            if (outcome === 'ok') {
+              res.writeHead(200, {'Content-Type': 'application/json'})
+              res.end(JSON.stringify({saved: true, size: 100}))
+            } else {
+              res.writeHead(500, {'Content-Type': 'application/json'})
+              res.end(JSON.stringify({code: 'internal', message: 'disk full'}))
+            }
+            return
+          }
+          if (url.pathname.endsWith('/_apis/artifactcache/cache') && req.method === 'GET') {
+            const keys = (url.searchParams.get('keys') || '').split(',').filter(Boolean)
+            const version = url.searchParams.get('version') || ''
+            for (const k of keys) {
+              const entry = normalEntries.get(`${k}|${version}`)
+              if (entry) {
+                const payload = {cacheKey: k, scope: 'refs/heads/main'}
+                if (req.headers['x-runherd-lookup-only'] !== '1') {
+                  payload.archiveLocation = `http://127.0.0.1:${server.address().port}/download/${encodeURIComponent(k)}/${encodeURIComponent(version)}`
+                }
+                res.writeHead(200, {'Content-Type': 'application/json'})
+                res.end(JSON.stringify(payload))
+                return
+              }
+            }
+            res.writeHead(204)
+            res.end()
+            return
+          }
+          if (url.pathname.startsWith('/download/') && req.method === 'GET') {
+            const [, , encKey, encVer] = url.pathname.split('/')
+            const bytes = normalEntries.get(`${decodeURIComponent(encKey)}|${decodeURIComponent(encVer)}`)
+            if (!bytes) {
+              res.writeHead(404)
+              res.end()
+              return
+            }
+            res.writeHead(200, {'Content-Type': 'application/octet-stream'})
+            res.end(bytes)
+            return
+          }
+          if (url.pathname.endsWith('/_apis/artifactcache/caches') && req.method === 'POST') {
+            const q = JSON.parse(body.toString())
+            const id = nextId++
+            idToEntry.set(id, {key: q.key, version: q.version, chunks: []})
+            res.writeHead(200, {'Content-Type': 'application/json'})
+            res.end(JSON.stringify({cacheId: id}))
+            return
+          }
+          const patchMatch = url.pathname.match(/\/_apis\/artifactcache\/caches\/(\d+)$/)
+          if (patchMatch && req.method === 'PATCH') {
+            const rec = idToEntry.get(Number(patchMatch[1]))
+            rec.chunks.push(body)
+            res.writeHead(200, {'Content-Type': 'application/json'})
+            res.end('{}')
+            return
+          }
+          if (patchMatch && req.method === 'POST') {
+            const rec = idToEntry.get(Number(patchMatch[1]))
+            const bytes = Buffer.concat(rec.chunks)
+            normalEntries.set(`${rec.key}|${rec.version}`, bytes)
+            uploads.push({key: rec.key, version: rec.version, bytes})
+            res.writeHead(200, {'Content-Type': 'application/json'})
+            res.end('{}')
+            return
+          }
+          res.writeHead(404)
+          res.end('{}')
+        })
+      })
+      await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+      try {
+        const {port} = server.address()
+        const commonEnv = {
+          RUNHERD_URL: `http://127.0.0.1:${port}`,
+          ACTIONS_CACHE_URL: `http://127.0.0.1:${port}/`,
+          ACTIONS_RUNTIME_TOKEN: 'tok',
+          GITHUB_SERVER_URL: 'https://ghes.example',
+          GITHUB_WORKSPACE: ws,
+          RUNNER_TEMP: tmp,
+        }
+
+        // Seed B's primary-key normal cache (with marker because A is a volume) using cwd=ws.
+        const runCacheCall = async (fnBody, cwd, envVars) => {
+          const script = path.join(tmp, `probe-${Math.random().toString(36).slice(2)}.mjs`)
+          const cacheMod = path.resolve(import.meta.dirname, '..', 'dist', 'cache.js')
+          fs.writeFileSync(script, `import {restoreCache, saveCache} from ${JSON.stringify(cacheMod)}\n${fnBody}\n`)
+          return new Promise((resolve, reject) => {
+            const child = spawn(process.execPath, [script], {cwd, env: {...process.env, ...envVars}})
+            let out = ''
+            let err = ''
+            child.stdout.on('data', d => (out += d))
+            child.stderr.on('data', d => (err += d))
+            child.on('error', reject)
+            child.on('close', code => code === 0 ? resolve(out) : reject(new Error(`exit ${code}: ${err}${out}`)))
+          })
+        }
+        if (restKey === 'k-1') {
+          fs.mkdirSync(path.join(ws, 'B'), {recursive: true})
+          fs.writeFileSync(path.join(ws, 'B', 'v.txt'), 'b-v1')
+          const markerPath = path.join(tmp, 'runherd-cache')
+          fs.writeFileSync(markerPath, '')
+          await runCacheCall(`await saveCache(${JSON.stringify(['B', markerPath])}, 'k-1')`, ws, commonEnv)
+          uploads.length = 0
+        }
+
+        // Job 1 restore.
+        fs.rmSync(path.join(ws, 'B'), {recursive: true, force: true})
+        const out1 = path.join(tmp, 'out1')
+        const state1 = path.join(tmp, 'state1')
+        fs.writeFileSync(out1, '')
+        fs.writeFileSync(state1, '')
+        const r1 = await runAction('dist/restore.js', {
+          ...commonEnv,
+          GITHUB_OUTPUT: out1,
+          GITHUB_STATE: state1,
+          INPUT_KEY: 'k-1',
+          'INPUT_RESTORE-KEYS': 'old-',
+          INPUT_PATH: order.join('\n'),
+        }, ws)
+        assert.equal(r1.status, 0, `${name} restore1: ${r1.stderr}${r1.stdout}`)
+        const savedState = JSON.parse(parseOutputFile(state1).found)
+        assert.deepEqual(savedState.rest, ['B'], name)
+        assert.equal(savedState.restKey, restKey, name)
+        if (restKey === 'k-1') {
+          assert.equal(fs.readFileSync(path.join(ws, 'B', 'v.txt'), 'utf8'), 'b-v1', `${name}: seeded B restored`)
+        }
+
+        // Job 1 updates A and ensures B exists for post save.
+        fs.mkdirSync(path.join(ws, 'A'), {recursive: true})
+        fs.writeFileSync(path.join(ws, 'A', 'v.txt'), 'a-updated')
+        fs.mkdirSync(path.join(ws, 'B'), {recursive: true})
+        fs.writeFileSync(path.join(ws, 'B', 'v.txt'), 'b-v1')
+
+        // Job 1 save.
+        const stateForSave = omittedSavedPaths
+          ? {...savedState, paths: undefined}
+          : savedState
+        const s1 = await runAction('dist/save.js', {
+          ...commonEnv,
+          INPUT_PATH: order.join('\n'),
+          STATE_found: JSON.stringify(stateForSave),
+        }, ws)
+        assert.equal(s1.status, 0, `${name} save1: ${s1.stderr}${s1.stdout}`)
+        assert.equal(uploads.length, expectNormalSaves, `${name}: normal upload count`)
+
+        if (expectSavedPaths) {
+          // Verify next restore hits the expected normal cache version and updates A.
+          phase = 'restore2'
+          const ws2 = path.join(root, 'ws2')
+          fs.mkdirSync(ws2, {recursive: true})
+          const out2 = path.join(tmp, 'out2')
+          const state2 = path.join(tmp, 'state2')
+          fs.writeFileSync(out2, '')
+          fs.writeFileSync(state2, '')
+          const r2 = await runAction('dist/restore.js', {
+            ...commonEnv,
+            GITHUB_WORKSPACE: ws2,
+            GITHUB_OUTPUT: out2,
+            GITHUB_STATE: state2,
+            INPUT_KEY: 'k-1',
+            'INPUT_RESTORE-KEYS': 'old-',
+            INPUT_PATH: order.join('\n'),
+          }, ws2)
+          assert.equal(r2.status, 0, `${name} restore2: ${r2.stderr}${r2.stdout}`)
+          assert.equal(parseOutputFile(out2)['cache-hit'], expectNextHit, `${name}: next cache-hit`)
+          if (expectSavedPaths.includes('A')) {
+            assert.equal(fs.readFileSync(path.join(ws2, 'A', 'v.txt'), 'utf8'), 'a-updated', `${name}: updated A restored`)
+          }
+          // Check whether marker was included in saved archive (using cwd=probeWs).
+          const markerPath = path.join(tmp, 'runherd-cache')
+          const wantMarker = expectSavedPaths.length < order.length
+          const probeWs = path.join(root, 'probe')
+          fs.mkdirSync(probeWs, {recursive: true})
+          const probeOut = await runCacheCall(
+            `const found = await restoreCache(${JSON.stringify(wantMarker ? [...expectSavedPaths, markerPath] : expectSavedPaths)}, 'k-1', [], {lookupOnly: true}); console.log('FOUND=' + String(found))`,
+            probeWs,
+            {...commonEnv, GITHUB_WORKSPACE: probeWs},
+          )
+          assert.match(probeOut, /FOUND=k-1/, `${name}: expected saved path set ${JSON.stringify(expectSavedPaths)} (marker=${wantMarker})`)
+          if (expectSavedPaths.includes('A')) {
+            // Confirm B's version was not overwritten and A's archive really contains updated A.
+            assert.equal(uploads.length, 1, name)
+            const noMarkerOut = await runCacheCall(
+              `const found = await restoreCache(${JSON.stringify(expectSavedPaths)}, 'k-1', [], {lookupOnly: true}); console.log('FOUND=' + String(found))`,
+              probeWs,
+              {...commonEnv, GITHUB_WORKSPACE: probeWs},
+            )
+            assert.match(noMarkerOut, wantMarker ? /FOUND=undefined/ : /FOUND=k-1/, `${name}: marker presence check`)
+          }
+        }
+      } finally {
+        server.closeAllConnections?.()
+        await new Promise(resolve => server.close(resolve))
+      }
+    }
+
+    // Core regression (#10): A fails, B succeeds, order [A, B] and [B, A].
+    await runCase({
+      name: 'swapped path [A, B]: A fail, B ok saves A+marker and next restore hits',
+      order: ['A', 'B'],
+      volSaveResult: {A: 'fail', B: 'ok'},
+      restKey: 'k-1',
+      expectNormalSaves: 1,
+      expectSavedPaths: ['A'],
+      expectNextHit: 'true',
+    })
+    await runCase({
+      name: 'swapped path [B, A]: A fail, B ok saves A+marker and next restore hits',
+      order: ['B', 'A'],
+      volSaveResult: {A: 'fail', B: 'ok'},
+      restKey: 'k-1',
+      expectNormalSaves: 1,
+      expectSavedPaths: ['A'],
+      expectNextHit: 'true',
+    })
+    // Normal controls.
+    await runCase({
+      name: 'both volume saves succeed: 0 normal saves',
+      order: ['A', 'B'],
+      volSaveResult: {A: 'ok', B: 'ok'},
+      restKey: 'k-1',
+      expectNormalSaves: 0,
+    })
+    await runCase({
+      name: 'both volume saves fail: saves [A, B] without marker',
+      order: ['A', 'B'],
+      volSaveResult: {A: 'fail', B: 'fail'},
+      restKey: 'k-1',
+      expectNormalSaves: 1,
+      expectSavedPaths: ['A', 'B'],
+      expectNextHit: 'true',
+    })
+    await runCase({
+      name: 'only A succeeds, B fails: keeps B existing normal cache (0 saves)',
+      order: ['A', 'B'],
+      volSaveResult: {A: 'ok', B: 'fail'},
+      restKey: 'k-1',
+      expectNormalSaves: 0,
+    })
+    await runCase({
+      name: 'no primary normal cache (miss): saves A+marker',
+      order: ['A', 'B'],
+      volSaveResult: {A: 'fail', B: 'ok'},
+      restKey: undefined,
+      expectNormalSaves: 1,
+      expectSavedPaths: ['A'],
+      expectNextHit: 'true',
+    })
+    await runCase({
+      name: 'legacy state without savedPaths does not falsely skip save',
+      order: ['A', 'B'],
+      volSaveResult: {A: 'fail', B: 'ok'},
+      restKey: 'k-1',
+      omittedSavedPaths: true,
+      expectNormalSaves: 1,
+      expectSavedPaths: ['A'],
+      expectNextHit: 'true',
+    })
+  })
 })
