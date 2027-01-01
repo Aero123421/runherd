@@ -220,6 +220,9 @@ func (s *Server) Run(ctx context.Context) error {
 
 // open loads everything a leader needs.
 func (s *Server) open(ctx context.Context) (err error) {
+	if err := s.db.EnsureJobIndexes(ctx); err != nil {
+		return err
+	}
 	if err := s.db.EnsureCacheIndexes(ctx); err != nil {
 		return err
 	}

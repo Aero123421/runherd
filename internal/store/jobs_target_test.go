@@ -19,7 +19,7 @@ func TestJobsFor(t *testing.T) {
 		check(t, s.PutScaleSet(ctx, &store.ScaleSet{ID: "set_other", TargetID: "tgt_other", Label: "keep"}))
 
 		jobs := []*store.Job{
-			{ID: "j1", ScaleSetID: "set_old", TargetID: "tgt_acme", RequestID: 1, Repo: "Acme/App", State: api.JobCompleted, QueuedAt: at.Add(1 * time.Minute), FinishedAt: at.Add(2 * time.Minute)},
+			{ID: "j1", Name: "input\x00name", ScaleSetID: "set_old", TargetID: "tgt_acme", RequestID: 1, Repo: "Acme/App", State: api.JobCompleted, QueuedAt: at.Add(1 * time.Minute), FinishedAt: at.Add(2 * time.Minute)},
 			{ID: "j2", ScaleSetID: "set_keep", TargetID: "tgt_acme", RequestID: 2, Repo: "acme/lib", State: api.JobCompleted, QueuedAt: at.Add(2 * time.Minute), FinishedAt: at.Add(3 * time.Minute)},
 			{ID: "j3", ScaleSetID: "set_other", TargetID: "tgt_other", RequestID: 3, Repo: "acme-other/app", State: api.JobCompleted, QueuedAt: at.Add(3 * time.Minute), FinishedAt: at.Add(4 * time.Minute)},
 			{ID: "j4", ScaleSetID: "set_old", TargetID: "tgt_acme", RequestID: 4, Repo: "acme/app", State: api.JobRunning, QueuedAt: at.Add(4 * time.Minute)},
@@ -31,6 +31,11 @@ func TestJobsFor(t *testing.T) {
 		}
 		// Delete old scale set while keeping its jobs.
 		check(t, s.DeleteScaleSet(ctx, "set_old"))
+
+		// Upgrade a populated database, including a NUL in an unrelated
+		// string field. Reopening as leader must also be idempotent.
+		check(t, s.EnsureJobIndexes(ctx))
+		check(t, s.EnsureJobIndexes(ctx))
 
 		ids := func(f store.JobFilter, targetIDs, repos, accounts []string) []string {
 			t.Helper()

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 )
 
@@ -23,6 +24,39 @@ func normalizeTerms(in []string, lower bool) []string {
 		out = append(out, s)
 	}
 	return out
+}
+
+// Keep the predicates and expression indexes identical on both engines.
+func (s *Store) jobScopeExpressions() (string, string) {
+	expr := `json_extract(doc, '$.TargetID')`
+	if s.postgres {
+		// Match the encoded field directly, as in the OIDC indexes. A
+		// jsonb cast rejects a NUL escape in an unrelated field.
+		expr = `substring(doc FROM '"TargetID":"(([^"\\]|\\.)*)"')`
+	}
+	acctExpr := "CASE WHEN instr(repo, '/') > 0 THEN LOWER(substr(repo, 1, instr(repo, '/') - 1)) ELSE LOWER(repo) END"
+	if s.postgres {
+		acctExpr = "LOWER(split_part(repo, '/', 1))"
+	}
+	return expr, acctExpr
+}
+
+// EnsureJobIndexes prepares scoped history lookups on the leader, including
+// jobs written before the current server version or after a downgrade.
+func (s *Store) EnsureJobIndexes(ctx context.Context) error {
+	target, account := s.jobScopeExpressions()
+	return s.tx(ctx, func(q querier) error {
+		for _, stmt := range []string{
+			"CREATE INDEX IF NOT EXISTS jobs_target ON jobs ((" + target + "), queued_at, request_id)",
+			"CREATE INDEX IF NOT EXISTS jobs_account ON jobs ((" + account + "), queued_at, request_id)",
+			"CREATE INDEX IF NOT EXISTS jobs_repo ON jobs (LOWER(repo), queued_at, request_id)",
+		} {
+			if _, err := q.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("prepare job indexes: %w", err)
+			}
+		}
+		return nil
+	})
 }
 
 // JobsFor returns jobs matching f that belong to any of targetIDs, repos
@@ -56,14 +90,9 @@ func (s *Store) JobsFor(ctx context.Context, f JobFilter, targetIDs, repos, acco
 		where, args = where+" AND LOWER(repo) = ?", append(args, strings.ToLower(f.Repo))
 	}
 
+	expr, acctExpr := s.jobScopeExpressions()
 	var conds []string
 	if len(targets) > 0 {
-		expr := `json_extract(doc, '$.TargetID')`
-		if s.postgres {
-			// Match the encoded field directly, as in the OIDC indexes. A
-			// jsonb cast rejects a NUL escape in an unrelated field.
-			expr = `substring(doc FROM '"TargetID":"(([^"\\]|\\.)*)"')`
-		}
 		conds = append(conds, expr+" IN ("+marks(len(targets))+")")
 		for _, id := range targets {
 			if s.postgres {
@@ -83,10 +112,6 @@ func (s *Store) JobsFor(ctx context.Context, f JobFilter, targetIDs, repos, acco
 		}
 	}
 	if len(normAccounts) > 0 {
-		acctExpr := "CASE WHEN instr(repo, '/') > 0 THEN LOWER(substr(repo, 1, instr(repo, '/') - 1)) ELSE LOWER(repo) END"
-		if s.postgres {
-			acctExpr = "LOWER(split_part(repo, '/', 1))"
-		}
 		conds = append(conds, acctExpr+" IN ("+marks(len(normAccounts))+")")
 		for _, a := range normAccounts {
 			args = append(args, a)
