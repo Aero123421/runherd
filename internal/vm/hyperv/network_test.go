@@ -537,6 +537,9 @@ func TestListenDNSBindError(t *testing.T) {
 	}
 	defer busy.Close()
 	b.dnsPort = busy.LocalAddr().(*net.UDPAddr).Port
+	// The fake switch is already up. Keep the short retry deadline for
+	// binding DNS, independent of how long the helper process takes to start.
+	b.connected = time.Now()
 	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer cancel()
 	if l, _, err := b.Listen(ctx, 0); err == nil {
