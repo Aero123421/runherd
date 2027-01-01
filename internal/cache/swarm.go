@@ -1019,6 +1019,9 @@ func (c *Cache) fetchChunkBatch(ctx context.Context, co *chunkCoord, src api.Blo
 			err = fmt.Errorf("nothing came for %v", stallTimeout)
 		}
 		if err != nil {
+			if ctx.Err() != nil {
+				return context.Cause(ctx)
+			}
 			c.stats.recordFailure(src.Agent, time.Now())
 			co.penalizeBatch(sk, batch[i:])
 			return err
@@ -1231,16 +1234,11 @@ func (c *Cache) fetchParallel(ctx context.Context, digest string, size int64, so
 	if err != nil {
 		return nil, err
 	}
-	var closeProbe sync.Once
 	dropProbe := func() {
-		closeProbe.Do(func() {
-			pCancel()
-			_ = pResp.Body.Close()
-		})
+		pCancel()
+		_ = pResp.Body.Close()
 	}
-
-	f, started, err := c.o.Blobs.FetchParallelJoin(ctx, digest, size, func(pctx context.Context, w *blob.Writer) error {
-		defer dropProbe()
+	return c.o.Blobs.FetchParallelWithCleanup(ctx, digest, size, dropProbe, func(pctx context.Context, w *blob.Writer) error {
 		stopProbeCancel := context.AfterFunc(pctx, pCancel)
 		defer stopProbeCancel()
 		var mu sync.Mutex
@@ -1311,10 +1309,6 @@ func (c *Cache) fetchParallel(ctx context.Context, digest string, size int64, so
 		}
 		return firstErr
 	})
-	if !started {
-		dropProbe()
-	}
-	return f, err
 }
 
 func (c *Cache) probeRangeBlock0(ctx context.Context, sources []api.BlobSource, totalSize, end int64) (api.BlobSource, *http.Response, context.CancelFunc, time.Time, error) {

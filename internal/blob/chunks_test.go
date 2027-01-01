@@ -292,6 +292,50 @@ func TestStoreRecipeConcurrentShutdown(t *testing.T) {
 		return dir, digest
 	}
 
+	t.Run("caller cancellation leaves shared index running", func(t *testing.T) {
+		dir, digest := seedDir(t, 911)
+		s := openTestStore(t, dir, 64<<20)
+		turns := s.tiers[0].turns
+		turns <- struct{}{}
+		turns <- struct{}{}
+		unblock := sync.OnceFunc(func() { <-turns; <-turns })
+		defer unblock()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			_, err := s.Recipe(ctx, digest)
+			done <- err
+		}()
+		var call *indexCall
+		for deadline := time.Now().Add(5 * time.Second); call == nil; time.Sleep(time.Millisecond) {
+			s.mu.Lock()
+			call = s.indexing[digest]
+			s.mu.Unlock()
+			if time.Now().After(deadline) {
+				t.Fatal("indexing did not start")
+			}
+		}
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("caller returned %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("canceled caller still waiting for scan")
+		}
+		unblock()
+		raw, err := s.Recipe(t.Context(), digest)
+		<-call.done
+		if err != nil || call.err != nil || len(raw) == 0 || !bytes.Equal(call.recipe, raw) {
+			t.Fatalf("original scan: %v, new waiter: %v", call.err, err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(manifestName(digest)))); err != nil {
+			t.Fatal(err)
+		}
+	})
+
 	// Part A: deterministic barrier proving Recipe waits inside s.work and cancels
 	// promptly when the Store context closes before t.root is closed.
 	t.Run("blocked_in_turn", func(t *testing.T) {

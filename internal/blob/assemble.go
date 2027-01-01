@@ -390,75 +390,57 @@ func (s *Store) runAssemble(ctx context.Context, t *transfer, o AssembleOptions)
 	return nil
 }
 
-const (
-	parallelPending = iota
-	parallelStarted
-	parallelSkipped
-)
-
-var errParallelCanceled = errors.New("parallel transfer canceled before starting")
-
 // FetchParallel downloads a flat blob using caller-driven parallel range writes
 // into a *Writer while keeping streaming prefix semantics (holding back the last
 // heldBack bytes until whole-blob SHA-256 verification succeeds).
 func (s *Store) FetchParallel(ctx context.Context, digest string, size int64, run func(ctx context.Context, w *Writer) error) (*File, error) {
-	f, _, err := s.FetchParallelJoin(ctx, digest, size, run)
-	return f, err
+	return s.FetchParallelWithCleanup(ctx, digest, size, nil, run)
 }
 
-// FetchParallelJoin behaves like FetchParallel and also reports whether this
-// call's run callback was started to perform the transfer (as opposed to
-// opening a local blob, joining another in-flight transfer, or failing before
-// run began).
-func (s *Store) FetchParallelJoin(ctx context.Context, digest string, size int64, run func(ctx context.Context, w *Writer) error) (*File, bool, error) {
+// FetchParallelWithCleanup takes ownership of resources acquired before run
+// (such as a probe response). It releases them when the transfer ends, or
+// immediately if this caller can reuse an existing blob or transfer.
+func (s *Store) FetchParallelWithCleanup(ctx context.Context, digest string, size int64, release func(), run func(context.Context, *Writer) error) (*File, error) {
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	if !valid(digest) || size < 0 {
-		return nil, false, errors.New("cannot fetch " + digest + ": not a blob's digest and size")
-	}
-	var mu sync.Mutex
-	var state int
-	var hasState bool
-	owned := func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		if !hasState {
-			return false
-		}
-		if state == parallelPending {
-			state = parallelSkipped
-			return false
-		}
-		return state == parallelStarted
+		return nil, errors.New("cannot fetch " + digest + ": not a blob's digest and size")
 	}
 	for {
 		if f, err := s.OpenContext(ctx, digest); !errors.Is(err, ErrNotFound) {
-			return f, owned(), err
+			return f, err
 		}
 		s.mu.Lock()
 		t := s.transfers[digest]
 		switch {
 		case s.stopped:
 			s.mu.Unlock()
-			return nil, owned(), context.Cause(s.ctx)
+			return nil, context.Cause(s.ctx)
 		case s.blobs[digest] != nil:
 			s.mu.Unlock()
 			continue
 		case t == nil:
-			if hasState {
-				s.mu.Unlock()
-				return nil, owned(), ErrNotFound
-			}
-			hasState = true
-			t = s.beginParallel(&transfer{digest: digest, size: size}, run, &mu, &state)
+			t = s.beginParallel(&transfer{digest: digest, size: size}, run, release)
+			release = nil // the transfer may outlive this caller
 		}
 		t.followers++
 		s.mu.Unlock()
-		if f, err := s.follow(ctx, t); f != nil || err != nil {
-			return f, owned(), err
+		if release != nil {
+			release()
+			release = nil
 		}
+		if f, err := s.follow(ctx, t); f != nil || err != nil {
+			return f, err
+		}
+		// The transfer finished publishing while follow opened its file.
+		return s.OpenContext(ctx, digest)
 	}
 }
 
-func (s *Store) beginParallel(t *transfer, run func(ctx context.Context, w *Writer) error, stateMu *sync.Mutex, state *int) *transfer {
+func (s *Store) beginParallel(t *transfer, run func(ctx context.Context, w *Writer) error, release func()) *transfer {
 	ctx, cancel := context.WithCancelCause(s.ctx)
 	t.cancel, t.changed = cancel, make(chan struct{})
 	s.transfers[t.digest] = t
@@ -466,7 +448,10 @@ func (s *Store) beginParallel(t *transfer, run func(ctx context.Context, w *Writ
 		defer cancel(nil)
 		stop := context.AfterFunc(ctx, func() { s.end(t, context.Cause(ctx)) })
 		defer stop()
-		err := s.runParallel(ctx, t, run, stateMu, state)
+		if release != nil {
+			defer release()
+		}
+		err := s.runParallel(ctx, t, run)
 		if err != nil && ctx.Err() != nil {
 			err = context.Cause(ctx)
 		} else if errors.Is(err, ErrDigest) {
@@ -477,7 +462,7 @@ func (s *Store) beginParallel(t *transfer, run func(ctx context.Context, w *Writ
 	return t
 }
 
-func (s *Store) runParallel(ctx context.Context, t *transfer, run func(ctx context.Context, w *Writer) error, stateMu *sync.Mutex, state *int) error {
+func (s *Store) runParallel(ctx context.Context, t *transfer, run func(ctx context.Context, w *Writer) error) error {
 	w, err := s.create(t.size, true)
 	if err != nil {
 		return err
@@ -487,21 +472,9 @@ func (s *Store) runParallel(ctx context.Context, t *transfer, run func(ctx conte
 	w.onPrefix = func(p int64) {
 		t.update(func() { t.have = max(t.have, min(p, t.size-heldBack)) })
 	}
-	stateMu.Lock()
-	if *state != parallelPending {
-		stateMu.Unlock()
-		if err := context.Cause(ctx); err != nil {
-			return err
-		}
-		return errParallelCanceled
-	}
 	if err := context.Cause(ctx); err != nil {
-		*state = parallelSkipped
-		stateMu.Unlock()
 		return err
 	}
-	*state = parallelStarted
-	stateMu.Unlock()
 	t.update(func() { t.w = w })
 	if err := run(ctx, w); err != nil {
 		return err

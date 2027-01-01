@@ -552,7 +552,12 @@ func TestReplicaNotCanceledOnSourceLoadPctChange(t *testing.T) {
 	digest2 := digestOf(data2)
 	started2 := make(chan struct{})
 	aborted2 := make(chan struct{})
+	var firstPull atomic.Bool
 	slowURL := badPeer(t, peerAConf, func(w http.ResponseWriter, r *http.Request) {
+		if !firstPull.CompareAndSwap(false, true) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		close(started2)
 		w.Header().Set("Content-Length", fmt.Sprint(len(data2)))
 		_, _ = w.Write(data2[:1024])

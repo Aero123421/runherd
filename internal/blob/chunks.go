@@ -357,44 +357,17 @@ func (s *Store) Recipe(ctx context.Context, digest string) ([]byte, error) {
 		s.mu.Unlock()
 		return raw, nil
 	}
-	if call != nil {
-		select {
-		case <-call.done:
-			if call.err != nil {
-				return nil, call.err
-			}
-			return call.recipe, nil
-		case <-ctx.Done():
-			return nil, context.Cause(ctx)
-		}
-	}
-	s.mu.Lock()
-	if s.stopped {
-		s.mu.Unlock()
-		return nil, ErrNotFound
-	}
-	if s.indexing == nil {
-		s.indexing = map[string]*indexCall{}
-	}
-	if call = s.indexing[digest]; call == nil {
-		call = &indexCall{done: make(chan struct{})}
-		s.indexing[digest] = call
-		s.mu.Unlock()
-		rctx, cancel := context.WithCancel(ctx)
-		stop := context.AfterFunc(s.ctx, cancel)
-		raw, err := s.computeRecipe(rctx, digest)
-		stop()
-		cancel()
+	// A peer's HTTP request can time out before a large disk scan
+	// finishes. Let the store own the scan and each waiter own its wait.
+	if call == nil {
 		s.mu.Lock()
-		call.recipe, call.err = raw, err
-		if s.indexing[digest] == call {
-			delete(s.indexing, digest)
-		}
+		s.indexBlobLater(digest, wantSize)
+		call = s.indexing[digest]
 		s.mu.Unlock()
-		close(call.done)
-		return raw, err
+		if call == nil {
+			return nil, ErrNotFound
+		}
 	}
-	s.mu.Unlock()
 	select {
 	case <-call.done:
 		return call.recipe, call.err

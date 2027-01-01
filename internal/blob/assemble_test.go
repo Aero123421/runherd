@@ -327,3 +327,78 @@ func TestManifestDeletedWithBlob(t *testing.T) {
 		t.Fatalf("manifest remained after deleting blob: %v", err)
 	}
 }
+
+func TestParallelOwnerCancelWhileCreatingWriter(t *testing.T) {
+	t.Parallel()
+	s := openTestStore(t, t.TempDir(), 16<<20)
+	data := pseudoBytes(57, 256<<10)
+	digest := sumDigest(data)
+	s.tiers[0].mu.Lock() // stop the writer in hold before it can publish a prefix
+	unblock := sync.OnceFunc(s.tiers[0].mu.Unlock)
+	defer unblock()
+
+	owner, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ownerDone := make(chan error, 1)
+	released := make(chan struct{})
+	go func() {
+		f, err := s.FetchParallelWithCleanup(owner, digest, int64(len(data)), func() { close(released) }, func(_ context.Context, w *Writer) error {
+			select {
+			case <-released:
+				return errors.New("released the probe before the remaining follower could read it")
+			default:
+			}
+			_, err := w.WriteAt(data, 0)
+			return err
+		})
+		if f != nil {
+			f.Close()
+		}
+		ownerDone <- err
+	}()
+	waitFor := func(n int) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+			s.mu.Lock()
+			tr := s.transfers[digest]
+			ready := tr != nil && tr.followers == n
+			s.mu.Unlock()
+			if ready {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("waiting for %d followers", n)
+			}
+		}
+	}
+	waitFor(1)
+	joined := make(chan error, 1)
+	go func() {
+		f, err := s.FetchParallel(t.Context(), digest, int64(len(data)), func(context.Context, *Writer) error {
+			return errors.New("unexpected second transfer")
+		})
+		if err == nil {
+			defer f.Close()
+			var got []byte
+			got, err = io.ReadAll(f)
+			if err == nil && !bytes.Equal(got, data) {
+				err = errors.New("joined read returned different bytes")
+			}
+		}
+		joined <- err
+	}()
+	waitFor(2)
+	cancel()
+	if err := <-ownerDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("owner returned %v", err)
+	}
+	unblock()
+	if err := <-joined; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-released:
+	case <-time.After(5 * time.Second):
+		t.Fatal("probe not released")
+	}
+}
