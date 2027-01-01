@@ -474,7 +474,7 @@ func BenchmarkRestore(b *testing.B) {
 	address := m.lookup2("k").DownloadURL
 	b.SetBytes(int64(len(content)))
 	for b.Loop() {
-		resp, err := http.Get(address)
+		resp, err := m.client.Get(address)
 		if err != nil {
 			b.Fatal(err)
 		}

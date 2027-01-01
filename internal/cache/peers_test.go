@@ -234,7 +234,7 @@ func TestReadWhileArriving(t *testing.T) {
 		<-found
 		t.Skip("this store copies a blob before it hands it out")
 	}
-	resp, err := http.Get(a.DownloadURL)
+	resp, err := m.client.Get(a.DownloadURL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -268,7 +268,7 @@ func TestReadWhileArriving(t *testing.T) {
 	m = newMachine(t, s, conf())
 	logged := make(chan string, 1)
 	m.o.Log = slog.New(slog.NewTextHandler(writer(func(line []byte) { logged <- string(line) }), nil))
-	resp, err = http.Get(m.lookup2("k").DownloadURL)
+	resp, err = m.client.Get(m.lookup2("k").DownloadURL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +340,7 @@ func TestNoPeerHasIt(t *testing.T) {
 		})}}
 	})
 	if a := m.lookup2("k"); a.OK {
-		resp, err := http.Get(a.DownloadURL)
+		resp, err := m.client.Get(a.DownloadURL)
 		if err == nil {
 			n, readErr := io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()

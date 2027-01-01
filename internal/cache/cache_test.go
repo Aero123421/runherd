@@ -201,6 +201,7 @@ type machine struct {
 	server *fakeServer
 	blobs  *blob.Store
 	url    string
+	client *http.Client
 }
 
 const guestVM = "vm-1"
@@ -253,6 +254,9 @@ func newMachineWith(t testing.TB, s *fakeServer, peer *tls.Config, tiers ...conf
 		<-blobs.Done()
 	})
 	m.url = h.URL
+	// Closing another httptest server in a parallel test closes idle
+	// connections on the default transport, even during guest uploads.
+	m.client = h.Client()
 	return m
 }
 
@@ -269,7 +273,7 @@ func (m *machine) do(method, url string, body io.Reader, header ...string) (*htt
 	for i := 0; i < len(header); i += 2 {
 		req.Header.Set(header[i], header[i+1])
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := m.client.Do(req)
 	if err != nil {
 		m.t.Fatal(err)
 	}
