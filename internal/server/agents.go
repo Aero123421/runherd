@@ -565,6 +565,20 @@ func (s *Server) sync(r *http.Request, a *store.Agent) (any, error) {
 	return resp, nil
 }
 
+// Reservation and upgrade can both race a change of leader. Only a
+// confirmed missing tunnel on the current leader should become a 404.
+func (s *Server) tunnelError(ctx context.Context, err error, missing string) error {
+	err = s.leadError(ctx, err)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return httpjson.Errorf(api.CodeNotFound, "%s", missing)
+	case errors.Is(err, fleet.ErrTunnelReserved):
+		return httpjson.Errorf(api.CodeConflict, "this tunnel is already being opened")
+	default:
+		return err
+	}
+}
+
 // tunnel takes over the connection and hands it to whoever wants to talk to the
 // guest. Leadership and tunnel ownership are checked and reserved before
 // sending 101 Switching Protocols so a deposed leader or stale tunnel ID never
@@ -585,28 +599,7 @@ func (s *Server) tunnel(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.fleet.ReserveTunnel(a.ID, r.PathValue("id"))
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			if leadErr := s.leadLoss(r.Context(), err); leadErr != nil {
-				httpjson.WriteError(s.log, w, r, leadErr)
-				return
-			}
-			httpjson.WriteError(s.log, w, r, httpjson.Errorf(api.CodeNotFound, "no pending tunnel with this id"))
-			return
-		}
-		if r.Context().Err() == nil {
-			if leadErr := s.db.CheckLead(r.Context()); errors.Is(leadErr, store.ErrNotLeader) {
-				httpjson.WriteError(s.log, w, r, leadErr)
-				return
-			}
-		} else if errors.Is(context.Cause(r.Context()), api.ErrNotLeader) {
-			httpjson.WriteError(s.log, w, r, store.ErrNotLeader)
-			return
-		}
-		if errors.Is(err, fleet.ErrTunnelReserved) {
-			httpjson.WriteError(s.log, w, r, httpjson.Errorf(api.CodeConflict, "this tunnel is already being opened"))
-			return
-		}
-		httpjson.WriteError(s.log, w, r, err)
+		httpjson.WriteError(s.log, w, r, s.tunnelError(r.Context(), err, "no pending tunnel with this id"))
 		return
 	}
 	defer res.Release()
@@ -615,7 +608,7 @@ func (s *Server) tunnel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := res.BeginUpgrade(); err != nil {
-		httpjson.WriteError(s.log, w, r, httpjson.Errorf(api.CodeNotFound, "the tunnel is no longer pending"))
+		httpjson.WriteError(s.log, w, r, s.tunnelError(r.Context(), err, "the tunnel is no longer pending"))
 		return
 	}
 	conn, hijacked, err := hijack(w, r)

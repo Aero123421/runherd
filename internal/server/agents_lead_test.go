@@ -53,6 +53,21 @@ func rawTunnelRequest(t *testing.T, s *Server, base string, pair tls.Certificate
 	return resp
 }
 
+func TestTunnelUpgradePreservesLeadErrors(t *testing.T) {
+	s := new(Server)
+	for _, cause := range []error{store.ErrNotLeader, store.ErrCommitUncertain} {
+		err := errors.Join(errors.New("fleet stopped"), cause)
+		if got := s.tunnelError(t.Context(), err, "no longer pending"); got != err {
+			t.Errorf("upgrade changed %v to %v", err, got)
+		}
+	}
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(api.ErrNotLeader)
+	if got := s.tunnelError(ctx, store.ErrNotFound, "no longer pending"); !errors.Is(got, store.ErrNotLeader) {
+		t.Errorf("upgrade on deposed leader: got %v", got)
+	}
+}
+
 func TestTunnelRejectsInvalidOrAlreadyReservedBeforeUpgrade(t *testing.T) {
 	s := startServer(t)
 	facts := api.Facts{

@@ -563,6 +563,9 @@ func (p *gitlabPart) dial(r *http.Request) (store.Instance, io.ReadWriteCloser, 
 	guest, err := p.s.fleet.Dial(r.Context(), i.ID, gitlabPort)
 	if err != nil {
 		p.hangUp(i.ID, i.Group)
+		if errors.Is(err, store.ErrCommitUncertain) || errors.Is(err, store.ErrNotLeader) {
+			return none, nil, err
+		}
 		return none, nil, httpjson.Errorf(api.CodeUnavailable, "the VM cannot be reached: %v", err)
 	}
 	p.mu.Lock()

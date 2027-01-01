@@ -55,7 +55,7 @@ func (f *Fleet) EnrollAgent(
 	if err != nil {
 		return nil, nil, f.noteWriteError(err)
 	}
-	f.agents[row.ID] = newAgent(row)
+	f.agents[row.ID] = newAgent(cloneAgent(row))
 	if f.uncertain != nil {
 		// The store transaction already committed; reflect it in memory while
 		// returning a non-retryable uncertain error (never ErrNotLeader on PG).

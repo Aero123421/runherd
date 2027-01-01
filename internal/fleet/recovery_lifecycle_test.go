@@ -478,6 +478,7 @@ func TestEnrollAgentReflectsCommittedAgentAcrossFence(t *testing.T) {
 		t.Fatal(err)
 	}
 	cand := &store.Agent{ID: "agt_fence", Name: "fenced-host", CreatedAt: p.clock}
+	cand.State.GPUs = map[string]int{"test": 1}
 	_, _, err := p.EnrollAgent(
 		t.Context(),
 		"jt_1",
@@ -499,7 +500,8 @@ func TestEnrollAgentReflectsCommittedAgentAcrossFence(t *testing.T) {
 	if !errors.As(err, &u) || !u.Uncertain() {
 		t.Fatalf("EnrollAgent error missing Uncertain()=true: %T %v", err, err)
 	}
-	if got := p.Agent("agt_fence"); got == nil || got.Name != "fenced-host" || got.Labels["pool"] != "ci" {
+	cand.State.GPUs["test"] = 0
+	if got := p.Agent("agt_fence"); got == nil || got.State.GPUs["test"] != 1 || got.Name != "fenced-host" || got.Labels["pool"] != "ci" {
 		t.Fatalf("committed agent not reflected in memory across fence: %+v", got)
 	}
 	if _, err := p.db.Agent(t.Context(), "agt_fence"); err != nil {

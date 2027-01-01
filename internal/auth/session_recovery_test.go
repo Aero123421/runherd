@@ -544,10 +544,7 @@ func TestOneTimeLinkInvalidatedByTokenRotationBeforeUse(t *testing.T) {
 	time.Sleep(5 * time.Millisecond)
 
 	// Using the leaked link after rotation must NOT grant an active session.
-	leakedCK, _ := useLinkCookie(leakedAddr)
-	if leakedCK != nil {
-		if code, who := callWhoami(t, h, leakedCK); code != http.StatusUnauthorized {
-			t.Fatalf("leaked link after token rotation granted session: %d %+v, want 401", code, who)
-		}
+	if ck, code := useLinkCookie(leakedAddr); code != http.StatusForbidden || ck != nil {
+		t.Fatalf("link after rotation: status %d, session issued = %t", code, ck != nil)
 	}
 }
