@@ -464,3 +464,153 @@ func TestChangedMachinesFiresOnCapabilityLoss(t *testing.T) {
 		t.Fatal("Room change did not fire Changed(Machines)")
 	}
 }
+
+func TestEnrollAgentReflectsCommittedAgentAcrossFence(t *testing.T) {
+	p := newPool(t, Config{})
+	if err := p.db.PutJoinToken(t.Context(), &store.JoinToken{
+		ID:        "jt_1",
+		Hash:      "h",
+		Labels:    map[string]string{"pool": "ci"},
+		Uses:      1,
+		CreatedBy: "admin",
+		ExpiresAt: p.clock.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cand := &store.Agent{ID: "agt_fence", Name: "fenced-host", CreatedAt: p.clock}
+	_, _, err := p.EnrollAgent(
+		t.Context(),
+		"jt_1",
+		func(*store.JoinToken) error { return nil },
+		cand,
+		func(tok *store.JoinToken, ag *store.Agent) (*api.AuditEvent, error) {
+			// Simulate another goroutine fencing the fleet while the store TX
+			// runs outside f.mu.
+			p.mu.Lock()
+			p.noteWriteError(store.ErrCommitUncertain)
+			p.mu.Unlock()
+			return &api.AuditEvent{Actor: tok.CreatedBy, Action: "machine.join", Object: ag.Name}, nil
+		},
+	)
+	if !errors.Is(err, store.ErrCommitUncertain) || errors.Is(err, store.ErrNotLeader) {
+		t.Fatalf("EnrollAgent across fence = %v, want non-retryable ErrCommitUncertain", err)
+	}
+	var u interface{ Uncertain() bool }
+	if !errors.As(err, &u) || !u.Uncertain() {
+		t.Fatalf("EnrollAgent error missing Uncertain()=true: %T %v", err, err)
+	}
+	if got := p.Agent("agt_fence"); got == nil || got.Name != "fenced-host" || got.Labels["pool"] != "ci" {
+		t.Fatalf("committed agent not reflected in memory across fence: %+v", got)
+	}
+	if _, err := p.db.Agent(t.Context(), "agt_fence"); err != nil {
+		t.Fatalf("committed agent missing from store: %v", err)
+	}
+	var found bool
+	for _, m := range p.Machines() {
+		if m.ID == "agt_fence" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("committed agent missing from Machines() after fence")
+	}
+}
+
+func TestPauseAndAddAgentCopyInputs(t *testing.T) {
+	p := newPool(t, Config{})
+	pauseIn := &api.Pause{By: "op", Reason: "initial", At: p.clock}
+	if err := p.Pause(t.Context(), pauseIn); err != nil {
+		t.Fatal(err)
+	}
+	pauseIn.Reason = "mutated"
+	if got := p.Paused(); got == nil || got.Reason != "initial" {
+		t.Fatalf("mutating Pause input mutated fleet state: %+v", got)
+	}
+
+	row := &store.Agent{
+		ID:     "agt_copy",
+		Name:   "copy-host",
+		Labels: map[string]string{"env": "prod"},
+		Facts: api.Facts{
+			Backends: []api.BackendFacts{{
+				Name:     "qemu",
+				Guests:   []api.Platform{{OS: api.Linux, Arch: api.X64}},
+				MaxPerOS: map[api.OS]int{api.Linux: 2},
+			}},
+		},
+		State: api.AgentState{
+			GPUs:   map[string]int{"h100": 1},
+			Images: []api.ImageState{{Name: "img-1", Phase: "ready"}},
+			Tiers:  []api.TierState{{Kind: "ssd", Path: "/cache"}},
+		},
+		CreatedAt: p.clock,
+	}
+	if err := p.AddAgent(t.Context(), row); err != nil {
+		t.Fatal(err)
+	}
+	row.Name = "mutated"
+	row.Labels["env"] = "dev"
+	row.Facts.Backends[0].Guests[0].Arch = api.ARM64
+	row.Facts.Backends[0].MaxPerOS[api.Linux] = 99
+	row.State.GPUs["h100"] = 99
+	row.State.Images[0].Name = "img-mutated"
+	row.State.Tiers[0].Kind = "hdd"
+
+	got := p.Agent("agt_copy")
+	if got == nil {
+		t.Fatal("agent missing")
+	}
+	if got.Name != "copy-host" || got.Labels["env"] != "prod" {
+		t.Fatalf("AddAgent aliased Name/Labels: %+v", got)
+	}
+	if got.Facts.Backends[0].Guests[0].Arch != api.X64 || got.Facts.Backends[0].MaxPerOS[api.Linux] != 2 {
+		t.Fatalf("AddAgent aliased Facts: %+v", got.Facts)
+	}
+	if got.State.GPUs["h100"] != 1 || got.State.Images[0].Name != "img-1" || got.State.Tiers[0].Kind != "ssd" {
+		t.Fatalf("AddAgent aliased State: %+v", got.State)
+	}
+}
+
+func TestStartedSilentReviveRequiresLeftover(t *testing.T) {
+	cases := []struct {
+		name       string
+		runner     string
+		runnerDone bool
+		wantState  api.InstanceState
+		wantSilent bool
+	}{
+		{"no_runner_stays_ending", "", false, api.InstanceEnding, true},
+		{"runner_done_stays_ending", "runner-done", true, api.InstanceEnding, true},
+		{"leftover_revives", "runner-live", false, api.InstanceRunning, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newPool(t, Config{})
+			p.add("m", 8, 16)
+			p.step(0)
+			id := p.launch("small", "ss")
+			p.step(0)
+			p.assign(id)
+			if err := p.Update(t.Context(), id, func(i *store.Instance) {
+				i.State = api.InstanceEnding
+				i.Silent = true
+				i.Runner = tc.runner
+				i.RunnerDone = tc.runnerDone
+				i.Reason = "the machine stopped answering"
+				i.FinishedAt = p.clock
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.Started(t.Context(), id, "job-1"); err != nil {
+				t.Fatal(err)
+			}
+			got, ok := p.Instance(id)
+			if !ok {
+				t.Fatal("instance disappeared")
+			}
+			if got.State != tc.wantState || got.Silent != tc.wantSilent {
+				t.Fatalf("got state=%s silent=%v, want state=%s silent=%v", got.State, got.Silent, tc.wantState, tc.wantSilent)
+			}
+		})
+	}
+}

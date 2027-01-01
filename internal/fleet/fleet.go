@@ -448,6 +448,11 @@ func (f *Fleet) noteWriteError(err error) error {
 			for _, a := range f.agents {
 				a.poke()
 			}
+			for _, t := range f.tunnels {
+				if t.cancel != nil {
+					t.cancel()
+				}
+			}
 		}
 	}
 	return err
@@ -1540,7 +1545,7 @@ func (f *Fleet) Started(ctx context.Context, id, jobID string) error {
 	}
 	return f.save(ctx, i, func(i *store.Instance) {
 		i.JobID = jobID
-		if i.Silent && !i.RunnerDone {
+		if i.Silent && i.Leftover() {
 			revive(i)
 		} else if i.State == api.InstanceAssigned {
 			i.State = api.InstanceRunning
@@ -1661,7 +1666,12 @@ func (f *Fleet) Pause(ctx context.Context, p *api.Pause) error {
 	if err := f.noteWriteError(f.db.Set(ctx, keyPaused, b)); err != nil {
 		return err
 	}
-	f.paused = p
+	var cp *api.Pause
+	if p != nil {
+		v := *p
+		cp = &v
+	}
+	f.paused = cp
 	f.touch()
 	return nil
 }

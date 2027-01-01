@@ -21,10 +21,11 @@ func (f *Fleet) AddAgent(ctx context.Context, row *store.Agent) error {
 	if f.uncertain != nil {
 		return f.uncertainErr()
 	}
-	if err := f.noteWriteError(f.db.PutAgent(ctx, row)); err != nil {
+	cp := cloneAgent(row)
+	if err := f.noteWriteError(f.db.PutAgent(ctx, cp)); err != nil {
 		return err
 	}
-	f.agents[row.ID] = newAgent(row)
+	f.agents[cp.ID] = newAgent(cp)
 	f.touch()
 	return nil
 }
@@ -54,11 +55,12 @@ func (f *Fleet) EnrollAgent(
 	if err != nil {
 		return nil, nil, f.noteWriteError(err)
 	}
+	f.agents[row.ID] = newAgent(row)
 	if f.uncertain != nil {
-		// The store transaction already committed; do not return a retryable error.
+		// The store transaction already committed; reflect it in memory while
+		// returning a non-retryable uncertain error (never ErrNotLeader on PG).
 		return nil, nil, uncertainError{err: store.ErrCommitUncertain}
 	}
-	f.agents[row.ID] = newAgent(row)
 	f.touch()
 	return tok, cloneAgent(row), nil
 }

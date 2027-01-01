@@ -18,6 +18,7 @@ type tunnel struct {
 	reserved bool
 	opening  bool
 	dial     context.Context
+	cancel   context.CancelFunc
 	taken    bool
 	conn     chan io.ReadWriteCloser
 }
@@ -34,6 +35,11 @@ func (f *Fleet) Dial(ctx context.Context, instance string, port int) (io.ReadWri
 	ctx, cancel := context.WithTimeout(ctx, tunnelTimeout)
 	defer cancel()
 	f.mu.Lock()
+	if f.uncertain != nil {
+		err := f.uncertainErr()
+		f.mu.Unlock()
+		return nil, err
+	}
 	i, ok := f.live[instance]
 	if !ok || i.AgentID == "" || i.State == api.InstanceEnding {
 		f.mu.Unlock()
@@ -41,7 +47,7 @@ func (f *Fleet) Dial(ctx context.Context, instance string, port int) (io.ReadWri
 	}
 	t := &tunnel{
 		offer: api.TunnelOffer{ID: id.New("tun"), Instance: instance, Port: port},
-		agent: i.AgentID, dial: ctx, conn: make(chan io.ReadWriteCloser, 1),
+		agent: i.AgentID, dial: ctx, cancel: cancel, conn: make(chan io.ReadWriteCloser, 1),
 	}
 	f.tunnels[t.offer.ID] = t
 	f.poke(t.agent)
@@ -49,16 +55,27 @@ func (f *Fleet) Dial(ctx context.Context, instance string, port int) (io.ReadWri
 
 	select {
 	case c := <-t.conn:
+		f.mu.Lock()
+		err := f.uncertainErr()
+		f.mu.Unlock()
+		if err != nil {
+			_ = c.Close()
+			return nil, err
+		}
 		return c, nil
 	case <-ctx.Done():
 	}
 	f.mu.Lock()
 	delete(f.tunnels, t.offer.ID)
 	taken := t.taken
+	uncertain := f.uncertainErr()
 	f.poke(t.agent)
 	f.mu.Unlock()
 	if taken { // the agent was a moment too late
 		(<-t.conn).Close()
+	}
+	if uncertain != nil {
+		return nil, uncertain
 	}
 	if err := parent.Err(); err != nil {
 		return nil, err
@@ -83,6 +100,9 @@ type TunnelReservation struct {
 func (f *Fleet) ReserveTunnel(agentID, tunnelID string) (*TunnelReservation, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.uncertain != nil {
+		return nil, f.uncertainErr()
+	}
 	t := f.tunnels[tunnelID]
 	if t == nil || t.agent != agentID || t.taken || t.dial.Err() != nil {
 		return nil, store.ErrNotFound
@@ -99,6 +119,9 @@ func (f *Fleet) ReserveTunnel(agentID, tunnelID string) (*TunnelReservation, err
 func (r *TunnelReservation) BeginUpgrade() error {
 	r.f.mu.Lock()
 	defer r.f.mu.Unlock()
+	if r.f.uncertain != nil {
+		return r.f.uncertainErr()
+	}
 	t := r.f.tunnels[r.tunnelID]
 	if r.done || t != r.t || !t.reserved || t.opening || t.dial.Err() != nil {
 		return store.ErrNotFound
@@ -117,6 +140,15 @@ func (r *TunnelReservation) Accept(c io.ReadWriteCloser) error {
 		return store.ErrNotFound
 	}
 	r.done = true
+	if f.uncertain != nil {
+		if t := f.tunnels[r.tunnelID]; t == r.t && !t.taken {
+			t.reserved = false
+			t.opening = false
+			delete(f.tunnels, r.tunnelID)
+			f.poke(r.agentID)
+		}
+		return f.uncertainErr()
+	}
 	t := f.tunnels[r.tunnelID]
 	if t != r.t || t.agent != r.agentID || t.taken || t.dial.Err() != nil {
 		return store.ErrNotFound
@@ -151,6 +183,9 @@ func (r *TunnelReservation) Release() {
 func (f *Fleet) Accept(agentID, tunnelID string, c io.ReadWriteCloser) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.uncertain != nil {
+		return f.uncertainErr()
+	}
 	t := f.tunnels[tunnelID]
 	if t == nil || t.agent != agentID || t.taken || t.reserved || t.dial.Err() != nil {
 		return store.ErrNotFound

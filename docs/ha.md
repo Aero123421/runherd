@@ -243,3 +243,38 @@ SQLite or PostgreSQL before allowing normal traffic.
    on Linux), verify its audit chain and compare the machine list with your decisions from step 5.
    Then start any PostgreSQL standbys.
    Rejoin verified post-snapshot machines with new join tokens.
+
+## Recover from a lost enrollment response
+
+`POST /agent/v1/enroll` consumes a join token use, creates the machine record and appends a `machine.join`
+audit event in one transaction. If the connection drops, the server stops, or a concurrent write fences the
+leader with an uncertain commit outcome after that transaction commits and before the response reaches the
+agent, the machine does not save its identity while the server already holds the enrollment.
+
+Runherd **never** automatically reissues an agent certificate based on machine name or CSR alone. Retrying
+with the same name returns a conflict (`409`), and retrying with an exhausted single-use token is rejected
+(`401`). When a join fails without saving an identity or reports an uncertain outcome:
+
+1. If the server reported an uncertain commit outcome or lost leadership, wait for failover or restart so
+   you inspect the active leader's committed state rather than a fenced server.
+2. Check whether the machine was registered and inspect the audit log on the leader:
+
+   ```bash
+   runherd machine list
+   runherd machine show NAME
+   runherd audit list
+   ```
+
+   Look for the machine record and a `machine.join` event naming `NAME` (with its enrollment `id` and `token`).
+3. If the machine was **already registered** and never saved its identity:
+   - Independently verify the machine's identity before replacing it.
+   - Remove the unreceived enrollment on the leader (its unused certificate stops working at once):
+
+     ```bash
+     sudo runherd machine remove NAME
+     ```
+
+   - Confirm `NAME` no longer appears in `runherd machine list`, issue a fresh join token with
+     `sudo runherd machine add`, and run `runherd join -` on the machine.
+4. If **no** machine record and **no** `machine.join` event exist (and the machine did not save an identity),
+   verify the machine's identity and retry with a valid join token.

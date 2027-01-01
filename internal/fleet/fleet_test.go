@@ -376,6 +376,9 @@ func TestLostMachine(t *testing.T) {
 	if p.on(job) != "a" {
 		t.Fatal("the job did not start")
 	}
+	if err := p.Update(t.Context(), job, func(i *store.Instance) { i.Runner = "runner-1" }); err != nil {
+		t.Fatal(err)
+	}
 	p.assign(job)
 	delete(p.vms, "a")
 	p.add("b", 8, 64)

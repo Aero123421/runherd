@@ -252,3 +252,86 @@ func TestDialCanceledReturnsContextError(t *testing.T) {
 		t.Fatal("canceled Dial did not return promptly")
 	}
 }
+
+func TestTunnelFencedOnEntryAndCompletion(t *testing.T) {
+	t.Run("entry_methods_and_reserved_completion_fail_closed", func(t *testing.T) {
+		p := newPool(t, Config{})
+		tid, cancel, dialErr := offerTunnel(t, p)
+		defer cancel()
+
+		res, err := p.ReserveTunnel("a", tid)
+		if err != nil {
+			t.Fatalf("ReserveTunnel before fence: %v", err)
+		}
+		p.mu.Lock()
+		p.noteWriteError(store.ErrCommitUncertain)
+		p.mu.Unlock()
+
+		select {
+		case err := <-dialErr:
+			if !errors.Is(err, store.ErrCommitUncertain) {
+				t.Fatalf("in-flight Dial after fence = %v, want ErrCommitUncertain", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("in-flight Dial did not wake promptly after fence")
+		}
+
+		if err := res.BeginUpgrade(); !errors.Is(err, store.ErrCommitUncertain) {
+			t.Fatalf("BeginUpgrade after fence = %v, want ErrCommitUncertain", err)
+		}
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+		if err := res.Accept(c2); !errors.Is(err, store.ErrCommitUncertain) {
+			t.Fatalf("res.Accept after fence = %v, want ErrCommitUncertain", err)
+		}
+		res.Release()
+
+		if _, err := p.ReserveTunnel("a", tid); !errors.Is(err, store.ErrCommitUncertain) {
+			t.Fatalf("ReserveTunnel after fence = %v, want ErrCommitUncertain", err)
+		}
+		if err := p.Accept("a", tid, c2); !errors.Is(err, store.ErrCommitUncertain) {
+			t.Fatalf("Accept after fence = %v, want ErrCommitUncertain", err)
+		}
+		if _, err := p.Dial(t.Context(), "missing", 22); !errors.Is(err, store.ErrCommitUncertain) {
+			t.Fatalf("Dial after fence = %v, want ErrCommitUncertain", err)
+		}
+		if len(p.tunnels) != 0 {
+			t.Fatalf("expected fenced tunnel removed, got %d remaining", len(p.tunnels))
+		}
+	})
+
+	t.Run("dial_completion_closes_conn_when_fenced", func(t *testing.T) {
+		p := newPool(t, Config{})
+		tid, cancel, dialErr := offerTunnel(t, p)
+		defer cancel()
+
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		// Simulate Accept completing immediately before the fence fires.
+		p.mu.Lock()
+		tun := p.tunnels[tid]
+		if tun == nil {
+			p.mu.Unlock()
+			t.Fatal("missing tunnel offer")
+		}
+		tun.taken = true
+		delete(p.tunnels, tid)
+		tun.conn <- c2
+		p.uncertain = store.ErrCommitUncertain
+		p.mu.Unlock()
+
+		select {
+		case err := <-dialErr:
+			if !errors.Is(err, store.ErrCommitUncertain) {
+				t.Fatalf("Dial completion after fence = %v, want ErrCommitUncertain", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Dial did not return after completion under fence")
+		}
+		var buf [1]byte
+		if _, err := c1.Read(buf[:]); err == nil {
+			t.Fatal("expected peer connection closed when Dial failed due to fence")
+		}
+	})
+}
