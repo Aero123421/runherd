@@ -70,6 +70,8 @@ type Store struct {
 	blobs       map[string]*blob
 	transfers   map[string]*transfer
 	pendingPins map[string]map[*pendingPin]struct{} // holds on blobs still being verified
+	donors      map[[32]byte][]donorLoc             // bounded in-memory chunk donor index
+	indexing    map[string]*indexCall               // singleflight background/on-demand recipe indexing
 	seq         uint64                              // number of the latest change
 	saveGen     uint64                              // incremented on each blob creation or re-save
 	changes     []string                            // digests of the latest changes
@@ -367,6 +369,9 @@ func (s *Store) drop(p *place, ok func() bool) {
 	}
 	s.mu.Unlock()
 	s.remove(p.t, files...)
+	if len(files) > 0 {
+		s.removeManifest(p.t, p.b.digest)
+	}
 }
 
 // find says where a blob can be read: from p, or behind the transfer that brings

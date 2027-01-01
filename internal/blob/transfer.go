@@ -21,7 +21,8 @@ type transfer struct {
 	source *place // on an HDD, or nil when the blob is fetched
 	cancel context.CancelCauseFunc
 
-	followers int // guarded by Store.mu
+	followers int        // guarded by Store.mu
+	asm       *assembler // guarded by Store.mu; set for Assemble transfers
 
 	mu      sync.Mutex
 	changed chan struct{} // closed when something below has changed

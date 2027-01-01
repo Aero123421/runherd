@@ -93,12 +93,13 @@ func (s *Store) newWriter(t *tier, size int64, evict bool) (*Writer, error) {
 // Writer receives one new blob. WriteAt may be called for any part in any order
 // and at the same time. Every byte is written once.
 type Writer struct {
-	s    *Store
-	t    *tier
-	f    *os.File
-	file string    // the name of f below t
-	from *transfer // that writes, or nil
-	end  int64     // of what Write appended
+	s        *Store
+	t        *tier
+	f        *os.File
+	file     string    // the name of f below t
+	from     *transfer // that writes, or nil
+	end      int64     // of what Write appended
+	onPrefix func(int64)
 
 	growing sync.Mutex
 	hashing chan struct{} // closed when sum does not change any more
@@ -176,21 +177,34 @@ func (w *Writer) claim(off, end int64) error {
 func (w *Writer) wrote(off int64, err error) error {
 	err = w.s.check(w.t, err)
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	if err != nil {
 		if w.err == nil {
 			w.err = err
 		}
+		w.mu.Unlock()
 		return err
 	}
 	i := sort.Search(len(w.spans), func(i int) bool { return w.spans[i].off >= off })
 	w.spans[i].done = true
 	w.join(i)
 	w.join(i - 1)
-	if w.prefix()-w.hashed >= chunk {
+	p := w.prefix()
+	if p-w.hashed >= chunk {
 		w.more.Broadcast()
 	}
+	cb := w.onPrefix
+	w.mu.Unlock()
+	if cb != nil {
+		cb(p)
+	}
 	return nil
+}
+
+// Prefix returns the contiguous byte count written from offset 0 so far.
+func (w *Writer) Prefix() int64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.prefix()
 }
 
 // join makes the spans i and i+1 one if nothing is missing in between.
@@ -316,10 +330,14 @@ func (w *Writer) finish(size int64) (digest string, err error) {
 // the blob was deleted. On an HDD such a copy is synced before it gets here, so it
 // has its final name from the start.
 func (w *Writer) publish(digest string, size int64, copied bool) (api.BlobState, error) {
-	s, t := w.s, w.t
 	if !w.stop(nil) {
 		return api.BlobState{}, errOver
 	}
+	return w.publishStopped(digest, size, copied, nil, nil)
+}
+
+func (w *Writer) publishStopped(digest string, size int64, copied bool, recipeRaw []byte, recipeDescs []ChunkDesc) (api.BlobState, error) {
+	s, t := w.s, w.t
 	needed := func() bool {
 		b := s.blobs[digest]
 		switch {
@@ -420,6 +438,11 @@ func (w *Writer) publish(digest string, size int64, copied bool) (api.BlobState,
 	if p != nil {
 		rest = ""
 		s.settleLater(p)
+		if len(recipeDescs) > 0 {
+			s.registerDonorsLocked(digest, recipeDescs)
+		} else if !copied && size >= MinChunkedBlob {
+			s.indexBlobLater(digest, size)
+		}
 	}
 	var state api.BlobState
 	if b != nil {

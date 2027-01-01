@@ -122,7 +122,7 @@ func (s *Store) openTier(ctx context.Context, c config.Tier) (_ *tier, err error
 	if t.root, err = os.OpenRoot(t.path); err != nil {
 		return nil, err
 	}
-	for _, dir := range []string{"blobs", "tmp"} {
+	for _, dir := range []string{"blobs", "manifests", "tmp"} {
 		if err := private.Dir(filepath.Join(t.path, dir)); err != nil {
 			return nil, err
 		}
@@ -151,6 +151,7 @@ func (s *Store) openTier(ctx context.Context, c config.Tier) (_ *tier, err error
 	if err := s.load(t); err != nil {
 		return nil, err
 	}
+	s.loadManifests(t)
 	if err := s.measure(t); err != nil {
 		return nil, err
 	}
@@ -892,6 +893,9 @@ func (s *Store) verifyPlace(p *place) (intact, corrupt bool, err error) {
 		gone := p.b.on(p.t) != p || p.t.failed.Load()
 		s.mu.Unlock()
 		s.remove(p.t, files...)
+		if corrupt {
+			s.removeManifest(p.t, digest)
+		}
 		p.t.mu.Unlock()
 		if intact || corrupt {
 			return intact, corrupt, nil
@@ -1067,8 +1071,10 @@ func (s *Store) hold(w *Writer, n int64, evict bool) error {
 		return ErrFull
 	}
 	var files []string
+	var manifestDigests []string
 	for _, p := range out {
 		files = append(files, p.names()...)
+		manifestDigests = append(manifestDigests, p.b.digest)
 		s.take(p)
 	}
 	w.reserved += n
@@ -1080,6 +1086,9 @@ func (s *Store) hold(w *Writer, n int64, evict bool) error {
 	}
 	s.mu.Unlock()
 	s.remove(t, files...)
+	for _, d := range manifestDigests {
+		s.removeManifest(t, d)
+	}
 	if n == 0 {
 		return nil
 	}
@@ -1111,14 +1120,19 @@ func (s *Store) yield(t *tier) {
 		return
 	}
 	var files []string
+	var manifestDigests []string
 	s.mu.Lock()
 	out, _ := s.oldest(t, t.used+t.held-t.limit)
 	for _, p := range out {
 		files = append(files, p.names()...)
+		manifestDigests = append(manifestDigests, p.b.digest)
 		s.take(p)
 	}
 	s.mu.Unlock()
 	s.remove(t, files...)
+	for _, d := range manifestDigests {
+		s.removeManifest(t, d)
+	}
 }
 
 // oldest returns the blobs that have to leave a tier to make room for n bytes, or

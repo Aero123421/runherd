@@ -124,10 +124,14 @@ func where(s *Store) map[string]string {
 	return m
 }
 
-// files lists what a tier has on the disk, apart from its lock.
+// files lists what a tier has on the disk, apart from its lock and sidecar
+// chunk recipes.
 func files(t testing.TB, dir string) (all []string) {
 	t.Helper()
 	check(t, filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err == nil && d.IsDir() && d.Name() == "manifests" {
+			return filepath.SkipDir
+		}
 		if err == nil && !d.IsDir() && d.Name() != "lock" {
 			rel, _ := filepath.Rel(dir, path)
 			all = append(all, filepath.ToSlash(rel))
