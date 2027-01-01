@@ -791,10 +791,11 @@ function Set-VMNetworkProtection([string]$vmId, [string]$hostMac, $rules) {
 # Lets VMs run only while nothing else needs the processors, or like everything else again.
 # Windows 11 does not go by the weight of a VM. There, the processors of a VM are threads of a
 # process called vmmem, which belongs to the account of the VM.
-function Set-Priority($ids, $weight) {
+function Set-Priority($ids, $weight, $yielding) {
     $idList = @($ids | Where-Object { $_ })
     if ($idList.Count -eq 0) { return }
-    $priority = if ($weight -lt 100) { 'Idle' } else { 'Normal' }
+    $isYield = if ($null -ne $yielding) { [bool]$yielding } else { $weight -lt 100 }
+    $priority = if ($isYield) { 'Idle' } else { 'Normal' }
     foreach ($p in Get-Process -Name vmmem* -IncludeUserName) {
         if (($p.UserName -split '\\')[-1] -notin $idList) { continue }
         try { $p.PriorityClass = $priority } catch { if (-not $p.HasExited) { throw } }
@@ -1082,8 +1083,9 @@ $functions = @{
                 Set-VMNetworkProtection $vmId $a.hostMac $a.rules
             }
             Start-VM -VM $vm
-            if ($a.weight -lt 100) {
-                try { Set-Priority @($vmId) $a.weight } catch { } # no reason to end the VM, and yield reports it
+            $isYield = if ($a.PSObject.Properties['yielding']) { [bool]$a.yielding } else { $a.weight -lt 100 }
+            if ($isYield) {
+                try { Set-Priority @($vmId) $a.weight $true } catch { } # no reason to end the VM, and yield reports it
             }
             @{ id = $vmId }
         } catch {
@@ -1247,6 +1249,7 @@ $functions = @{
     # Sets what verified VMs get when there are not enough processors for everybody.
     yield = {
         param($a)
+        $isYield = if ($a.PSObject.Properties['yielding']) { [bool]$a.yielding } else { [int]$a.weight -lt 100 }
         $vmIds = @()
         $errs = @()
         foreach ($target in @($a.targets)) {
@@ -1254,8 +1257,9 @@ $functions = @{
             try {
                 $found = Select-OwnedVM $target
                 if (-not $found) { continue }
+                $tw = if ($null -ne $target.weight) { [int]$target.weight } else { [int]$a.weight }
                 try {
-                    Get-VM -Id $found.id | Set-VMProcessor -RelativeWeight $a.weight
+                    Get-VM -Id $found.id | Set-VMProcessor -RelativeWeight $tw
                     $vmIds += $found.id
                 } catch {
                     if (Get-VMById $found.id) { throw } # else it was just removed
@@ -1264,7 +1268,7 @@ $functions = @{
                 $errs += $_.Exception.Message
             }
         }
-        Set-Priority $vmIds $a.weight
+        Set-Priority $vmIds $a.weight $isYield
         if ($errs.Count -gt 0) { throw ($errs -join '; ') }
         @{}
     }

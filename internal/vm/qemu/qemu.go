@@ -85,10 +85,12 @@ type adoptedExtra struct {
 }
 
 type guest struct {
-	id, dir string
-	number  int // 0 when it is not known any more; then there is no QEMU either
-	console string
-	release func() // lets go of the image
+	id, dir         string
+	number          int // 0 when it is not known any more; then there is no QEMU either
+	cpu             int
+	cpuReserveMilli int
+	console         string
+	release         func() // lets go of the image
 
 	// Backend.mu guards the rest.
 	starting      bool
@@ -112,8 +114,10 @@ func (g *guest) file(name string) string { return filepath.Join(g.dir, name) }
 
 // record is vm.json.
 type record struct {
-	Number  int    `json:"number"`
-	Address string `json:"address"`
+	Number          int    `json:"number"`
+	Address         string `json:"address"`
+	CPU             int    `json:"cpu,omitempty"`
+	CPUReserveMilli int    `json:"cpu_reserve_milli,omitempty"`
 }
 
 var privateNetworks = []netip.Prefix{
@@ -245,6 +249,10 @@ func newBackend(o Options, scan func() (map[int]*survivor, error), observe func(
 		if r.Number < 1 || r.Number > maxVMNumber {
 			bad = append(bad, badEntry{g: g, err: fmt.Errorf("invalid VM number %d", r.Number)})
 			continue
+		}
+		if r.CPUReserveMilli > 0 {
+			g.cpu = r.CPU
+			g.cpuReserveMilli = r.CPUReserveMilli
 		}
 		if s := running[r.Number]; s != nil {
 			if dirID := s.vmDirID(dir); dirID != "" && dirID != g.id {
@@ -659,20 +667,24 @@ func (b *Backend) Yield(_ context.Context, yield bool) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.yield = yield
-	var idents []procIdent
+	var targets []priorityTarget
 	for _, g := range b.guests {
 		if g.qemu != nil && b.observeLocked(g) == processRunning {
+			nice := 0
+			if !yield {
+				nice = vm.ReserveNice(g.cpu, g.cpuReserveMilli)
+			}
 			if g.ident.pid > 0 && g.ident.startTime > 0 {
-				idents = append(idents, g.ident)
+				targets = append(targets, priorityTarget{ident: g.ident, nice: nice})
 			}
 			for _, extra := range g.extras {
 				if extra.ident.pid > 0 && extra.ident.startTime > 0 {
-					idents = append(idents, extra.ident)
+					targets = append(targets, priorityTarget{ident: extra.ident, nice: nice})
 				}
 			}
 		}
 	}
-	return prioritize(idents, yield)
+	return prioritizeTargets(targets, yield)
 }
 
 // valid keeps names of VMs from meaning another directory.
@@ -686,6 +698,10 @@ func valid(id string) error {
 
 // add makes the directory of a new VM and gives it a number.
 func (b *Backend) add(id string) (*guest, error) {
+	return b.addWithReserve(id, 0, 0)
+}
+
+func (b *Backend) addWithReserve(id string, cpu, reserveMilli int) (*guest, error) {
 	if err := valid(id); err != nil {
 		return nil, err
 	}
@@ -709,7 +725,12 @@ func (b *Backend) add(id string) (*guest, error) {
 	if err := os.Mkdir(g.dir, 0o700); err != nil {
 		return nil, err
 	}
-	text, err := json.Marshal(record{Number: g.number, Address: b.net.Guest(g.number).Address})
+	r := record{Number: g.number, Address: b.net.Guest(g.number).Address}
+	if reserveMilli > 0 {
+		r.CPU, r.CPUReserveMilli = cpu, reserveMilli
+		g.cpu, g.cpuReserveMilli = cpu, reserveMilli
+	}
+	text, err := json.Marshal(r)
 	if err == nil {
 		err = private.Write(g.file("vm.json"), text)
 	}
@@ -723,7 +744,7 @@ func (b *Backend) add(id string) (*guest, error) {
 
 // Start implements vm.Backend.
 func (b *Backend) Start(ctx context.Context, s vm.Spec) error {
-	g, err := b.add(s.ID)
+	g, err := b.addWithReserve(s.ID, s.Resources.CPU, s.Resources.CPUReserveMilli)
 	if err != nil {
 		return err
 	}
@@ -890,11 +911,18 @@ func (b *Backend) boot(g *guest, m *machine) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	g.starting = false
+	nice := vm.ReserveNice(g.cpu, g.cpuReserveMilli)
 	if b.yield {
 		if identErr != nil {
 			b.log.Warn("a new VM gets in the way of the owner of this machine", "vm", g.id, "error", identErr)
-		} else if err := prioritize([]procIdent{ident}, true); err != nil {
+		} else if err := prioritizeTargets([]priorityTarget{{ident: ident, nice: 0}}, true); err != nil {
 			b.log.Warn("a new VM gets in the way of the owner of this machine", "vm", g.id, "error", err)
+		}
+	} else if nice > 0 {
+		if identErr != nil {
+			b.log.Warn("could not set relative CPU priority for a new VM", "vm", g.id, "error", identErr)
+		} else if err := prioritizeTargets([]priorityTarget{{ident: ident, nice: nice}}, false); err != nil {
+			b.log.Warn("could not set relative CPU priority for a new VM", "vm", g.id, "error", err)
 		}
 	}
 	return nil
@@ -1142,6 +1170,9 @@ func (b *Backend) confirmNoSurvivor(g *guest) (matched bool, err error) {
 				b.mu.Lock()
 				if b.numberOwnerLocked(g, r.Number) == nil && (b.net == nil || r.Number <= b.net.Max()) {
 					g.number = r.Number
+					if r.CPUReserveMilli > 0 {
+						g.cpu, g.cpuReserveMilli = r.CPU, r.CPUReserveMilli
+					}
 				}
 				b.mu.Unlock()
 			}

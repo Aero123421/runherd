@@ -115,6 +115,7 @@ type record struct {
 	VMID     string     `json:"vm_id,omitempty"`     // authoritative Hyper-V VM GUID
 	Owner    string     `json:"owner,omitempty"`     // random token written to VM Notes
 	LocalDNS bool       `json:"local_dns,omitempty"` // guest uses the agent's DNS proxy on host:53
+	Weight   int        `json:"weight,omitempty"`    // baseline RelativeWeight from cpu_reserve; 0 means legacy 100
 }
 
 const maxVHDXBytes = 64 << 40 // 64 TiB VHDX limit
@@ -528,6 +529,7 @@ type machine struct {
 	Memory     int64  `json:"memory"`
 	Processors int    `json:"processors"`
 	Weight     int    `json:"weight"`
+	Yielding   bool   `json:"yielding,omitempty"`
 	Nested     bool   `json:"nested"`
 	Template   string `json:"template"`
 	Notes      string `json:"notes,omitempty"`   // ownership marker
@@ -550,7 +552,7 @@ func (b *Backend) Start(ctx context.Context, s vm.Spec) (err error) {
 	if err := b.connect(ctx); err != nil {
 		return err
 	}
-	r, err := b.create(s.ID, s.Image)
+	r, err := b.createWithWeight(s.ID, s.Image, vm.HyperVWeight(s.Resources.CPUReserveMilli))
 	if err != nil {
 		return err
 	}
@@ -653,7 +655,11 @@ func (b *Backend) backfillVMID(id string, expected record, guid string) {
 }
 
 // create makes the directory and the record of a new VM. A build has no image.
-func (b *Backend) create(id, image string) (r record, err error) {
+func (b *Backend) create(id, image string) (record, error) {
+	return b.createWithWeight(id, image, 0)
+}
+
+func (b *Backend) createWithWeight(id, image string, weight int) (r record, err error) {
 	if !validName.MatchString(id) {
 		return r, fmt.Errorf("%q cannot be the ID of a VM", id)
 	}
@@ -687,6 +693,7 @@ func (b *Backend) create(id, image string) (r record, err error) {
 	}
 	r.Owner = uuid.NewString()
 	r.LocalDNS = b.dns != nil
+	r.Weight = weight
 	dir := b.path("vms", id)
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		return r, fmt.Errorf("cannot create the VM: %w", err)
@@ -731,10 +738,11 @@ func (b *Backend) describe(id string, r record, platform api.Platform, size api.
 		mtu = min(mtu, s.uplink.MTU)
 	}
 	dir := b.path("vms", id)
+	weight, yielding := b.weightFor(r)
 	m = machine{
 		Name: prefix + id, Directory: dir, Disk: filepath.Join(dir, "disk.vhdx"), Medium: filepath.Join(dir, "medium.iso"),
 		Memory:     size.MemoryMiB / 2 * 2 << 20, // Hyper-V only takes even numbers
-		Processors: size.CPU, Weight: b.weight(), Nested: b.Nested, Template: templates[platform],
+		Processors: size.CPU, Weight: weight, Yielding: yielding, Nested: b.Nested, Template: templates[platform],
 		Notes:  ownerNote(id, r.Owner),
 		Switch: network, Interface: s.link.Index, MAC: windowsMAC(hardware(r.Address)), Address: r.Address.String(), Unprotected: b.Network.Unprotected,
 	}
@@ -1208,6 +1216,11 @@ func (b *Backend) Dial(ctx context.Context, id string, port int) (net.Conn, erro
 	return (&net.Dialer{}).DialContext(ctx, "tcp4", netip.AddrPortFrom(r.Address, uint16(port)).String())
 }
 
+type yieldTarget struct {
+	vmTarget
+	Weight int `json:"weight"`
+}
+
 // Yield implements vm.Backend.
 func (b *Backend) Yield(ctx context.Context, yield bool) error {
 	b.reloadBroken()
@@ -1215,35 +1228,58 @@ func (b *Backend) Yield(ctx context.Context, yield bool) error {
 	defer b.starting.Unlock()
 	b.mu.Lock()
 	b.yielding = yield
-	weight := 100
+	fallback := vm.HyperVDefaultWeight
 	if yield {
-		weight = 1
+		fallback = 1
 	}
-	var targets []vmTarget
+	var targets []yieldTarget
 	for id, r := range b.vms {
 		if _, broken := b.broken[id]; broken {
 			continue
 		}
-		targets = append(targets, b.targetFor(id, r, true))
+		tw := 1
+		if !yield {
+			tw = effectiveWeight(r.Weight)
+		}
+		targets = append(targets, yieldTarget{vmTarget: b.targetFor(id, r, true), Weight: tw})
 	}
 	b.mu.Unlock()
-	slices.SortFunc(targets, func(a, b vmTarget) int { return strings.Compare(a.Name, b.Name) })
+	slices.SortFunc(targets, func(a, b yieldTarget) int { return strings.Compare(a.Name, b.Name) })
 	if len(targets) == 0 {
 		return nil
 	}
-	if err := b.shell.call(ctx, time.Minute, "yield", map[string]any{"weight": weight, "targets": targets}, nil); err != nil {
+	if !yield {
+		uniform := targets[0].Weight
+		for _, t := range targets[1:] {
+			if t.Weight != uniform {
+				uniform = vm.HyperVDefaultWeight
+				break
+			}
+		}
+		fallback = uniform
+	}
+	if err := b.shell.call(ctx, time.Minute, "yield", map[string]any{"weight": fallback, "yielding": yield, "targets": targets}, nil); err != nil {
 		return fmt.Errorf("cannot change the priority of the VMs: %w", err)
 	}
 	return nil
 }
 
-// weight is the share of a VM when there is not enough processor time for all. 100
-// is Hyper-V's default, 1 the least.
-func (b *Backend) weight() int {
+// effectiveWeight resolves a persisted baseline weight, falling back to
+// Hyper-V's default (100) for legacy VMs without cpu_reserve.
+func effectiveWeight(raw int) int {
+	if raw <= 0 {
+		return vm.HyperVDefaultWeight
+	}
+	return min(max(raw, vm.HyperVMinReserveWeight), vm.HyperVMaxWeight)
+}
+
+// weightFor returns the relative share of a VM and whether the host is yielding.
+// 100 is Hyper-V's default, 1 the least.
+func (b *Backend) weightFor(r record) (int, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.yielding {
-		return 1
+		return 1, true
 	}
-	return 100
+	return effectiveWeight(r.Weight), false
 }

@@ -867,6 +867,9 @@ func TestHooks(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(v.StateDir, peakFile), []byte("1234"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(v.StateDir, avgCPUFile), []byte("850"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	hook := func(event string) (string, error) {
 		var out bytes.Buffer
@@ -878,7 +881,7 @@ func TestHooks(t *testing.T) {
 	if got, err := hook("started"); got != "Runherd could not use the whole disk: it is strange\nWelcome.\n" || err != nil {
 		t.Errorf("a job starts with %q, %v", got, err)
 	}
-	if got, err := hook("completed"); got != "Goodbye.\n" || err != nil || peak.PeakMemoryMiB != 1234 {
+	if got, err := hook("completed"); got != "Goodbye.\n" || err != nil || peak.PeakMemoryMiB != 1234 || peak.AvgCPUMilli != 850 {
 		t.Errorf("a job ends with %q, %v, and reports %+v", got, err, peak)
 	}
 	allow = false

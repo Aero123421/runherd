@@ -562,7 +562,8 @@ func TestScriptSafetyContracts(t *testing.T) {
 		"Remove-Item -LiteralPath $a.disk -Force",
 		// P0-HV-2: mutations go through Select-OwnedVM, never Get-OurVM, and yield never uses -VMName.
 		"$found = Select-OwnedVM $a",
-		"Get-VM -Id $found.id | Set-VMProcessor -RelativeWeight $a.weight",
+		"$tw = if ($null -ne $target.weight) { [int]$target.weight } else { [int]$a.weight }",
+		"Get-VM -Id $found.id | Set-VMProcessor -RelativeWeight $tw",
 		"Get-NetNeighbor -InterfaceIndex $ifIndex -IPAddress $a.address -State Permanent",
 		// NET-3: narrow inbound Windows Firewall rules scoped to switch IP, port 53, guest subnet, and adapter.
 		`Name = "$($a.name)-dns-udp"`,
@@ -762,6 +763,141 @@ func TestYield(t *testing.T) {
 	var started machine
 	if err := json.Unmarshal(m.requests(t, "start")[0], &started); err != nil || started.Weight != 1 {
 		t.Errorf("a VM that starts while the owner is there gets the weight %d", started.Weight)
+	}
+}
+
+func TestCPUReserveWeightsAndYield(t *testing.T) {
+	b, m := testBackend(t)
+	withBase(t, b)
+	ctx := t.Context()
+
+	legacy := testSpec(t, "legacy")
+	build := testSpec(t, "build")
+	build.Resources.CPUReserveMilli = 4000 // weight 400
+	light := testSpec(t, "light")
+	light.Resources.CPUReserveMilli = 500 // weight 50 (< 100, must NOT set Yielding=true)
+
+	for _, s := range []vm.Spec{legacy, build, light} {
+		if err := b.Start(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	starts := m.requests(t, "start")
+	if len(starts) != 3 {
+		t.Fatalf("expected 3 start requests, got %d", len(starts))
+	}
+	wantWeights := map[string]int{
+		"runherd-legacy": 100,
+		"runherd-build":  400,
+		"runherd-light":  50,
+	}
+	for _, raw := range starts {
+		var sm machine
+		if err := json.Unmarshal(raw, &sm); err != nil {
+			t.Fatal(err)
+		}
+		if sm.Weight != wantWeights[sm.Name] || sm.Yielding {
+			t.Errorf("start %s got weight=%d yielding=%v, want weight=%d yielding=false", sm.Name, sm.Weight, sm.Yielding, wantWeights[sm.Name])
+		}
+	}
+
+	// Legacy vm.json omits weight; reserve VMs persist baseline weights.
+	legacyJSON, err := os.ReadFile(b.path("vms", "legacy", "vm.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(legacyJSON), `"weight"`) {
+		t.Errorf("legacy vm.json unexpectedly contains weight: %s", legacyJSON)
+	}
+	for id, want := range map[string]int{"build": 400, "light": 50} {
+		r, ok := b.record(id)
+		if !ok || r.Weight != want {
+			t.Errorf("record %s weight = %d (ok=%v), want %d", id, r.Weight, ok, want)
+		}
+	}
+
+	// Yield(true) lowers every VM to weight 1 with yielding=true.
+	if err := b.Yield(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	// Starting a VM while yielding uses weight 1 and yielding=true.
+	during := testSpec(t, "during")
+	during.Resources.CPUReserveMilli = 2000 // baseline weight 200
+	if err := b.Start(ctx, during); err != nil {
+		t.Fatal(err)
+	}
+	var startedDuring machine
+	if err := json.Unmarshal(m.requests(t, "start")[3], &startedDuring); err != nil {
+		t.Fatal(err)
+	}
+	if startedDuring.Weight != 1 || !startedDuring.Yielding {
+		t.Errorf("VM started during yield got weight=%d yielding=%v, want weight=1 yielding=true", startedDuring.Weight, startedDuring.Yielding)
+	}
+	wantWeights["runherd-during"] = 200
+
+	// Yield(false) restores each VM's individual baseline weight with yielding=false.
+	if err := b.Yield(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	type yieldReq struct {
+		Weight   int           `json:"weight"`
+		Yielding bool          `json:"yielding"`
+		Targets  []yieldTarget `json:"targets"`
+	}
+	yReqs := m.requests(t, "yield")
+	if len(yReqs) != 2 {
+		t.Fatalf("expected 2 yield requests, got %d", len(yReqs))
+	}
+	var yOn, yOff yieldReq
+	if err := json.Unmarshal(yReqs[0], &yOn); err != nil {
+		t.Fatal(err)
+	}
+	if !yOn.Yielding || yOn.Weight != 1 || len(yOn.Targets) != 3 {
+		t.Fatalf("unexpected yield(true) request: %+v", yOn)
+	}
+	for _, tgt := range yOn.Targets {
+		if tgt.Weight != 1 {
+			t.Errorf("yield(true) target %s weight=%d, want 1", tgt.Name, tgt.Weight)
+		}
+	}
+	if err := json.Unmarshal(yReqs[1], &yOff); err != nil {
+		t.Fatal(err)
+	}
+	if yOff.Yielding || len(yOff.Targets) != 4 {
+		t.Fatalf("unexpected yield(false) request: %+v", yOff)
+	}
+	for _, tgt := range yOff.Targets {
+		if tgt.Weight != wantWeights[tgt.Name] {
+			t.Errorf("yield(false) target %s weight=%d, want %d", tgt.Name, tgt.Weight, wantWeights[tgt.Name])
+		}
+	}
+
+	// Simulate agent restart and ensure Yield(false) restores baseline weights from vm.json.
+	m2 := &machineForTest{dir: t.TempDir(), list: []adapter{lan, inner}, uplink: 7}
+	b2, err := newBackend(b.Options, m2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b2.Close() })
+	if err := b2.Yield(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	yRestart := m2.requests(t, "yield")
+	if len(yRestart) != 1 {
+		t.Fatalf("expected 1 yield request after restart, got %d", len(yRestart))
+	}
+	var yr yieldReq
+	if err := json.Unmarshal(yRestart[0], &yr); err != nil {
+		t.Fatal(err)
+	}
+	if yr.Yielding || len(yr.Targets) != 4 {
+		t.Fatalf("unexpected restart yield(false): %+v", yr)
+	}
+	for _, tgt := range yr.Targets {
+		if tgt.Weight != wantWeights[tgt.Name] {
+			t.Errorf("after restart target %s weight=%d, want %d", tgt.Name, tgt.Weight, wantWeights[tgt.Name])
+		}
 	}
 }
 

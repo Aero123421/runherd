@@ -48,6 +48,7 @@ type Helper struct {
 	account *account // of User, or nil
 	program string   // this program at a path where the job's user may run it
 	peak    atomic.Int64
+	avgCPU  atomic.Int64
 
 	mu       sync.Mutex
 	problems []string // for the top of the job's log
@@ -154,12 +155,19 @@ func (h *Helper) Run(ctx context.Context) error {
 			}
 		}
 		go h.watchMemory(ctx)
+		finishCPU := h.startCPU(ctx)
 		out := &runnerOutput{listening: func() { go h.listening(ctx) }}
 		code := h.runGitHub(ctx, a.Assignment.GitHub.JITConfig, out)
+		finishCPU()
 		exitCtx, exitCancel := context.WithTimeout(context.WithoutCancel(ctx), exitReportTimeout)
 		defer exitCancel()
 		return h.retry(exitCtx, "report the end", func() error {
-			_, err := h.agent.Do(exitCtx, http.MethodPost, "/guest/v1/exited", api.RunnerExitedRequest{ExitCode: code, PeakMemoryMiB: h.peak.Load(), Output: out.tail()}, nil)
+			_, err := h.agent.Do(exitCtx, http.MethodPost, "/guest/v1/exited", api.RunnerExitedRequest{
+				ExitCode:      code,
+				PeakMemoryMiB: h.peak.Load(),
+				AvgCPUMilli:   int(h.avgCPU.Load()),
+				Output:        out.tail(),
+			}, nil)
 			return err
 		})
 	case a.Assignment.GitLab != nil:
@@ -241,6 +249,59 @@ func (h *Helper) watchMemory(ctx context.Context) {
 			return
 		case <-tick.C:
 		}
+	}
+}
+
+// startCPU samples aggregate guest CPU usage once a second over the runner
+// execution window (matching watchMemory) and returns a function that stops
+// sampling and records a final reading before /guest/v1/exited. On unsupported
+// guests or unreadable /proc/stat it leaves avgCPU at 0 and writes no file.
+func (h *Helper) startCPU(ctx context.Context) func() {
+	start, err := readCPUSample()
+	if err != nil {
+		if h.Log != nil {
+			h.Log.Debug("average CPU observation unavailable", "error", err)
+		}
+		return func() {}
+	}
+	watchCtx, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	record := func() {
+		cur, err := readCPUSample()
+		if err != nil {
+			return
+		}
+		milli, ok := avgCPUMilli(start, cur)
+		if !ok {
+			return
+		}
+		if prev := h.avgCPU.Load(); prev != int64(milli) {
+			h.avgCPU.Store(int64(milli))
+			if h.StateDir != "" {
+				// The job-completed hook is another process.
+				if err := replaceFile(filepath.Join(h.StateDir, avgCPUFile), strconv.AppendInt(nil, int64(milli), 10), 0o644); err != nil && h.Log != nil {
+					h.Log.Warn("could not write down average CPU usage", "error", err)
+				}
+			}
+		}
+	}
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-watchCtx.Done():
+				return
+			case <-tick.C:
+				record()
+			}
+		}
+	}()
+	return func() {
+		stop()
+		<-done
+		record()
 	}
 }
 

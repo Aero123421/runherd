@@ -20,6 +20,7 @@ import (
 // Files next to the state file, by which the helper talks to its hooks.
 const (
 	peakFile     = "peak-memory-mib"
+	avgCPUFile   = "avg-cpu-milli"
 	problemsFile = "problems"
 	lostFile     = "cache-lost"
 )
@@ -101,8 +102,13 @@ func Hook(ctx context.Context, event, statePath string, out io.Writer) error {
 		}
 		peak, _ := os.ReadFile(filepath.Join(filepath.Dir(statePath), peakFile))
 		mib, _ := strconv.ParseInt(string(peak), 10, 64) // 0 means unknown
+		avgRaw, _ := os.ReadFile(filepath.Join(filepath.Dir(statePath), avgCPUFile))
+		avgMilli, _ := strconv.Atoi(strings.TrimSpace(string(avgRaw))) // 0 means unknown/unsupported
+		if avgMilli < 0 {
+			avgMilli = 0
+		}
 		var resp api.JobCompletedResponse
-		if _, err := agent.Do(ctx, http.MethodPost, "/guest/v1/job-completed", api.JobCompletedRequest{PeakMemoryMiB: mib}, &resp); err != nil {
+		if _, err := agent.Do(ctx, http.MethodPost, "/guest/v1/job-completed", api.JobCompletedRequest{PeakMemoryMiB: mib, AvgCPUMilli: avgMilli}, &resp); err != nil {
 			return nil // nothing here is worth failing a finished job
 		}
 		for _, l := range resp.Lines {

@@ -443,6 +443,90 @@ func TestYield(t *testing.T) {
 	yield(false, map[int]bool{one: false, two: false})
 }
 
+func TestReserveWeightsAndRestart(t *testing.T) {
+	ctx := context.Background()
+	if _, err := exec.LookPath("lsof"); err != nil {
+		t.Skip("lsof is not installed")
+	}
+	dir := t.TempDir()
+	b := fakeMac(t, dir)
+	throttled := map[int]bool{}
+	niced := map[int]int{}
+	b.throttle = func(pid int, on bool) error { throttled[pid] = on; return nil }
+	b.setNice = func(pid int, nice int) error { niced[pid] = nice; return nil }
+	b.image(t, "macos-arm64", "bld_1")
+
+	legacySpec := guest(t, "legacy", api.MacOS, "macos-arm64")
+	legacySpec.Resources.CPU = 4
+	legacySpec.Resources.CPUReserveMilli = 0
+	if err := b.Start(ctx, legacySpec); err != nil {
+		t.Fatal(err)
+	}
+	legacyPID, err := b.holder(guestPrefix + "legacy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(b.reserveFile(guestPrefix + "legacy")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("legacy VM wrote cpu-reserve file: %v", err)
+	}
+	if len(niced) != 0 || len(throttled) != 0 {
+		t.Errorf("legacy VM modified priority on start: throttle=%v nice=%v", throttled, niced)
+	}
+
+	reserveSpec := guest(t, "light", api.MacOS, "macos-arm64")
+	reserveSpec.Resources.CPU = 4
+	reserveSpec.Resources.CPUReserveMilli = 1000 // nice 6
+	if err := b.Start(ctx, reserveSpec); err != nil {
+		t.Fatal(err)
+	}
+	lightPID, err := b.holder(guestPrefix + "light")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if niced[lightPID] != 6 {
+		t.Errorf("reserve VM start nice[%d] = %d, want 6", lightPID, niced[lightPID])
+	}
+	if len(throttled) != 0 {
+		t.Errorf("reserve VM start should not call throttle when not yielding: %v", throttled)
+	}
+
+	// Yield(true) throttles both and does not apply nice.
+	clear(niced)
+	if err := b.Yield(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if !throttled[legacyPID] || !throttled[lightPID] {
+		t.Errorf("yield(true) throttled = %v, want both true", throttled)
+	}
+	if len(niced) != 0 {
+		t.Errorf("yield(true) should not set nice: %v", niced)
+	}
+
+	// Yield(false) clears throttle and restores baseline nice ONLY for reserve VM.
+	if err := b.Yield(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if throttled[legacyPID] || throttled[lightPID] {
+		t.Errorf("yield(false) throttled = %v, want both false", throttled)
+	}
+	if d := cmp.Diff(map[int]int{lightPID: 6}, niced); d != "" {
+		t.Errorf("yield(false) nice mismatch:\n%s", d)
+	}
+
+	// Restart agent: Yield(false) restores persisted baseline nice from cpu-reserve.
+	b2 := fakeMac(t, dir)
+	clear(throttled)
+	clear(niced)
+	b2.throttle = func(pid int, on bool) error { throttled[pid] = on; return nil }
+	b2.setNice = func(pid int, nice int) error { niced[pid] = nice; return nil }
+	if err := b2.Yield(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if d := cmp.Diff(map[int]int{lightPID: 6}, niced); d != "" {
+		t.Errorf("after restart yield(false) nice mismatch:\n%s", d)
+	}
+}
+
 func TestNewBackendTwice(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "vms")
 	for i := range 2 {

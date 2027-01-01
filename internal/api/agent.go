@@ -372,6 +372,7 @@ type RunResult struct {
 	ExitCode      int       `json:"exit_code"`
 	EndedAt       time.Time `json:"ended_at"`
 	PeakMemoryMiB int64     `json:"peak_memory_mib,omitempty"`
+	AvgCPUMilli   int       `json:"avg_cpu_milli,omitempty"`
 	CacheHits     int       `json:"cache_hits,omitempty"`
 	CacheMisses   int       `json:"cache_misses,omitempty"`
 }

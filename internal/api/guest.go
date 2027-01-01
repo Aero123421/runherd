@@ -53,6 +53,7 @@ type JobStartedResponse struct {
 // JobCompletedRequest is sent by the job-completed hook.
 type JobCompletedRequest struct {
 	PeakMemoryMiB int64 `json:"peak_memory_mib"`
+	AvgCPUMilli   int   `json:"avg_cpu_milli,omitempty"`
 }
 
 // JobCompletedResponse carries the closing lines for the job's log.
@@ -64,6 +65,7 @@ type JobCompletedResponse struct {
 type RunnerExitedRequest struct {
 	ExitCode      int   `json:"exit_code"`
 	PeakMemoryMiB int64 `json:"peak_memory_mib,omitempty"`
+	AvgCPUMilli   int   `json:"avg_cpu_milli,omitempty"`
 	// Output is the end of what the runner said. Its exit code is 0 even when it
 	// could not begin.
 	Output string `json:"output,omitempty"`

@@ -25,7 +25,7 @@ func New(o Options) (*Backend, error) {
 		return nil, err
 	}
 	b := newBackend(o)
-	b.look, b.console, b.throttle = look, openConsole, throttle
+	b.look, b.console, b.throttle, b.setNice = look, openConsole, throttle, setNice
 	return b, nil
 }
 
@@ -75,6 +75,16 @@ func throttle(pid int, on bool) error {
 		priority = unix.PRIO_DARWIN_BG
 	}
 	if err := unix.Setpriority(unix.PRIO_DARWIN_PROCESS, pid, priority); err != nil && !errors.Is(err, unix.ESRCH) {
+		return err
+	}
+	return nil
+}
+
+// setNice applies a best-effort non-negative Darwin nice value (0..19) derived
+// from cpu_reserve. macOS has no cgroups, so relative weighting is best-effort.
+func setNice(pid int, nice int) error {
+	nice = min(max(nice, 0), 19)
+	if err := unix.Setpriority(unix.PRIO_PROCESS, pid, nice); err != nil && !errors.Is(err, unix.ESRCH) {
 		return err
 	}
 	return nil

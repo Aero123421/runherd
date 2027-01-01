@@ -20,6 +20,7 @@ import (
 
 	"github.com/Aero123421/runherd/internal/config"
 	"github.com/Aero123421/runherd/internal/netiso"
+	"github.com/Aero123421/runherd/internal/vm"
 )
 
 func testLogger() (*slog.Logger, *strings.Builder) {
@@ -1156,4 +1157,93 @@ func TestConflictingStaleVMJSONDoesNotCloseLiveVMTAP(t *testing.T) {
 			t.Fatalf("race-vm process still alive: state=%v err=%v", s, err)
 		}
 	})
+}
+
+func TestReserveNiceAndPrioritizeTargetsIn(t *testing.T) {
+	procDir := t.TempDir()
+	// VM 100 (legacy, nice=0)
+	p100 := writeFakeProcEntry(t, procDir, 100, userBase+5, 'S', 777, nil)
+	must(t, os.MkdirAll(filepath.Join(p100, "task", "100"), 0o700))
+	must(t, os.MkdirAll(filepath.Join(p100, "task", "101"), 0o700))
+	// VM 200 (cpu=4, reserve=1000 -> nice=6) + matching vhost kernel thread 202.
+	p200 := writeFakeProcEntry(t, procDir, 200, userBase+6, 'S', 888, nil)
+	must(t, os.MkdirAll(filepath.Join(p200, "task", "200"), 0o700))
+	must(t, os.MkdirAll(filepath.Join(p200, "task", "201"), 0o700))
+	k202 := writeFakeProcEntry(t, procDir, 202, 0, 'S', 113, nil)
+	must(t, os.WriteFile(filepath.Join(k202, "comm"), []byte("vhost-200\n"), 0o600))
+	must(t, os.WriteFile(filepath.Join(k202, "status"), []byte("Name:\tvhost-200\nPPid:\t2\nUid:\t0\t0\t0\t0\n"), 0o600))
+	// Spoofed userspace thread claiming vhost-200.
+	s203 := writeFakeProcEntry(t, procDir, 203, 1000, 'S', 114, nil)
+	must(t, os.WriteFile(filepath.Join(s203, "comm"), []byte("vhost-200\n"), 0o600))
+	must(t, os.WriteFile(filepath.Join(s203, "status"), []byte("Name:\tvhost-200\nPPid:\t1\nUid:\t1000\t1000\t1000\t1000\nVmSize:\t4096 kB\n"), 0o600))
+
+	got := map[int]int{}
+	must(t, prioritizeTargetsIn(procDir, []priorityTarget{
+		{ident: procIdent{pid: 100, number: 5, startTime: 777}, nice: vm.ReserveNice(4, 0)},
+		{ident: procIdent{pid: 200, number: 6, startTime: 888}, nice: vm.ReserveNice(4, 1000)},
+		{ident: procIdent{pid: 200, number: 6, startTime: 999}, nice: 12}, // wrong starttime
+	}, func(tid, nice int) error {
+		got[tid] = nice
+		return nil
+	}))
+	for _, want := range []struct {
+		tid, nice int
+	}{
+		{100, 0}, {101, 0},
+		{200, 6}, {201, 6}, {202, 6},
+	} {
+		if n, ok := got[want.tid]; !ok || n != want.nice {
+			t.Errorf("tid %d got nice=%d (ok=%v), want %d", want.tid, n, ok, want.nice)
+		}
+	}
+	if _, spoofed := got[203]; spoofed {
+		t.Errorf("spoofed thread 203 must not be prioritized: %v", got)
+	}
+}
+
+func TestReservePersistsAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	log, _ := testLogger()
+	b, err := newBackend(testOptions(dir, "10.213.0.0/16", log), func() (map[int]*survivor, error) {
+		return map[int]*survivor{}, nil
+	}, nil)
+	must(t, err)
+
+	gLegacy, err := b.addWithReserve("legacy", 4, 0)
+	must(t, err)
+	gFull, err := b.addWithReserve("full", 4, 4000)
+	must(t, err)
+	gLight, err := b.addWithReserve("light", 4, 1000)
+	must(t, err)
+
+	legacyData, err := os.ReadFile(gLegacy.file("vm.json"))
+	must(t, err)
+	if strings.Contains(string(legacyData), "cpu_reserve_milli") {
+		t.Errorf("legacy vm.json unexpectedly contains cpu_reserve_milli: %s", legacyData)
+	}
+	for _, g := range []*guest{gFull, gLight} {
+		data, err := os.ReadFile(g.file("vm.json"))
+		must(t, err)
+		if !strings.Contains(string(data), "cpu_reserve_milli") {
+			t.Errorf("%s vm.json missing cpu_reserve_milli: %s", g.id, data)
+		}
+	}
+
+	b2, err := newBackend(testOptions(dir, "10.213.0.0/16", log), func() (map[int]*survivor, error) {
+		return map[int]*survivor{}, nil
+	}, nil)
+	must(t, err)
+	for id, want := range map[string]struct{ cpu, milli, nice int }{
+		"legacy": {0, 0, 0},
+		"full":   {4, 4000, 0},
+		"light":  {4, 1000, 6},
+	} {
+		g := b2.guests[id]
+		if g == nil || g.cpu != want.cpu || g.cpuReserveMilli != want.milli {
+			t.Fatalf("after restart %s = %+v, want cpu=%d milli=%d", id, g, want.cpu, want.milli)
+		}
+		if got := vm.ReserveNice(g.cpu, g.cpuReserveMilli); got != want.nice {
+			t.Errorf("after restart %s ReserveNice = %d, want %d", id, got, want.nice)
+		}
+	}
 }

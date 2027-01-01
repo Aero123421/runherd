@@ -467,15 +467,36 @@ func isKernelThread(procDir string, tid int) bool {
 	return uidOK && ppidOK && noVM
 }
 
+type priorityTarget struct {
+	ident procIdent
+	nice  int
+}
+
 // prioritize gives all threads of the verified VM processes the lowest priority
 // for CPU and disk, or the normal one. Threads that they start later inherit it.
 func prioritize(idents []procIdent, low bool) error {
+	targets := make([]priorityTarget, len(idents))
+	for i, ident := range idents {
+		targets[i] = priorityTarget{ident: ident}
+	}
+	return prioritizeTargets(targets, low)
+}
+
+// prioritizeTargets sets SCHED_IDLE (and idle I/O priority) when low is true, or
+// SCHED_NORMAL with each target's clamped nice value (0..19) and normal I/O
+// priority when low is false.
+func prioritizeTargets(targets []priorityTarget, low bool) error {
 	policy, ioPrio := unix.SCHED_NORMAL, 0
 	if low {
 		policy, ioPrio = unix.SCHED_IDLE, 3<<13 // see ioprio_set(2)
 	}
-	set := func(thread int) error {
-		err := unix.SchedSetAttr(thread, &unix.SchedAttr{Policy: uint32(policy)}, 0)
+	set := func(thread, nice int) error {
+		if low {
+			nice = 0
+		} else {
+			nice = min(max(nice, 0), 19)
+		}
+		err := unix.SchedSetAttr(thread, &unix.SchedAttr{Policy: uint32(policy), Nice: int32(nice)}, 0)
 		if err == nil {
 			if _, _, e := unix.Syscall(unix.SYS_IOPRIO_SET, 1, uintptr(thread), uintptr(ioPrio)); e != 0 {
 				err = e
@@ -483,24 +504,35 @@ func prioritize(idents []procIdent, low bool) error {
 		}
 		return err
 	}
-	return prioritizeIn("/proc", idents, set)
+	return prioritizeTargetsIn("/proc", targets, set)
 }
 
 func prioritizeIn(procDir string, idents []procIdent, set func(int) error) error {
+	targets := make([]priorityTarget, len(idents))
+	for i, ident := range idents {
+		targets[i] = priorityTarget{ident: ident}
+	}
+	return prioritizeTargetsIn(procDir, targets, func(tid, _ int) error {
+		return set(tid)
+	})
+}
+
+func prioritizeTargetsIn(procDir string, targets []priorityTarget, set func(tid, nice int) error) error {
 	var problems []error
-	apply := func(thread int) {
-		if err := set(thread); err != nil && !errors.Is(err, unix.ESRCH) {
+	apply := func(thread, nice int) {
+		if err := set(thread, nice); err != nil && !errors.Is(err, unix.ESRCH) {
 			problems = append(problems, fmt.Errorf("cannot change the priority of thread %d: %w", thread, err))
 		}
 	}
 	// Linux before 6.4 has separate kernel threads for the network of VMs, which
 	// are named after the ID of the owner.
-	network := map[string]procIdent{}
-	for _, ident := range idents {
+	network := map[string]priorityTarget{}
+	for _, target := range targets {
+		ident := target.ident
 		if verifyProcIdent(procDir, ident) != nil {
 			continue
 		}
-		network["vhost-"+strconv.Itoa(ident.pid)] = ident
+		network["vhost-"+strconv.Itoa(ident.pid)] = target
 		alive := true
 		for range 2 { // again for threads that have started meanwhile
 			if !alive || verifyProcIdent(procDir, ident) != nil {
@@ -516,7 +548,7 @@ func prioritizeIn(procDir string, idents []procIdent, set func(int) error) error
 					alive = false
 					break
 				}
-				apply(thread)
+				apply(thread, target.nice)
 			}
 		}
 	}
@@ -534,10 +566,10 @@ func prioritizeIn(procDir string, idents []procIdent, set func(int) error) error
 		if err != nil {
 			continue
 		}
-		if !isKernelThread(procDir, thread) || verifyProcIdent(procDir, owner) != nil {
+		if !isKernelThread(procDir, thread) || verifyProcIdent(procDir, owner.ident) != nil {
 			continue
 		}
-		apply(thread)
+		apply(thread, owner.nice)
 	}
 	return errors.Join(problems...)
 }

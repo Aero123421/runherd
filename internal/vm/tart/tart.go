@@ -146,6 +146,7 @@ type Backend struct {
 	look     func(context.Context) facts
 	console  func(out io.Writer) (path string, finish func(), err error)
 	throttle func(pid int, on bool) error
+	setNice  func(pid int, nice int) error
 
 	tidyOnce sync.Once
 	convert  sync.Mutex   // held while a Linux image is converted
@@ -490,6 +491,9 @@ func (b *Backend) start(ctx context.Context, name string, s vm.Spec) error {
 	if err := os.WriteFile(b.sizeFile(name), []byte(strconv.FormatInt(b.diskSize(name), 10)), 0o600); err != nil {
 		return err
 	}
+	if err := b.writeReserve(name, s.Resources); err != nil {
+		return err
+	}
 	// Nobody needs the disk after a crash of the Mac, so it need not wait for the
 	// hardware.
 	args := []string{medium, "--root-disk-opts=caching=cached,sync=none"}
@@ -722,6 +726,10 @@ func (b *Backend) booted(ctx context.Context, name string, m *machine) error {
 		if err := b.setPriority(ctx, name, true); err != nil {
 			b.o.Log.Warn("could not lower the priority of a VM", "vm", name, "error", err)
 		}
+	} else if nice := vm.ReserveNice(b.readReserve(name)); nice > 0 {
+		if err := b.applyNice(ctx, name, nice); err != nil {
+			b.o.Log.Warn("could not set relative CPU priority for a VM", "vm", name, "error", err)
+		}
 	}
 	return nil
 }
@@ -776,7 +784,36 @@ func (b *Backend) diskSize(name string) int64 {
 	return allocated(info)
 }
 
-func (b *Backend) sizeFile(name string) string { return filepath.Join(b.guestDir(name), "disk-size") }
+func (b *Backend) sizeFile(name string) string    { return filepath.Join(b.guestDir(name), "disk-size") }
+func (b *Backend) reserveFile(name string) string { return filepath.Join(b.guestDir(name), "cpu-reserve") }
+
+type reserveRecord struct {
+	CPU             int `json:"cpu"`
+	CPUReserveMilli int `json:"cpu_reserve_milli"`
+}
+
+func (b *Backend) writeReserve(name string, r api.Resources) error {
+	if r.CPUReserveMilli <= 0 {
+		return nil // legacy: write nothing when cpu_reserve is unset
+	}
+	data, err := json.Marshal(reserveRecord{CPU: r.CPU, CPUReserveMilli: r.CPUReserveMilli})
+	if err != nil {
+		return err
+	}
+	return private.Write(b.reserveFile(name), data)
+}
+
+func (b *Backend) readReserve(name string) (cpu, reserveMilli int) {
+	data, err := os.ReadFile(b.reserveFile(name))
+	if err != nil {
+		return 0, 0
+	}
+	var r reserveRecord
+	if json.Unmarshal(data, &r) != nil || r.CPU <= 0 || r.CPUReserveMilli <= 0 {
+		return 0, 0
+	}
+	return r.CPU, r.CPUReserveMilli
+}
 
 // holder returns the process that runs a VM, 0 if it is not running, or an error
 // if the lock state cannot be observed.
@@ -984,27 +1021,61 @@ func (b *Backend) Yield(ctx context.Context, yield bool) error {
 	return err
 }
 
-// setPriority applies to Tart and to the process of macOS that runs the VM. That
-// one is not a child of Tart, but both have files of the VM open.
-func (b *Backend) setPriority(ctx context.Context, name string, low bool) error {
+func (b *Backend) vmPIDs(ctx context.Context, name string) ([]int, error) {
 	if !validVMName(name) {
-		return fmt.Errorf("invalid VM name %q", name)
+		return nil, fmt.Errorf("invalid VM name %q", name)
 	}
 	dir := b.vmDir(name)
 	if err := withinDir(b.vmDir(""), dir); err != nil {
-		return err
+		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "lsof", "-t", "+d", dir).Output()
 	pids := numbers(string(out))
 	if len(pids) == 0 {
-		return fmt.Errorf("lsof does not find the processes of %s: %w", name, cmp.Or(err, os.ErrNotExist))
+		return nil, fmt.Errorf("lsof does not find the processes of %s: %w", name, cmp.Or(err, os.ErrNotExist))
+	}
+	return pids, nil
+}
+
+// setPriority applies to Tart and to the process of macOS that runs the VM. That
+// one is not a child of Tart, but both have files of the VM open.
+func (b *Backend) setPriority(ctx context.Context, name string, low bool) error {
+	pids, err := b.vmPIDs(ctx, name)
+	if err != nil {
+		return err
+	}
+	nice := 0
+	if !low {
+		nice = vm.ReserveNice(b.readReserve(name))
 	}
 	err = nil
 	for _, pid := range pids {
 		if pid != os.Getpid() { // List may be looking at the VM just now
 			err = errors.Join(err, b.throttle(pid, low))
+			if nice > 0 && b.setNice != nil {
+				err = errors.Join(err, b.setNice(pid, nice))
+			}
+		}
+	}
+	return err
+}
+
+// applyNice sets only the relative nice value for a VM with cpu_reserve without
+// touching PRIO_DARWIN_BG.
+func (b *Backend) applyNice(ctx context.Context, name string, nice int) error {
+	if nice <= 0 || b.setNice == nil {
+		return nil
+	}
+	pids, err := b.vmPIDs(ctx, name)
+	if err != nil {
+		return err
+	}
+	err = nil
+	for _, pid := range pids {
+		if pid != os.Getpid() {
+			err = errors.Join(err, b.setNice(pid, nice))
 		}
 	}
 	return err

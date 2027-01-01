@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -806,10 +807,29 @@ func (a *Agent) jobCompleted(r *http.Request, i *instance) (any, error) {
 		resp.Lines = append(resp.Lines, fmt.Sprintf("Runherd: the job used up to %.1f of %s of memory.",
 			float64(in.PeakMemoryMiB)/1024, api.GiB(i.Spec.Resources.MemoryMiB)))
 	}
+	if in.AvgCPUMilli > 0 {
+		res := i.Spec.Resources
+		if res.CPUReserveMilli > 0 {
+			resp.Lines = append(resp.Lines, fmt.Sprintf("Runherd: the job used %.1f CPUs on average (%d allocated, %s reserved).",
+				float64(in.AvgCPUMilli)/1000, res.CPU, formatCores(res.CPUReserveMilli)))
+		} else {
+			resp.Lines = append(resp.Lines, fmt.Sprintf("Runherd: the job used %.1f CPUs on average (%d allocated).",
+				float64(in.AvgCPUMilli)/1000, res.CPU))
+		}
+	}
 	if a.Cache != nil {
 		resp.Lines = append(resp.Lines, a.Cache.Lines(i.Spec.ID)...)
 	}
 	return resp, nil
+}
+
+// formatCores formats a millicore value cleanly (1000 -> "1.0", 250 -> "0.25").
+func formatCores(milli int) string {
+	s := strconv.FormatFloat(float64(milli)/1000, 'f', -1, 64)
+	if !strings.ContainsRune(s, '.') {
+		s += ".0"
+	}
+	return s
 }
 
 func (a *Agent) exited(r *http.Request, i *instance) (any, error) {
@@ -817,12 +837,18 @@ func (a *Agent) exited(r *http.Request, i *instance) (any, error) {
 	if err := httpjson.Read(r, &in); err != nil {
 		return nil, err
 	}
+	avgCPU := max(in.AvgCPUMilli, 0)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if i.Status.Phase.Ended() || i.gone || i.Unwanted || a.unwanted(i.Spec.ID) {
 		return nil, nil
 	}
-	i.Status.Result = &api.RunResult{ExitCode: in.ExitCode, EndedAt: time.Now().UTC(), PeakMemoryMiB: in.PeakMemoryMiB}
+	i.Status.Result = &api.RunResult{
+		ExitCode:      in.ExitCode,
+		EndedAt:       time.Now().UTC(),
+		PeakMemoryMiB: in.PeakMemoryMiB,
+		AvgCPUMilli:   avgCPU,
+	}
 	i.set(api.PhaseExited, "")
 	a.schedulePersist(i)
 	if i.Status.Job == nil {

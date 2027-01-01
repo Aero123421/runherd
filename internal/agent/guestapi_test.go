@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -120,5 +121,77 @@ func TestHalfGiB(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("the job's log says %q", got)
+	}
+}
+
+func TestAvgCPUReporting(t *testing.T) {
+	a := &Agent{Log: slog.New(slog.DiscardHandler)}
+	withReserve := &instance{record: record{Spec: api.InstanceSpec{
+		Size:      "test",
+		Resources: api.Resources{CPU: 4, CPUReserveMilli: 2000, MemoryMiB: 4096},
+	}}}
+	withReserve.Status.Job = &api.JobReport{Repository: "org/repo"}
+	legacy := &instance{record: record{Spec: api.InstanceSpec{
+		Size:      "legacy",
+		Resources: api.Resources{CPU: 4, MemoryMiB: 4096},
+	}}}
+	legacy.Status.Job = &api.JobReport{Repository: "org/repo"}
+
+	resp, err := a.jobCompleted(post(`{"peak_memory_mib": 1024, "avg_cpu_milli": 800}`), withReserve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"Runherd: the job used up to 1.0 of 4 GiB of memory.",
+		"Runherd: the job used 0.8 CPUs on average (4 allocated, 2.0 reserved).",
+	}
+	if got := resp.(api.JobCompletedResponse).Lines; !slices.Equal(got, want) {
+		t.Errorf("with reserve lines = %q, want %q", got, want)
+	}
+
+	resp, err = a.jobCompleted(post(`{"peak_memory_mib": 0, "avg_cpu_milli": 800}`), legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLegacy := []string{
+		"Runherd: the job used 0.8 CPUs on average (4 allocated).",
+	}
+	if got := resp.(api.JobCompletedResponse).Lines; !slices.Equal(got, wantLegacy) {
+		t.Errorf("legacy lines = %q, want %q", got, wantLegacy)
+	}
+
+	// Missing / unsupported observation emits no CPU line.
+	resp, err = a.jobCompleted(post(`{"peak_memory_mib": 0, "avg_cpu_milli": 0}`), withReserve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := resp.(api.JobCompletedResponse).Lines; len(got) != 0 {
+		t.Errorf("zero avg_cpu_milli emitted %q, want none", got)
+	}
+
+	// exited stores AvgCPUMilli and clamps negative values to 0.
+	if _, err := a.exited(post(`{"exit_code": 0, "peak_memory_mib": 512, "avg_cpu_milli": 1250}`), withReserve); err != nil {
+		t.Fatal(err)
+	}
+	if withReserve.Status.Result == nil || withReserve.Status.Result.AvgCPUMilli != 1250 {
+		t.Errorf("result = %+v, want AvgCPUMilli=1250", withReserve.Status.Result)
+	}
+	if _, err := a.exited(post(`{"exit_code": 0, "avg_cpu_milli": -5}`), legacy); err != nil {
+		t.Fatal(err)
+	}
+	if legacy.Status.Result == nil || legacy.Status.Result.AvgCPUMilli != 0 {
+		t.Errorf("negative avg_cpu_milli result = %+v, want AvgCPUMilli=0", legacy.Status.Result)
+	}
+
+	for milli, wantStr := range map[int]string{
+		250:  "0.25",
+		500:  "0.5",
+		1000: "1.0",
+		1500: "1.5",
+		2000: "2.0",
+	} {
+		if got := formatCores(milli); got != wantStr {
+			t.Errorf("formatCores(%d) = %q, want %q", milli, got, wantStr)
+		}
 	}
 }
