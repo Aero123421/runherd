@@ -246,8 +246,12 @@ func (a adminAPI) machineNames() map[string]string {
 func adminJob(j *store.Job, v *adminView, vm *store.Instance, machines map[string]string) api.Job {
 	out := api.Job{
 		ID: j.ID, Repo: j.Repo, Name: j.Name, Workflow: j.Workflow, Event: j.Event, Label: j.Label,
-		State: j.State, Result: j.Result, Instance: j.InstanceID,
+		State: j.State, Instance: j.InstanceID,
 		QueuedAt: j.QueuedAt, AssignedAt: j.AssignedAt, StartedAt: j.StartedAt, FinishedAt: j.FinishedAt,
+	}
+	// Older servers could leave the previous attempt's result on a live job.
+	if j.State == api.JobCompleted {
+		out.Result = j.Result
 	}
 	if t := v.all[j.TargetID]; t != nil {
 		out.Target = t.Name

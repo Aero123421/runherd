@@ -872,10 +872,14 @@ func (w *worker) record(ctx context.Context, m *scaleset.RunnerScaleSetMessage) 
 				finishInstance = instance != "" && r.State == api.JobCompleted && r.InstanceID == instance && !j.FinishTime.IsZero() && r.LastFinishedAt.Equal(j.FinishTime)
 				return false
 			}
+			if r.AcquireMiss && !j.FinishTime.IsZero() {
+				r.FinishedAt = j.FinishTime.UTC()
+			}
 			advance(r, api.JobCompleted, j.FinishTime)
 			if !j.FinishTime.IsZero() && j.FinishTime.After(r.LastFinishedAt) {
 				r.LastFinishedAt = j.FinishTime.UTC()
 			}
+			r.AcquireMiss = false
 			r.Result = strings.ToLower(j.Result)
 			r.InstanceID = cmp.Or(instance, r.InstanceID)
 			finishInstance = instance != ""
@@ -911,6 +915,9 @@ func (w *worker) record(ctx context.Context, m *scaleset.RunnerScaleSetMessage) 
 			if already {
 				return false
 			}
+			if seen[jobMsgKey{requestID: j.RunnerRequestID, part: jobMsgCompleted}] == msgUnseen && canReopenSyntheticGone(r, j.ScaleSetAssignTime) {
+				reopen(r)
+			}
 			prev := r.State
 			advance(r, api.JobAssigned, j.ScaleSetAssignTime)
 			return r.State != prev
@@ -931,12 +938,15 @@ func (w *worker) record(ctx context.Context, m *scaleset.RunnerScaleSetMessage) 
 				startInstance = instance != "" && (m.MessageID == 0 || r.LastMsgID == m.MessageID) && r.State == api.JobRunning && r.InstanceID == instance
 				return false
 			}
+			if seen[jobMsgKey{requestID: j.RunnerRequestID, part: jobMsgCompleted}] == msgUnseen && canReopenSyntheticGone(r, j.RunnerAssignTime) {
+				reopen(r)
+			}
 			prevState, prevInst := r.State, r.InstanceID
 			advance(r, api.JobRunning, j.RunnerAssignTime)
-			if r.State == api.JobRunning && prevState != api.JobRunning || r.InstanceID == "" {
+			if r.State == api.JobRunning && (prevState != api.JobRunning || r.InstanceID == "") {
 				r.InstanceID = cmp.Or(instance, r.InstanceID)
 			}
-			startInstance = instance != ""
+			startInstance = instance != "" && r.State == api.JobRunning && r.InstanceID == instance
 			return r.State != prevState || r.InstanceID != prevInst
 		}); err != nil {
 			return err
@@ -971,13 +981,21 @@ func (w *worker) record(ctx context.Context, m *scaleset.RunnerScaleSetMessage) 
 // staleCompletion reports whether a JobCompleted message belongs to an earlier
 // attempt than the job's current recorded state.
 func staleCompletion(r *store.Job, finish time.Time, runnerName, instance string) bool {
-	if !finish.IsZero() {
-		return !r.LastFinishedAt.IsZero() && !finish.After(r.LastFinishedAt)
+	if !finish.IsZero() && !r.LastFinishedAt.IsZero() && !finish.After(r.LastFinishedAt) {
+		return true
 	}
 	if r.State == api.JobRunning && r.InstanceID != "" {
-		return (instance != "" && instance != r.InstanceID) || (runnerName != "" && instance == "")
+		if instance != "" {
+			return instance != r.InstanceID
+		}
+		if runnerName != "" {
+			return true
+		}
+		if !r.StartLocal && !finish.IsZero() && !r.StartedAt.IsZero() && finish.Before(r.StartedAt) {
+			return true
+		}
 	}
-	if r.State == api.JobCompleted {
+	if finish.IsZero() && r.State == api.JobCompleted {
 		return true
 	}
 	return false
@@ -1058,6 +1076,7 @@ func advance(r *store.Job, to api.JobState, when time.Time) {
 	case api.JobAssigned:
 		r.AssignedAt = at(when)
 	case api.JobRunning:
+		r.StartLocal = when.IsZero()
 		r.StartedAt = at(when)
 	case api.JobCompleted:
 		r.FinishedAt = at(when)
@@ -1065,8 +1084,21 @@ func advance(r *store.Job, to api.JobState, when time.Time) {
 }
 
 func reopen(r *store.Job) {
-	r.State, r.InstanceID = api.JobQueued, ""
+	r.StartLocal, r.AcquireMiss = false, false
+	r.State, r.Result, r.InstanceID = api.JobQueued, "", ""
 	r.AssignedAt, r.StartedAt, r.FinishedAt = time.Time{}, time.Time{}, time.Time{}
+}
+
+// canReopenSyntheticGone reports whether an authoritative JobAssigned or
+// JobStarted message may reopen a job locally closed as "gone".
+func canReopenSyntheticGone(r *store.Job, when time.Time) bool {
+	if !r.AcquireMiss {
+		return false
+	}
+	if !r.LastFinishedAt.IsZero() {
+		return when.After(r.LastFinishedAt)
+	}
+	return true
 }
 
 func (w *worker) instance(ctx context.Context, runner string) (string, error) {
@@ -1229,7 +1261,11 @@ func (w *worker) acquire(ctx context.Context) error {
 	for n, j := range queued {
 		ids[n] = j.RequestID
 	}
-	got, err := w.session.AcquireJobs(ctx, ids)
+	// Do not let the SDK replay POST /acquirejobs: after a lost response on a
+	// committed acquire, a non-idempotent retry omits already-acquired IDs and
+	// can hide them as gone before JobAssigned arrives.
+	acquireCtx := scaleset.WithRequestRetry(ctx, func(c *scaleset.RetryConfig) { c.Max = 0 })
+	got, err := w.session.AcquireJobs(acquireCtx, ids)
 	if err != nil {
 		return fmt.Errorf("take jobs: %w", err)
 	}
@@ -1239,9 +1275,10 @@ func (w *worker) acquire(ctx context.Context) error {
 			j.Result = ""
 			w.set.Assigned++ // the next message carries the real number
 		} else {
-			// Canceled, or another runner was faster.
+			// Canceled, or another runner was faster (or an earlier response was lost).
 			advance(j, api.JobCompleted, time.Time{})
-			j.Result = cmp.Or(j.Result, "gone")
+			j.Result = "gone"
+			j.AcquireMiss = true
 		}
 		if err := w.c.DB.PutJob(ctx, j); err != nil {
 			return err
