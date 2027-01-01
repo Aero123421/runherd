@@ -17,7 +17,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/Aero123421/runherd/internal/api"
@@ -1232,7 +1231,6 @@ func (c *Cache) fetchParallel(ctx context.Context, digest string, size int64, so
 	if err != nil {
 		return nil, err
 	}
-	var started atomic.Bool
 	var closeProbe sync.Once
 	dropProbe := func() {
 		closeProbe.Do(func() {
@@ -1241,14 +1239,15 @@ func (c *Cache) fetchParallel(ctx context.Context, digest string, size int64, so
 		})
 	}
 
-	f, err := c.o.Blobs.FetchParallel(ctx, digest, size, func(pctx context.Context, w *blob.Writer) error {
-		started.Store(true)
+	f, started, err := c.o.Blobs.FetchParallelJoin(ctx, digest, size, func(pctx context.Context, w *blob.Writer) error {
+		defer dropProbe()
+		stopProbeCancel := context.AfterFunc(pctx, pCancel)
+		defer stopProbeCancel()
 		var mu sync.Mutex
 		next := 1 // block 0 is already opened above
 		peerBusy := map[string]int{}
 		dead := map[string]bool{}
 		var firstErr error
-		deadline := time.Now().Add(startTimeout)
 
 		pickBlock := func() (int, bool) {
 			mu.Lock()
@@ -1277,7 +1276,7 @@ func (c *Cache) fetchParallel(ctx context.Context, digest string, size int64, so
 			mu.Unlock()
 			if err0 != nil && blk0.cur < blk0.end && pctx.Err() == nil {
 				// Resume remaining bytes of block 0 from another peer.
-				if rerr := c.retryRangeBlock(pctx, sources, size, blk0, w, *buf, &mu, peerBusy, dead, &firstErr, deadline); rerr != nil {
+				if rerr := c.retryRangeBlock(pctx, sources, size, blk0, w, *buf, &mu, peerBusy, dead, &firstErr); rerr != nil {
 					return
 				}
 			}
@@ -1286,7 +1285,7 @@ func (c *Cache) fetchParallel(ctx context.Context, digest string, size int64, so
 				if !ok {
 					return
 				}
-				if rerr := c.retryRangeBlock(pctx, sources, size, &blocks[idx], w, *buf, &mu, peerBusy, dead, &firstErr, deadline); rerr != nil {
+				if rerr := c.retryRangeBlock(pctx, sources, size, &blocks[idx], w, *buf, &mu, peerBusy, dead, &firstErr); rerr != nil {
 					return
 				}
 			}
@@ -1300,7 +1299,7 @@ func (c *Cache) fetchParallel(ctx context.Context, digest string, size int64, so
 					if !ok {
 						return
 					}
-					if rerr := c.retryRangeBlock(pctx, sources, size, &blocks[idx], w, *buf, &mu, peerBusy, dead, &firstErr, deadline); rerr != nil {
+					if rerr := c.retryRangeBlock(pctx, sources, size, &blocks[idx], w, *buf, &mu, peerBusy, dead, &firstErr); rerr != nil {
 						return
 					}
 				}
@@ -1312,7 +1311,7 @@ func (c *Cache) fetchParallel(ctx context.Context, digest string, size int64, so
 		}
 		return firstErr
 	})
-	if (err != nil || f.Kind() != "") && !started.Load() {
+	if !started {
 		dropProbe()
 	}
 	return f, err
@@ -1338,9 +1337,14 @@ func (c *Cache) probeRangeBlock0(ctx context.Context, sources []api.BlobSource, 
 				return api.BlobSource{}, nil, nil, time.Time{}, errors.Join(append(append(permanent, failed...), fmt.Errorf("gave up after %d attempts", tries-1))...)
 			}
 			hdrs := http.Header{"Range": []string{fmt.Sprintf("bytes=0-%d", end-1)}}
-			rctx, cancel := context.WithCancel(ctx)
+			// Detach the response body from the caller's ctx once headers arrive
+			// so a short-lived lookup request does not abort block 0 mid-stream.
+			// stopCancel forwards cancellation only while probing.
+			rctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+			stopCancel := context.AfterFunc(ctx, cancel)
 			resp, started, err := c.peerDo(rctx, src, http.MethodGet, src.URL, nil, hdrs)
 			if err != nil {
+				stopCancel()
 				cancel()
 				if ctx.Err() != nil {
 					return api.BlobSource{}, nil, nil, time.Time{}, ctx.Err()
@@ -1350,14 +1354,21 @@ func (c *Cache) probeRangeBlock0(ctx context.Context, sources []api.BlobSource, 
 				continue
 			}
 			if resp.StatusCode == http.StatusOK && resp.ContentLength == totalSize && end < totalSize {
+				stopCancel()
 				_ = resp.Body.Close()
 				cancel()
 				return api.BlobSource{}, nil, nil, time.Time{}, errNoRange
 			}
 			if resp.StatusCode == http.StatusPartialContent && resp.ContentLength == end &&
 				rangeMatches(resp.Header.Get("Content-Range"), 0, end-1, totalSize) {
+				if !stopCancel() {
+					_ = resp.Body.Close()
+					cancel()
+					return api.BlobSource{}, nil, nil, time.Time{}, ctx.Err()
+				}
 				return src, resp, cancel, started, nil
 			}
+			stopCancel()
 			st := resp.StatusCode
 			cl := resp.ContentLength
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, smallDrain))
@@ -1385,9 +1396,10 @@ func (c *Cache) probeRangeBlock0(ctx context.Context, sources []api.BlobSource, 
 	}
 }
 
-func (c *Cache) retryRangeBlock(pctx context.Context, sources []api.BlobSource, size int64, blk *rangeBlock, w *blob.Writer, buf []byte, mu *sync.Mutex, peerBusy map[string]int, dead map[string]bool, firstErr *error, deadline time.Time) error {
+func (c *Cache) retryRangeBlock(pctx context.Context, sources []api.BlobSource, size int64, blk *rangeBlock, w *blob.Writer, buf []byte, mu *sync.Mutex, peerBusy map[string]int, dead map[string]bool, firstErr *error) error {
 	var tries int
 	var lastAgent string
+	deadline := time.Now().Add(rangeBlockTimeout)
 	for blk.cur < blk.end {
 		if pctx.Err() != nil {
 			return pctx.Err()
@@ -1403,6 +1415,11 @@ func (c *Cache) retryRangeBlock(pctx context.Context, sources []api.BlobSource, 
 			return err
 		}
 		mu.Lock()
+		if *firstErr != nil {
+			err := *firstErr
+			mu.Unlock()
+			return err
+		}
 		var alive []api.BlobSource
 		for _, s := range sources {
 			if !dead[s.Agent] {
@@ -1438,8 +1455,12 @@ func (c *Cache) retryRangeBlock(pctx context.Context, sources []api.BlobSource, 
 			mu.Unlock()
 			return aerr
 		}
+		before := blk.cur
 		permanent, busy, err := c.fetchRangeBlock(pctx, chosen, size, blk, w, buf)
 		rel()
+		if blk.cur > before {
+			deadline = time.Now().Add(rangeBlockTimeout)
+		}
 
 		mu.Lock()
 		peerBusy[chosen.Agent]--
@@ -1558,6 +1579,9 @@ func (c *Cache) fetchRangeBlock(ctx context.Context, src api.BlobSource, totalSi
 			if errors.Is(rerr, io.EOF) && blk.cur >= blk.end {
 				break
 			}
+			if ctx.Err() != nil {
+				return false, false, ctx.Err()
+			}
 			c.stats.recordFailure(src.Agent, time.Now())
 			return false, false, rerr
 		}
@@ -1566,3 +1590,7 @@ func (c *Cache) fetchRangeBlock(ctx context.Context, src api.BlobSource, totalSi
 	c.stats.recordSuccess(src.Agent, time.Now())
 	return false, false, nil
 }
+
+// rangeBlockTimeout bounds how long a single parallel Range block waits without
+// making progress. Overridden in tests.
+var rangeBlockTimeout = startTimeout
