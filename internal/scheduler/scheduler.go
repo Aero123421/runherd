@@ -178,9 +178,6 @@ func judge(now time.Time, m *Machine, r Request) (Verdict, bool) {
 	if need.MemoryMiB > m.Room.MemoryMiB {
 		return no(true, "has %s of memory for jobs, %s needed", api.GiB(m.Room.MemoryMiB), api.GiB(need.MemoryMiB))
 	}
-	if need.DiskGiB > m.Room.DiskGiB {
-		return no(false, "has %d GiB of disk for jobs, %d needed", m.Room.DiskGiB, need.DiskGiB)
-	}
 	if r.GPU.Count > 0 {
 		if r.GPU.Count > 1 {
 			return no(true, "only 1 GPU per VM is supported, %d needed", r.GPU.Count)
@@ -192,7 +189,11 @@ func judge(now time.Time, m *Machine, r Request) (Verdict, bool) {
 			return no(true, "has %d %s GPUs, %d needed", have, r.GPU.Class, r.GPU.Count)
 		}
 	}
+	// Report all permanent mismatches before temporary shortages. The size
+	// list counts machines that could run this job once space is available.
 	switch {
+	case need.DiskGiB > m.Room.DiskGiB:
+		return no(false, "has %d GiB of disk for jobs, %d needed", m.Room.DiskGiB, need.DiskGiB)
 	case !m.Accepting:
 		return no(false, "%s", m.Reason)
 	case now.Before(m.RestUntil):
