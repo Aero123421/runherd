@@ -15,19 +15,19 @@ CREATE TABLE images (id TEXT PRIMARY KEY, doc TEXT NOT NULL, name TEXT NOT NULL,
 
 // Image is one build of an image.
 type Image struct {
-	ID        string
-	Name      string
-	Platform  api.Platform
-	Digest    string
-	Size      int64
-	Manifest  string
-	Signature string
-	Recipe    string    // a hash of what it was made from; empty when a person imported it
+	ID         string
+	Name       string
+	Platform   api.Platform
+	Digest     string
+	Size       int64
+	Manifest   string
+	Signature  string
+	Recipe     string    // a hash of what it was made from; empty when a person imported it
 	Active     bool      // new VMs use it
 	RetiredAt  time.Time // when another build took its place
 	RetiredSeq uint64    `json:",omitempty"` // monotonic retirement order within Name; 0 when never retired or pre-upgrade
 	BuiltOn    string    // name of the machine
-	CreatedAt time.Time
+	CreatedAt  time.Time
 }
 
 var images = table[Image]{"images", func(v *Image) string { return v.ID }, []string{"name", "created_at"}, func(v *Image) []any { return []any{v.Name, ms(v.CreatedAt)} }}
