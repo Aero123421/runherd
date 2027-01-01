@@ -135,8 +135,15 @@ func copySnapshot(ctx context.Context, dir, path string, validate, check func(ct
 }
 
 func publishChecked(displayPath, tmpPath, dstDir, dstPath string, publish func(from, to string) error) error {
-	stagedInfo, err := os.Lstat(tmpPath)
+	// On Windows Lstat can defer reading the file ID until SameFile. At
+	// rollback time the staging name is gone, so get the ID from a handle
+	// and close it before the rename.
+	staged, err := os.Open(tmpPath)
 	if err != nil {
+		return err
+	}
+	stagedInfo, err := staged.Stat()
+	if err := errors.Join(err, staged.Close()); err != nil {
 		return err
 	}
 	if err := checkNoDestSidecars(displayPath, dstPath); err != nil {
