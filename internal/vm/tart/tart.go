@@ -787,8 +787,10 @@ func (b *Backend) diskSize(name string) int64 {
 	return allocated(info)
 }
 
-func (b *Backend) sizeFile(name string) string    { return filepath.Join(b.guestDir(name), "disk-size") }
-func (b *Backend) reserveFile(name string) string { return filepath.Join(b.guestDir(name), "cpu-reserve") }
+func (b *Backend) sizeFile(name string) string { return filepath.Join(b.guestDir(name), "disk-size") }
+func (b *Backend) reserveFile(name string) string {
+	return filepath.Join(b.guestDir(name), "cpu-reserve")
+}
 
 type reserveRecord struct {
 	CPU             int `json:"cpu"`

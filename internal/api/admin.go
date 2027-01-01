@@ -248,13 +248,13 @@ type ResolvePendingScaleSetRequest struct {
 
 // Size is a label with its shape and whether it can be used right now.
 type Size struct {
-	Name      string    `json:"name"`
+	Name      string     `json:"name"`
 	Platform  Platform   `json:"platform"`
 	Resources Resources  `json:"resources"`
 	GPU       GPURequest `json:"gpu,omitzero"`
 	Image     string     `json:"image"`
-	Machines  int       `json:"machines"` // that could run it
-	Problem   string    `json:"problem,omitempty"`
+	Machines  int        `json:"machines"` // that could run it
+	Problem   string     `json:"problem,omitempty"`
 }
 
 // Image is one build of an image, or one that machines prepare by themselves.

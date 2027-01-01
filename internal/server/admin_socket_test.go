@@ -3,7 +3,6 @@
 package server
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -22,17 +21,7 @@ import (
 	"github.com/Aero123421/runherd/internal/api"
 	"github.com/Aero123421/runherd/internal/client/clienttest"
 	"github.com/Aero123421/runherd/internal/config"
-	"github.com/Aero123421/runherd/internal/httpjson"
 )
-
-// adminLocal is a client of the socket in the server's data directory.
-func adminLocal(t *testing.T, dir string) *httpjson.Client {
-	tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", filepath.Join(dir, "admin.sock"))
-	}}
-	t.Cleanup(tr.CloseIdleConnections)
-	return &httpjson.Client{HTTP: &http.Client{Transport: tr, Timeout: 10 * time.Second}, Base: "http://localhost"}
-}
 
 func TestAdminSocket(t *testing.T) {
 	dir := t.TempDir()

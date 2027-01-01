@@ -14,9 +14,20 @@ import (
 	"time"
 
 	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/client/clienttest"
 	"github.com/Aero123421/runherd/internal/config"
 	"github.com/Aero123421/runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/private"
 )
+
+// adminLocal is a client of the socket in the server's data directory.
+func adminLocal(t *testing.T, dir string) *httpjson.Client {
+	tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", filepath.Join(dir, "admin.sock"))
+	}}
+	t.Cleanup(tr.CloseIdleConnections)
+	return &httpjson.Client{HTTP: &http.Client{Transport: tr, Timeout: 10 * time.Second}, Base: "http://localhost"}
+}
 
 func TestMatchSelfAPIURLAndAllowedLeaderUIURL(t *testing.T) {
 	ips := map[string]bool{"10.0.0.11": true}
@@ -75,7 +86,9 @@ func TestMatchSelfAPIURLAndAllowedLeaderUIURL(t *testing.T) {
 }
 
 func TestLeaderEndpointPermissionsAndStandby(t *testing.T) {
-	s := startServer(t, uiOn(t))
+	dir := clienttest.SocketDir(t)
+	adminCheck(t, private.Own(dir))
+	s := startServer(t, uiOn(t), func(cfg *config.Server) { cfg.DataDir = dir })
 	admin := s.person(api.RoleAdmin)
 	operator := s.person(api.RoleOperator)
 	viewer := s.person(api.RoleViewer)
@@ -126,7 +139,8 @@ func TestLeaderEndpointPermissionsAndStandby(t *testing.T) {
 }
 
 func TestStandbySocketUIAndPortHandoff(t *testing.T) {
-	dir := t.TempDir()
+	dir := clienttest.SocketDir(t)
+	adminCheck(t, private.Own(dir))
 	uiAddr := adminAddress(t)
 	cfg := config.Server{
 		DataDir: dir,
@@ -140,6 +154,7 @@ func TestStandbySocketUIAndPortHandoff(t *testing.T) {
 
 	// Start standby serving both admin.sock and ui.listen.
 	standbyCtx, stopStandby := context.WithCancel(t.Context())
+	defer stopStandby()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

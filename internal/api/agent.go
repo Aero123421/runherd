@@ -297,10 +297,10 @@ func (p InstancePhase) Ended() bool { return p == PhaseExited || p == PhaseFaile
 // InstanceSpec is a VM the agent should have. An instance the agent has and the
 // server does not list must be destroyed.
 type InstanceSpec struct {
-	ID        string    `json:"id"`
-	Purpose   Purpose   `json:"purpose"`
-	Size      string    `json:"size"`
-	Platform  Platform  `json:"platform"`
+	ID        string     `json:"id"`
+	Purpose   Purpose    `json:"purpose"`
+	Size      string     `json:"size"`
+	Platform  Platform   `json:"platform"`
 	Resources Resources  `json:"resources"`
 	GPU       GPURequest `json:"gpu,omitzero"`
 	Image     string     `json:"image"`
