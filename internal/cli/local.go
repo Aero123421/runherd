@@ -832,6 +832,7 @@ func (c *cli) join(ctx context.Context, cfg config.Agent, facts api.Facts, token
 // --- setup
 
 type setupDeps struct {
+	localAdmin    func() *client.Client
 	allowed       func() error
 	loadAgent     func() (config.Agent, error)
 	setupServer   func(context.Context) error
@@ -854,6 +855,7 @@ type setupResult struct {
 
 func (c *cli) defaultSetupDeps(s *share) setupDeps {
 	return setupDeps{
+		localAdmin:    func() *client.Client { return client.Local(filepath.Join(client.ServerDir(), client.SocketName)) },
 		allowed:       service.Allowed,
 		loadAgent:     s.config,
 		setupServer:   c.setupServer,
@@ -904,11 +906,13 @@ func (c *cli) runSetup(ctx context.Context, s share, o github.ConnectOptions, se
 	if err := deps.setupServer(ctx); errors.Is(err, client.ErrStandby) {
 		return c.print(setupResult{Server: "standby", Standby: true}, func() {
 			c.line(standsBy)
-			c.printStandbyLeaderHint(ctx)
+			if deps.localAdmin != nil {
+				c.printStandbyLeaderHint(ctx, deps.localAdmin())
+			}
 			if serverOnly {
 				c.line("On the one that leads, `runherd machine add` adds machines, and `runherd github connect` connects GitHub.")
 			} else {
-				c.line("To co-locate an agent on this standby host: run `runherd machine add` on the leader, then run `runherd agent --join <token>` here (and `runherd github connect` on the leader if needed).")
+				c.line("To co-locate an agent on this standby host: run `runherd machine add` on the leader, then run `runherd join -` here (and `runherd github connect` on the leader if needed).")
 			}
 		})
 	} else if err != nil {

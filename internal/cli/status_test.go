@@ -161,6 +161,12 @@ func TestStatusRemoteStandbyAndMixedFailures(t *testing.T) {
 		}
 		for _, asJSON := range []bool{false, true} {
 			code, out, errOut := runStatus(open, asJSON)
+			c := &cli{out: &bytes.Buffer{}, json: asJSON, open: open}
+			cmd := c.leaderCommand()
+			cmd.SetContext(t.Context())
+			if err := cmd.RunE(cmd, nil); err == nil || !strings.Contains(err.Error(), "no configured server leads") {
+				t.Errorf("leader json=%v err=%v", asJSON, err)
+			}
 			if code != 1 || out != "" || !strings.Contains(errOut, "no configured server leads") {
 				t.Errorf("json=%v code=%d out=%q err=%q", asJSON, code, out, errOut)
 			}

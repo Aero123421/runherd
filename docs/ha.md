@@ -135,7 +135,7 @@ and [recovery with live agents](#recover-with-live-agents) for cold DR.
    serving works):
 
    ```bash
-   sudo runherd agent --join -
+   sudo runherd join -
    sudo runherd doctor
    ```
 

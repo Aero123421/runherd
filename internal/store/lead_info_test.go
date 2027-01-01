@@ -142,12 +142,14 @@ func TestLeadInfoLifecyclePostgres(t *testing.T) {
 
 	// Leader A writes fresh metadata atomically with lead.token.
 	since := time.Now().UTC().Truncate(time.Second)
-	_, releaseA, err := a.LeadWithInfo(ctx, api.LeaderInfo{
-		Hostname: "rh1",
-		APIURL:   "https://rh1.example.com:7443",
-		UIURL:    "https://rh1.example.com",
-		Mode:     "normal",
-		Since:    since,
+	_, releaseA, err := a.LeadWithInfo(ctx, func() api.LeaderInfo {
+		return api.LeaderInfo{
+			Hostname: "rh1",
+			APIURL:   "https://rh1.example.com:7443",
+			UIURL:    "https://rh1.example.com",
+			Mode:     "normal",
+			Since:    since,
+		}
 	}, alone)
 	check(t, err)
 
@@ -181,7 +183,7 @@ func TestLeadInfoLifecyclePostgres(t *testing.T) {
 	releaseB()
 
 	// Normal clean release removes lead.info cleanly.
-	_, releaseA2, err := a.LeadWithInfo(ctx, api.LeaderInfo{Hostname: "rh1", Mode: "normal"}, alone)
+	_, releaseA2, err := a.LeadWithInfo(ctx, func() api.LeaderInfo { return api.LeaderInfo{Hostname: "rh1", Mode: "normal"} }, alone)
 	check(t, err)
 	if info, ok, err := b.LeadInfo(ctx); err != nil || !ok || info.Stale || info.Hostname != "rh1" {
 		t.Fatalf("LeadInfo after re-acquire = (%+v, %v, %v)", info, ok, err)

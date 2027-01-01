@@ -265,8 +265,9 @@ func TestSetupStandbyColocatedGuidance(t *testing.T) {
 		return nil, httpjson.Errorf(api.CodeNotLeader, "standby")
 	}))
 	var out, errOut strings.Builder
-	c := &cli{out: &out, errOut: &errOut, open: func() (*client.Client, error) { return client.Local(socket), nil }}
+	c := &cli{out: &out, errOut: &errOut, open: func() (*client.Client, error) { t.Fatal("setup used remote access"); return nil, nil }}
 	deps := setupDeps{
+		localAdmin:  func() *client.Client { return client.Local(socket) },
 		allowed:     func() error { return nil },
 		loadAgent:   func() (config.Agent, error) { return config.Agent{}, nil },
 		setupServer: func(context.Context) error { return client.ErrStandby },
@@ -274,7 +275,7 @@ func TestSetupStandbyColocatedGuidance(t *testing.T) {
 	if err := c.runSetup(t.Context(), share{}, github.ConnectOptions{}, false, true, deps); err != nil {
 		t.Fatalf("standby setup failed: %v", err)
 	}
-	if !strings.Contains(out.String(), "Leader: rh1") || !strings.Contains(out.String(), "runherd agent --join") {
+	if !strings.Contains(out.String(), "Leader: rh1") || !strings.Contains(out.String(), "runherd join -") {
 		t.Fatalf("expected leader hint and co-located agent guidance, got:\n%s", out.String())
 	}
 }

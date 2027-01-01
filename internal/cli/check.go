@@ -147,6 +147,7 @@ func displayURL(raw string) string {
 }
 
 type doctorDeps struct {
+	leaderSummary   func(context.Context) (string, bool)
 	allowed         func() error
 	status          func(context.Context, service.Role) (service.State, error)
 	define          func(service.Role) (service.Definition, error)
@@ -169,6 +170,7 @@ func defaultDoctorDeps() doctorDeps {
 		define:          define,
 		checkService:    service.Check,
 		answers:         answers,
+		leaderSummary:   standbyLeaderSummary,
 		agentConfigFile: config.DefaultFile("agent"),
 		agentDefaultDir: config.DefaultDir("agent"),
 		loadAgent:       config.LoadAgent,
@@ -277,8 +279,10 @@ func (c *cli) runDoctor(ctx context.Context, deps doctorDeps) error {
 			check("it can write to its directories", deps.checkService(ctx, d))
 			if err := deps.answers(ctx); errors.Is(err, client.ErrStandby) {
 				msg := "it stands by, because another server leads"
-				if summary, ok := standbyLeaderSummary(ctx); ok {
-					msg = "it stands by (" + summary + ")"
+				if deps.leaderSummary != nil {
+					if summary, ok := deps.leaderSummary(ctx); ok {
+						msg = "it stands by (" + summary + ")"
+					}
 				}
 				check(msg, nil)
 			} else {

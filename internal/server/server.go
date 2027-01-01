@@ -181,8 +181,11 @@ func (s *Server) Run(ctx context.Context) error {
 	s.log.Info("waiting to lead")
 	waits, leads := context.WithCancel(ctx)
 	var standby sync.WaitGroup
-	info := s.selfLeaderInfo()
-	lost, release, err := s.db.LeadWithInfo(ctx, info, func() {
+	var info api.LeaderInfo
+	lost, release, err := s.db.LeadWithInfo(ctx, func() api.LeaderInfo {
+		info = s.selfLeaderInfo()
+		return info
+	}, func() {
 		if s.recoveryMode {
 			s.log.Warn("another server leads this database; stop all other Runherd servers before continuing recovery")
 		} else {

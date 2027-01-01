@@ -29,7 +29,7 @@ func (c *cli) statusCommand() *cobra.Command {
 			if cl.IsLocal() {
 				if !c.json {
 					c.line(standsBy)
-					c.printStandbyLeaderHint(ctx)
+					c.printStandbyLeaderHint(ctx, cl)
 					return c.writeErr
 				}
 				return err
@@ -45,8 +45,15 @@ func (c *cli) statusCommand() *cobra.Command {
 
 func (c *cli) leaderCommand() *cobra.Command {
 	return command("leader", "Show whether this server leads and where the active leader is", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+		cl, err := c.open()
+		if err != nil {
+			return err
+		}
 		var st api.LeaderStatus
-		err := c.call(ctx, http.MethodGet, "leader", nil, &st)
+		err = cl.Do(ctx, http.MethodGet, "leader", nil, &st)
+		if errors.Is(err, client.ErrStandby) && !cl.IsLocal() {
+			return errors.New("no configured server leads right now: every server answered that it stands by")
+		}
 		switch {
 		case err == nil:
 			return c.print(st, func() { c.printLeaderStatus(st) })
@@ -63,11 +70,11 @@ func (c *cli) leaderCommand() *cobra.Command {
 	})
 }
 
-func (c *cli) printStandbyLeaderHint(ctx context.Context) {
+func (c *cli) printStandbyLeaderHint(ctx context.Context, cl *client.Client) {
 	checkCtx, cancel := withCheckTimeout(ctx)
 	defer cancel()
 	var st api.LeaderStatus
-	if err := c.call(checkCtx, http.MethodGet, "leader", nil, &st); err != nil {
+	if err := cl.Do(checkCtx, http.MethodGet, "leader", nil, &st); err != nil {
 		return
 	}
 	c.printLeaderDetails(st)

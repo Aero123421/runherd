@@ -230,16 +230,20 @@ func (s *Store) LeadInfo(ctx context.Context) (api.LeaderInfo, bool, error) {
 // longer certain; the caller must then stop at once, best by exiting. GitHub adds a
 // second line of defence: it keeps one message session per scale set.
 func (s *Store) Lead(ctx context.Context, standby func()) (lost <-chan struct{}, release func(), err error) {
-	return s.LeadWithInfo(ctx, api.LeaderInfo{}, standby)
+	return s.LeadWithInfo(ctx, nil, standby)
 }
 
 // LeadWithInfo is like Lead and records non-secret advisory metadata in
 // lead.info atomically alongside lead.token while holding lockLead.
-func (s *Store) LeadWithInfo(ctx context.Context, info api.LeaderInfo, standby func()) (lost <-chan struct{}, release func(), err error) {
+// describe runs only once leadership is acquired, possibly after a long wait.
+func (s *Store) LeadWithInfo(ctx context.Context, describe func() api.LeaderInfo, standby func()) (lost <-chan struct{}, release func(), err error) {
 	if !s.postgres {
 		unlock, err := lockFile(ctx, s.path+".lock")
 		if err != nil {
 			return nil, nil, fmt.Errorf("another server uses %s: %w", s.path, err)
+		}
+		if describe != nil {
+			describe()
 		}
 		return make(chan struct{}), unlock, nil
 	}
@@ -271,6 +275,10 @@ func (s *Store) LeadWithInfo(ctx context.Context, info api.LeaderInfo, standby f
 			return nil, nil, ctx.Err()
 		case <-time.After(2 * time.Second):
 		}
+	}
+	var info api.LeaderInfo
+	if describe != nil {
+		info = describe()
 	}
 	token, err := claimLead(ctx, conn, info)
 	if err != nil {
@@ -308,7 +316,7 @@ func (s *Store) LeadWithInfo(ctx context.Context, info api.LeaderInfo, standby f
 				// Clear only while we still believe we hold lockLead so a clean
 				// shutdown never leaves a stale pointer and never races a successor.
 				ctx, cancel := context.WithTimeout(context.Background(), connCloseTimeout)
-				_, _ = conn.Exec(ctx, "DELETE FROM kv WHERE id = $1", leadInfoKey)
+				_, _ = conn.Exec(ctx, "DELETE FROM kv WHERE id = $1 AND EXISTS (SELECT 1 FROM kv WHERE id = $2 AND value = $3)", leadInfoKey, leadTokenKey, ls.token)
 				cancel()
 			}
 			closeConn(conn)
