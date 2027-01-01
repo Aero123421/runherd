@@ -197,56 +197,30 @@ func (a adminAPI) listJobs(r *http.Request, who auth.Identity) (any, error) {
 	return out, nil
 }
 
-// jobsFor returns the jobs that a view covers. The newest jobs of everybody could
-// hide those of a caller with few, so each scale set is asked by itself.
+// jobsFor returns the jobs that a view covers using each job's persistent
+// TargetID and the caller's allowed repositories/accounts, matching seesJob so
+// completed history stays visible after scale sets are removed.
 func (a adminAPI) jobsFor(ctx context.Context, v *adminView, f store.JobFilter) ([]*store.Job, error) {
 	if v.everything() {
 		return a.db.Jobs(ctx, f)
 	}
-	out, err := a.singleJobs(ctx, v, f)
-	if err != nil {
-		return nil, err
-	}
+	targetIDs := make([]string, 0, len(v.targets))
 	for id := range v.targets {
-		for _, set := range v.sets[id] {
-			f.ScaleSetID = set.ID
-			some, err := a.db.Jobs(ctx, f)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, some...)
-		}
+		targetIDs = append(targetIDs, id)
 	}
-	slices.SortFunc(out, func(a, b *store.Job) int {
-		n := cmp.Or(b.QueuedAt.Compare(a.QueuedAt), cmp.Compare(b.RequestID, a.RequestID))
-		if f.Oldest {
-			return -n
-		}
-		return n
-	})
-	return out[:min(len(out), f.Limit)], nil
-}
-
-// singleJobs returns the jobs of repositories that the caller sees without seeing
-// the whole target.
-func (a adminAPI) singleJobs(ctx context.Context, v *adminView, f store.JobFilter) (out []*store.Job, err error) {
+	var repos, accounts []string
 	for _, name := range v.who.Targets {
-		if !strings.Contains(name, "/") || f.Repo != "" && !strings.EqualFold(f.Repo, name) {
-			continue
-		}
-		ask := f
-		ask.Repo = name
-		some, err := a.db.Jobs(ctx, ask)
-		if err != nil {
-			return nil, err
-		}
-		for _, j := range some {
-			if v.targets[j.TargetID] == nil {
-				out = append(out, j)
-			}
+		if strings.Contains(name, "/") {
+			repos = append(repos, name)
+		} else if name != "" {
+			accounts = append(accounts, name)
 		}
 	}
-	return out, nil
+	rows, err := a.db.JobsFor(ctx, f, targetIDs, repos, accounts)
+	if err != nil || rows != nil {
+		return rows, err
+	}
+	return []*store.Job{}, nil
 }
 
 // instance returns a VM, living or gone, or nil when nobody remembers it.
