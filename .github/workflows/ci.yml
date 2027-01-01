@@ -48,6 +48,16 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go test ./...
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: runner.os != 'Linux'
+        with:
+          node-version: 24
+      - name: Cache action with native tar and path handling
+        if: runner.os != 'Linux'
+        working-directory: actions/cache
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          node --test test/platform.test.mjs
 
   # Run setup on a fresh host, independently of the Go test suite.
   windows-service:
