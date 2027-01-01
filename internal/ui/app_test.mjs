@@ -1482,10 +1482,15 @@ test('#29: multi-host usage link filters jobs by origin and allows clearing host
     const clearBtn = chip.querySelector('button');
     assert.ok(clearBtn);
     assert.equal(clearBtn.textContent, lang === 'en' ? 'Clear host' : 'ホスト解除');
+    clearBtn.focus();
+    await h.advance(5000);
+    assert.equal(chip.querySelector('button'), clearBtn);
+    assert.equal(h.document.activeElement, clearBtn);
+    assert.equal(jobsUrls[1], jobsUrls[0]);
     clearBtn.dispatch('click', {});
     await h.flush();
     assert.equal(chip.hidden, true);
-    assert.equal(jobsUrls[1], '/api/v1/jobs?limit=100&repo=teamkit%2Firis');
+    assert.equal(jobsUrls[2], '/api/v1/jobs?limit=100&repo=teamkit%2Firis');
     assert.match(content.textContent, /build-a/);
     assert.match(content.textContent, /build-b/);
   }

@@ -533,19 +533,9 @@ func (c *cli) usage(u api.UsageResponse) {
 		}
 	}
 
-	multiHost := false
-	firstHost := ""
-	for _, r := range u.Repos {
-		if r.Host == "" {
-			continue
-		}
-		if firstHost == "" {
-			firstHost = r.Host
-		} else if r.Host != firstHost {
-			multiHost = true
-			break
-		}
-	}
+	multiHost := slices.ContainsFunc(u.Repos, func(r api.UsageRepo) bool {
+		return r.Host != u.Repos[0].Host
+	})
 
 	c.line("")
 	header := "REPOSITORY JOBS VMS EXECUTION VM WAIT"
@@ -555,7 +545,9 @@ func (c *cli) usage(u api.UsageResponse) {
 	rows := make([][]string, 0, len(u.Repos)+1)
 	for _, r := range u.Repos {
 		name := r.Repo
-		if multiHost && r.Host != "" {
+		if r.Host == "" {
+			name += " (unknown host)"
+		} else if multiHost {
 			name = r.Repo + " (" + r.Host + ")"
 		}
 		row := []string{name, strconv.Itoa(r.Jobs), strconv.Itoa(r.VMs), usageDuration(r.ExecutionSeconds), usageDuration(r.VMSeconds), usageDuration(r.AvgWaitSeconds)}

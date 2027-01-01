@@ -40,6 +40,7 @@ func TestUsageCommand(t *testing.T) {
 			UnpricedJobs: 1,
 		},
 		Repos: []api.UsageRepo{
+			{Repo: "acme/web", Jobs: 1, UnpricedJobs: 1},
 			{
 				Repo: "acme/web", Host: "https://github.com", Jobs: 3, VMs: 3,
 				ExecutionSeconds: 71 * 3600, VMSeconds: 72 * 3600, AvgWaitSeconds: 15,
@@ -88,7 +89,7 @@ func TestUsageCommand(t *testing.T) {
 	}
 	text := out.String()
 	for _, want := range []string{
-		"71 h", "8520 JPY", "acme/web", "unpriced", "2 JPY (1 unpriced)",
+		"71 h", "8520 JPY", "acme/web (unknown host)", "acme/web (https://github.com)", "unpriced", "2 JPY (1 unpriced)",
 		"1 unpriced, 1 excluded", "0 JPY", "2 JPY (1 unpriced, 1 excluded)",
 		"no rate", "excluded", "team/gl", "Reference cost only", "1 unpriced jobs",
 	} {

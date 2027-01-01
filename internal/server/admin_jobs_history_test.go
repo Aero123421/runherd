@@ -219,8 +219,14 @@ func TestAdminJobsHostFilterAndNormalization(t *testing.T) {
 	adminCheck(t, sSingle.db.PutJob(ctx, &store.Job{ID: "j_t1", ScaleSetID: "s1", TargetID: "tgt_1", RequestID: 1, Repo: "acme/web", State: api.JobCompleted, QueuedAt: base}))
 	adminCheck(t, sSingle.db.PutJob(ctx, &store.Job{ID: "j_t2", ScaleSetID: "s2", TargetID: "tgt_2", RequestID: 2, Repo: "acme/web", State: api.JobCompleted, QueuedAt: base.Add(time.Minute)}))
 	adminCheck(t, sSingle.db.PutJob(ctx, &store.Job{ID: "j_empty", ScaleSetID: "s_old", TargetID: "", RequestID: 3, Repo: "acme/web", State: api.JobCompleted, QueuedAt: base.Add(2 * time.Minute)}))
-	gotSingle := adminGet[[]api.Job](t, sSingle.person(api.RoleAdmin), "jobs?repo=acme/web&host=https://github.com")
-	if len(gotSingle) != 3 {
-		t.Fatalf("single host = %+v, want 3 jobs (two targets + legacy empty)", gotSingle)
+	const filtered = "jobs?repo=acme/web&host=https://github.com"
+	for _, client := range []*httpjson.Client{sSingle.person(api.RoleAdmin), sSingle.person(api.RoleViewer, "acme/web")} {
+		got := adminGet[[]api.Job](t, client, filtered)
+		if len(got) != 3 || got[0].ID != "j_empty" {
+			t.Fatalf("single host = %+v, want legacy job followed by two targets", got)
+		}
+	}
+	if got := adminGet[[]api.Job](t, sSingle.person(api.RoleViewer, "other/repo"), filtered); len(got) != 0 {
+		t.Fatalf("unrelated viewer got %+v", got)
 	}
 }

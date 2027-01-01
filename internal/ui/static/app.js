@@ -830,7 +830,8 @@ function restoreFocus(box, saved) {
 
 function syncJobHostFilter() {
   const box = $('job-host-filter');
-  if (!box) return;
+  if (!box || box.dataset.host === filter.host) return;
+  box.dataset.host = filter.host;
   if (!filter.host) {
     box.hidden = true;
     box.replaceChildren();
