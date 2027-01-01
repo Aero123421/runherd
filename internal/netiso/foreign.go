@@ -83,8 +83,14 @@ func coexistWithState(log *slog.Logger, firewalldAdded *atomic.Bool, firewalldSt
 	}
 	// Here rh+ also stands for all interfaces whose names begin with rh.
 	if table, err := run("", "nft", "list", "table", "inet", "firewalld"); err == nil {
-		if _, qerr := run("", "firewall-cmd", "--zone=trusted", "--query-interface=rh+"); qerr == nil {
+		_, qerr := run("", "firewall-cmd", "--zone=trusted", "--query-interface=rh+")
+		if qerr == nil {
 			// Already trusted; leave ownership flag unchanged so Leave does not remove pre-existing config.
+			return
+		}
+		var exitErr *exec.ExitError
+		if !errors.As(qerr, &exitErr) || exitErr.ExitCode() != 1 {
+			log.Error("could not check firewalld trusted interface", "error", qerr)
 			return
 		}
 		if !strings.Contains(table, `"rh*"`) {
@@ -121,8 +127,15 @@ func leaveOthersWith(removeFirewalld bool) (iptErr, fwErr error) {
 	}
 	if removeFirewalld {
 		if _, e := run("", "nft", "list", "table", "inet", "firewalld"); e == nil {
-			if _, e := run("", "firewall-cmd", "--zone=trusted", "--query-interface=rh+"); e == nil {
+			_, qerr := run("", "firewall-cmd", "--zone=trusted", "--query-interface=rh+")
+			var exitErr *exec.ExitError
+			switch {
+			case qerr == nil:
 				_, fwErr = run("", "firewall-cmd", "--zone=trusted", "--remove-interface=rh+")
+			case errors.As(qerr, &exitErr) && exitErr.ExitCode() == 1:
+				// Interface is no longer registered in the trusted zone.
+			default:
+				fwErr = fmt.Errorf("could not query firewalld trusted interface: %w", qerr)
 			}
 		}
 	}

@@ -216,6 +216,12 @@ func TestAllowProxySetReload(t *testing.T) {
 	}
 	clearRuns := func() { _ = os.Remove(logFile) }
 
+	origHost := listHostNetworks
+	t.Cleanup(func() { listHostNetworks = origHost })
+	listHostNetworks = func() ([]netip.Prefix, []netip.Addr, error) {
+		return networks("10.0.5.0/24"), []netip.Addr{netip.MustParseAddr("10.0.5.10")}, nil
+	}
+
 	saved := filepath.Join(dir, "reach.json")
 	n, _ := plain(t, "10.213.0.0/16", saved)
 	n.near = networks("10.0.5.0/24")

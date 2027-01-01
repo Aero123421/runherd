@@ -44,12 +44,13 @@ var (
 	allIPv4 = netip.MustParsePrefix("0.0.0.0/0")
 
 	// Injectable netlink hooks for unit tests without root/host networking.
-	linkByName      = netlink.LinkByName
-	linkAdd         = netlink.LinkAdd
-	linkDel         = netlink.LinkDel
-	linkSetMTU      = netlink.LinkSetMTU
-	conntrackDelete = netlink.ConntrackDeleteFilters
-	connectGuest    = (*Network).connect
+	linkByName       = netlink.LinkByName
+	linkAdd          = netlink.LinkAdd
+	linkDel          = netlink.LinkDel
+	linkSetMTU       = netlink.LinkSetMTU
+	conntrackDelete  = netlink.ConntrackDeleteFilters
+	connectGuest     = (*Network).connect
+	listHostNetworks = hostNetworks
 )
 
 type dnsPolicy struct {
@@ -75,15 +76,16 @@ type Network struct {
 	stopDNS        atomic.Pointer[context.CancelFunc]
 	firewalldAdded atomic.Bool
 
-	mu     sync.Mutex
-	left   bool         // Leave has been called and Listen has not started again
-	gen    uint64       // incremented when guests, policy, near/local, or listing changes
-	guests map[int]bool // numbers that may send
-	reach  api.Reach
-	kept   bool           // whether reach is in the file as well
-	near   []netip.Prefix // networks that this machine is in
-	local  []netip.Addr   // IPv4 addresses assigned to this machine
-	ports  ports
+	mu      sync.Mutex
+	left    bool         // Leave has been called and Listen has not started again
+	leaving int          // Leave calls in progress; prevents Listen from racing ahead of teardown
+	gen     uint64       // incremented when guests, policy, near/local, or listing changes
+	guests  map[int]bool // numbers that may send
+	reach   api.Reach
+	kept    bool           // whether reach is in the file as well
+	near    []netip.Prefix // networks that this machine is in
+	local   []netip.Addr   // IPv4 addresses assigned to this machine
+	ports   ports
 	// listing is how nft prints our rules when they are as they should be. It is
 	// empty when they are not in place as far as we know.
 	listing     string
@@ -167,12 +169,18 @@ func (n *Network) Listen(ctx context.Context, port int) (net.Listener, error) {
 	defer n.repairMu.Unlock()
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.leaving > 0 {
+		return nil, errNetworkLeft
+	}
+	wasLeft := n.left
 	n.left = false
 	if err := n.up(); err != nil {
+		n.left = wasLeft
 		return nil, err
 	}
 	l, err := net.Listen("tcp4", netip.AddrPortFrom(n.host, uint16(port)).String())
 	if err != nil {
+		n.left = wasLeft
 		return nil, fmt.Errorf("cannot open the port for guests; is another agent running on this machine? %w", err)
 	}
 	n.ports.Guest = l.Addr().(*net.TCPAddr).Port
@@ -186,6 +194,8 @@ func (n *Network) Listen(ctx context.Context, port int) (net.Listener, error) {
 			stopDNS()
 		}
 		l.Close()
+		n.ports = ports{}
+		n.left = wasLeft
 		return nil, err
 	}
 	if prev := n.stopDNS.Swap(&stopDNS); prev != nil {
@@ -198,17 +208,12 @@ func (n *Network) Listen(ctx context.Context, port int) (net.Listener, error) {
 
 var errNetworkLeft = errors.New("the network for guests has already been closed")
 
-// up puts everything in place that does not belong to one guest, as far as it is
-// missing. The rules come first, so that nothing is open without them.
-func (n *Network) up() error {
-	if n.left {
-		return errNetworkLeft
-	}
-	near, local, err := hostNetworks()
+func (n *Network) refreshHostNetworksLocked() (nearMoved bool, err error) {
+	near, local, err := listHostNetworks()
 	if err != nil {
-		return fmt.Errorf("cannot find out which networks this machine is in: %w", err)
+		return false, fmt.Errorf("cannot find out which networks this machine is in: %w", err)
 	}
-	nearMoved := !slices.Equal(near, n.near)
+	nearMoved = !slices.Equal(near, n.near)
 	netMoved := nearMoved || !slices.Equal(local, n.local)
 	n.near, n.local = near, local
 	if netMoved {
@@ -217,6 +222,19 @@ func (n *Network) up() error {
 		if r := n.dnsRes.Load(); r != nil {
 			r.clearCache()
 		}
+	}
+	return nearMoved, nil
+}
+
+// up puts everything in place that does not belong to one guest, as far as it is
+// missing. The rules come first, so that nothing is open without them.
+func (n *Network) up() error {
+	if n.left {
+		return errNetworkLeft
+	}
+	nearMoved, err := n.refreshHostNetworksLocked()
+	if err != nil {
+		return err
 	}
 	proxyChanged := n.allowedProxy() != n.loadedProxy
 	if n.listing == "" {
@@ -492,65 +510,104 @@ func writeReachInPlace(path string, expected os.FileInfo, data []byte) (writeErr
 	return nil, syncDir(filepath.Dir(path))
 }
 
+func failCloseCreateReach(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return err
+	}
+	var writeErr error
+	if _, err := f.Write(data); err != nil {
+		// Disk may be full; try the minimal fail-closed payload, or leave a
+		// 0-byte file so New() still fails closed on restart.
+		writeErr = err
+		if _, serr := f.Seek(0, io.SeekStart); serr == nil {
+			if terr := f.Truncate(0); terr == nil {
+				if _, ferr := f.Write(failClosedReachJSON); ferr != nil {
+					_, _ = f.Seek(0, io.SeekStart)
+					_ = f.Truncate(0)
+				}
+			}
+		}
+	}
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if writeErr != nil {
+		return errors.Join(writeErr, syncErr, closeErr)
+	}
+	if err := errors.Join(syncErr, closeErr); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(path))
+}
+
 func sanitizeStaleReach(path string, next api.Reach) error {
-	raw, info, err := readRegularFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		// Nothing on disk; write fail-closed if next has Block rules so a restart
-		// does not treat a missing file as open internet.
-		if len(next.Block) == 0 {
+	for attempt := range 2 {
+		raw, info, err := readRegularFile(path)
+		if errors.Is(err, os.ErrNotExist) {
+			// Nothing on disk; write fail-closed if next has Block rules so a restart
+			// does not treat a missing file as open internet.
+			if len(next.Block) == 0 {
+				return nil
+			}
+			data, merr := json.Marshal(api.Reach{Block: next.Block})
+			if merr != nil {
+				return merr
+			}
+			if _, werr := writeReachFile(path, data); werr != nil {
+				cerr := failCloseCreateReach(path, data)
+				if errors.Is(cerr, os.ErrExist) && attempt == 0 {
+					continue
+				}
+				if cerr != nil {
+					return fmt.Errorf("cannot sanitize stale reach file: %w", errors.Join(werr, cerr))
+				}
+			}
 			return nil
 		}
-		data, merr := json.Marshal(api.Reach{Block: next.Block})
-		if merr != nil {
-			return merr
+		if err != nil {
+			// Keep non-regular files (symlinks, directories) in place so New() keeps failing closed.
+			return fmt.Errorf("cannot sanitize stale reach file: %w", err)
 		}
-		if _, werr := writeReachFile(path, data); werr != nil {
-			return fmt.Errorf("cannot sanitize stale reach file: %w", werr)
+		var onDisk api.Reach
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || trimmed[0] != '{' || json.Unmarshal(trimmed, &onDisk) != nil {
+			if ferr := failCloseReachInPlace(path, info); ferr != nil {
+				return fmt.Errorf("cannot sanitize stale reach file: %w", ferr)
+			}
+			return nil
 		}
-		return nil
-	}
-	if err != nil {
-		// Keep non-regular files (symlinks, directories) in place so New() keeps failing closed.
-		return fmt.Errorf("cannot sanitize stale reach file: %w", err)
-	}
-	var onDisk api.Reach
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' || json.Unmarshal(trimmed, &onDisk) != nil {
-		if ferr := failCloseReachInPlace(path, info); ferr != nil {
-			return fmt.Errorf("cannot sanitize stale reach file: %w", ferr)
+		mergedBlock := unionPrefixes(onDisk.Block, next.Block)
+		staleBlock := !slices.Equal(onDisk.Block, mergedBlock)
+		staleAllow := len(onDisk.Allow) > 0 && (!slices.Equal(onDisk.Allow, next.Allow) || !slices.Equal(onDisk.Block, next.Block))
+		staleProxy := onDisk.AllowProxy != nil && (!sameAddrPort(onDisk.AllowProxy, next.AllowProxy) || !vm.ProxyEndpoint(onDisk.AllowProxy, mergedBlock))
+		if !staleAllow && !staleProxy && !staleBlock {
+			return nil
 		}
-		return nil
-	}
-	mergedBlock := unionPrefixes(onDisk.Block, next.Block)
-	staleBlock := !slices.Equal(onDisk.Block, mergedBlock)
-	staleAllow := len(onDisk.Allow) > 0 && (!slices.Equal(onDisk.Allow, next.Allow) || !slices.Equal(onDisk.Block, next.Block))
-	staleProxy := onDisk.AllowProxy != nil && (!sameAddrPort(onDisk.AllowProxy, next.AllowProxy) || !vm.ProxyEndpoint(onDisk.AllowProxy, mergedBlock))
-	if !staleAllow && !staleProxy && !staleBlock {
-		return nil
-	}
-	safe := api.Reach{Block: mergedBlock}
-	if !staleAllow {
-		safe.Allow = onDisk.Allow
-	}
-	if !staleProxy {
-		safe.AllowProxy = onDisk.AllowProxy
-	}
-	data, err := json.Marshal(safe)
-	if err != nil {
-		if ferr := failCloseReachInPlace(path, info); ferr != nil {
-			return fmt.Errorf("cannot sanitize stale reach file: %w", ferr)
+		safe := api.Reach{Block: mergedBlock}
+		if !staleAllow {
+			safe.Allow = onDisk.Allow
 		}
-		return nil
-	}
-	writeErr, syncErr := writeReachInPlace(path, info, data)
-	if writeErr != nil {
-		wrapped := fmt.Errorf("cannot sanitize stale reach file: %w", writeErr)
-		if ferr := failCloseReachInPlace(path, info); ferr != nil {
-			return errors.Join(wrapped, fmt.Errorf("cannot fail-close stale reach file: %w", ferr))
+		if !staleProxy {
+			safe.AllowProxy = onDisk.AllowProxy
 		}
-		return wrapped
+		data, err := json.Marshal(safe)
+		if err != nil {
+			if ferr := failCloseReachInPlace(path, info); ferr != nil {
+				return fmt.Errorf("cannot sanitize stale reach file: %w", ferr)
+			}
+			return nil
+		}
+		writeErr, syncErr := writeReachInPlace(path, info, data)
+		if writeErr != nil {
+			wrapped := fmt.Errorf("cannot sanitize stale reach file: %w", writeErr)
+			if ferr := failCloseReachInPlace(path, info); ferr != nil {
+				return errors.Join(wrapped, fmt.Errorf("cannot fail-close stale reach file: %w", ferr))
+			}
+			return wrapped
+		}
+		return syncErr
 	}
-	return syncErr
+	return fmt.Errorf("cannot sanitize stale reach file: %s changed concurrently", path)
 }
 
 // Set says what guests may reach, also those that run already. This machine and
@@ -561,8 +618,23 @@ func (n *Network) Set(r api.Reach) error {
 	if n.left {
 		return errNetworkLeft
 	}
-	if n.kept && n.listing != "" && n.allowedProxy() == n.loadedProxy && slices.Equal(r.Allow, n.reach.Allow) && slices.Equal(r.Block, n.reach.Block) && sameAddrPort(r.AllowProxy, n.reach.AllowProxy) {
-		return nil
+	var nearMoved bool
+	var netErr error
+	if n.listing != "" {
+		nearMoved, netErr = n.refreshHostNetworksLocked()
+	}
+	reachSame := slices.Equal(r.Allow, n.reach.Allow) && slices.Equal(r.Block, n.reach.Block) && sameAddrPort(r.AllowProxy, n.reach.AllowProxy)
+	if n.kept && reachSame {
+		if n.listing != "" {
+			if netErr != nil {
+				return netErr
+			}
+			if !nearMoved && n.allowedProxy() == n.loadedProxy {
+				return nil
+			}
+			return n.updateSets()
+		}
+		return n.up()
 	}
 	prev, wasKept := n.reach, n.kept
 	n.reach = cloneReach(r)
@@ -582,7 +654,7 @@ func (n *Network) Set(r api.Reach) error {
 	if n.listing == "" {
 		return errors.Join(err, n.up())
 	}
-	return errors.Join(err, n.updateSets())
+	return errors.Join(err, netErr, n.updateSets())
 }
 
 // Guest returns what a guest has to know about its network. The host's address is
@@ -806,6 +878,7 @@ func (n *Network) Dial(ctx context.Context, number, port int) (net.Conn, error) 
 func (n *Network) Leave() error {
 	n.mu.Lock()
 	n.left = true
+	n.leaving++
 	n.gen++
 	n.mu.Unlock()
 	if stop := n.stopDNS.Swap(nil); stop != nil {
@@ -815,6 +888,7 @@ func (n *Network) Leave() error {
 	defer n.repairMu.Unlock()
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	n.leaving--
 	n.left = true
 	n.listing = ""
 	n.loadedProxy = netip.AddrPort{}

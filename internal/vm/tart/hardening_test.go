@@ -840,3 +840,113 @@ func TestAttemptPokesAfterRelease(t *testing.T) {
 		}
 	})
 }
+
+func TestListIgnoresInvalidVMName(t *testing.T) {
+	ctx := context.Background()
+	b := fakeMac(t, t.TempDir())
+	validName := guestPrefix + "ins_ok"
+	if err := newVM(b.vmDir(validName), []byte(`{"os":"darwin"}`), nil); err != nil {
+		t.Fatal(err)
+	}
+	// Invalid entries in both guests/ and tart/vms/ must not blind List().
+	badGuest := b.guestDir(guestPrefix + ".DS_Store")
+	badVM := b.vmDir(guestPrefix + "bad,name")
+	if err := os.MkdirAll(badGuest, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(badVM, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.RemoveAll(badGuest)
+		_ = os.RemoveAll(badVM)
+	})
+	got, err := b.List(ctx)
+	if err != nil {
+		t.Fatalf("List failed on stray invalid VM name: %v", err)
+	}
+	if len(got) != 1 || got[0].ID != "ins_ok" {
+		t.Fatalf("List = %+v, want single valid VM ins_ok", got)
+	}
+}
+
+func TestCleanAbortsWhenWantChangesDuringStopAndDropSources(t *testing.T) {
+	t.Run("want during removeIfUnchanged stop preserves image", func(t *testing.T) {
+		b := fakeMac(t, t.TempDir())
+		b.image(t, "macos-arm64", "bld_keep")
+		want(b) // initially unwanted
+
+		bin := t.TempDir()
+		entered := filepath.Join(bin, "entered")
+		release := filepath.Join(bin, "release")
+		pgrepScript := "#!/bin/sh\n" +
+			": > '" + entered + "'\n" +
+			"i=0\n" +
+			"while [ ! -f '" + release + "' ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done\n" +
+			"exit 1\n"
+		if err := os.WriteFile(filepath.Join(bin, "pgrep"), []byte(pgrepScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin+string(filepath.ListSeparator)+os.Getenv("PATH"))
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			b.images.clean(t.Context())
+		}()
+		eventually(t, "clean entered stop/pgrep", func() bool {
+			_, err := os.Stat(entered)
+			return err == nil
+		})
+		// Re-request the image while clean() is paused inside b.stop().
+		want(b, wanted("macos-arm64", "bld_keep", base, ""))
+		if err := os.WriteFile(release, []byte("go"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		<-done
+
+		if !b.exists(imageName(macosPrefix, "macos-arm64", "bld_keep")) {
+			t.Fatal("clean() deleted macOS image re-requested during stop()")
+		}
+		if left, _ := b.vms(workPrefix); len(left) != 0 {
+			t.Fatalf("unexpected work tombstone left behind: %v", left)
+		}
+	})
+
+	t.Run("dropSourcesIf aborts cleanly when want changes mid-loop", func(t *testing.T) {
+		b := fakeMac(t, t.TempDir())
+		s1 := "ghcr.io/example/one:latest"
+		s2 := "ghcr.io/example/two:latest"
+		if err := b.writeSources([]string{s1, s2}); err != nil {
+			t.Fatal(err)
+		}
+		tmpFile := filepath.Join(b.pullHome(), "tmp", "partial")
+		if err := os.MkdirAll(filepath.Dir(tmpFile), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(tmpFile, []byte("data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		checks := 0
+		err := b.dropSourcesIf(t.Context(), map[string]bool{}, func() bool {
+			checks++
+			return checks == 1 // allow s1, abort before s2
+		})
+		if err != nil {
+			t.Fatalf("dropSourcesIf: %v", err)
+		}
+		calls := strings.Join(b.calls(t), "\n")
+		if !strings.Contains(calls, "tart|delete|--|"+s1) {
+			t.Fatalf("expected s1 deleted:\n%s", calls)
+		}
+		if strings.Contains(calls, "tart|delete|--|"+s2) {
+			t.Fatalf("must not delete s2 after want changed:\n%s", calls)
+		}
+		if _, err := os.Stat(tmpFile); err != nil {
+			t.Fatalf("must not wipe pull/tmp after abort: %v", err)
+		}
+		if got := b.sources(); !slices.Equal(got, []string{s2}) {
+			t.Fatalf("sources = %v, want [%s]", got, s2)
+		}
+	})
+}

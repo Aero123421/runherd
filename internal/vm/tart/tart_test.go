@@ -388,7 +388,32 @@ func TestDial(t *testing.T) {
 	if calls := b.calls(t); calls[0] != "tart|ip|--|runherd-vm-ins_1" {
 		t.Errorf("asked %q", calls)
 	}
-	for _, bad := range []string{"", "   ", "not-an-ip", "0.0.0.0", "127.0.0.1", "::1", "224.0.0.1"} {
+	for _, okIP := range []string{"192.168.64.5", "10.0.0.5", "172.16.0.5"} {
+		if err := os.WriteFile(filepath.Join(b.path("fake"), "ip"), []byte(okIP), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dialed = ""
+		c, err := b.Dial(context.Background(), "ins_1", 2222)
+		if err != nil {
+			t.Errorf("Dial rejected valid private IP %q: %v", okIP, err)
+			continue
+		}
+		c.Close()
+		if dialed != "tcp4 "+okIP+":2222" {
+			t.Errorf("dialed %q, want tcp4 %s:2222", dialed, okIP)
+		}
+	}
+	for _, bad := range []string{
+		"", "   ", "not-an-ip",
+		"0.0.0.0", "0.1.2.3",
+		"127.0.0.1",
+		"169.254.169.254",
+		"100.64.0.1", "100.100.100.200",
+		"168.63.129.16",
+		"8.8.8.8",
+		"224.0.0.1", "240.0.0.1", "255.255.255.255",
+		"::1", "::ffff:192.168.64.5",
+	} {
 		if err := os.WriteFile(filepath.Join(b.path("fake"), "ip"), []byte(bad), 0o600); err != nil {
 			t.Fatal(err)
 		}

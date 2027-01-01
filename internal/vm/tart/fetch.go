@@ -263,6 +263,10 @@ func (b *Backend) writeSources(s []string) error {
 
 // dropSources deletes the registry images that no image is made from any more.
 func (b *Backend) dropSources(ctx context.Context, wanted map[string]bool) error {
+	return b.dropSourcesIf(ctx, wanted, nil)
+}
+
+func (b *Backend) dropSourcesIf(ctx context.Context, wanted map[string]bool, unchanged func() bool) error {
 	data, err := os.ReadFile(b.path("sources"))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -275,9 +279,15 @@ func (b *Backend) dropSources(ctx context.Context, wanted map[string]bool) error
 	if len(keep) == len(have) {
 		return nil
 	}
+	var deleted []string
+	aborted := false
 	for _, s := range have {
 		if wanted[s] {
 			continue
+		}
+		if unchanged != nil && !unchanged() {
+			aborted = true
+			break
 		}
 		if err := validateSource(s); err != nil {
 			return err
@@ -285,6 +295,14 @@ func (b *Backend) dropSources(ctx context.Context, wanted map[string]bool) error
 		if _, err := b.tart(ctx, "delete", "--", s); err != nil && !strings.Contains(err.Error(), "does not exist") {
 			return err
 		}
+		deleted = append(deleted, s)
+	}
+	if aborted || (unchanged != nil && !unchanged()) {
+		if len(deleted) == 0 {
+			return nil
+		}
+		remaining := slices.DeleteFunc(slices.Clone(have), func(s string) bool { return slices.Contains(deleted, s) })
+		return b.writeSources(remaining)
 	}
 	// Nothing tells which image an unfinished download belongs to.
 	if err := os.RemoveAll(filepath.Join(b.pullHome(), "tmp")); err != nil {

@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Aero123421/runherd/images/macos"
@@ -658,6 +659,46 @@ func runInput(n int) string {
 	return fmt.Sprintf(`f=$(mktemp) && head -c %d >"$f" && chmod 700 "$f" && "$f" </dev/null; code=$?; rm -f "$f"; exit $code`, n)
 }
 
+var deleteSeq atomic.Uint64
+
+// removeIfUnchanged stops name outside i.mu, then atomically verifies wantGen
+// and moves the VM directory to a work tombstone while holding i.mu so a
+// concurrent Want() cannot re-request an image right before deletion.
+func (i *images) removeIfUnchanged(ctx context.Context, name string, gen uint64) (aborted bool, err error) {
+	if !validVMName(name) {
+		return false, fmt.Errorf("invalid VM name %q", name)
+	}
+	b := i.b
+	vmPath := b.vmDir(name)
+	guestPath := b.guestDir(name)
+	if err := errors.Join(withinDir(b.vmDir(""), vmPath), withinDir(b.path("guests"), guestPath)); err != nil {
+		return false, err
+	}
+	if err := b.stop(ctx, name); err != nil {
+		return false, err
+	}
+	tombName := fmt.Sprintf("%sdel-%d-%d", workPrefix, time.Now().UnixNano(), deleteSeq.Add(1))
+	tombPath := b.vmDir(tombName)
+	var moved bool
+	i.mu.Lock()
+	if i.wantGen != gen {
+		i.mu.Unlock()
+		return true, nil
+	}
+	if rerr := os.Rename(vmPath, tombPath); rerr == nil {
+		moved = true
+	} else if !errors.Is(rerr, os.ErrNotExist) {
+		i.mu.Unlock()
+		return false, rerr
+	}
+	i.mu.Unlock()
+	b.dropControl(name)
+	if moved {
+		err = os.RemoveAll(tombPath)
+	}
+	return false, errors.Join(err, os.RemoveAll(guestPath))
+}
+
 // clean removes images and downloads that nobody wants any more. Guests do not
 // need the image that they were cloned from.
 func (i *images) clean(ctx context.Context) {
@@ -718,16 +759,17 @@ func (i *images) clean(ctx context.Context) {
 	var err error
 	for _, name := range append(macOS, linux...) {
 		if !keep[name] {
-			if !unchanged() {
+			aborted, rmErr := i.removeIfUnchanged(ctx, name, gen)
+			if aborted {
 				return
 			}
-			err = errors.Join(err, b.remove(ctx, name))
+			err = errors.Join(err, rmErr)
 		}
 	}
 	if !unchanged() {
 		return
 	}
-	if err = errors.Join(err, b.dropSources(ctx, sources)); err != nil && ctx.Err() == nil {
+	if err = errors.Join(err, b.dropSourcesIf(ctx, sources, unchanged)); err != nil && ctx.Err() == nil {
 		b.o.Log.Warn("could not remove old images", "error", err)
 	}
 }

@@ -745,6 +745,7 @@ func (b *Backend) List(context.Context) ([]vm.State, error) {
 		return nil, err
 	}
 	running := map[string]bool{}
+	var ignored map[string]bool
 	var errs []error
 	for _, name := range slices.Concat(started, cloned) {
 		if _, seen := running[name]; seen {
@@ -752,7 +753,15 @@ func (b *Backend) List(context.Context) ([]vm.State, error) {
 		}
 		id := strings.TrimPrefix(name, guestPrefix)
 		if !validID(id) {
-			errs = append(errs, fmt.Errorf("invalid VM name %q", name))
+			if ignored == nil {
+				ignored = map[string]bool{}
+			}
+			if !ignored[name] {
+				ignored[name] = true
+				if b.o.Log != nil {
+					b.o.Log.Warn("ignoring invalid guest VM name", "name", name)
+				}
+			}
 			continue
 		}
 		pid, err := b.holder(name)
@@ -991,7 +1000,7 @@ func (b *Backend) Dial(ctx context.Context, id string, port int) (net.Conn, erro
 		return nil, err
 	}
 	addr, err := netip.ParseAddr(strings.TrimSpace(address))
-	if err != nil || !addr.Is4() || addr.IsUnspecified() || addr.IsLoopback() || addr.IsMulticast() {
+	if err != nil || !addr.Is4() || !addr.IsPrivate() {
 		return nil, fmt.Errorf("tart ip: invalid guest IPv4 address %q", address)
 	}
 	dial := b.dial
