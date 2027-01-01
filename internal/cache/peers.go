@@ -316,16 +316,25 @@ func (t *transfer) ask(source api.BlobSource) error {
 	// idle pool and retry at most once with a fresh handshake.
 	if err != nil && reused && status == http.StatusForbidden && t.ctx.Err() == nil {
 		if pt != nil {
-			next := pt.reset(used)
+			used = pt.reset(used)
 			client = &http.Client{
-				Transport:     next,
+				Transport:     used,
 				CheckRedirect: base.CheckRedirect,
 				Timeout:       base.Timeout,
 			}
 		} else {
 			client.CloseIdleConnections()
 		}
-		_, _, err = t.askOnce(client, source.URL)
+		_, status, err = t.askOnce(client, source.URL)
+	}
+	// Retire a denied connection even when its handshake was fresh. Closing
+	// the body alone can put a short denial response back into the pool.
+	if status == http.StatusForbidden {
+		if pt != nil {
+			pt.reset(used)
+		} else {
+			client.CloseIdleConnections()
+		}
 	}
 	return err
 }

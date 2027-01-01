@@ -147,15 +147,24 @@ func (c *Cache) peerDo(ctx context.Context, src api.BlobSource, method, targetUR
 	if err == nil && reused && resp.StatusCode == http.StatusForbidden && ctx.Err() == nil {
 		_ = resp.Body.Close()
 		if pt != nil {
-			next := pt.reset(used)
+			used = pt.reset(used)
 			client = &http.Client{
-				Transport:     next,
+				Transport:     used,
 				CheckRedirect: base.CheckRedirect,
 			}
 		} else {
 			client.CloseIdleConnections()
 		}
 		resp, _, start, err = doOnce(client)
+	}
+	// Retire a denied connection even when its handshake was fresh. Closing
+	// the body alone can put a short denial response back into the pool.
+	if err == nil && resp.StatusCode == http.StatusForbidden {
+		if pt != nil {
+			pt.reset(used)
+		} else {
+			client.CloseIdleConnections()
+		}
 	}
 	return resp, start, err
 }
