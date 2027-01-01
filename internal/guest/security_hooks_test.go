@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Aero123421/runherd/internal/api"
 )
@@ -627,6 +628,118 @@ func TestRefuseForStateWaitsWhenBootstrapUnreadable(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("refuseWith did not return after ctx cancel")
 	}
+}
+
+func TestRefuseForStateEscalatesWhenRunnerHangsAfterStop(t *testing.T) {
+	var exitedCalls atomic.Int32
+	exited := make(chan api.RunnerExitedRequest, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/guest/v1/exited" {
+			http.NotFound(w, r)
+			return
+		}
+		exitedCalls.Add(1)
+		var exit api.RunnerExitedRequest
+		if err := json.NewDecoder(r.Body).Decode(&exit); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		select {
+		case exited <- exit:
+		case <-r.Context().Done():
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	statePath := filepath.Join(t.TempDir(), "bootstrap.json")
+	b, _ := json.Marshal(api.Bootstrap{Version: 1, Instance: "i", AgentURL: srv.URL, Token: "tok"})
+	if err := os.WriteFile(statePath, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Healthy path: stop succeeds and runner cancels ctx within the grace period.
+	// No escalation to /guest/v1/exited should happen.
+	t.Run("healthy stop does not escalate", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		var logBuf bytes.Buffer
+		done := make(chan error, 1)
+		go func() {
+			done <- refuseWithGrace(ctx, &logBuf, statePath, errors.New("fork refused"), func(context.Context) error {
+				go func() {
+					time.Sleep(10 * time.Millisecond)
+					cancel()
+				}()
+				return nil
+			}, 250*time.Millisecond)
+		}()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("expected non-nil error")
+			}
+		case <-time.After(2 * time.Second):
+			cancel()
+			t.Fatal("refuseWithGrace did not exit after runner canceled ctx")
+		}
+		if got := exitedCalls.Load(); got != 0 {
+			t.Fatalf("healthy stop escalated to /guest/v1/exited %d times", got)
+		}
+		if strings.Contains(logBuf.String(), "did not stop within") {
+			t.Fatalf("unexpected escalation log line: %q", logBuf.String())
+		}
+	})
+
+	// Hung path: stop succeeds, runner ignores signal past grace period -> escalate
+	// to /guest/v1/exited while still blocking until ctx ends.
+	t.Run("hung runner escalates after grace", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var logBuf bytes.Buffer
+		done := make(chan error, 1)
+		go func() {
+			done <- refuseWithGrace(ctx, &logBuf, statePath, errors.New("agent timeout"), func(context.Context) error {
+				return nil
+			}, 60*time.Millisecond)
+		}()
+		select {
+		case gotExit := <-exited:
+			if gotExit.ExitCode != 1 || !strings.Contains(gotExit.Output, "agent timeout") || !strings.Contains(gotExit.Output, "did not stop within") {
+				t.Fatalf("unexpected exited payload: %+v", gotExit)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("hung runner did not escalate to /guest/v1/exited")
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("refuseWithGrace exited early before ctx cancel: %v", err)
+		case <-time.After(80 * time.Millisecond):
+		}
+		if !strings.Contains(logBuf.String(), "did not stop within") {
+			t.Fatalf("missing escalation log line: %q", logBuf.String())
+		}
+		cancel()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("expected non-nil error")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("refuseWithGrace did not return after ctx cancel")
+		}
+	})
+
+	t.Run("long refusal message stays valid bounded UTF-8", func(t *testing.T) {
+		msg := truncateRefusalMessage(strings.Repeat("あ", 500))
+		if len(msg) > 1000 {
+			t.Fatalf("len=%d, want <= 1000", len(msg))
+		}
+		if !utf8.ValidString(msg) {
+			t.Fatal("truncated message is not valid UTF-8")
+		}
+	})
 }
 
 func TestSSHProbeAddressesAndWaitForSSHAddrs(t *testing.T) {

@@ -10,11 +10,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -693,6 +696,215 @@ func TestLookupOnlySkipsFSAndWaitForDiskValidatesSerial(t *testing.T) {
 	for _, bad := range []string{"", "../sda", "a/b", "a\x00b"} {
 		if _, err := v.waitForDisk(context.Background(), bad); err == nil {
 			t.Errorf("waitForDisk(%q) unexpectedly succeeded", bad)
+		}
+	}
+}
+
+func TestPrepareMkfsCmdPermissions(t *testing.T) {
+	t.Setenv("SECRET_OF_THE_HELPER", "must-not-leak")
+	base := t.TempDir()
+	workDir := filepath.Join(base, "_work")
+	ws := filepath.Join(workDir, "repo", "repo", "pkg")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "marker.txt"), []byte("hello-erofs"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dirFile, err := os.Open(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dirFile.Close()
+
+	v := newTestVolumes(t, workDir, "http://127.0.0.1:1")
+	if err := os.MkdirAll(v.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	image, err := os.CreateTemp(v.dir, "save-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(image.Name())
+	defer image.Close()
+
+	// Without a job account, existing path-based invocation is preserved.
+	cmd, err := v.prepareMkfsCmd(t.Context(), "/usr/bin/mkfs.erofs", dirFile, image)
+	if err != nil {
+		t.Fatalf("prepareMkfsCmd(nil account): %v", err)
+	}
+	if got, want := cmd.Args, []string{"/usr/bin/mkfs.erofs", "--quiet", "-zlz4", "-C65536", "-x-1", image.Name(), "/proc/self/fd/3/."}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("args=%v, want %v", got, want)
+	}
+	if len(cmd.ExtraFiles) != 1 || cmd.ExtraFiles[0] != dirFile {
+		t.Fatalf("ExtraFiles=%v, want [%v]", cmd.ExtraFiles, dirFile)
+	}
+	if cmd.SysProcAttr != nil && cmd.SysProcAttr.Credential != nil {
+		t.Fatalf("unexpected Credential=%+v without account", cmd.SysProcAttr.Credential)
+	}
+
+	// With a job account, mkfs.erofs runs as that user with a clean env and writes
+	// to the fchowned fd at /proc/self/fd/4 without exposing v.dir or image.Name().
+	acct := &account{
+		name:       "runner",
+		home:       "/home/runner",
+		shell:      "/bin/bash",
+		credential: syscall.Credential{Uid: uint32(os.Geteuid()), Gid: uint32(os.Getegid())},
+	}
+	v.setAccount(acct)
+	cmd, err = v.prepareMkfsCmd(t.Context(), "/usr/bin/mkfs.erofs", dirFile, image)
+	if err != nil {
+		t.Fatalf("prepareMkfsCmd(account): %v", err)
+	}
+	if got, want := cmd.Args, []string{"/usr/bin/mkfs.erofs", "--quiet", "-zlz4", "-C65536", "-x-1", "/proc/self/fd/4", "/proc/self/fd/3/."}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("args=%v, want %v", got, want)
+	}
+	if len(cmd.ExtraFiles) != 2 || cmd.ExtraFiles[0] != dirFile || cmd.ExtraFiles[1] != image {
+		t.Fatalf("ExtraFiles=%v, want [dirFile image]", cmd.ExtraFiles)
+	}
+	if cmd.SysProcAttr == nil || cmd.SysProcAttr.Credential == nil || !reflect.DeepEqual(*cmd.SysProcAttr.Credential, acct.credential) {
+		t.Fatalf("SysProcAttr=%+v, want credential %+v", cmd.SysProcAttr, acct.credential)
+	}
+	for _, kv := range cmd.Env {
+		if strings.HasPrefix(kv, "SECRET_OF_THE_HELPER=") {
+			t.Fatalf("helper secret leaked into mkfs.erofs env: %q", kv)
+		}
+	}
+	for _, want := range []string{"HOME=/home/runner", "USER=runner", "LOGNAME=runner", "SHELL=/bin/bash"} {
+		if !slices.Contains(cmd.Env, want) {
+			t.Fatalf("env missing %q: %v", want, cmd.Env)
+		}
+	}
+	fi, err := os.Stat(v.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o700 {
+		t.Fatalf("v.dir perm = %o, want 0700", fi.Mode().Perm())
+	}
+
+	// Positive control: Linux child can read /proc/self/fd/3/. and write /proc/self/fd/4.
+	fdCopy := exec.CommandContext(t.Context(), "/bin/sh", "-euc", "cat /proc/self/fd/3/./marker.txt > /proc/self/fd/4")
+	fdCopy.ExtraFiles = []*os.File{dirFile, image}
+	if out, err := fdCopy.CombinedOutput(); err != nil {
+		t.Fatalf("fd copy failed: %v: %s", err, out)
+	}
+	if got, err := io.ReadAll(io.NewSectionReader(image, 0, 100)); err != nil || string(got) != "hello-erofs" {
+		t.Fatalf("image bytes = %q, err = %v; want hello-erofs", got, err)
+	}
+
+	// Fail closed when fchown cannot assign the image to the job account.
+	if os.Geteuid() != 0 {
+		v.setAccount(&account{
+			name:       "other",
+			home:       "/home/other",
+			shell:      "/bin/sh",
+			credential: syscall.Credential{Uid: uint32(os.Geteuid()) + 1, Gid: uint32(os.Getegid()) + 1},
+		})
+		if _, err := v.prepareMkfsCmd(t.Context(), "/usr/bin/mkfs.erofs", dirFile, image); err == nil {
+			t.Fatal("expected prepareMkfsCmd to fail when image chown fails")
+		}
+	}
+}
+
+func TestSaveVolumeHealthyUploadAndAccountFailClosed(t *testing.T) {
+	var mu sync.Mutex
+	var uploaded []byte
+	var finalizeCalls int
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "CheckVolumeAccess"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"ok":true}`)
+		case strings.HasSuffix(r.URL.Path, "CreateCacheEntry"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"ok":true,"signed_upload_url":"`+srvURL+`/upload"}`)
+		case r.URL.Path == "/upload":
+			b, _ := io.ReadAll(r.Body)
+			if r.URL.Query().Get("comp") == "block" {
+				mu.Lock()
+				uploaded = append(uploaded, b...)
+				mu.Unlock()
+			}
+			w.WriteHeader(http.StatusCreated)
+		case strings.HasSuffix(r.URL.Path, "FinalizeCacheEntryUpload"):
+			mu.Lock()
+			finalizeCalls++
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"ok":true}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	base := t.TempDir()
+	workDir := filepath.Join(base, "_work")
+	ws := filepath.Join(workDir, "repo", "repo")
+	pkg := filepath.Join(ws, "node_modules")
+	if err := os.MkdirAll(pkg, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkg, "marker.txt"), []byte("payload-123"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fakeMkfs := filepath.Join(base, "fake-mkfs.erofs")
+	if err := os.WriteFile(fakeMkfs, []byte("#!/bin/sh\ncat \"$6/marker.txt\" > \"$5\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	v := newTestVolumes(t, workDir, srv.URL)
+	v.mkfsErofs = fakeMkfs
+	req := VolumeRequest{Workspace: ws, Path: "node_modules", Key: "k1", Version: "v1"}
+
+	// Positive control: save reads /proc/self/fd/3/. and uploads output image bytes.
+	resp, err := v.save(t.Context(), "valid-token", req)
+	if err != nil {
+		t.Fatalf("save failed: %v", err)
+	}
+	if !resp.Saved || resp.Size != int64(len("payload-123")) {
+		t.Fatalf("resp=%+v, want Saved=true Size=%d", resp, len("payload-123"))
+	}
+	mu.Lock()
+	gotUploaded := string(uploaded)
+	gotFinalize := finalizeCalls
+	mu.Unlock()
+	if gotUploaded != "payload-123" || gotFinalize != 1 {
+		t.Fatalf("uploaded=%q finalizeCalls=%d, want payload-123 and 1", gotUploaded, gotFinalize)
+	}
+
+	// Negative control: unprivileged failure assigning image to a different job user
+	// fails closed without uploading, finalizing, or leaving temp files behind.
+	if os.Geteuid() != 0 {
+		mu.Lock()
+		uploaded = nil
+		finalizeCalls = 0
+		mu.Unlock()
+		v.setAccount(&account{
+			name:       "other",
+			home:       "/home/other",
+			shell:      "/bin/sh",
+			credential: syscall.Credential{Uid: uint32(os.Geteuid()) + 1, Gid: uint32(os.Getegid()) + 1},
+		})
+		if _, err := v.save(t.Context(), "valid-token", req); err == nil {
+			t.Fatal("expected save to fail when image cannot be assigned to job account")
+		}
+		mu.Lock()
+		gotUploaded = string(uploaded)
+		gotFinalize = finalizeCalls
+		mu.Unlock()
+		if gotUploaded != "" || gotFinalize != 0 {
+			t.Fatalf("fail-closed save leaked upload=%q finalize=%d", gotUploaded, gotFinalize)
+		}
+		entries, err := os.ReadDir(v.dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("save left temp files behind in v.dir: %v", entries)
 		}
 	}
 }

@@ -19,6 +19,8 @@ func newVolumes(string, api.Secret, *slog.Logger) *volumes {
 
 func (v *volumes) setWorkDir(string) {}
 
+func (v *volumes) setAccount(*account) {}
+
 func (v *volumes) restore(context.Context, api.Secret, VolumeRequest) (RestoreResponse, error) {
 	return RestoreResponse{}, v.unusable
 }

@@ -22,28 +22,55 @@ func Refuse(ctx context.Context, log io.Writer, reason error) error {
 	return RefuseForState(ctx, log, "", reason)
 }
 
-// RefuseForState behaves like Refuse, and when stopping the runner fails it
-// also notifies the agent via /guest/v1/exited so a start-hook communication
-// failure does not leave the VM running until the job deadline. Even if the
-// agent cannot be notified, it waits until ctx ends so the runner never runs
-// always() steps of a refused job.
+// refuseStopGrace bounds how long RefuseForState waits for the runner to cancel
+// the hook after sending the stop signal before escalating to /guest/v1/exited.
+// It is long enough for a healthy runner to upload the refusal log and exit,
+// and well under the agent's refusedFor (1m) timeout.
+const refuseStopGrace = 15 * time.Second
+
+// RefuseForState behaves like Refuse, and when stopping the runner fails (or
+// the runner does not stop within refuseStopGrace after being signaled) it also
+// notifies the agent via /guest/v1/exited so a start-hook communication failure
+// does not leave the VM running until the job deadline. Even if the agent
+// cannot be notified, it waits until ctx ends so the runner never runs always()
+// steps of a refused job.
 func RefuseForState(ctx context.Context, log io.Writer, statePath string, reason error) error {
 	return refuseWith(ctx, log, statePath, reason, stopRunner)
 }
 
 func refuseWith(ctx context.Context, log io.Writer, statePath string, reason error, stopFn func(context.Context) error) error {
+	return refuseWithGrace(ctx, log, statePath, reason, stopFn, refuseStopGrace)
+}
+
+func refuseWithGrace(ctx context.Context, log io.Writer, statePath string, reason error, stopFn func(context.Context) error, stopGrace time.Duration) error {
 	// GitHub shows this in the summary of the workflow run, too.
 	fmt.Fprintf(log, "::error title=Runherd::%s\n", strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A").Replace(reason.Error()))
 	if err := stopFn(ctx); err != nil {
 		fmt.Fprintf(log, "Runherd could not stop the runner: %v\n", err)
-		msg := fmt.Sprintf("Runherd refused the job (%v) and could not stop the runner: %v", reason, err)
-		if len(msg) > 1000 {
-			msg = strings.ToValidUTF8(msg[:1000], "")
-		}
+		msg := truncateRefusalMessage(fmt.Sprintf("Runherd refused the job (%v) and could not stop the runner: %v", reason, err))
 		reportRefusalExited(ctx, statePath, msg)
+		<-ctx.Done()
+		return errors.New("this job may not run")
 	}
+	timer := time.NewTimer(stopGrace)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return errors.New("this job may not run")
+	case <-timer.C:
+	}
+	fmt.Fprintf(log, "Runherd: the runner did not stop within %s; asking the agent to end the VM.\n", stopGrace)
+	msg := truncateRefusalMessage(fmt.Sprintf("Runherd refused the job (%v) and the runner did not stop within %s", reason, stopGrace))
+	reportRefusalExited(ctx, statePath, msg)
 	<-ctx.Done()
 	return errors.New("this job may not run")
+}
+
+func truncateRefusalMessage(msg string) string {
+	if len(msg) > 1000 {
+		return strings.ToValidUTF8(msg[:1000], "")
+	}
+	return msg
 }
 
 // reportRefusalExited asks the agent to end the VM immediately when stopping

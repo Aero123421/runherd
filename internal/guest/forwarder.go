@@ -283,6 +283,7 @@ func (h *Helper) startForwarder(ctx context.Context) (*forwarder, error) {
 		Key:    api.Secret(rand.Text()),
 		Direct: direct,
 	}, filepath.Join(h.StateDir, lostFile), h.Log)
+	f.volumes.setAccount(h.account)
 	if h.RunnerDir != "" {
 		workDir := filepath.Join(h.RunnerDir, "_work")
 		if abs, err := filepath.Abs(workDir); err == nil {

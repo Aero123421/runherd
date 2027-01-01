@@ -50,7 +50,8 @@ type pathLock struct {
 type volumes struct {
 	mu        sync.Mutex
 	pathLocks map[string]*pathLock
-	workDir   string // trusted runner _work directory on the host
+	workDir   string   // trusted runner _work directory on the host
+	account   *account // job user for mkfs.erofs, or nil when not configured
 
 	agent     *httpjson.Client
 	log       *slog.Logger
@@ -137,6 +138,18 @@ func (v *volumes) setWorkDir(dir string) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.workDir = dir
+}
+
+func (v *volumes) setAccount(a *account) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.account = a
+}
+
+func (v *volumes) jobAccount() *account {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.account
 }
 
 func (v *volumes) trustedWorkDir() (string, error) {
@@ -770,8 +783,10 @@ func (v *volumes) save(ctx context.Context, token api.Secret, q VolumeRequest) (
 			return SaveResponse{}, errors.New("mkfs.erofs not found in standard system directories")
 		}
 	}
-	cmd := exec.CommandContext(ctx, mkfs, "--quiet", "-zlz4", "-C65536", "-x-1", image.Name(), "/proc/self/fd/3/.")
-	cmd.ExtraFiles = []*os.File{dirFile}
+	cmd, err := v.prepareMkfsCmd(ctx, mkfs, dirFile, image)
+	if err != nil {
+		return SaveResponse{}, err
+	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return SaveResponse{}, fmt.Errorf("mkfs.erofs: %w: %s", err, bytes.TrimSpace(out[max(0, len(out)-500):]))
@@ -784,6 +799,30 @@ func (v *volumes) save(ctx context.Context, token api.Secret, q VolumeRequest) (
 	}
 	a, err = v.call(ctx, "FinalizeCacheEntryUpload", token, cacheCall{Key: q.Key, Version: q.Version, SizeBytes: info.Size()})
 	return SaveResponse{Saved: a.OK, Message: a.Message, Size: info.Size()}, err
+}
+
+// prepareMkfsCmd builds the mkfs.erofs command. When a job account is set,
+// mkfs.erofs runs as that user with a clean environment so symlinks or races
+// inside the saved tree cannot read root-only files. The output image remains
+// inside v.dir (0700 root) and is passed as an fchowned file descriptor at
+// /proc/self/fd/4 so the job user never gains access to v.dir or other mounts.
+func (v *volumes) prepareMkfsCmd(ctx context.Context, mkfs string, dirFile, image *os.File) (*exec.Cmd, error) {
+	outPath := image.Name()
+	extra := []*os.File{dirFile}
+	acct := v.jobAccount()
+	if acct != nil {
+		if err := image.Chown(int(acct.credential.Uid), int(acct.credential.Gid)); err != nil {
+			return nil, fmt.Errorf("assign volume image to job user: %w", err)
+		}
+		outPath = "/proc/self/fd/4"
+		extra = append(extra, image)
+	}
+	cmd := exec.CommandContext(ctx, mkfs, "--quiet", "-zlz4", "-C65536", "-x-1", outPath, "/proc/self/fd/3/.")
+	cmd.ExtraFiles = extra
+	if acct != nil {
+		acct.use(cmd)
+	}
+	return cmd, nil
 }
 
 // upload stores a file at a signed address in the way of Azure's block blobs, with
