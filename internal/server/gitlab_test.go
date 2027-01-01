@@ -512,8 +512,15 @@ func TestGitLabUpkeep(t *testing.T) {
 		defer s.gitlab.mu.Unlock()
 		return len(s.gitlab.conns) == 0
 	})
-	later(2*gitlabSilence + 2*time.Minute)
-	eventually(t, "the end of the VMs", func() bool { return v.Count() == 0 })
+	// A concurrent heartbeat check can defer an end to the next pass.
+	// Keep running upkeep at the simulated time, just as the server does.
+	expired := time.Now().Add(2*gitlabSilence + 2*time.Minute)
+	eventually(t, "the end of the VMs", func() bool {
+		if err := s.gitlab.upkeep(t.Context(), expired); err != nil {
+			t.Fatal(err)
+		}
+		return v.Count() == 0
+	})
 }
 
 // TestGitLabStop stops the server while a job is connected.
