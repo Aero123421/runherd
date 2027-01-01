@@ -306,7 +306,7 @@ func (w *world) tiers(m *machine) (disks, index string) {
 		w.t.Fatal(err)
 	}
 	defer db.Close()
-	entries, err := db.CacheEntries(w.t.Context(), "acme/site", 100)
+	entries, err := db.CacheEntries(w.t.Context(), "acme/site", "", 100)
 	if err != nil {
 		w.t.Fatal(err)
 	}
