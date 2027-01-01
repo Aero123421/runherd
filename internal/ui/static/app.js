@@ -283,6 +283,7 @@ function action(label, title, text, call, key, extra) {
     ...extra,
     async onclick(e) {
       const button = e.currentTarget;
+      if (button.disabled) return;
       const reason = await ask(title, text, label);
       if (reason === null) return;
       const hadFocus = document.activeElement === button;
@@ -634,12 +635,13 @@ const pages = {
       cacheFilter.prefix = '';
     }
     const q = new URLSearchParams({ repo, limit: '100' });
-    if (cacheFilter.prefix) q.set('prefix', cacheFilter.prefix);
-    const entries = await get('cache/entries?' + q, { signal });
     const clearPrefix = cacheFilter.prefix;
+    if (clearPrefix) q.set('prefix', clearPrefix);
+    const entries = await get('cache/entries?' + q, { signal });
     const clearButton = may('operator') && (clearPrefix
-      ? action(t('Clear matching'), t('Clear cache entries starting with {0} in {1}?', clearPrefix, repo), t('Its next jobs start without matching cached entries.'), reason => api('DELETE', `cache/entries?repo=${part(repo)}&prefix=${part(clearPrefix)}`, reason ? { reason } : undefined), 'clear-matching')
+      ? action(t('Clear matching'), t('Clear cache entries starting with {0} in {1}?', JSON.stringify(clearPrefix), repo), t('Its next jobs start without matching cached entries.'), reason => api('DELETE', `cache/entries?repo=${part(repo)}&prefix=${part(clearPrefix)}`, reason ? { reason } : undefined), 'clear-matching')
       : action(t('Clear'), t('Clear the cache of {0}?', repo), t('Its next jobs start without a cache.'), reason => api('DELETE', `cache/entries?repo=${part(repo)}`, reason ? { reason } : undefined), 'clear'));
+    if (clearButton && clearPrefix !== cacheFilter.prefix) clearButton.disabled = true;
     return [
       panel(t('Cache entries'), entries.length === 100 ? t('The latest {0}', 100) : some(entries.length, '{0} entry', '{0} entries'), table([
         [t('Key'), e => h('code', null, e.key), 'wide'],
@@ -831,6 +833,14 @@ function usageFilters() {
       sorts.map(([v, text]) => h('option', { value: v, selected: v === usageFilter.sort }, text)))))];
 }
 
+// A filter edit can blur as the operator presses Clear. Retire the old
+// button immediately and let a successful refresh install the new one.
+function updateCachePrefix(e) {
+  cacheFilter.prefix = e.target.value;
+  const clear = $('content')?.querySelector('button');
+  if (clear) clear.disabled = true;
+}
+
 function cacheFilters(repo) {
   if (cacheFilter.repo !== repo) {
     cacheFilter.repo = repo;
@@ -841,7 +851,8 @@ function cacheFilters(repo) {
       type: 'search',
       placeholder: 'Linux-node-',
       value: cacheFilter.prefix,
-      onchange(e) { cacheFilter.prefix = e.target.value.trim(); refresh(); },
+      oninput: updateCachePrefix,
+      onchange(e) { updateCachePrefix(e); refresh(); },
     })))];
 }
 

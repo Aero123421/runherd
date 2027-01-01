@@ -446,6 +446,16 @@ func adminRepo(q url.Values, who auth.Identity) (string, error) {
 	return repo, nil
 }
 
+// A prefix is part of a cache key. Keep spaces literal for both listing and
+// purging so a preview and its confirmed operation always select the same keys.
+func cachePrefix(prefix string) (string, error) {
+	if len(prefix) > 512 {
+		return "", httpjson.Errorf(api.CodeBadRequest, "prefix: up to 512 bytes")
+	}
+	_, err := adminText("prefix", prefix, 512)
+	return prefix, err
+}
+
 func (a adminAPI) listCacheEntries(r *http.Request, who auth.Identity) (any, error) {
 	q := r.URL.Query()
 	repo, err := adminRepo(q, who)
@@ -456,7 +466,7 @@ func (a adminAPI) listCacheEntries(r *http.Request, who auth.Identity) (any, err
 	if err != nil {
 		return nil, err
 	}
-	prefix, err := adminText("prefix", q.Get("prefix"), 512)
+	prefix, err := cachePrefix(q.Get("prefix"))
 	if err != nil {
 		return nil, err
 	}
@@ -479,9 +489,9 @@ func (a adminAPI) purgeCache(r *http.Request, who auth.Identity) (any, error) {
 		}
 		object = repo
 	}
-	prefix := q.Get("prefix")
-	if len(prefix) > 512 {
-		return nil, httpjson.Errorf(api.CodeBadRequest, "prefix: a key has up to 512 characters")
+	prefix, err := cachePrefix(q.Get("prefix"))
+	if err != nil {
+		return nil, err
 	}
 	reason, err := adminReason(r)
 	if err != nil {

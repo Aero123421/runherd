@@ -1389,8 +1389,14 @@ test('cache repo page filters by prefix, preserves input focus across refresh, a
   const input = h.byId.get('main').querySelector('input');
   assert.ok(input);
   input.focus();
+  const oldClear = h.buttonNamed('Clear');
   input.value = 'npm-';
+  input.dispatch('input');
+  assert.equal(oldClear.disabled, true);
   input.dispatch('change');
+  oldClear.click();
+  assert.equal(h.byId.get('ask').open, false);
+  assert.equal(deleted.length, 0);
   await h.flush();
 
   assert.ok(requested.some(u => u.includes('prefix=npm-')));
@@ -1407,4 +1413,10 @@ test('cache repo page filters by prefix, preserves input focus across refresh, a
   await h.confirm('Clear matching', 'drop npm');
   assert.equal(deleted.length, 1);
   assert.equal(deleted[0], '/api/v1/cache/entries?repo=acme%2Fapp&prefix=npm-');
+  input.value = 'npm ';
+  input.dispatch('change');
+  await h.flush();
+  assert.ok(requested.some(u => u.includes('prefix=npm+')));
+  await h.confirm('Clear matching', 'literal prefix');
+  assert.equal(deleted[1], '/api/v1/cache/entries?repo=acme%2Fapp&prefix=npm%20');
 });

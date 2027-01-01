@@ -122,6 +122,9 @@ func TestCacheEntriesPrefix(t *testing.T) {
 			"linux-node-lower",
 			"Linux-go-1",
 			"日本語-cache-1",
+			" Linux-node",
+			"Linux-node suffix",
+			"Linux-node \U0010ffffend",
 		}
 		for i, k := range keys {
 			id := fmt.Sprintf("u%d", i)
@@ -164,5 +167,14 @@ func TestCacheEntriesPrefix(t *testing.T) {
 		checkPrefix("Linux-node-abc", "Linux-node-abc")
 		checkPrefix("日本語-", "日本語-cache-1")
 		checkPrefix("missing-")
+		checkPrefix(" ", " Linux-node")
+		checkPrefix("Linux-node ", "Linux-node suffix", "Linux-node \U0010ffffend")
+		n, err := s.PurgeCache(ctx, "acme/app", "Linux-node ")
+		check(t, err)
+		if n != 2 {
+			t.Fatalf("purged %d entries, want 2", n)
+		}
+		checkPrefix("Linux-node ")
+		checkPrefix("Linux-node-", "Linux-node-abc")
 	})
 }

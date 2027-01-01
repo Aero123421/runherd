@@ -1489,7 +1489,7 @@ func (s *Store) pruneCommitReceipts(ctx context.Context, q querier, now time.Tim
 // PurgeCache deletes entries of a repository, or of all if repo is empty, and of
 // one key prefix if given.
 func (s *Store) PurgeCache(ctx context.Context, repo, keyPrefix string) (int64, error) {
-	res, err := s.exec(ctx, s.sql("DELETE FROM cache_entries WHERE (repo = ? OR ? = '') AND substr(key, 1, ?) = ?"), repo, repo, len([]rune(keyPrefix)), keyPrefix)
+	res, err := s.exec(ctx, s.sql("DELETE FROM cache_entries WHERE (repo = ? OR ? = '') AND substr(key, 1, ?) = ?"), repo, repo, utf8.RuneCountInString(keyPrefix), keyPrefix)
 	if err != nil {
 		return 0, err
 	}
@@ -1502,8 +1502,8 @@ func (s *Store) CacheEntries(ctx context.Context, repo, prefix string, limit int
 	where := "repo = ?"
 	args := []any{repo}
 	if prefix != "" {
-		where += " AND key >= ? AND key < ?"
-		args = append(args, prefix, prefix+string(utf8.MaxRune))
+		where += " AND substr(key, 1, ?) = ?"
+		args = append(args, utf8.RuneCountInString(prefix), prefix)
 	}
 	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, s.sql("SELECT "+entryColumns+" FROM cache_entries WHERE "+where+" ORDER BY used_at DESC, id DESC LIMIT ?"), args...)

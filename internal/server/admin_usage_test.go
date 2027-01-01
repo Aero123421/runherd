@@ -270,7 +270,7 @@ func TestAdminUsageCoalescedCacheAndCachePrefix(t *testing.T) {
 
 	// Cache entries prefix query param on admin API.
 	now := time.Now().UTC()
-	for i, k := range []string{"npm-one", "npm-two", "go-mod"} {
+	for i, k := range []string{"npm-one", "npm-two", "go-mod", "npm spaced"} {
 		id := fmt.Sprintf("up%d", i)
 		e := api.CacheEntry{Kind: api.CacheActions, Repo: "acme/app", Scope: "refs/heads/main", Key: k, Version: "v"}
 		adminCheck(t, s.db.ReserveCache(ctx, &store.CacheUpload{ID: id, Agent: "a", Instance: "i", RepoID: "r", Until: now.Add(time.Hour), Entry: e}))
@@ -281,6 +281,17 @@ func TestAdminUsageCoalescedCacheAndCachePrefix(t *testing.T) {
 	got := adminGet[[]api.CacheEntry](t, admin, "cache/entries?repo=acme/app&prefix=npm-&limit=10")
 	if len(got) != 2 {
 		t.Fatalf("filtered entries = %+v, want 2", got)
+	}
+	const spaced = "cache/entries?repo=acme/app&prefix=npm%20"
+	if got := adminGet[[]api.CacheEntry](t, admin, spaced); len(got) != 1 || got[0].Key != "npm spaced" {
+		t.Fatalf("trailing space lost: %+v", got)
+	}
+	for _, method := range []string{http.MethodGet, http.MethodDelete} {
+		for _, bad := range []string{strings.Repeat("日", 171), "%00", "%FF"} {
+			if err := adminDo(t, admin, method, "cache/entries?repo=acme/app&prefix="+bad, nil); !httpjson.IsCode(err, api.CodeBadRequest) {
+				t.Fatalf("%s accepted invalid prefix: %v", method, err)
+			}
+		}
 	}
 	if err := adminDo(t, admin, http.MethodGet, "cache/entries?repo=acme/app&prefix="+strings.Repeat("a", 513), nil); !httpjson.IsCode(err, api.CodeBadRequest) {
 		t.Fatalf("long prefix err = %v, want bad_request", err)
