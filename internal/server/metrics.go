@@ -49,7 +49,7 @@ func (m *metricsPart) open() {
 		Buckets: []float64{1, 2, 3, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 300, 600},
 	}, []string{"size"})
 	m.execution = prometheus.NewHistogramVec(prometheus.HistogramOpts{
-		Name: "runherd_vm_execution_seconds", Help: "Time from observed job start until the server recorded runner exit or GitHub job completion for a GitHub VM, on the server clock.",
+		Name: "runherd_vm_execution_seconds", Help: "Time from observed job start until the server recorded runner exit or GitHub job completion for a GitHub VM, on the server clock. Excludes stopped and timed-out VMs.",
 		Buckets: []float64{1, 5, 10, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200, 14400, 21600},
 	}, []string{"size"})
 	m.github = prometheus.NewCounterVec(prometheus.CounterOpts{

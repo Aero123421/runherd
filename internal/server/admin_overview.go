@@ -48,26 +48,20 @@ func (a adminAPI) overview(r *http.Request, who auth.Identity) (any, error) {
 				targetBySet[set.ID] = targetID
 			}
 		}
-		visible := func(scaleSetID string) bool {
-			targetID := targetBySet[scaleSetID]
-			if targetID == "" {
-				return true
-			}
-			if v.targets[targetID] != nil {
+		visibleTarget := func(targetID string) bool {
+			if targetID == "" || v.targets[targetID] != nil {
 				return false
 			}
-			return v.all[targetID] == nil || !v.all[targetID].Gone
+			t := v.all[targetID]
+			return t != nil && !t.Gone
 		}
 		for setID, n := range counts.Queued {
-			if visible(setID) {
+			if visibleTarget(targetBySet[setID]) {
 				out.Queued += n
 			}
 		}
 		for _, j := range counts.Running {
-			if !visible(j.ScaleSetID) {
-				continue
-			}
-			if i, ok := a.fleet.Instance(j.InstanceID); ok && i.State == api.InstanceRunning && !i.RunnerDone {
+			if i, ok := a.fleet.Instance(j.InstanceID); ok && i.JobID != "" && i.State == api.InstanceRunning && !i.RunnerDone && visibleTarget(i.TargetID) {
 				out.Running++
 			}
 		}

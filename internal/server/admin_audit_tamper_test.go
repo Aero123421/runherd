@@ -1,12 +1,15 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -366,5 +369,83 @@ func TestAuditMarkRejectsStaleWrite(t *testing.T) {
 		if saved.Damage == "" {
 			t.Error("the next audit pass lost the change")
 		}
+	}
+}
+
+type auditHookHandler struct {
+	onDamage func()
+	onBehind func()
+}
+
+func (h *auditHookHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *auditHookHandler) WithAttrs([]slog.Attr) slog.Handler       { return h }
+func (h *auditHookHandler) WithGroup(string) slog.Handler            { return h }
+func (h *auditHookHandler) Handle(_ context.Context, r slog.Record) error {
+	switch {
+	case strings.Contains(r.Message, "mark at the end of the audit log was replaced") && h.onDamage != nil:
+		h.onDamage()
+	case strings.Contains(r.Message, "the audit log is behind, trying again") && h.onBehind != nil:
+		h.onBehind()
+	}
+	return nil
+}
+
+// TestAdminAuditMarkConflictBacksOff verifies that CAS conflicts on audit.mark
+// do not hot-loop via self-poke or external poke and do not repeatedly append
+// the full audit history to audit.file during the retry backoff.
+func TestAdminAuditMarkConflictBacksOff(t *testing.T) {
+	s, _ := openCleanupTestServer(t)
+	box, err := secrets.Open(t.Context(), config.KeySource{File: filepath.Join(t.TempDir(), "master.key")}, true)
+	adminCheck(t, err)
+	s.box = box
+	s.cfg.Audit.File = filepath.Join(t.TempDir(), "audit.jsonl")
+	l := &s.admin.audit
+	initial, err := l.prepare(s)
+	adminCheck(t, err)
+	adminCheck(t, s.db.Set(t.Context(), adminMarkKey, initial[adminMarkKey]))
+	for range 3 {
+		adminCheck(t, s.db.AppendAudit(t.Context(), &api.AuditEvent{Actor: "token:admin", Action: "pause"}))
+	}
+	adminCheck(t, l.pass(t.Context(), s))
+	adminCheck(t, os.WriteFile(s.cfg.Audit.File, nil, 0o600))
+	// Start with a replaced mark so pass() sees damage and tries to rewrite it.
+	adminCheck(t, s.db.Set(t.Context(), adminMarkKey, []byte("bad-0")))
+
+	var attempts, behind atomic.Int32
+	s.log = slog.New(&auditHookHandler{
+		onDamage: func() {
+			n := attempts.Add(1)
+			if n <= 5 {
+				_ = s.db.Set(context.Background(), adminMarkKey, []byte("bad-"+string(rune('0'+n))))
+				// Simulate concurrent admin activity poking the audit loop.
+				l.poke()
+			}
+		},
+		onBehind: func() {
+			behind.Add(1)
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	l.run(ctx, s)
+
+	raw, err := os.ReadFile(s.cfg.Audit.File)
+	adminCheck(t, err)
+	lines := strings.Count(string(raw), "\n")
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("audit pass attempts during 300ms CAS conflict = %d, want 1 (behind=%d, lines=%d)", got, behind.Load(), lines)
+	}
+	if lines != 3 {
+		t.Fatalf("audit.file lines = %d, want 3 (no duplicate full-history replay during backoff)", lines)
+	}
+
+	// Positive control: once audit.mark stops changing, the next pass succeeds and records Damage.
+	s.log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	adminCheck(t, l.pass(t.Context(), s))
+	saved, damage, err := l.mark(t.Context(), s)
+	adminCheck(t, err)
+	if damage != "" || saved.Seq != 3 || saved.Damage == "" {
+		t.Fatalf("post-conflict pass mark = (%+v, %q), want Seq=3 and recorded Damage", saved, damage)
 	}
 }

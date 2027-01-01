@@ -50,6 +50,8 @@ type adminMark struct {
 
 const adminMarkKey = "audit.mark"
 
+var errAuditMarkChanged = errors.New("the audit mark changed while updating it")
+
 // prepare readies the audit log loop and returns the sealed initial audit mark
 // to write atomically alongside first-time PKI initialization. A new
 // installation gets its mark together with its CA, so where there is a CA and
@@ -88,17 +90,33 @@ func (l *adminAudit) run(ctx context.Context, s *Server) {
 		l.behind = err
 		l.mu.Unlock()
 		wait := time.Until(next)
+		backoff := false
 		switch {
 		case err != nil:
 			s.log.Error("the audit log is behind, trying again", "error", err)
 			wait = 30 * time.Second
+			backoff = errors.Is(err, errAuditMarkChanged)
 		case wait <= 0:
 			// Only now, so that no event is dropped before it is copied.
 			if err := l.tidy(ctx, s, time.Now()); err != nil && ctx.Err() == nil {
+				if errors.Is(err, errAuditMarkChanged) {
+					s.log.Error("the audit log is behind, trying again", "error", err)
+					wait = 30 * time.Second
+					backoff = true
+					break
+				}
 				s.log.Error("could not tidy the audit log, trying again tomorrow", "error", err)
 			}
 			wait = 24 * time.Hour
 			next = time.Now().Add(wait)
+		}
+		if backoff {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(wait):
+			}
+			continue
 		}
 		select {
 		case <-ctx.Done():
@@ -153,9 +171,7 @@ func (l *adminAudit) set(ctx context.Context, s *Server, m *adminMark) error {
 		return err
 	}
 	if !ok {
-		// Re-read the mark before doing any more copying or pruning.
-		l.poke()
-		return errors.New("the audit mark changed while updating it")
+		return errAuditMarkChanged
 	}
 	m.sealed = sealed
 	l.mu.Lock()
