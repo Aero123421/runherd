@@ -1234,3 +1234,43 @@ func TestOpenAndPinFallbackOnPermissionError(t *testing.T) {
 		})
 	}
 }
+
+func TestShutdownWaitsForWriterQuarantineSync(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s, err := Open(ctx, Options{Tiers: []config.Tier{ssd(t.TempDir(), 50*mib)}, Log: slog.New(slog.DiscardHandler), Space: plenty})
+		check(t, err)
+		synctest.Wait()
+		w, err := s.Create(1)
+		check(t, err)
+		defer w.Abort()
+		_, err = w.Write([]byte{1})
+		check(t, err)
+		s.mu.Lock()
+		w.t.settling = true // Isolate the writer from the background settle worker.
+		w.t.quarantineNeedDirSync = true
+		s.mu.Unlock()
+
+		orig := syncDirFn
+		defer func() { syncDirFn = orig }()
+		synced := false
+		syncDirFn = func(root *os.Root) error {
+			synced = true
+			cancel()
+			synctest.Wait()
+			select {
+			case <-s.Done():
+				t.Error("store closed before the writer finished syncing quarantine metadata")
+			default:
+			}
+			return orig(root)
+		}
+		_, err = w.Commit(1)
+		check(t, err)
+		if !synced {
+			t.Fatal("writer did not sync pending quarantine metadata")
+		}
+		<-s.Done()
+	})
+}

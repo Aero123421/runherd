@@ -431,6 +431,9 @@ func (w *Writer) publish(digest string, size int64, copied bool) (api.BlobState,
 }
 
 func (w *Writer) publishStopped(digest string, size int64, copied bool, recipeRaw []byte, recipeDescs []ChunkDesc) (api.BlobState, error) {
+	// Keep the tier open through quarantine persistence, after release has
+	// given back the writer's space and dropped the tier lock.
+	defer w.s.work.Done()
 	s, t := w.s, w.t
 	needed := func() bool {
 		b := s.blobs[digest]
@@ -560,6 +563,7 @@ func (w *Writer) publishStopped(digest string, size int64, copied bool, recipeRa
 // Abort drops the blob. After Commit it does nothing.
 func (w *Writer) Abort() {
 	if w.stop(errOver) {
+		defer w.s.work.Done()
 		w.t.mu.Lock()
 		defer w.t.mu.Unlock()
 		w.release(w.file)
@@ -595,5 +599,4 @@ func (w *Writer) release(file string) {
 	w.t.unseen -= w.unseen
 	w.released = true
 	w.s.mu.Unlock()
-	w.s.work.Done()
 }
