@@ -216,11 +216,11 @@ function use(used, total, text) {
 }
 
 /** table takes columns of [title, content of a row, class]. */
-function table(columns, rows, empty) {
+function table(columns, rows, empty, rowKey) {
   if (!rows.length) return h('p', { class: 'empty' }, empty);
   return h('div', { class: 'scroll' }, h('table', null,
     h('thead', null, h('tr', null, columns.map(([title, , cls]) => h('th', { scope: 'col', class: cls === 'number' && cls }, title)))),
-    h('tbody', null, rows.map(row => h('tr', null, columns.map(([, cell, cls]) => h('td', { class: cls }, cell(row) || '–')))))));
+    h('tbody', null, rows.map(row => h('tr', rowKey ? { 'data-row-key': rowKey(row) } : null, columns.map(([, cell, cls]) => h('td', { class: cls }, cell(row) || '–')))))));
 }
 
 /** panel is a box with a title, which may have a note at its right end. */
@@ -268,15 +268,22 @@ function ask(title, text, ok) {
 }
 
 /** action is a button that asks first and then calls the server. */
-function action(label, title, text, call) {
+function action(label, title, text, call, key, extra) {
   return h('button', {
+    'data-action': key,
+    ...extra,
     async onclick(e) {
       const button = e.currentTarget;
       const reason = await ask(title, text, label);
       if (reason === null) return;
       const hadFocus = document.activeElement === button;
       button.disabled = true;
-      try { await call(reason); } catch (err) { say(err.message); }
+      try {
+        await call(reason);
+        clearError();
+      } catch (err) {
+        sayError(err.message);
+      }
       button.disabled = false;
       if (hadFocus && (document.activeElement === button || document.activeElement === document.body)) {
         button.blur?.();
@@ -290,6 +297,19 @@ function action(label, title, text, call) {
 function say(text, ...more) {
   $('notice').hidden = !text;
   $('notice').replaceChildren(text ?? '', ...more);
+}
+
+function sayError(text) {
+  $('alert-text').textContent = text ?? '';
+  $('alert').hidden = !text;
+}
+
+function clearError() {
+  const dismiss = $('alert-dismiss');
+  const hadFocus = document.activeElement === dismiss;
+  $('alert').hidden = true;
+  $('alert-text').textContent = '';
+  if (hadFocus) $('main').focus({ preventScroll: true });
 }
 
 // ---- pages
@@ -381,9 +401,9 @@ const pages = {
           [t('Waiting'), s => String(s.queued), 'number'],
           [t('Use it with'), s => s.labels?.map(l => h('div', null, h('code', null, `runs-on: ${l}`)))],
           ['', s => may('operator') && (s.paused
-            ? action(t('Resume'), t('Take jobs from {0} again?', s.name), t('Jobs that wait at GitHub start right away.'), reason => api('PATCH', `targets/${part(s.id)}`, withReason({ paused: false }, reason)))
-            : action(t('Pause'), t('Pause {0}?', s.name), t('Running jobs go on, and the others wait at GitHub for up to a day.'), reason => api('PATCH', `targets/${part(s.id)}`, withReason({ paused: true }, reason)))), 'actions'],
-        ], o.targets, t('GitHub is not connected yet. Run “runherd github connect”.'))),
+            ? action(t('Resume'), t('Take jobs from {0} again?', s.name), t('Jobs that wait at GitHub start right away.'), reason => api('PATCH', `targets/${part(s.id)}`, withReason({ paused: false }, reason)), 'resume')
+            : action(t('Pause'), t('Pause {0}?', s.name), t('Running jobs go on, and the others wait at GitHub for up to a day.'), reason => api('PATCH', `targets/${part(s.id)}`, withReason({ paused: true }, reason)), 'pause')), 'actions'],
+        ], o.targets, t('GitHub is not connected yet. Run “runherd github connect”.'), s => s.id)),
       ],
     };
   },
@@ -459,16 +479,27 @@ const pages = {
 
   async images(_arg, signal) {
     const images = await get('images', { signal });
+    const imageTarget = i => i.id ? `${i.name} (${i.id})` : i.name;
+    const imageSummary = i => {
+      const parts = [
+        i.id && `${t('Build')}: ${i.id}`,
+        i.manifest?.runner_version && `${t('Runner')}: ${i.manifest.runner_version}`,
+        i.created_at && `${t('Made')}: ${clock(i.created_at)}`,
+        i.built_on && `${t('Machine')}: ${i.built_on}`,
+      ].filter(Boolean);
+      const base = t('All new VMs boot from it. Only do this if you know who made it.');
+      return parts.length ? `${base} [${parts.join(' · ')}]` : base;
+    };
     return [title(t('Images')), panel(t('Images'), some(images.length, '{0} entry', '{0} entries'), table([
-      [t('Image'), i => i.name],
+      [t('Image'), i => i.id ? h('span', null, i.name, h('div', { class: 'soft' }, h('code', null, i.id))) : i.name],
       [t('State'), i => i.active ? state('good', t('In use')) : state('', i.usable ? t('Can be used') : t('Not in use'))],
       [t('Made'), i => i.created_at ? since(i.created_at) : t('by each machine')],
       [t('Runner'), i => i.manifest?.runner_version],
       [t('Machines'), i => i.machines?.map(m => h('div', null, m.machine, ' ', imageState(m.phase), m.message && h('div', { class: 'soft' }, prose(m.message)))), 'wide'],
       ['', i => mayAll('admin') && (i.active
-        ? action(t('Build'), t('Make a new build of {0}?', i.name), t('One machine makes it now instead of waiting for the weekly build.'), reason => api('POST', `images/${part(i.name)}/build`, withReason({}, reason)))
-        : i.usable && action(t('Use'), t('Use this build of {0}?', i.name), t('All new VMs boot from it. Only do this if you know who made it.'), reason => api('POST', `images/${part(i.id)}/activate`, withReason({}, reason)))), 'actions'],
-    ], images, t('None yet.')))];
+        ? action(t('Build'), t('Make a new build of {0}?', i.name), t('One machine makes it now instead of waiting for the weekly build.'), reason => api('POST', `images/${part(i.name)}/build`, withReason({}, reason)), 'build')
+        : i.usable && action(t('Use'), t('Use this build of {0}?', imageTarget(i)), imageSummary(i), reason => api('POST', `images/${part(i.id)}/activate`, withReason({}, reason)), 'activate', { 'aria-label': t('Use {0}', imageTarget(i)) })), 'actions'],
+    ], images, t('None yet.'), i => i.id ? `id:${i.id}` : `name:${i.name}`))];
   },
 
   async cache(_arg, signal) {
@@ -487,8 +518,8 @@ const pages = {
         [t('Size'), r => size(r.bytes), 'number'],
         [t('Entries'), r => String(r.entries), 'number'],
         [t('Last used'), r => since(r.used_at)],
-        ['', r => may('operator') && action(t('Clear'), t('Clear the cache of {0}?', r.repo), t('Its next jobs start without a cache.'), reason => api('DELETE', `cache/entries?repo=${part(r.repo)}`, reason ? { reason } : undefined)), 'actions'],
-      ], c.repos ?? [], t('Nothing is cached yet.'))),
+        ['', r => may('operator') && action(t('Clear'), t('Clear the cache of {0}?', r.repo), t('Its next jobs start without a cache.'), reason => api('DELETE', `cache/entries?repo=${part(r.repo)}`, reason ? { reason } : undefined), 'clear'), 'actions'],
+      ], c.repos ?? [], t('Nothing is cached yet.'), r => r.repo)),
     ];
   },
 
@@ -563,6 +594,8 @@ function rowOf(el) {
 }
 
 function rowIdentity(tr) {
+  const rowKey = tr.getAttribute?.('data-row-key');
+  if (rowKey) return { rowKey };
   const first = tr.children[0];
   if (!first) return null;
   const href = first.querySelector?.('a')?.getAttribute('href') ?? '';
@@ -593,8 +626,9 @@ function captureFocus(box) {
     if (tr) {
       const id = rowIdentity(tr);
       if (!id) return null;
+      const actionKey = active.getAttribute?.('data-action');
       const index = [...tr.querySelectorAll('button')].indexOf(active);
-      return { tag: 'button', ...id, label: active.textContent, index };
+      return { tag: 'button', ...id, actionKey: actionKey ?? null, label: active.textContent, index };
     }
     const buttons = [...box.querySelectorAll('button')].filter(b => !rowOf(b));
     return { tag: 'button', label: active.textContent, index: buttons.indexOf(active) };
@@ -607,13 +641,17 @@ function restoreFocus(box, saved) {
   let target = null;
   if (saved.tag === 'a') {
     target = [...box.querySelectorAll('a')].find(a => a.getAttribute('href') === saved.href) ?? null;
-  } else if (saved.tag === 'button' && 'href' in saved) {
+  } else if (saved.tag === 'button' && ('rowKey' in saved || 'href' in saved)) {
     const rows = [...box.querySelectorAll('tr')].filter(tr => {
       const id = rowIdentity(tr);
-      return id && id.href === saved.href && id.text === saved.text;
+      if (!id) return false;
+      if ('rowKey' in saved) return id.rowKey === saved.rowKey;
+      return id.href === saved.href && id.text === saved.text;
     });
     for (const row of rows) {
-      const candidate = row.querySelectorAll('button')[saved.index];
+      const candidate = saved.actionKey
+        ? [...row.querySelectorAll('button')].find(b => b.getAttribute?.('data-action') === saved.actionKey)
+        : row.querySelectorAll('button')[saved.index];
       if (candidate && candidate.textContent === saved.label) {
         target = candidate;
         break;
@@ -659,6 +697,7 @@ async function refresh() {
     const content = Array.isArray(result) ? result : result.content;
     const overview = Array.isArray(result) ? null : result.overview;
     if (shown !== here || !$('content')) {
+      if (shown !== null && shown !== here) clearError();
       $('main').replaceChildren(...page === 'jobs' ? filters() : [], h('div', { id: 'content' }));
       markNav(name);
       if (shown !== null && shown !== here) $('main').focus();
@@ -680,6 +719,7 @@ async function refresh() {
     if (mine !== round || controller.signal.aborted || err?.name === 'AbortError') return;
     if (err.status === 401) return signIn();
     if (err.status === 403 || err.status === 404) {
+      if (shown !== null && shown !== here) clearError();
       $('main').replaceChildren(h('p', { class: 'empty' }, err.message));
       $('fresh').textContent = '';
       markNav(name);
@@ -688,6 +728,7 @@ async function refresh() {
       shown = here;
     } else {
       if (shown !== here) {
+        if (shown !== null) clearError();
         $('main').replaceChildren();
         $('fresh').textContent = '';
         markNav(name);
@@ -725,6 +766,7 @@ async function banner(mine, signal, overview) {
 /** signIn leaves for the page of the server that signs people in. */
 function signIn() {
   stopTimers();
+  clearError();
   started = false;
   shown = null;
   location.replace('/auth/login');
@@ -733,6 +775,7 @@ function signIn() {
 async function start() {
   const myBoot = ++boot;
   document.documentElement.lang = language;
+  $('alert-dismiss').textContent = t('Dismiss');
   try {
     me = await get('whoami');
     if (myBoot !== boot) return;
@@ -758,6 +801,7 @@ async function start() {
 }
 
 $('ask-cancel').addEventListener('click', () => $('ask').close('cancel'));
+$('alert-dismiss').addEventListener('click', clearError);
 addEventListener('hashchange', refresh);
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && started && !$('ask').open && !refreshing) refresh();

@@ -41,7 +41,10 @@ header { display: flex; flex-wrap: wrap; align-items: center; justify-content: s
 #who { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-left: auto; }
 #who form { display: contents; }
 
-#notice { margin: 0; padding: 9px 24px; border-bottom: 1px solid light-dark(#e0b93a, #6b5415); background: light-dark(#fff4cc, #332a10); }
+#notice, #alert { margin: 0; padding: 9px 24px; border-bottom: 1px solid light-dark(#e0b93a, #6b5415); background: light-dark(#fff4cc, #332a10); }
+#alert { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; border-bottom-color: light-dark(#e2a39e, #7a3b37); background: light-dark(#fdecec, #331919); color: light-dark(#6e1510, #f7c0bc); }
+#alert[hidden] { display: none; }
+#alert-text { overflow-wrap: anywhere; }
 #notice button { margin-left: 12px; }
 
 main { max-width: 1560px; padding: 20px 24px 40px; outline: none; }
@@ -116,7 +119,7 @@ dialog { width: min(460px, calc(100vw - 32px)); padding: 0; border: 1px solid va
 dialog::backdrop { background: rgb(0 0 0 / 0.5); }
 dialog h2 { padding: 12px 18px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 dialog .body { padding: 14px 18px 18px; }
-dialog p { margin: 0 0 14px; }
+dialog p { margin: 0 0 14px; overflow-wrap: anywhere; }
 dialog label { color: var(--soft); }
 dialog input { display: block; width: 100%; margin-top: 4px; color: var(--text); }
 dialog .buttons { display: flex; justify-content: flex-end; gap: 10px; padding: 12px 18px; background: var(--head); border-top: 1px solid var(--line); }
@@ -131,5 +134,5 @@ dialog button { min-width: 88px; }
   nav a { padding: 10px 12px; border-left: 0; border-bottom: 3px solid transparent; white-space: nowrap; }
   nav a[aria-current] { border-bottom-color: var(--mark); }
   nav svg { display: none; }
-  header, main, #notice { padding-left: 14px; padding-right: 14px; }
+  header, main, #notice, #alert { padding-left: 14px; padding-right: 14px; }
 }

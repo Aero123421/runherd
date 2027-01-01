@@ -162,6 +162,10 @@ function createHarness({ lang = 'en', hash = '#/', fetcher }) {
   make('fresh', 'span');
   make('who', 'span');
   make('notice', 'p').hidden = true;
+  const alertBox = make('alert', 'div');
+  alertBox.setAttribute('role', 'alert');
+  alertBox.hidden = true;
+  alertBox.append(make('alert-text', 'span'), make('alert-dismiss', 'button'));
   make('main', 'main');
   const ask = make('ask', 'dialog');
   make('ask-title', 'h2');
@@ -931,4 +935,239 @@ test('said(), subjectText(), and compound durations preserve names and translate
   assert.equal(ja.said('somebody used it in the last 0s'), '直近 0 秒以内に人が使っていました');
   assert.equal(ja.said('somebody used it in the last 0m0s'), '直近 0 秒以内に人が使っていました');
   assert.equal(ja.said('somebody used it in the last 500ms'), '直近 500ms以内に人が使っていました');
+});
+
+test('#24: image focus tracks build ID across polling, reorder, removal, 503, and identifies build in dialog (EN/JA)', async () => {
+  for (const lang of ['en', 'ja']) {
+    const useLabel = lang === 'ja' ? '使用する' : 'Use';
+    let images = [
+      { id: 'v00-active', name: 'ubuntu', active: true, usable: false, manifest: { runner_version: '2.320.0' }, built_on: 'alpha', created_at: '2026-01-01T00:00:00Z', machines: [] },
+      { id: 'v11-old', name: 'ubuntu', active: false, usable: true, manifest: { runner_version: '2.321.0' }, built_on: 'beta', created_at: '2026-01-02T00:00:00Z', machines: [] },
+      { id: 'v22-other', name: 'ubuntu', active: false, usable: true, manifest: { runner_version: '2.322.0' }, built_on: 'gamma', created_at: '2026-01-03T00:00:00Z', machines: [] },
+      { id: 'd1-other', name: 'debian', active: false, usable: true, manifest: { runner_version: '2.322.0' }, built_on: 'alpha', created_at: '2026-01-03T00:00:00Z', machines: [] },
+    ];
+    const activations = [];
+    let failNextActivate = false;
+
+    const h = createHarness({
+      lang,
+      hash: '#/images',
+      fetcher(url, init) {
+        if (init?.method === 'POST' && url.startsWith('/api/v1/images/') && url.endsWith('/activate')) {
+          const id = decodeURIComponent(url.slice('/api/v1/images/'.length, -'/activate'.length));
+          activations.push({ id, body: JSON.parse(init.body) });
+          if (failNextActivate) {
+            failNextActivate = false;
+            return Promise.resolve(jsonResp(503, { message: 'database busy' }));
+          }
+          images = images.map(img => img.name === 'ubuntu'
+            ? { ...img, active: img.id === id, usable: img.id !== id }
+            : img);
+          return Promise.resolve(jsonResp(200, images.find(img => img.id === id)));
+        }
+        if (url === '/api/v1/whoami') return Promise.resolve(jsonResp(200, { name: 'adm', role: 'admin' }));
+        if (url === '/api/v1/images') return Promise.resolve(jsonResp(200, images));
+        if (url === '/api/v1/overview') return Promise.resolve(jsonResp(200, emptyOverview()));
+        throw new Error('unexpected ' + url);
+      },
+    });
+
+    await h.flush();
+    const rowUseBtn = id => {
+      const tr = h.byId.get('main').querySelectorAll('tr').find(r => r.getAttribute('data-row-key') === `id:${id}`);
+      return tr?.querySelectorAll('button').find(b => b.getAttribute('data-action') === 'activate');
+    };
+    const focusedRowKey = () => {
+      let cur = h.document.activeElement;
+      while (cur && cur.tagName !== 'tr') cur = cur.parentNode;
+      return cur?.getAttribute('data-row-key') ?? null;
+    };
+
+    const oldBtn = rowUseBtn('v11-old');
+    assert.ok(oldBtn);
+    assert.equal(oldBtn.text, useLabel);
+    assert.match(oldBtn.getAttribute('aria-label'), /ubuntu \(v11-old\)/);
+    assert.match(oldBtn.getAttribute('aria-label'), new RegExp(useLabel));
+    oldBtn.focus();
+
+    // Identical 5s poll must keep focus on v11-old (not jump to v22-other).
+    await h.advance(5000);
+    assert.equal(focusedRowKey(), 'id:v11-old');
+
+    // Reordering rows and prepending a newer same-name build must still keep focus on v11-old.
+    images = [
+      { id: 'v44-new', name: 'ubuntu', active: false, usable: true, manifest: { runner_version: '2.324.0' }, built_on: 'delta', created_at: '2026-01-04T00:00:00Z', machines: [] },
+      images[2],
+      images[0],
+      images[1],
+      images[3],
+    ];
+    await h.advance(5000);
+    assert.equal(focusedRowKey(), 'id:v11-old');
+
+    // Opening confirmation dialog shows identifying build info; canceling preserves focus across poll.
+    const cancelClick = h.document.activeElement.dispatch('click');
+    await h.flush(2);
+    assert.equal(h.ask.open, true);
+    assert.match(h.byId.get('ask-title').textContent, /ubuntu \(v11-old\)/);
+    assert.match(h.byId.get('ask-text').textContent, /v11-old/);
+    assert.match(h.byId.get('ask-text').textContent, /2\.321\.0/);
+    assert.match(h.byId.get('ask-text').textContent, /beta/);
+    h.ask.close('cancel');
+    await cancelClick;
+    await h.flush();
+    assert.equal(focusedRowKey(), 'id:v11-old');
+    await h.advance(5000);
+    assert.equal(focusedRowKey(), 'id:v11-old');
+
+    // 503 on activate shows error in #alert, moves focus to #main, and explicit retry succeeds.
+    failNextActivate = true;
+    const failClick = h.document.activeElement.dispatch('click');
+    await h.flush(2);
+    h.reasonInput.value = 'promote old';
+    h.ask.close('ok');
+    await failClick;
+    await h.flush();
+    assert.equal(h.document.activeElement, h.byId.get('main'));
+    assert.equal(h.byId.get('alert').hidden, false);
+    assert.match(h.byId.get('alert-text').textContent, /database busy/);
+    assert.deepEqual(activations[0], { id: 'v11-old', body: { reason: 'promote old' } });
+
+    // Different image name button stays selectable and distinct.
+    const debianBtn = rowUseBtn('d1-other');
+    debianBtn.focus();
+    await h.advance(5000);
+    assert.equal(focusedRowKey(), 'id:d1-other');
+
+    // Re-selecting v11-old and retrying succeeds and clears #alert.
+    rowUseBtn('v11-old').focus();
+    const retryClick = h.document.activeElement.dispatch('click');
+    await h.flush(2);
+    h.reasonInput.value = 'retry old';
+    h.ask.close('ok');
+    await retryClick;
+    await h.flush();
+    assert.equal(h.byId.get('alert').hidden, true);
+    assert.deepEqual(activations[1], { id: 'v11-old', body: { reason: 'retry old' } });
+
+    // If focused build becomes unusable or disappears, focus falls back to #main instead of another build.
+    rowUseBtn('v22-other').focus();
+    images = images.map(img => img.id === 'v22-other' ? { ...img, usable: false } : img);
+    await h.advance(5000);
+    assert.equal(h.document.activeElement, h.byId.get('main'));
+
+    rowUseBtn('v44-new').focus();
+    images = images.filter(img => img.id !== 'v44-new');
+    await h.advance(5000);
+    assert.equal(h.document.activeElement, h.byId.get('main'));
+  }
+});
+
+test('#26: action errors during global pause stay visible in #alert across overview polling (EN/JA)', async () => {
+  for (const lang of ['en', 'ja']) {
+    const resumeLabel = lang === 'ja' ? '再開' : 'Resume';
+    const clearLabel = lang === 'ja' ? '消去' : 'Clear';
+    const dismissLabel = lang === 'ja' ? '閉じる' : 'Dismiss';
+    let paused = { by: 'alice', reason: 'maint' };
+    let failResume = true;
+    let failClear = true;
+    let delayOverview = false;
+    let resolveDelayedOverview = null;
+
+    const h = createHarness({
+      lang,
+      hash: '#/',
+      fetcher(url, init) {
+        if (init?.method === 'POST' && url === '/api/v1/resume') {
+          if (failResume) return Promise.resolve(jsonResp(503, { message: 'sqlite locked' }));
+          paused = null;
+          return Promise.resolve(jsonResp(204, null));
+        }
+        if (init?.method === 'DELETE' && url.startsWith('/api/v1/cache/entries')) {
+          if (failClear) return Promise.resolve(jsonResp(503, { message: 'cache clear failed' }));
+          return Promise.resolve(jsonResp(200, { deleted: 1 }));
+        }
+        if (url === '/api/v1/whoami') return Promise.resolve(jsonResp(200, { name: 'op', role: 'operator' }));
+        if (url === '/api/v1/overview') {
+          const resp = jsonResp(200, emptyOverview({ paused }));
+          if (delayOverview) {
+            delayOverview = false;
+            return new Promise(r => { resolveDelayedOverview = () => r(resp); });
+          }
+          return Promise.resolve(resp);
+        }
+        if (url === '/api/v1/jobs?limit=15') return Promise.resolve(jsonResp(200, []));
+        if (url === '/api/v1/cache') {
+          return Promise.resolve(jsonResp(200, { bytes: 100, entries: 1, hits: 1, misses: 0, repos: [{ repo: 'acme/app', bytes: 100, entries: 1 }] }));
+        }
+        throw new Error('unexpected ' + url);
+      },
+    });
+
+    await h.flush();
+    assert.equal(h.byId.get('notice').hidden, false);
+    assert.equal(h.byId.get('notice').dataset.kind, 'paused');
+    assert.equal(h.byId.get('alert').hidden, true);
+    assert.equal(h.byId.get('alert-dismiss').textContent, dismissLabel);
+
+    // Failed Resume during global pause keeps pause banner in #notice and error in #alert.
+    delayOverview = true;
+    const resumeBtn = h.byId.get('notice').querySelectorAll('button').find(b => b.text === resumeLabel);
+    assert.ok(resumeBtn);
+    const click = resumeBtn.dispatch('click');
+    await h.flush(2);
+    h.reasonInput.value = 'try resume';
+    h.ask.close('ok');
+    await click;
+    await h.flush();
+    assert.equal(h.byId.get('alert').hidden, false);
+    assert.match(h.byId.get('alert-text').textContent, /sqlite locked/);
+    resolveDelayedOverview?.();
+    await h.flush();
+    assert.equal(h.byId.get('notice').hidden, false);
+    assert.equal(h.byId.get('notice').dataset.kind, 'paused');
+    assert.equal(h.byId.get('alert').hidden, false);
+    assert.match(h.byId.get('alert-text').textContent, /sqlite locked/);
+
+    // Subsequent 5s poll still preserves #alert.
+    await h.advance(5000);
+    assert.equal(h.byId.get('alert').hidden, false);
+    assert.match(h.byId.get('alert-text').textContent, /sqlite locked/);
+
+    // Explicit dismiss hides #alert and moves focus back to #main.
+    h.byId.get('alert-dismiss').focus();
+    h.byId.get('alert-dismiss').click();
+    assert.equal(h.byId.get('alert').hidden, true);
+    assert.equal(h.document.activeElement, h.byId.get('main'));
+
+    // Another management action failing while paused (cache clear) stays visible after overview poll.
+    await h.navigate('#/cache');
+    await h.confirm(clearLabel, 'purge');
+    assert.equal(h.byId.get('notice').dataset.kind, 'paused');
+    assert.equal(h.byId.get('alert').hidden, false);
+    assert.match(h.byId.get('alert-text').textContent, /cache clear failed/);
+    await h.advance(5000);
+    assert.equal(h.byId.get('alert').hidden, false);
+    assert.match(h.byId.get('alert-text').textContent, /cache clear failed/);
+
+    // Navigation clears stale action error.
+    await h.navigate('#/');
+    assert.equal(h.byId.get('alert').hidden, true);
+
+    // Retry Resume succeeds: clears #alert and hides #notice pause banner.
+    await h.confirm(resumeLabel, 'try again');
+    assert.equal(h.byId.get('alert').hidden, false);
+    assert.match(h.byId.get('alert-text').textContent, /sqlite locked/);
+    failResume = false;
+    await h.confirm(resumeLabel, 'db recovered');
+    assert.equal(h.byId.get('alert').hidden, true);
+    assert.equal(h.byId.get('notice').hidden, true);
+
+    // Action error without global pause also stays in #alert and keeps #notice hidden.
+    await h.navigate('#/cache');
+    await h.confirm(clearLabel, 'still failing');
+    assert.equal(h.byId.get('notice').hidden, true);
+    assert.equal(h.byId.get('alert').hidden, false);
+    assert.match(h.byId.get('alert-text').textContent, /cache clear failed/);
+  }
 });
