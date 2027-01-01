@@ -156,6 +156,14 @@ func (m *Machine) cpuFits(r Request) bool {
 	return combinedReserveMilli(exp, imp, m.CPURatio) <= m.Room.CPU*1000
 }
 
+func (m *Machine) validUsage() bool {
+	return m.Used.MemoryMiB >= 0 && m.Used.DiskGiB >= 0 &&
+		m.Used.CPU >= 0 && m.Used.CPU <= math.MaxInt32 &&
+		m.Used.CPUReserveMilli >= 0 && m.Used.CPUReserveMilli <= math.MaxInt32 &&
+		m.UsedExplicitReserveMilli >= 0 && m.UsedExplicitReserveMilli <= math.MaxInt32 &&
+		m.UsedImplicitCPU >= 0 && m.UsedImplicitCPU <= math.MaxInt32
+}
+
 func judge(now time.Time, m *Machine, r Request) (Verdict, bool) {
 	no := func(never bool, format string, args ...any) (Verdict, bool) {
 		return Verdict{Machine: m.Name, Reason: fmt.Sprintf(format, args...), Never: never}, false
@@ -170,6 +178,16 @@ func judge(now time.Time, m *Machine, r Request) (Verdict, bool) {
 		return no(true, "cannot run %s", r.Platform)
 	}
 	need := m.need(r)
+	// Keep physical capacity representable in signed 32-bit millicores.
+	// Pick multiplies reservations by core counts in signed 64-bit arithmetic.
+	if m.Room.CPU < 0 || m.Room.CPU > math.MaxInt32/1000 || m.MaxVCPUs < 0 ||
+		m.CPURatio < 0 || m.CPURatio > 16 || math.IsNaN(m.CPURatio) {
+		return no(false, "invalid CPU capacity")
+	}
+	if need.CPU < 0 || need.CPUReserveMilli < 0 || need.CPUReserveMilli > math.MaxInt32 ||
+		need.MemoryMiB < 0 || need.DiskGiB < 0 {
+		return no(true, "invalid resource request")
+	}
 	// A guest never gets more CPUs than the machine has: its threads would only
 	// wait for each other.
 	if need.CPU > m.Room.CPU {
@@ -206,7 +224,9 @@ func judge(now time.Time, m *Machine, r Request) (Verdict, bool) {
 		return no(false, "already uses a GPU")
 	case r.GPU.Count > 0 && m.freeGPUs(r.GPU.Class) < r.GPU.Count:
 		return no(false, "already uses a GPU")
-	case !m.cpuFits(r), m.Used.MemoryMiB+need.MemoryMiB > m.Room.MemoryMiB, m.Used.DiskGiB+need.DiskGiB > m.Room.DiskGiB:
+	case !m.validUsage():
+		return no(false, "invalid resource usage")
+	case !m.cpuFits(r), m.Used.MemoryMiB > m.Room.MemoryMiB-need.MemoryMiB, m.Used.DiskGiB > m.Room.DiskGiB-need.DiskGiB:
 		return no(false, "is full")
 	case r.Image != "" && !slices.Contains(m.Images, r.Image):
 		return no(false, "does not have the image %s yet", r.Image)
@@ -403,7 +423,7 @@ func (m *Machine) Could(now time.Time, r Request) bool {
 func Hold(now time.Time, machines []*Machine, r Request) *Machine {
 	var best *Machine
 	for _, m := range machines {
-		if m.Could(now, r) && (best == nil || cmp.Or(cmp.Compare(m.lacks(r), best.lacks(r)), cmp.Compare(m.ID, best.ID)) < 0) {
+		if m.validUsage() && m.Could(now, r) && (best == nil || cmp.Or(cmp.Compare(m.lacks(r), best.lacks(r)), cmp.Compare(m.ID, best.ID)) < 0) {
 			best = m
 		}
 	}
@@ -413,7 +433,9 @@ func Hold(now time.Time, machines []*Machine, r Request) *Machine {
 // lacks returns how much room is missing for r, as a share of what r needs.
 func (m *Machine) lacks(r Request) float64 {
 	need := m.need(r)
-	share := func(used, need, room int64) float64 { return float64(used+need-room) / float64(max(need, 1)) }
+	share := func(used, need, room int64) float64 {
+		return (float64(used-room) + float64(need)) / float64(max(need, 1))
+	}
 	var cpuMiss float64
 	exp, imp := m.cpuUsed()
 	if exp == 0 && r.Resources.CPUReserveMilli <= 0 {

@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -119,5 +120,33 @@ func TestImpossible(t *testing.T) {
 	}
 	if bad, _ := Impossible(now, nil, vm(1, 1)); !bad {
 		t.Error("without machines nothing is possible")
+	}
+}
+
+func TestResourceArithmetic(t *testing.T) {
+	for name, edit := range map[string]func(*Machine){
+		"memory":   func(m *Machine) { m.Used.MemoryMiB = math.MaxInt64 },
+		"disk":     func(m *Machine) { m.Used.DiskGiB = math.MaxInt64 },
+		"cpu":      func(m *Machine) { m.Used.CPU = math.MaxInt },
+		"reserved": func(m *Machine) { m.UsedExplicitReserveMilli = math.MaxInt },
+		"ratio":    func(m *Machine) { m.CPURatio = math.MaxFloat64 },
+		"negative": func(m *Machine) { m.Used.MemoryMiB = -1 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := vm(2, 2)
+			explicit := r
+			explicit.Resources.CPUReserveMilli = 1000
+			m := machine("test", 4, 4, edit)
+			if m.Fits(now, r) || m.Fits(now, explicit) {
+				t.Fatal("accepted an invalid resource report")
+			}
+		})
+	}
+	m := machine("test", 4, 4)
+	m.Room.DiskGiB = math.MaxInt64
+	m.Used.DiskGiB = m.Room.DiskGiB - 64
+	m.Used.MemoryMiB = 2 * 1024
+	if !m.Fits(now, vm(2, 2)) {
+		t.Fatal("rejected exact remaining capacity")
 	}
 }
