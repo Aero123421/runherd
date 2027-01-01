@@ -450,11 +450,10 @@ exit 0
 		listenDone <- lerr
 	}()
 
-	// Release repair while holding n.mu? No, just verify Listen is blocked behind repairMu
-	// and once repair releases, if Listen gets repairMu before Leave finishes it returns errNetworkLeft.
+	// Let the repair finish so Leave and Listen can acquire repairMu.
 	must(t, os.WriteFile(release, []byte("go"), 0o600))
 	wg.Wait()
-	_ = <-leaveDone
+	<-leaveDone
 	lerr := <-listenDone
 
 	n.mu.Lock()

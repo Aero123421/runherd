@@ -913,7 +913,7 @@ func TestCleanAbortsWhenWantChangesDuringStopAndDropSources(t *testing.T) {
 		}
 	})
 
-	t.Run("dropSourcesIf aborts cleanly when want changes mid-loop", func(t *testing.T) {
+	t.Run("dropSources aborts cleanly when want changes mid-loop", func(t *testing.T) {
 		b := fakeMac(t, t.TempDir())
 		s1 := "ghcr.io/example/one:latest"
 		s2 := "ghcr.io/example/two:latest"
@@ -928,12 +928,12 @@ func TestCleanAbortsWhenWantChangesDuringStopAndDropSources(t *testing.T) {
 			t.Fatal(err)
 		}
 		checks := 0
-		err := b.dropSourcesIf(t.Context(), map[string]bool{}, func() bool {
+		err := b.dropSources(t.Context(), map[string]bool{}, func() bool {
 			checks++
 			return checks == 1 // allow s1, abort before s2
 		})
 		if err != nil {
-			t.Fatalf("dropSourcesIf: %v", err)
+			t.Fatalf("dropSources: %v", err)
 		}
 		calls := strings.Join(b.calls(t), "\n")
 		if !strings.Contains(calls, "tart|delete|--|"+s1) {

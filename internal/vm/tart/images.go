@@ -769,7 +769,7 @@ func (i *images) clean(ctx context.Context) {
 	if !unchanged() {
 		return
 	}
-	if err = errors.Join(err, b.dropSourcesIf(ctx, sources, unchanged)); err != nil && ctx.Err() == nil {
+	if err = errors.Join(err, b.dropSources(ctx, sources, unchanged)); err != nil && ctx.Err() == nil {
 		b.o.Log.Warn("could not remove old images", "error", err)
 	}
 }

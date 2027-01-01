@@ -262,11 +262,7 @@ func (b *Backend) writeSources(s []string) error {
 }
 
 // dropSources deletes the registry images that no image is made from any more.
-func (b *Backend) dropSources(ctx context.Context, wanted map[string]bool) error {
-	return b.dropSourcesIf(ctx, wanted, nil)
-}
-
-func (b *Backend) dropSourcesIf(ctx context.Context, wanted map[string]bool, unchanged func() bool) error {
+func (b *Backend) dropSources(ctx context.Context, wanted map[string]bool, unchanged func() bool) error {
 	data, err := os.ReadFile(b.path("sources"))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
