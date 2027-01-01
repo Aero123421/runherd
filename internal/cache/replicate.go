@@ -55,6 +55,7 @@ type replicaActive struct {
 }
 
 type replicaBackoff struct {
+	sources  []api.BlobSource // immutable snapshot of the peers that failed
 	attempts int
 	next     time.Time
 }
@@ -278,6 +279,7 @@ func (c *Cache) runReplicas(ctx context.Context) {
 			// Yielded to foreground work; do not penalize retry backoff.
 		default:
 			b := backoff[spec.Digest]
+			b.sources = spec.Sources
 			b.attempts++
 			delay := min(minBackoff<<min(b.attempts-1, 10), maxBackoff)
 			b.next = now.Add(delay)
@@ -318,8 +320,14 @@ func (c *Cache) pickReplica(backoff map[string]replicaBackoff, localUntil map[st
 	}
 
 	for _, s := range desired {
-		if b, ok := backoff[s.Digest]; ok && now.Before(b.next) {
-			continue
+		if b, ok := backoff[s.Digest]; ok {
+			// SetReplicas only cancels active transfers. A failure that
+			// already completed must not defer a new set of sources.
+			if !api.SameBlobSources(b.sources, s.Sources) {
+				delete(backoff, s.Digest)
+			} else if now.Before(b.next) {
+				continue
+			}
 		}
 		if until, ok := localUntil[s.Digest]; ok && now.Before(until) {
 			continue

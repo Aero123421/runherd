@@ -194,6 +194,27 @@ func TestReplicaPullSendsPriorityHeaderAndIsSingleFlight(t *testing.T) {
 	<-done
 }
 
+func TestReplicaBackoffTracksFailedSources(t *testing.T) {
+	t.Parallel()
+	dst := newMachine(t, newServer(), newAgents(t)())
+	now := time.Now()
+	digest := digestOf([]byte("test"))
+	failed := []api.BlobSource{{Agent: "a"}, {Agent: "b"}}
+	backoff := map[string]replicaBackoff{
+		digest: {sources: failed, attempts: 3, next: now.Add(time.Minute)},
+	}
+	spec := api.ReplicaSpec{Digest: digest, Size: 4, Sources: []api.BlobSource{{Agent: "b", LoadPct: 40}, {Agent: "a"}}}
+	dst.SetReplicas([]api.ReplicaSpec{spec})
+	if _, ok := dst.pickReplica(backoff, nil, now); ok || backoff[digest].attempts != 3 {
+		t.Fatal("a reorder or load change must preserve retry backoff")
+	}
+	spec.Sources[0].Agent = "c"
+	dst.SetReplicas([]api.ReplicaSpec{spec})
+	if got, ok := dst.pickReplica(backoff, nil, now); !ok || got.Digest != digest || len(backoff) != 0 {
+		t.Fatal("a new source must clear the delay and attempt count immediately")
+	}
+}
+
 func TestReplicaHandlesSourceChangeRemovalAndBackoff(t *testing.T) {
 	t.Parallel()
 	conf := newAgents(t)
@@ -220,8 +241,8 @@ func TestReplicaHandlesSourceChangeRemovalAndBackoff(t *testing.T) {
 	})
 
 	dst.replicaPoll = 20 * time.Millisecond
-	dst.replicaBackoffMin = 5 * time.Second // long backoff proves source change resets backoff
-	dst.replicaBackoffMax = 10 * time.Second
+	dst.replicaBackoffMin = time.Minute // longer than the whole waitForBlob deadline
+	dst.replicaBackoffMax = 2 * time.Minute
 	dst.replicaLocalWait = 5 * time.Second
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
