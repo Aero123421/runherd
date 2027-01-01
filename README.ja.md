@@ -23,7 +23,7 @@
 
 ## クイックスタート
 
-[Runherd v0.1.2](https://github.com/Aero123421/runherd/releases/tag/v0.1.2) は評価版です。
+[Runherd v0.2.0](https://github.com/Aero123421/runherd/releases/tag/v0.2.0) は評価版です。
 ここでは Linux マシン 1 台でサーバーを起動し、同じマシンでジョブを実行します。導入前に[検証状況](#検証状況)をご確認ください。
 
 ### 1. Runherd をインストールする
@@ -53,7 +53,10 @@ Windows では[既知の制限](#検証状況)を確認し、管理者権限で�
 
 ### 2. GitHub または GitLab に接続する
 
-**GitHub Actions** を使う場合は、先に `runherd setup --check` を実行して仮想化環境・ディスク・メモリを確認できます（root 権限やログインは不要。ジョブを動かさないサーバー専用機では `--server-only` を付けてください）。問題なければ `sudo runherd setup` を実行し、表示された URL を開いて [GitHub App を作成してインストール](docs/github.md#connect)します。
+まず `runherd setup --check` で仮想化環境、空き容量、メモリを確認できます。
+ログインや設定変更はありません。サーバー専用機では `--server-only` を付けます。
+
+**GitHub Actions** を使う場合は、`sudo runherd setup` を実行し、表示された URL を開いて [GitHub App を作成してインストール](docs/github.md#connect)します。
 セットアップの最後に表示されるサイズから 1 つ選び、`.github/workflows/` 内のワークフローで `runs-on` を変更します。
 
 ```diff
@@ -92,8 +95,8 @@ sudo runherd ui
 |---|---|
 | ジョブが待機している理由を調べる | `sudo runherd job show ID` |
 | 実行できる VM サイズを確認する | `sudo runherd size list` |
-| セットアップ前に必要な環境を確認する | `runherd setup --check`（または `--server-only`） |
-| 追加参加の前に必要な環境を確認する | `runherd join --check`（トークン不要） |
+| 過去 7 日間のジョブ数と実行時間を確認する | `sudo runherd usage --window 7d` |
+| HA 構成で現在のリーダーを調べる | `sudo runherd leader` |
 | 手元のマシンを診断する | `sudo runherd doctor` |
 | メンテナンス前に、対象のマシンで新規ジョブの受け付けを止める | `sudo runherd machine drain NAME` |
 | 対象のマシンで受け付けを再開する | `sudo runherd machine resume NAME` |
@@ -116,8 +119,9 @@ sudo runherd ui
 
 ### マシンを追加する
 
+追加するマシンに [Runherd をインストール](docs/install.md#install-the-program)し、`runherd join --check` で動作環境を確認します。
 サーバーで `sudo runherd machine add` を実行すると、1 回だけ使える参加トークンが発行されます。
-追加するマシンに [Runherd をインストール](docs/install.md#install-the-program)します。普段使いの Linux PC なら、次のコマンドを実行してからトークンを標準入力に貼り付けます。
+普段使いの Linux PC なら、次のコマンドを実行してからトークンを貼り付けます。
 
 ```bash
 sudo runherd join - --shared --cpu 4 --memory 8GiB
@@ -131,14 +135,16 @@ sudo runherd join - --shared --cpu 4 --memory 8GiB
 
 - **Linux**　GitHub と GitLab の模擬サービスを使い、実際の VM でジョブを実行しました。Linux マシン 2 台でキャッシュ転送とサーバーのフェイルオーバーも確認しました。
 - **Windows**　実行ファイルは未署名です。[CI](https://github.com/Aero123421/runherd/actions/workflows/ci.yml) では Windows Server 2025 上でサービスのセットアップ、ローカル CLI からの接続、再起動、削除をテストしています。
-- **未検証の範囲**　実際の GitHub や GitLab からのジョブ受信、macOS・Windows ホスト上の VM でのジョブ実行、Kubernetes へのデプロイ。
+- **未検証の範囲**　実際の GitHub や GitLab からのジョブ受信、macOS・Windows ホスト上の VM でのジョブ実行、実機での GPU パススルー、Kubernetes へのデプロイ。
 
 ## ドキュメント
 
 | 目的 | ガイド（英語） |
 |---|---|
-| 導入・保守 | [配布物と検証方法](docs/releases/v0.1.2.md) · [インストール](docs/install.md) · [更新](docs/install.md#update) · [バックアップ](docs/install.md#back-up-and-restore) |
+| 導入・保守 | [配布物と検証方法](docs/releases/v0.2.0.md) · [インストール](docs/install.md) · [更新](docs/install.md#update) · [バックアップ](docs/install.md#back-up-and-restore) |
 | ジョブの設定 | [GitHub Actions](docs/github.md) · [GitLab CI](docs/gitlab.md) · [VM イメージ](docs/images.md) · [Linux のキャッシュボリューム](actions/cache/README.md) |
+| マシンの使い分け | [CPU 予約と優先度](docs/cpu.md) · [GPU の割り当て](docs/gpu.md) · [利用統計と参考料金](docs/usage.md) |
+| データ転送 | [差分転送と並列取得](docs/peer-transfers.md) · [キャッシュの自動複製](docs/replication.md) |
 | 運用 | [設定項目](docs/configuration.md) · [シングルサインオンと権限](docs/enterprise.md) · [高可用性](docs/ha.md) |
 | 設計 | [アーキテクチャ](docs/architecture.md) · [脅威モデル](docs/threat-model.md) |
 

@@ -21,7 +21,7 @@ Runherd pauses new jobs on `office-pc` while someone is using it.
 
 ## Quick start
 
-[Runherd v0.1.2](https://github.com/Aero123421/runherd/releases/tag/v0.1.2) is an evaluation release.
+[Runherd v0.2.0](https://github.com/Aero123421/runherd/releases/tag/v0.2.0) is an evaluation release.
 Start with one Linux machine that runs both the server and the jobs. See [what we've tested](#test-coverage).
 
 ### 1. Install Runherd
@@ -51,7 +51,10 @@ A [server that only schedules jobs](docs/install.md#the-first-machine) needs no 
 
 ### 2. Connect GitHub or GitLab
 
-**GitHub Actions** · Optionally run `runherd setup --check` first (no root or login required; add `--server-only` if this host won't run jobs) to check virtualization, disk and memory. Then run `sudo runherd setup` and open the URL it prints to create and install your [GitHub App](docs/github.md#connect).
+Run `runherd setup --check` to check virtualization, disk space and memory before signing in.
+It makes no changes. Add `--server-only` on a host that won't run jobs.
+
+**GitHub Actions** · Run `sudo runherd setup` and open the URL it prints to create and install your [GitHub App](docs/github.md#connect).
 Choose a size listed by setup, then change `runs-on` in an existing workflow under `.github/workflows/`.
 
 ```diff
@@ -90,8 +93,8 @@ The dashboard shows which machine picked up the job. Follow the logs in GitHub o
 |---|---|
 | See why a job is waiting | `sudo runherd job show ID` |
 | Check which VM sizes your machines can run | `sudo runherd size list` |
-| Check prerequisites before setup | `runherd setup --check` (or `--server-only`) |
-| Check prerequisites before joining | `runherd join --check` |
+| See job counts and execution time over the past week | `sudo runherd usage --window 7d` |
+| Find the active server in an HA setup | `sudo runherd leader` |
 | Diagnose the local machine | `sudo runherd doctor` |
 | Let a machine finish its jobs before maintenance | `sudo runherd machine drain NAME` |
 | Put it back into service | `sudo runherd machine resume NAME` |
@@ -114,7 +117,8 @@ For scripts, request JSON with `sudo runherd status --json`.
 
 ### Add a machine
 
-Run `sudo runherd machine add` on the server to get a single-use token. [Install Runherd](docs/install.md#install-the-program) on the new machine.
+[Install Runherd](docs/install.md#install-the-program) on the new machine and run `runherd join --check` to check its prerequisites.
+Then run `sudo runherd machine add` on the server to get a single-use token.
 For a Linux workstation, run the command below and paste the token into standard input.
 
 ```bash
@@ -128,14 +132,16 @@ When you return, the workstation stops accepting new jobs. Running jobs continue
 
 - **Linux.** We ran jobs in real VMs against simulated GitHub and GitLab services. We also tested cache transfers and server failover across two Linux machines.
 - **Windows.** The executable is unsigned. [CI](https://github.com/Aero123421/runherd/actions/workflows/ci.yml) tests service setup, local CLI access, restart and removal on Windows Server 2025.
-- **Still untested.** Jobs from live GitHub or GitLab, VM jobs on macOS and Windows hosts, and Kubernetes deployments.
+- **Still untested.** Jobs from live GitHub or GitLab, VM jobs on macOS and Windows hosts, passthrough on physical GPUs, and Kubernetes deployments.
 
 ## Documentation
 
 | Task | Guides |
 |---|---|
-| Install and maintain Runherd | [Downloads and verification](docs/releases/v0.1.2.md) · [Installation](docs/install.md) · [Upgrades](docs/install.md#update) · [Backups](docs/install.md#back-up-and-restore) |
+| Install and maintain Runherd | [Downloads and verification](docs/releases/v0.2.0.md) · [Installation](docs/install.md) · [Upgrades](docs/install.md#update) · [Backups](docs/install.md#back-up-and-restore) |
 | Configure jobs | [GitHub Actions](docs/github.md) · [GitLab CI](docs/gitlab.md) · [VM images](docs/images.md) · [Cache volumes on Linux](actions/cache/README.md) |
+| Plan capacity | [CPU reservations and weights](docs/cpu.md) · [GPU passthrough](docs/gpu.md) · [Usage and reference costs](docs/usage.md) |
+| Transfer data | [Parallel and delta transfers](docs/peer-transfers.md) · [Background cache replication](docs/replication.md) |
 | Operate a pool | [Configuration](docs/configuration.md) · [Single sign-on and roles](docs/enterprise.md) · [High availability](docs/ha.md) |
 | Understand the design | [Architecture](docs/architecture.md) · [Threat model](docs/threat-model.md) |
 

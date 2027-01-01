@@ -111,6 +111,10 @@ exposing 20 vCPUs. Image build VMs reserve 1.0 real core per CPU. Leaving `cpu_r
 vCPU ceiling so `cpu_reserve` cannot bypass the owner's limit. Prometheus reports real-core reservations as
 `runherd_machine_reserved_cpus` alongside the existing `runherd_machine_used_cpus` vCPU total.
 
+The reservation also influences [relative CPU weights](cpu.md) when the host is busy. It does not pin physical cores.
+Linux guests report average CPU usage in job logs. See [Usage](usage.md) for execution time and optional reference
+rates, and [GPU passthrough](gpu.md) for host preparation and scheduling constraints.
+
 `sizes.<name>.machines` restricts a size to machines carrying those labels. It is combined with `github[].machines`,
 `gitlab.machines`, and `warm.<name>.machines` using AND semantics. Conflicting values for the same label key are
 rejected by `runherd config check server` when they appear under `warm` or an explicit `github[].labels` entry;

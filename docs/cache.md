@@ -1,7 +1,9 @@
 # Cache
 
 Runherd keeps caches on the disks of your own machines. A machine that does not have something copies it from one that
-does, and the job reads while the copy still arrives.
+does, and the job can start reading before the copy finishes. For entries of at least 1 MiB, Runherd can
+[reuse matching chunks and fetch the rest in parallel](peer-transfers.md). When only shared workstations have a copy,
+an idle dedicated machine can [replicate the entry in the background](replication.md).
 
 ## What gets faster without any change
 

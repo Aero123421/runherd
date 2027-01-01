@@ -152,8 +152,13 @@ readers at a time; a hit moves it back. The server knows which entry (`repositor
 digest and which machines hold it.
 
 A lookup goes guest → agent → server. The server checks the job's own proof and answers with a digest. If the agent does
-not have the bytes, it copies them from another agent (`GET /peer/v1/blobs/{digest}` on port 7444, mTLS) and streams
-them to the guest while they arrive. Before each peer read, the serving agent checks the requesting certificate's
+not have the bytes, it requests them from other agents over mTLS on port 7444. For blobs of at least 1 MiB,
+a [chunk recipe](peer-transfers.md) lets the agent reuse verified data from local files and fetch missing chunks
+from several machines. Older peers can serve HTTP ranges. The guest can read the verified prefix while the rest
+arrives. The agent holds back the final 64 KiB until it verifies the complete digest. Idle dedicated machines can
+[replicate caches](replication.md) that would otherwise disappear when a shared workstation goes offline.
+
+Before each peer read, the serving agent checks the requesting certificate's
 machine ID and serial with the leader. This applies to images as well as job caches. If the leader cannot confirm
 membership, the peer sends no bytes. Removing a machine blocks subsequent reads and leaves transfers already
 authorized in progress. An unreachable peer can lead to a cache miss.
@@ -250,8 +255,8 @@ Volumes are saved with the same Twirp calls below `/guest/v1/cache/volume/twirp/
 
 The command line, the web interface and the GitLab plugin use the same API below `/api/v1/`. Callers send
 `Authorization: Bearer <token>` to the `listen` address. On the server itself, whoever may open the socket `admin.sock`
-in the data directory is an administrator without a token; while the server stands by, everything there gets the error
-`not_leader`. The web interface calls the handlers directly with the identity of the signed-in person, so it can never
+in the data directory is an administrator without a token; a standby answers `GET /api/v1/leader` locally and returns
+`not_leader` for other admin requests. See [leader discovery](ha.md) for the web and CLI behavior. The web interface calls the handlers directly with the identity of the signed-in person, so it can never
 do more than the API allows. It can do less: it refuses `POST tokens`, `POST join`, `POST login-link` and everything
 below `gitlab/`, so that nobody gets a secret or a shell out of a browser.
 
@@ -299,8 +304,9 @@ Every change is written to the audit log before it happens. Jobs and their VMs a
 kept for 30 days after their end. Images are served by `images.go`, apps by `apps.go`, `gitlab/instances` by
 `gitlab.go`, `gitlab/cache` by `cache.go`, everything else by `admin.go`.
 
-## Things that were left out on purpose
+## Scheduling and usage
 
-Prediction of load, per-job size learning, chunked peer-to-peer transfer, automatic discovery of servers in the LAN,
-running VMs in a public cloud. Each would add moving parts for a small gain. Numbers and test reports stay where people
-look: in the job's log.
+The scheduler uses configured [CPU reservations](cpu.md) and machine constraints. It does not learn sizes or change
+reservations from observed usage. [Usage reports](usage.md) aggregate job and VM time and can apply operator-supplied
+reference rates. Test reports and job logs remain with the CI provider. Servers are configured explicitly and VMs
+run on enrolled machines.

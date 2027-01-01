@@ -7,7 +7,7 @@ This document describes Runherd's foreground machine-to-machine blob transfer pr
 - **Flat on-disk storage**: Blobs stay flat at `blobs/ab/<hex>` (and `.new`). No physical `chunks/` CAS migration is performed.
 - **Sidecar recipes**: For blobs `>= 1 MiB` (`blob.MinChunkedBlob`), agents lazily or asynchronously compute Normalized FastCDC recipes (`Min=256 KiB`, `Avg=1 MiB`, `Max=2 MiB`) and store them as sidecars at `manifests/ab/<hex>`. Sidecar bytes are not counted in logical `BlobState.Size` or physical `TierState.Used`. Orphan/corrupt manifests are removed on startup and when their parent blob is deleted or evicted.
 - **Zero DB schema changes**: The server database continues to store only whole-blob digests (`cache_entries`, `cache_blobs`, `images`).
-- **No background replication**: This layer handles foreground `Cache.Bring` (used by VM images and volumes) and `Cache.open` (used by streaming `CacheActions` and `CacheObject` reads). Background replication uses `Cache.Bring` with its existing signature.
+- **Background copies**: [Replication](replication.md) uses a single low-priority stream so foreground transfers can take precedence.
 
 ## Peer Endpoints (`7444/tcp`, TLS 1.3 mTLS)
 
@@ -38,8 +38,8 @@ For blobs `>= 1 MiB`:
    - Fetches an `RHM1` recipe from the best full source (validating `Content-Type: application/vnd.runherd.recipe.v1` and decoding immediately).
    - Scans the bounded in-memory donor index (`donors`, capped at `262,144` entries) and copies any matching chunks locally from existing flat blobs (`pread` + SHA-256 verification). Unchanged blocks from prior VM images or cache versions transfer **0 network bytes**.
    - Fetches only missing chunks across full and active partial peers using up to `4` workers per transfer, at most `2` workers per peer (when `>= 2` peers hold needed chunks), and a global outbound cap of `16` streams per agent.
-   - **Non-streaming (`Cache.Bring`)**: Missing chunk indices are shuffled per transfer so concurrent leechers fetch disjoint chunks and relay them via `/have` + `POST /peer/v1/chunks`.
-   - **Streaming (`Cache.open`)**: Uses a sliding window `[firstMissing, firstMissing+32)` with worker 0 prioritizing `firstMissing`.
+   - **Non-streaming (`Cache.Bring`)**: Missing chunk indices are shuffled per transfer so concurrent receivers fetch disjoint chunks and relay them via `/have` + `POST /peer/v1/chunks`.
+   - **Streaming (`Cache.open`)**: Uses a sliding window `[firstMissing, firstMissing+32)` after fetching the first missing chunk on its own to start the reader promptly.
    - **Whole-blob verification**: Streaming readers only observe contiguous verified chunks up to `size - 64 KiB` (`heldBack`). The final `64 KiB` is released only after the flat whole-blob SHA-256 matches `digest`. A forged recipe whose chunks pass individually but fail the whole-blob hash is rejected, blacklisted for that peer, and never published.
    - **Straggler hedging**: When `<= 2` chunks remain in flight and one exceeds `max(3 * median, 1.5s)`, one hedged request is sent to an idle alternate peer.
 2. **Bounded Parallel HTTP `Range` Fallback (`blob.Store.FetchParallel`)**:
@@ -55,7 +55,7 @@ For blobs `>= 1 MiB`:
 - **Server hints (`internal/server/peer_hints.go`)**:
   - `api.BlobSource` carries optional `mode`, `same_subnet` (literal IP `/24` IPv4 or `/64` IPv6 match, no DNS), `load_pct` (`0..100` from `Used.CPU/Room.CPU` plus `+35` while building), and `partial`.
   - Full sources are pre-sorted by `(tier=ssd, mode=dedicated, same_subnet, load_pct)`.
-  - For cache entries `>= 1 MiB`, a bounded in-memory `swarmTracker` (`1024` digests × `16` peers, `2m` TTL) appends up to `4` active `partial` leechers.
+  - For cache entries `>= 1 MiB`, a bounded in-memory `swarmTracker` (`1024` digests × `16` peers, `2m` TTL) appends up to `4` active `partial` receivers.
   - For VM images `>= 1 MiB`, `imagesPart` appends up to `4` deterministic overlay-ring `partial` neighbors (`+1, +2, +4, +8 mod N` over sorted online peer-capable lacking machines) so `SyncResponse.Revision` does not flap.
 - **Agent EWMA scorer (`internal/cache/peerstats.go`)**:
   - Bounded to `64` peers (`2m` TTL). Passively records header RTT, body throughput (`>= 256 KiB` samples), and `X-Runherd-Peer-Load` (decayed linearly over `15s`).
@@ -66,6 +66,5 @@ For blobs `>= 1 MiB`:
 
 - **On-disk deduplication is not enabled**: Flat storage keeps both v1 and v2 blobs on disk in full; delta savings apply to **wire transfer bytes** only.
 - **Compressed archives**: Low cross-version overlap on `.tar.zst`/`.tgz` reduces FastCDC chunk reuse, though parallel transfer and peer scoring still apply.
-- **No background replication**: Populating idle `dedicated` peers from `shared` machines is handled separately via `Cache.Bring`.
-- **Single-use donor index cap**: The in-memory donor index is capped at `262,144` entries (~12 MiB RAM) with at most `2` flat blob locations per chunk digest.
+- **Donor index cap**: The in-memory donor index is capped at `262,144` entries (plus a bounded reverse index for eviction) with at most `2` flat blob locations per chunk digest.
 - **Server `same_subnet` uses literal IPs**: DNS hostnames in `peer.url` skip subnet matching to avoid DNS lookups in the lookup hot path.
