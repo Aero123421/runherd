@@ -883,7 +883,7 @@ func buildImageDiskMap(rows []*store.Image) imageDiskMap {
 				out.byDigest[b.Name][b.Digest] = d
 			}
 		}
-		if (b.Active || !b.RetiredAt.IsZero() || b.Recipe != "") && d > out.maxUsable[b.Name] {
+		if (b.Active || b.Retired() || b.Recipe != "") && d > out.maxUsable[b.Name] {
 			out.maxUsable[b.Name] = d
 		}
 	}

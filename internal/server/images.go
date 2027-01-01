@@ -564,10 +564,8 @@ func (p *imagesPart) prune(ctx context.Context, s *Server, name, recordedID stri
 			continue
 		}
 		switch {
-		case !b.RetiredAt.IsZero() || b.RetiredSeq > 0:
-			if b.RetiredSeq > maxSeq {
-				maxSeq = b.RetiredSeq
-			}
+		case b.Retired():
+			maxSeq = max(maxSeq, b.RetiredSeq)
 		case b.Recipe == "":
 			// The SQL order only resolves milliseconds. Prefer the import
 			// just accepted under p.mu, even if the clock moved backwards.
@@ -583,13 +581,7 @@ func (p *imagesPart) prune(ctx context.Context, s *Server, name, recordedID stri
 	// (maxSeq == 0), keep all retired builds conservatively because wall-clock
 	// RetiredAt cannot prove which one was active last.
 	keepRetired := func(b *store.Image) bool {
-		if b.Active || (b.RetiredAt.IsZero() && b.RetiredSeq == 0) {
-			return false
-		}
-		if maxSeq > 0 {
-			return b.RetiredSeq == maxSeq
-		}
-		return true
+		return b.Retired() && b.RetiredSeq == maxSeq
 	}
 	for _, b := range builds {
 		if b.Active || keepRetired(b) || b == imported || b.ID == p.task(name).ID {

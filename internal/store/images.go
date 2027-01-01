@@ -30,6 +30,12 @@ type Image struct {
 	CreatedAt  time.Time
 }
 
+// Retired also covers older records without a sequence and newer records
+// whose retirement time was unavailable.
+func (i *Image) Retired() bool {
+	return i.RetiredSeq != 0 || !i.RetiredAt.IsZero()
+}
+
 var images = table[Image]{"images", func(v *Image) string { return v.ID }, []string{"name", "created_at"}, func(v *Image) []any { return []any{v.Name, ms(v.CreatedAt)} }}
 
 func (s *Store) Images(ctx context.Context) ([]*Image, error) {

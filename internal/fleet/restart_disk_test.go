@@ -49,6 +49,17 @@ func putTestImage(t *testing.T, db *store.Store, id, name, digest string, diskGi
 	return img
 }
 
+func TestImageDiskRollbackWithoutTimestamp(t *testing.T) {
+	disks := buildImageDiskMap([]*store.Image{
+		{Name: "linux", Active: true, Manifest: `{"disk_gib":32}`},
+		{Name: "linux", RetiredSeq: 1, Manifest: `{"disk_gib":64}`},
+		{Name: "linux", Manifest: `{"disk_gib":128}`}, // Never activated.
+	})
+	if got := disks.maxUsable["linux"]; got != 64 {
+		t.Fatalf("disk floor = %d GiB, want 64 for the previous active build", got)
+	}
+}
+
 func TestImageDiskRollbackPerAgentDigest(t *testing.T) {
 	db := storetest.Open(t)
 	var activeDisk atomic.Int64
