@@ -8,10 +8,21 @@
 set -eu
 
 # Keep temp paths at top level so EXIT/INT/TERM/HUP cleanup works in POSIX sh.
+# recovery_dir is intentionally NOT removed by cleanup() so a failed or
+# interrupted service restart keeps the previous binary and pending state.
 tmp=
 staged_dir=
 sudo=
 rm_bin=/bin/rm
+recovery_dir=
+recovery_backup=
+pending_file=
+prev_server=no
+prev_agent=no
+need_server=no
+need_agent=no
+pending_server=no
+pending_agent=no
 
 cleanup() {
 	if [ -n "$staged_dir" ]; then
@@ -101,6 +112,212 @@ sha256_file() {
 		else
 			"$shasum_bin" -a 256 -- "$2"
 		fi
+	fi
+}
+
+check_recovery_dir() {
+	if [ -n "$sudo" ]; then
+		"$sudo" /bin/sh -c '
+			[ ! -e "$1" ] && [ ! -L "$1" ] && exit 0
+			[ -d "$1" ] && [ ! -L "$1" ]
+		' _ "$recovery_dir"
+	else
+		{ [ ! -e "$recovery_dir" ] && [ ! -L "$recovery_dir" ]; } ||
+			{ [ -d "$recovery_dir" ] && [ ! -L "$recovery_dir" ]; }
+	fi
+}
+
+ensure_recovery_dir() {
+	if [ -n "$sudo" ]; then
+		"$sudo" /bin/sh -c '
+			umask 077
+			mkdir_b=$1; chmod_b=$2; d=$3
+			if [ -L "$d" ] || { [ -e "$d" ] && [ ! -d "$d" ]; }; then
+				exit 1
+			fi
+			[ -d "$d" ] || "$mkdir_b" -- "$d" || exit 1
+			"$chmod_b" 0700 -- "$d"
+		' _ "$mkdir_bin" "$chmod_bin" "$recovery_dir"
+	else
+		if [ -L "$recovery_dir" ] || { [ -e "$recovery_dir" ] && [ ! -d "$recovery_dir" ]; }; then
+			return 1
+		fi
+		if [ ! -d "$recovery_dir" ]; then
+			(umask 077 && "$mkdir_bin" -- "$recovery_dir") || return 1
+		fi
+		"$chmod_bin" 0700 -- "$recovery_dir"
+	fi
+}
+
+has_recovery_backup() {
+	if [ -n "$sudo" ]; then
+		"$sudo" /bin/sh -c '[ -f "$1" ] && [ ! -L "$1" ]' _ "$recovery_backup"
+	else
+		[ -f "$recovery_backup" ] && [ ! -L "$recovery_backup" ]
+	fi
+}
+
+save_recovery_backup() {
+	src=$1
+	if [ -n "$sudo" ]; then
+		"$sudo" /bin/sh -c '
+			mv_b=$1; s=$2; dst=$3
+			if [ -f "$dst" ] && [ ! -L "$dst" ]; then
+				exit 0
+			fi
+			if [ -L "$dst" ] || [ -e "$dst" ]; then
+				exit 1
+			fi
+			"$mv_b" -f -- "$s" "$dst"
+		' _ "$mv_bin" "$src" "$recovery_backup"
+	else
+		if [ -f "$recovery_backup" ] && [ ! -L "$recovery_backup" ]; then
+			return 0
+		fi
+		if [ -L "$recovery_backup" ] || [ -e "$recovery_backup" ]; then
+			return 1
+		fi
+		"$mv_bin" -f -- "$src" "$recovery_backup"
+	fi
+}
+
+read_pending() {
+	if [ -n "$sudo" ]; then
+		"$sudo" /bin/sh -c '
+			p=$1
+			if [ -L "$p" ] || { [ -e "$p" ] && [ ! -f "$p" ]; }; then
+				exit 1
+			fi
+			[ -f "$p" ] || exit 0
+			while IFS= read -r line || [ -n "$line" ]; do
+				printf "%s\n" "$line"
+			done < "$p"
+		' _ "$pending_file"
+	else
+		if [ -L "$pending_file" ] || { [ -e "$pending_file" ] && [ ! -f "$pending_file" ]; }; then
+			return 1
+		fi
+		[ -f "$pending_file" ] || return 0
+		while IFS= read -r line || [ -n "$line" ]; do
+			printf '%s\n' "$line"
+		done < "$pending_file"
+	fi
+}
+
+write_pending() {
+	if [ -n "$sudo" ]; then
+		"$sudo" /bin/sh -c '
+			umask 077
+			mv_b=$1; p=$2; shift 2
+			if [ -L "$p" ] || { [ -e "$p" ] && [ ! -f "$p" ]; }; then
+				exit 1
+			fi
+			tmpf=$p.tmp.$$
+			: > "$tmpf" || exit 1
+			if [ "$#" -gt 0 ]; then
+				for item in "$@"; do
+					printf "%s\n" "$item" >> "$tmpf" || exit 1
+				done
+			fi
+			"$mv_b" -f -- "$tmpf" "$p"
+		' _ "$mv_bin" "$pending_file" "$@"
+	else
+		if [ -L "$pending_file" ] || { [ -e "$pending_file" ] && [ ! -f "$pending_file" ]; }; then
+			return 1
+		fi
+		(
+			umask 077
+			tmpf=$pending_file.tmp.$$
+			: > "$tmpf" || exit 1
+			if [ "$#" -gt 0 ]; then
+				for item in "$@"; do
+					printf '%s\n' "$item" >> "$tmpf" || exit 1
+				done
+			fi
+			"$mv_bin" -f -- "$tmpf" "$pending_file"
+		)
+	fi
+}
+
+persist_pending() {
+	if [ "$pending_server" = yes ] && [ "$pending_agent" = yes ]; then
+		write_pending server agent
+	elif [ "$pending_server" = yes ]; then
+		write_pending server
+	elif [ "$pending_agent" = yes ]; then
+		write_pending agent
+	else
+		write_pending
+	fi
+}
+
+remove_recovery_dir() {
+	if [ -n "$sudo" ]; then
+		"$sudo" "$rm_bin" -rf -- "$recovery_dir"
+	else
+		"$rm_bin" -rf -- "$recovery_dir"
+	fi
+}
+
+service_label() {
+	if [ "$os" = Linux ]; then
+		printf 'runherd-%s\n' "$1"
+	else
+		printf 'dev.runherd.%s\n' "$1"
+	fi
+}
+
+report_recovery_state() {
+	failed_part=$1
+	reason=$2
+	echo "$reason" >&2
+	unrecovered=
+	for p in server agent; do
+		is_pend=no
+		case $p in
+		server) is_pend=$pending_server ;;
+		agent) is_pend=$pending_agent ;;
+		esac
+		[ "$is_pend" = yes ] || continue
+		lbl=$(service_label "$p")
+		if [ "$p" = "$failed_part" ]; then
+			note="$lbl (restart failed)"
+		else
+			note="$lbl (not restarted yet)"
+		fi
+		if [ -n "$unrecovered" ]; then
+			unrecovered="$unrecovered, $note"
+		else
+			unrecovered=$note
+		fi
+	done
+	if [ -n "$unrecovered" ]; then
+		echo "Unrecovered service(s): $unrecovered." >&2
+	fi
+	if has_recovery_backup; then
+		echo "The previous binary recovery copy was kept at $recovery_backup." >&2
+		echo "Automatic downgrade was skipped because database compatibility with the previous version cannot be verified." >&2
+		echo "Check the service logs and docs/ha.md before restoring manually, or fix the issue and re-run this installer to retry restarting the unrecovered service(s)." >&2
+	else
+		echo "No previous binary recovery copy is available at $recovery_backup." >&2
+		echo "Check the service logs and re-run this installer to retry restarting the unrecovered service(s)." >&2
+	fi
+}
+
+restart_service() {
+	rpart=$1
+	if [ "$os" = Linux ]; then
+		if [ "$uid" = 0 ]; then
+			"$systemctl_bin" restart "runherd-$rpart"
+		else
+			sudo_restart=$(find_bin /usr/bin/sudo /bin/sudo) || {
+				echo "Restarting runherd-$rpart needs sudo." >&2
+				return 1
+			}
+			"$sudo_restart" "$systemctl_bin" restart "runherd-$rpart"
+		fi
+	else
+		"$launchctl_bin" kickstart -k "gui/$target_uid/dev.runherd.$rpart"
 	fi
 }
 
@@ -196,6 +413,31 @@ main() {
 		fail "$dir/runherd exists and is a directory."
 	fi
 
+	recovery_dir=$dir/.runherd-recovery
+	recovery_backup=$recovery_dir/runherd.old
+	pending_file=$recovery_dir/pending
+	check_recovery_dir || fail "$recovery_dir exists and is not a regular directory."
+
+	# Validate any pending restart state from an earlier failed update before
+	# modifying the installed binary.
+	prev_server=no
+	prev_agent=no
+	pending_text=$(read_pending) || fail "Could not read pending restart state at $pending_file."
+	if [ -n "$pending_text" ]; then
+		old_ifs=$IFS
+		IFS='
+'
+		for line in $pending_text; do
+			case $line in
+			server) prev_server=yes ;;
+			agent) prev_agent=yes ;;
+			"") ;;
+			*) fail "Invalid service entry in $pending_file; inspect $recovery_dir before retrying." ;;
+			esac
+		done
+		IFS=$old_ifs
+	fi
+
 	if [ -n "$sudo" ]; then
 		"$sudo" "$mkdir_bin" -p -- "$dir"
 		staged_dir=$("$sudo" "$mktemp_bin" -d "$dir/.runherd-stage.XXXXXXXXXX") || fail "Could not create a staging directory in $dir."
@@ -262,13 +504,6 @@ main() {
 		fail "The downloaded binary failed to run; it was removed."
 	fi
 
-	if [ -n "$sudo" ]; then
-		"$sudo" "$rm_bin" -rf -- "$staged_dir"
-	else
-		"$rm_bin" -rf -- "$staged_dir"
-	fi
-	staged_dir=
-
 	# Red Hat's sudo does not look into /usr/local/bin.
 	if [ "$os" = Linux ] && [ "$dir" = /usr/local/bin ]; then
 		sudo_bin=$(find_bin /usr/bin/sudo /bin/sudo || true)
@@ -281,6 +516,13 @@ main() {
 		fi
 	fi
 
+	need_server=$prev_server
+	need_agent=$prev_agent
+	systemctl_bin=
+	launchctl_bin=
+	target_uid=$uid
+	mgr_missing=no
+
 	# Parts that run already go on with the new version. Running jobs do not notice.
 	# Restart via the system's service manager instead of executing $dir/runherd as root.
 	if [ "$os" = Linux ]; then
@@ -288,20 +530,18 @@ main() {
 		if [ -n "$systemctl_bin" ]; then
 			for part in server agent; do
 				if "$systemctl_bin" is-active --quiet "runherd-$part" 2>/dev/null; then
-					if [ "$uid" = 0 ]; then
-						"$systemctl_bin" restart "runherd-$part"
-					else
-						sudo_restart=$(find_bin /usr/bin/sudo /bin/sudo) || fail "Restarting runherd-$part needs sudo."
-						"$sudo_restart" "$systemctl_bin" restart "runherd-$part"
-					fi
-					updated=yes
+					case $part in
+					server) need_server=yes ;;
+					agent) need_agent=yes ;;
+					esac
 				fi
 			done
+		elif [ "$prev_server" = yes ] || [ "$prev_agent" = yes ]; then
+			mgr_missing=yes
 		fi
 	else
 		launchctl_bin=$(find_bin /bin/launchctl /usr/bin/launchctl || true)
 		if [ -n "$launchctl_bin" ]; then
-			target_uid=$uid
 			if [ "$uid" = 0 ] && [ -n "${SUDO_UID:-}" ]; then
 				case $SUDO_UID in
 				*[!0-9]*) fail "SUDO_UID must be numeric." ;;
@@ -310,11 +550,72 @@ main() {
 			fi
 			for part in server agent; do
 				if "$launchctl_bin" print "gui/$target_uid/dev.runherd.$part" >/dev/null 2>&1; then
-					"$launchctl_bin" kickstart -k "gui/$target_uid/dev.runherd.$part"
-					updated=yes
+					case $part in
+					server) need_server=yes ;;
+					agent) need_agent=yes ;;
+					esac
 				fi
 			done
+		elif [ "$prev_server" = yes ] || [ "$prev_agent" = yes ]; then
+			mgr_missing=yes
 		fi
+	fi
+
+	if [ "$need_server" = yes ] || [ "$need_agent" = yes ]; then
+		pending_server=$need_server
+		pending_agent=$need_agent
+		ensure_recovery_dir || fail "Could not prepare recovery directory $recovery_dir."
+		if [ -n "$backup" ]; then
+			save_recovery_backup "$backup" || fail "Could not preserve previous binary at $recovery_backup."
+		fi
+		persist_pending || fail "Could not record pending service restarts at $pending_file."
+
+		# The recovery copy now lives in $recovery_dir, outside $staged_dir.
+		if [ -n "$sudo" ]; then
+			"$sudo" "$rm_bin" -rf -- "$staged_dir"
+		else
+			"$rm_bin" -rf -- "$staged_dir"
+		fi
+		staged_dir=
+
+		if [ "$mgr_missing" = yes ]; then
+			report_recovery_state "" "No service manager found to restart previously failed service(s)."
+			exit 1
+		fi
+
+		for part in server agent; do
+			is_need=no
+			case $part in
+			server) is_need=$need_server ;;
+			agent) is_need=$need_agent ;;
+			esac
+			[ "$is_need" = yes ] || continue
+
+			rc=0
+			if restart_service "$part"; then
+				case $part in
+				server) pending_server=no ;;
+				agent) pending_agent=no ;;
+				esac
+				persist_pending || fail "Could not update pending restart state at $pending_file."
+				updated=yes
+			else
+				rc=$?
+				[ "$rc" -ne 0 ] || rc=1
+				lbl=$(service_label "$part")
+				report_recovery_state "$part" "Restarting $lbl failed (exit $rc)."
+				exit "$rc"
+			fi
+		done
+
+		remove_recovery_dir || echo "Warning: services restarted, but could not remove $recovery_dir." >&2
+	else
+		if [ -n "$sudo" ]; then
+			"$sudo" "$rm_bin" -rf -- "$staged_dir"
+		else
+			"$rm_bin" -rf -- "$staged_dir"
+		fi
+		staged_dir=
 	fi
 	[ -z "$updated" ] || return 0
 
