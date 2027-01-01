@@ -70,13 +70,22 @@ func TestGitLabSilenceRecheckUnderFleetLock(t *testing.T) {
 	t.Run("still silent ends VM", func(t *testing.T) {
 		inst := newVMs(t, "sil-end", 1)[0]
 		late := s.gitlab.started.Add(gitlabSilence + time.Minute)
-		beforeEnd := func() {}
-		if err := s.gitlab.applyUpkeepWith(t.Context(), []upkeepAction{{kind: actSilence, inst: inst}}, late, beforeEnd); err != nil {
-			t.Fatal(err)
-		}
-		if got, ok := s.fleet.Instance(inst.ID); ok && (got.State != api.InstanceEnding || !strings.Contains(got.Reason, "gitlab-runner")) {
-			t.Fatalf("still-silent VM = %+v, want ending for silence", got)
-		}
+		// A concurrent upkeep pass can hold the lock during the recheck.
+		// Retry at the same simulated time, without extending the silence.
+		actions := []upkeepAction{{kind: actSilence, inst: inst}}
+		eventually(t, "a still-silent VM to end", func() bool {
+			if err := s.gitlab.applyUpkeep(t.Context(), actions, late); err != nil {
+				t.Fatal(err)
+			}
+			got, ok := s.fleet.Instance(inst.ID)
+			if ok && got.State == api.InstanceAssigned {
+				return false
+			}
+			if ok && (got.State != api.InstanceEnding || !strings.Contains(got.Reason, "gitlab-runner")) {
+				t.Fatalf("still-silent VM = %+v, want ending for silence", got)
+			}
+			return true
+		})
 	})
 
 	t.Run("direct heartbeat refresh between guard and EndIf preserves VM", func(t *testing.T) {

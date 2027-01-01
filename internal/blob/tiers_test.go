@@ -599,6 +599,7 @@ func TestHDDOnly(t *testing.T) {
 		s, _ := open(t, nil, hdd(t.TempDir(), 100*mib))
 		want := content(1, 2*window+100)
 		d := add(t, s, want)
+		synctest.Wait() // The upload's recipe scan also takes an HDD read slot.
 		if where(s)[d] != "hdd" {
 			t.Error("a blob on an SSD that does not exist")
 		}
