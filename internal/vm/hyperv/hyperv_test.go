@@ -797,6 +797,9 @@ func TestCPUReserveWeightsAndYield(t *testing.T) {
 		if err := json.Unmarshal(raw, &sm); err != nil {
 			t.Fatal(err)
 		}
+		if sm.Name == "runherd-light" && !bytes.Contains(raw, []byte(`"yielding":false`)) {
+			t.Error("PowerShell needs explicit yielding=false for fractional CPU reservations")
+		}
 		if sm.Weight != wantWeights[sm.Name] || sm.Yielding {
 			t.Errorf("start %s got weight=%d yielding=%v, want weight=%d yielding=false", sm.Name, sm.Weight, sm.Yielding, wantWeights[sm.Name])
 		}

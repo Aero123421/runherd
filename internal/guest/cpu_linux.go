@@ -55,9 +55,9 @@ func parseCPUProcStat(lines *bufio.Scanner) (cpuSample, error) {
 				vals[i-1] = v
 			}
 			idleAll := vals[3] + vals[4]
-			busy := vals[0] + vals[1] + vals[2] + vals[5] + vals[6] + vals[7]
+			busy := vals[0] + vals[1] + vals[2] + vals[5] + vals[6]
 			s.busy = busy
-			s.total = busy + idleAll
+			s.total = busy + idleAll + vals[7] // steal is time the vCPU could not run
 			sawAggregate = true
 			continue
 		}

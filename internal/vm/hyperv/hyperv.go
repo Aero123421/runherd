@@ -529,7 +529,7 @@ type machine struct {
 	Memory     int64  `json:"memory"`
 	Processors int    `json:"processors"`
 	Weight     int    `json:"weight"`
-	Yielding   bool   `json:"yielding,omitempty"`
+	Yielding   bool   `json:"yielding"`
 	Nested     bool   `json:"nested"`
 	Template   string `json:"template"`
 	Notes      string `json:"notes,omitempty"`   // ownership marker

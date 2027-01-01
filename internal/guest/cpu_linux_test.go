@@ -35,7 +35,7 @@ func TestParseProcStatAndAvgCPUMilli(t *testing.T) {
 		"cpu3 250 25 125 2000 50 13 13 25 100 5",
 		"intr 12345",
 	}, "\n"))
-	if start.numCPU != 4 || start.busy != 1800 || start.total != 10000 {
+	if start.numCPU != 4 || start.busy != 1700 || start.total != 10000 {
 		t.Fatalf("unexpected start sample: %+v", start)
 	}
 
@@ -50,6 +50,12 @@ func TestParseProcStatAndAvgCPUMilli(t *testing.T) {
 	got, ok := avgCPUMilli(start, end)
 	if !ok || got != 2000 {
 		t.Errorf("avgCPUMilli = (%d, %v), want (2000, true)", got, ok)
+	}
+
+	// Two seconds of stolen time per four seconds halve the average.
+	stolen := write("stolen", "cpu  2800 100 700 10000 200 50 50 4100\ncpu0 1\ncpu1 1\ncpu2 1\ncpu3 1\n")
+	if got, ok := avgCPUMilli(start, stolen); !ok || got != 1000 {
+		t.Errorf("with steal time = (%d, %v), want (1000, true)", got, ok)
 	}
 
 	// Too few ticks (< numCPU) => unavailable.

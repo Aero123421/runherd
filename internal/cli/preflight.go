@@ -544,7 +544,7 @@ func evaluateServerDisk(section, dir string, d hostinfo.Disk) preflightCheck {
 			Check:   "disk space",
 			Status:  statusFail,
 			Problem: fmt.Sprintf("only %s free on %s", config.Bytes(d.Free), dir),
-			Hint:    fmt.Sprintf("Free disk space or set data_dir to a larger volume in server.yaml."),
+			Hint:    "Free disk space or set data_dir to a larger volume in server.yaml.",
 		}
 	}
 	return preflightCheck{

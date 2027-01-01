@@ -472,16 +472,6 @@ type priorityTarget struct {
 	nice  int
 }
 
-// prioritize gives all threads of the verified VM processes the lowest priority
-// for CPU and disk, or the normal one. Threads that they start later inherit it.
-func prioritize(idents []procIdent, low bool) error {
-	targets := make([]priorityTarget, len(idents))
-	for i, ident := range idents {
-		targets[i] = priorityTarget{ident: ident}
-	}
-	return prioritizeTargets(targets, low)
-}
-
 // prioritizeTargets sets SCHED_IDLE (and idle I/O priority) when low is true, or
 // SCHED_NORMAL with each target's clamped nice value (0..19) and normal I/O
 // priority when low is false.
