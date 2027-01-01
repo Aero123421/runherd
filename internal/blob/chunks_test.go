@@ -292,9 +292,25 @@ func TestStoreRecipeConcurrentShutdown(t *testing.T) {
 		return dir, digest
 	}
 
+	// Only HDD tiers throttle long reads. Occupy both read slots to
+	// hold the scan in turn() even on fast machines without -race.
+	openHDD := func(t *testing.T, ctx context.Context, dir string) *Store {
+		t.Helper()
+		s, err := Open(ctx, Options{
+			Tiers: []config.Tier{{Path: dir, Kind: "hdd", Max: config.Bytes(64 << 20)}},
+			Space: func(string) (hostinfo.Disk, error) {
+				return hostinfo.Disk{Total: 10 << 30, Free: 10 << 30}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+
 	t.Run("caller cancellation leaves shared index running", func(t *testing.T) {
 		dir, digest := seedDir(t, 911)
-		s := openTestStore(t, dir, 64<<20)
+		s := openHDD(t, t.Context(), dir)
 		turns := s.tiers[0].turns
 		turns <- struct{}{}
 		turns <- struct{}{}
@@ -341,16 +357,8 @@ func TestStoreRecipeConcurrentShutdown(t *testing.T) {
 	t.Run("blocked_in_turn", func(t *testing.T) {
 		dir, digest := seedDir(t, 1201)
 		ctx, cancel := context.WithCancel(t.Context())
-		s, err := Open(ctx, Options{
-			Tiers: []config.Tier{{Path: dir, Kind: "ssd", Max: config.Bytes(64 << 20)}},
-			Space: func(string) (hostinfo.Disk, error) {
-				return hostinfo.Disk{Total: 10 << 30, Free: 10 << 30}, nil
-			},
-		})
-		if err != nil {
-			cancel()
-			t.Fatal(err)
-		}
+		defer cancel()
+		s := openHDD(t, ctx, dir)
 		tier := s.tiers[0]
 		tier.turns <- struct{}{}
 		tier.turns <- struct{}{}
