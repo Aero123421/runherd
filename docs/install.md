@@ -126,6 +126,15 @@ gh attestation verify runherd-linux-x64 --repo Aero123421/runherd
 
 ## The first machine
 
+Before making changes, you can check virtualization dependencies, disk space, memory, and required packages (no root
+access or GitHub login required; add `--json` for scripts):
+
+```bash
+runherd setup --check
+```
+
+Add `--server-only` to skip virtualization checks on a machine that will only run the server.
+
 ```bash
 sudo runherd setup
 ```
@@ -167,6 +176,12 @@ to say how much the machine gives:
 | `--name NAME` | instead of the host name |
 
 They are written to `agent.yaml`, where [more is possible](configuration.md#agent).
+
+On the new machine, you can check virtualization dependencies, disk space, and memory first without a join token:
+
+```bash
+runherd join --check
+```
 
 For many machines at once, `sudo runherd machine add --uses 50 --valid 7d` makes one token for all of them. Let your
 deployment tool run `runherd join -` and write the token to its standard input: arguments of a command can be seen by

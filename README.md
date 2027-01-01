@@ -51,7 +51,7 @@ A [server that only schedules jobs](docs/install.md#the-first-machine) needs no 
 
 ### 2. Connect GitHub or GitLab
 
-**GitHub Actions** · Run `sudo runherd setup` and open the URL it prints to create and install your [GitHub App](docs/github.md#connect).
+**GitHub Actions** · Optionally run `runherd setup --check` first (no root or login required; add `--server-only` if this host won't run jobs) to check virtualization, disk and memory. Then run `sudo runherd setup` and open the URL it prints to create and install your [GitHub App](docs/github.md#connect).
 Choose a size listed by setup, then change `runs-on` in an existing workflow under `.github/workflows/`.
 
 ```diff
@@ -90,6 +90,8 @@ The dashboard shows which machine picked up the job. Follow the logs in GitHub o
 |---|---|
 | See why a job is waiting | `sudo runherd job show ID` |
 | Check which VM sizes your machines can run | `sudo runherd size list` |
+| Check prerequisites before setup | `runherd setup --check` (or `--server-only`) |
+| Check prerequisites before joining | `runherd join --check` |
 | Diagnose the local machine | `sudo runherd doctor` |
 | Let a machine finish its jobs before maintenance | `sudo runherd machine drain NAME` |
 | Put it back into service | `sudo runherd machine resume NAME` |

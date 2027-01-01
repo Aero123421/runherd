@@ -53,7 +53,7 @@ Windows では[既知の制限](#検証状況)を確認し、管理者権限で�
 
 ### 2. GitHub または GitLab に接続する
 
-**GitHub Actions** を使う場合は、`sudo runherd setup` を実行します。表示された URL を開き、[GitHub App を作成してインストール](docs/github.md#connect)します。
+**GitHub Actions** を使う場合は、先に `runherd setup --check` を実行して仮想化環境・ディスク・メモリを確認できます（root 権限やログインは不要。ジョブを動かさないサーバー専用機では `--server-only` を付けてください）。問題なければ `sudo runherd setup` を実行し、表示された URL を開いて [GitHub App を作成してインストール](docs/github.md#connect)します。
 セットアップの最後に表示されるサイズから 1 つ選び、`.github/workflows/` 内のワークフローで `runs-on` を変更します。
 
 ```diff
@@ -92,6 +92,8 @@ sudo runherd ui
 |---|---|
 | ジョブが待機している理由を調べる | `sudo runherd job show ID` |
 | 実行できる VM サイズを確認する | `sudo runherd size list` |
+| セットアップ前に必要な環境を確認する | `runherd setup --check`（または `--server-only`） |
+| 追加参加の前に必要な環境を確認する | `runherd join --check`（トークン不要） |
 | 手元のマシンを診断する | `sudo runherd doctor` |
 | メンテナンス前に、対象のマシンで新規ジョブの受け付けを止める | `sudo runherd machine drain NAME` |
 | 対象のマシンで受け付けを再開する | `sudo runherd machine resume NAME` |

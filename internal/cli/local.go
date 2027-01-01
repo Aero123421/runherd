@@ -742,8 +742,18 @@ func (s *share) config() (config.Agent, error) {
 
 func (c *cli) joinCommand() *cobra.Command {
 	var s share
+	var check bool
 	var cmd *cobra.Command
-	cmd = command("join TOKEN", "Add this machine to a server", cobra.ExactArgs(1), func(ctx context.Context, args []string) error {
+	cmd = command("join [TOKEN]", "Add this machine to a server", cobra.MaximumNArgs(1), func(ctx context.Context, args []string) error {
+		if check {
+			if len(args) > 0 {
+				return errors.New("--check does not take a token; omit TOKEN")
+			}
+			return c.runJoinPreflight(ctx, s, c.defaultPreflightDeps(&s))
+		}
+		if len(args) != 1 {
+			return errors.New("accepts 1 arg(s), received 0")
+		}
 		if args[0] != "-" {
 			warnJoinTokenArg(cmd, "`runherd join -`")
 		}
@@ -761,7 +771,8 @@ func (c *cli) joinCommand() *cobra.Command {
 		}
 		facts, most, err := host.Check(ctx, cfg)
 		if err != nil {
-			return fmt.Errorf("this machine cannot run virtual machines yet: %w", err)
+			env := currentPreflightEnv()
+			return formatErrorWithHintsWrapped("this machine cannot run virtual machines yet", err, hintsForError(err, env))
 		}
 		token, err := c.secret(ctx, args[0])
 		if err != nil {
@@ -790,8 +801,11 @@ func (c *cli) joinCommand() *cobra.Command {
 	})
 	cmd.Long = "Adds this machine to a server and keeps it running in the background. `runherd machine add` on the\n" +
 		"server prints the command. Prefer - instead of the token so it is read from the standard input, where\n" +
-		"other users of this machine cannot see it in process listings."
+		"other users of this machine cannot see it in process listings.\n\n" +
+		"With --check, checks virtualization dependencies, disk and memory without changing this machine or\n" +
+		"requiring a join token."
 	s.flags(cmd)
+	cmd.Flags().BoolVar(&check, "check", false, "check prerequisites without changing this machine or requiring a token")
 	return cmd
 }
 
@@ -831,6 +845,7 @@ type setupResult struct {
 	Standby      bool       `json:"standby,omitempty"`
 	Agent        string     `json:"agent,omitempty"`
 	AgentProblem string     `json:"agent_problem,omitempty"`
+	AgentHints   []string   `json:"agent_hints,omitempty"`
 	GitHub       *api.App   `json:"github,omitempty"`
 	Fit          []api.Size `json:"fit,omitempty"`
 	Others       []api.Size `json:"others,omitempty"`
@@ -851,16 +866,22 @@ func (c *cli) defaultSetupDeps(s *share) setupDeps {
 func (c *cli) setupCommand() *cobra.Command {
 	var s share
 	var o github.ConnectOptions
-	var serverOnly, noGitHub bool
+	var serverOnly, noGitHub, check bool
 	cmd := command("setup", "Set up everything on this machine in one go", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+		if check {
+			return c.runSetupPreflight(ctx, s, serverOnly, c.defaultPreflightDeps(&s))
+		}
 		return c.runSetup(ctx, s, o, serverOnly, noGitHub, c.defaultSetupDeps(&s))
 	})
 	cmd.Long = "Runs the server on this machine, lets the machine run jobs as well, and connects GitHub. What is\n" +
-		"done already is left alone, so it can be called again at any time."
+		"done already is left alone, so it can be called again at any time.\n\n" +
+		"With --check, checks prerequisites (virtualization, disk and memory) without changing this machine\n" +
+		"or contacting GitHub. Combine with --server-only to skip runner virtualization checks."
 	s.flags(cmd)
 	connectFlags(cmd, &o)
 	cmd.Flags().BoolVar(&serverOnly, "server-only", false, "do not run jobs on this machine")
 	cmd.Flags().BoolVar(&noGitHub, "no-github", false, "do not connect GitHub now")
+	cmd.Flags().BoolVar(&check, "check", false, "check prerequisites without changing this machine or contacting GitHub")
 	return cmd
 }
 
@@ -901,9 +922,14 @@ func (c *cli) runSetup(ctx context.Context, s share, o github.ConnectOptions, se
 			return ctx.Err()
 		}
 		if err != nil {
+			hints := hintsForError(err, currentPreflightEnv())
 			res.AgentProblem = err.Error()
+			res.AgentHints = hints
 			c.note("This machine does not run jobs itself: %v", err)
-			c.note("Run `runherd setup` again when that is solved, or add other machines with `runherd machine add`.")
+			for _, h := range hints {
+				c.note("  hint: %s", h)
+			}
+			c.note("Run `runherd setup --check` to check all prerequisites, run `runherd setup` again when that is solved, or add other machines with `runherd machine add`.")
 		} else {
 			if err := deps.setupAgent(ctx, cfg, facts); err != nil {
 				if ctx.Err() != nil {
