@@ -117,6 +117,7 @@ function subjectText(p) {
 }
 
 function speak(to) {
+  clearError();
   language = to;
   document.cookie = `runherd-lang=${to}; path=/; max-age=31536000; samesite=lax${location.protocol === 'https:' ? '; secure' : ''}`;
   stopTimers();
@@ -279,8 +280,8 @@ function action(label, title, text, call, key, extra) {
       const hadFocus = document.activeElement === button;
       button.disabled = true;
       try {
-        await call(reason);
         clearError();
+        await call(reason);
       } catch (err) {
         sayError(err.message);
       }

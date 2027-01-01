@@ -1169,5 +1169,32 @@ test('#26: action errors during global pause stay visible in #alert across overv
     assert.equal(h.byId.get('notice').hidden, true);
     assert.equal(h.byId.get('alert').hidden, false);
     assert.match(h.byId.get('alert-text').textContent, /cache clear failed/);
+    h.byId.get('who').children[0].dispatch('change', { target: { value: lang === 'ja' ? 'en' : 'ja' } });
+    await h.flush();
+    assert.equal(h.byId.get('alert').hidden, true);
   }
+});
+
+test('#5: a failed jobs refresh after switching languages recovers in the new language', async () => {
+  let calls = 0;
+  const h = createHarness({
+    hash: '#/jobs',
+    fetcher(url) {
+      if (url === '/api/v1/whoami') return Promise.resolve(jsonResp(200, { name: 'op', role: 'operator' }));
+      if (url === '/api/v1/overview') return Promise.resolve(jsonResp(200, emptyOverview()));
+      if (url.startsWith('/api/v1/jobs?')) {
+        return Promise.resolve(++calls === 2 ? jsonResp(503, { message: 'unavailable' }) : jsonResp(200, []));
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+  await h.flush();
+  assert.equal(calls, 1);
+  h.byId.get('who').children[0].dispatch('change', { target: { value: 'ja' } });
+  await h.flush();
+  assert.equal(calls, 2);
+  assert.equal(h.byId.get('notice').dataset.kind, 'offline');
+  await h.advance(5000);
+  assert.equal(calls, 3);
+  assert.match(h.byId.get('main').text, /該当するジョブはありません/);
 });
