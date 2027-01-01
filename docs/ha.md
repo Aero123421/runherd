@@ -42,7 +42,9 @@ before releasing the lock.
 - **Local CLI discovery:** On a standby, `admin.sock` still requires verified local peer credentials and still returns
   `503 not_leader` for every admin endpoint except `GET /api/v1/leader`. Run `runherd leader` (or `runherd leader --json`)
   on either the leader or a standby. `runherd status` (human output), `runherd doctor`, and `runherd service status`
-  also show the hint while preserving `status --json` returning standby error semantics.
+  also show the hint. On a local standby, `status` exits successfully after reporting the role.
+  `status --json` exits with code 1 and leaves stdout empty because the standby has no overview.
+  Use `runherd leader --json` to query the local role in scripts.
 - **Stale and fallback hints:** `lead.info` stores an internal SHA-256 hash of `lead.token` (never exposed over the
   API or CLI). If an older server without `lead.info` support takes over by replacing only `lead.token`, standbys flag
   the hint as **stale** instead of blindly pointing operators at the old host. If no `lead.info` row exists yet (for

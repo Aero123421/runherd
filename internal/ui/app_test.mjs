@@ -853,6 +853,13 @@ test('confirming an action moves focus off the button and keeps polling alive', 
   const bannerResume = h.byId.get('notice').querySelectorAll('button').find(b => b.text === 'Resume');
   assert.ok(bannerResume);
   bannerResume.focus();
+  await h.advance(5000);
+  assert.equal(h.byId.get('notice').querySelector('button'), bannerResume);
+  assert.equal(h.document.activeElement, bannerResume);
+  paused = { by: 'ops', reason: 'scheduled' };
+  await h.advance(5000);
+  assert.match(h.byId.get('notice').text, /scheduled/);
+  assert.equal(h.byId.get('notice').querySelector('button'), bannerResume);
   const bannerClick = bannerResume.dispatch('click');
   await h.flush(2);
   assert.equal(h.ask.open, true);

@@ -305,6 +305,7 @@ function action(label, title, text, call, key, extra) {
 }
 
 function say(text, ...more) {
+  $('notice').dataset.kind = '';
   $('notice').hidden = !text;
   $('notice').replaceChildren(text ?? '', ...more);
 }
@@ -990,13 +991,22 @@ async function banner(mine, signal, overview) {
   const { paused, version } = overview ?? await get('overview', { signal });
   if (mine !== round || signal?.aborted) return;
   $('version').textContent = version;
+  const notice = $('notice');
   if (paused) {
-    say(t('Paused by {0}. Nothing new starts.', paused.by) + (paused.reason ? ` ${t('Reason: {0}', paused.reason)}` : ''),
-      mayAll('operator') ? action(t('Resume'), t('Start jobs again?'), t('Everything that waits starts right away.'), reason => api('POST', 'resume', withReason({}, reason))) : '');
-    $('notice').dataset.kind = 'paused';
-  } else if ($('notice').dataset.kind === 'paused') {
+    const message = t('Paused by {0}. Nothing new starts.', paused.by) + (paused.reason ? ` ${t('Reason: {0}', paused.reason)}` : '');
+    const canResume = mayAll('operator');
+    // Polling must not detach the focused Resume button or interrupt a pending action.
+    if (notice.dataset.kind === 'paused' && Boolean(notice.querySelector('button')) === canResume) {
+      const label = notice.children[0];
+      if (label.textContent !== message) label.textContent = message;
+      return;
+    }
+    say(h('span', {}, message),
+      canResume ? action(t('Resume'), t('Start jobs again?'), t('Everything that waits starts right away.'), reason => api('POST', 'resume', withReason({}, reason))) : '');
+    notice.dataset.kind = 'paused';
+  } else if (notice.dataset.kind === 'paused') {
     say();
-    $('notice').dataset.kind = '';
+    notice.dataset.kind = '';
   }
 }
 
