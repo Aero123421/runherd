@@ -37,24 +37,33 @@ func (c *cli) configCommand() *cobra.Command {
 	}
 	var file string
 	check := command("check server|agent", "Look for mistakes in a configuration file", cobra.ExactArgs(1), func(_ context.Context, args []string) error {
-		if _, err := load(args[0], file); err != nil {
+		loaded, err := load(args[0], file)
+		if err != nil {
 			return err
 		}
+		var warnings []string
+		if cfg, ok := loaded.(config.Server); ok {
+			warnings = serverConfigWarnings(cfg)
+		}
 		path := cmp.Or(file, config.DefaultFile(args[0]))
-		_, err := os.Stat(path)
+		_, err = os.Stat(path)
 		exists := !errors.Is(err, fs.ErrNotExist)
 		res := struct {
-			Role   string `json:"role"`
-			File   string `json:"file"`
-			Exists bool   `json:"exists"`
-			Valid  bool   `json:"valid"`
-		}{args[0], path, exists, true}
+			Role     string   `json:"role"`
+			File     string   `json:"file"`
+			Exists   bool     `json:"exists"`
+			Valid    bool     `json:"valid"`
+			Warnings []string `json:"warnings,omitempty"`
+		}{args[0], path, exists, true, warnings}
 		return c.print(res, func() {
 			if !exists {
 				c.line("There is no %s, so the defaults apply.", path)
-				return
+			} else {
+				c.line("%s is fine.", path)
 			}
-			c.line("%s is fine.", path)
+			for _, w := range warnings {
+				c.line("Warning: %s", w)
+			}
 		})
 	})
 	all := command("show server|agent", "Print effective options with database and proxy credentials hidden", cobra.ExactArgs(1), func(_ context.Context, args []string) error {
@@ -91,6 +100,23 @@ func (c *cli) configCommand() *cobra.Command {
 		cmd.Flags().StringVar(&file, "file", "", "a file somewhere else")
 	}
 	return group("config", "The configuration files on this machine", check, all)
+}
+
+// serverConfigWarnings reports non-fatal operational traps in server.yaml.
+func serverConfigWarnings(cfg config.Server) (out []string) {
+	if cfg.Database != "" {
+		for _, raw := range cfg.URLs {
+			u, err := url.Parse(raw)
+			if err != nil {
+				continue
+			}
+			if isLoopbackHost(u.Hostname()) {
+				out = append(out, "urls contains a loopback address ("+u.Hostname()+") with PostgreSQL HA; co-located agents dialing loopback do not advertise a peer cache URL (port 7444)")
+				break
+			}
+		}
+	}
+	return out
 }
 
 // A database URL may contain credentials both before the host and in the query.
@@ -250,7 +276,11 @@ func (c *cli) runDoctor(ctx context.Context, deps doctorDeps) error {
 		if err == nil {
 			check("it can write to its directories", deps.checkService(ctx, d))
 			if err := deps.answers(ctx); errors.Is(err, client.ErrStandby) {
-				check("it stands by, because another server leads", nil)
+				msg := "it stands by, because another server leads"
+				if summary, ok := standbyLeaderSummary(ctx); ok {
+					msg = "it stands by (" + summary + ")"
+				}
+				check(msg, nil)
 			} else {
 				check("it answers", err)
 			}

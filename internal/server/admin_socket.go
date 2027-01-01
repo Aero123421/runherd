@@ -12,7 +12,6 @@ import (
 
 	"github.com/Aero123421/runherd/internal/api"
 	"github.com/Aero123421/runherd/internal/auth"
-	"github.com/Aero123421/runherd/internal/httpjson"
 )
 
 const (
@@ -100,19 +99,6 @@ func adminSocketHandler(admin http.Handler) http.Handler {
 		}
 		admin.ServeHTTP(w, r)
 	})
-}
-
-// standBy tells people on this machine until ctx ends that another server leads.
-func (s *Server) standBy(ctx context.Context) {
-	l, err := s.listenAdmin(ctx)
-	if err == nil {
-		err = adminServe(ctx, l, &http.Server{Handler: httpjson.Handle(s.log, func(*http.Request) (any, error) {
-			return nil, httpjson.Errorf(api.CodeNotLeader, "another server leads, this one stands by")
-		})})
-	}
-	if err != nil {
-		s.log.Warn("commands on this machine do not work", "error", err)
-	}
 }
 
 // Log the first refused connection on a listener. Otherwise a service

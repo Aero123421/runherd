@@ -44,6 +44,7 @@ type Server struct {
 	http         *http.Client // for everything outside
 	recoveryMode bool
 	recovery     *recoveryState
+	leadInfo     api.LeaderInfo
 
 	// Parts with a file of their own.
 	admin  adminPart
@@ -180,7 +181,8 @@ func (s *Server) Run(ctx context.Context) error {
 	s.log.Info("waiting to lead")
 	waits, leads := context.WithCancel(ctx)
 	var standby sync.WaitGroup
-	lost, release, err := s.db.Lead(ctx, func() {
+	info := s.selfLeaderInfo()
+	lost, release, err := s.db.LeadWithInfo(ctx, info, func() {
 		if s.recoveryMode {
 			s.log.Warn("another server leads this database; stop all other Runherd servers before continuing recovery")
 		} else {
@@ -189,10 +191,11 @@ func (s *Server) Run(ctx context.Context) error {
 		standby.Go(func() { s.standBy(waits) })
 	})
 	leads()
-	standby.Wait() // the leader needs the same socket
+	standby.Wait() // the leader needs the same sockets
 	if err != nil {
 		return err
 	}
+	s.leadInfo = info
 	defer release()
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)

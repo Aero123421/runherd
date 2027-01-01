@@ -75,6 +75,7 @@ func (p *adminPart) routes(s *Server, mux *http.ServeMux) {
 	everywhere := func(pattern string, role api.Role, fn handler) { handle(pattern, s.allow(role, fn)) }
 
 	mux.Handle("GET /api/v1/whoami", httpjson.Handle(s.log, a.whoami))
+	everywhere("GET leader", api.RoleViewer, a.leader)
 	limited("GET overview", api.RoleViewer, a.overview)
 	everywhere("GET machines", api.RoleViewer, a.listMachines)
 	everywhere("GET machines/{machine}", api.RoleViewer, a.showMachine)

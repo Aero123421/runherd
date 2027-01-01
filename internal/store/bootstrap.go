@@ -30,9 +30,10 @@ var installTables = []string{
 	"images",
 }
 
-// StateTraces reports existing installation state outside lead.token (which
-// PostgreSQL leadership writes before bootstrap) and any caller-specified
-// ignoredKV keys. It is read-only so standbys may call it before leading.
+// StateTraces reports existing installation state outside lead.token and
+// lead.info (which PostgreSQL leadership writes before bootstrap) and any
+// caller-specified ignoredKV keys. It is read-only so standbys may call it
+// before leading.
 func (s *Store) StateTraces(ctx context.Context, ignoredKV ...string) ([]string, error) {
 	return s.stateTraces(ctx, s.db, ignoredKV...)
 }
@@ -40,10 +41,10 @@ func (s *Store) StateTraces(ctx context.Context, ignoredKV ...string) ([]string,
 func (s *Store) stateTraces(ctx context.Context, q querier, ignoredKV ...string) ([]string, error) {
 	var traces []string
 
-	excluded := make([]string, 0, len(ignoredKV)+1)
-	excluded = append(excluded, leadTokenKey)
+	excluded := make([]string, 0, len(ignoredKV)+2)
+	excluded = append(excluded, leadTokenKey, leadInfoKey)
 	for _, k := range ignoredKV {
-		if k != "" && k != leadTokenKey && !slices.Contains(excluded, k) {
+		if k != "" && !isReservedLeadKey(k) && !slices.Contains(excluded, k) {
 			excluded = append(excluded, k)
 		}
 	}

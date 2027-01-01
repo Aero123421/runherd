@@ -82,7 +82,7 @@ func (c *cli) root() *cobra.Command {
 		}
 		root.AddCommand(cmds...)
 	}
-	add(groupStart, c.setupCommand(), c.joinCommand(), c.statusCommand(), c.doctorCommand())
+	add(groupStart, c.setupCommand(), c.joinCommand(), c.statusCommand(), c.leaderCommand(), c.doctorCommand())
 	add(groupUse, c.machineCommand(), c.jobCommand(), c.vmCommand(), c.targetCommand(), c.sizeCommand(),
 		c.usageCommand(), c.imageCommand(), c.cacheCommand(), c.pauseCommand(), c.resumeCommand())
 	add(groupAdmin, c.githubCommand(), c.gitlabCommand(), c.tokenCommand(), c.auditCommand(),

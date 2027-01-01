@@ -141,8 +141,15 @@ Then start the server:
 sudo runherd setup --server-only --no-github
 ```
 
-It says that this server stands by, and so do `runherd status`, `runherd service status` and `runherd doctor` there. All
-other commands and the web interface work on the server that leads.
+It says that this server stands by, and so do `runherd status`, `runherd leader`, `runherd service status` and
+`runherd doctor` there. On upgraded servers, `runherd leader` (and `runherd status` in human output) shows the active
+leader recorded in PostgreSQL, flags stale hints if an older peer took over, and notes when the active server is in
+recovery mode. Other commands and the web interface work on the server that leads.
+
+For the web interface, place a load balancer or reverse proxy checking `GET /healthz` on `ui.listen` in front of all
+servers so traffic always routes to the active leader. Without a load balancer, a standby serves a read-only `503`
+standby page on `GET /` with a link to the leader only when the leader's HTTPS origin is allowlisted via `urls` or
+`ui.urls`. See [leader discovery and 2-host co-located setup](ha.md#two-host-co-located-setup).
 
 Machines know every address in `urls` and find the one that leads. The database itself has to be highly available in the
 way you do this for your other systems.

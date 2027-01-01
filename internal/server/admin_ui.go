@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"os"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -26,10 +25,8 @@ func (p *adminPart) openUI(s *Server) (err error) {
 	if s.cfg.UI.Listen == "off" {
 		return nil
 	}
-	address := s.cfg.UI.URL
+	address := uiPublicURL(s.cfg.UI)
 	if s.cfg.UI.Cert != "" {
-		// The default for ui.url does not know that there is a certificate.
-		address = "https://" + strings.TrimPrefix(strings.TrimPrefix(address, "http://"), "https://")
 		p.cert = &uiCertificate{certFile: s.cfg.UI.Cert, keyFile: s.cfg.UI.Key, log: s.log}
 		if u, err := url.Parse(address); err == nil {
 			p.cert.host = u.Hostname()
@@ -42,12 +39,7 @@ func (p *adminPart) openUI(s *Server) (err error) {
 	return err
 }
 
-// ui serves the web interface on an address of its own. Nothing that machines
-// use can be reached there.
-func (p *adminPart) ui(ctx context.Context, s *Server) {
-	if p.web == nil {
-		return
-	}
+func (p *adminPart) uiHandler(s *Server) http.Handler {
 	// Whoever takes over a browser must not get anything that outlives its
 	// session, nor a way into a VM.
 	admin := p.api()
@@ -56,7 +48,24 @@ func (p *adminPart) ui(ctx context.Context, s *Server) {
 			return nil, httpjson.Errorf(api.CodeForbidden, "the web interface does not hand out secrets; use the command line")
 		}))
 	}
-	handler := p.web.Handler(admin, ui.Handler())
+	web := p.web.Handler(admin, ui.Handler())
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Load balancers commonly probe /healthz using the node IP in Host.
+		if isHealthPath(r) {
+			s.serveUIHealth(w, r)
+			return
+		}
+		web.ServeHTTP(w, r)
+	})
+}
+
+// ui serves the web interface on an address of its own. Nothing that machines
+// use can be reached there.
+func (p *adminPart) ui(ctx context.Context, s *Server) {
+	if p.web == nil {
+		return
+	}
+	handler := p.uiHandler(s)
 	p.keep(ctx, s, "web interface", func() (net.Listener, error) {
 		l, err := (&net.ListenConfig{}).Listen(ctx, "tcp", s.cfg.UI.Listen)
 		if err != nil || p.cert == nil {

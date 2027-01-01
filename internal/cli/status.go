@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 
 	"github.com/Aero123421/runherd/internal/api"
 	"github.com/Aero123421/runherd/internal/client"
+	"github.com/Aero123421/runherd/internal/httpjson"
 )
 
 const standsBy = "This server stands by: another one leads, and this one takes over when that one ends."
@@ -27,6 +29,7 @@ func (c *cli) statusCommand() *cobra.Command {
 			if cl.IsLocal() {
 				if !c.json {
 					c.line(standsBy)
+					c.printStandbyLeaderHint(ctx)
 					return c.writeErr
 				}
 				return err
@@ -38,6 +41,109 @@ func (c *cli) statusCommand() *cobra.Command {
 		}
 		return c.print(o, func() { c.overview(o) })
 	})
+}
+
+func (c *cli) leaderCommand() *cobra.Command {
+	return command("leader", "Show whether this server leads and where the active leader is", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+		var st api.LeaderStatus
+		err := c.call(ctx, http.MethodGet, "leader", nil, &st)
+		switch {
+		case err == nil:
+			return c.print(st, func() { c.printLeaderStatus(st) })
+		case errors.Is(err, client.ErrStandby) && !c.json:
+			c.line(standsBy)
+			c.line("This standby server did not report leader details (it may be an older release). Check configured urls or use `runherd login` to reach the leader.")
+			return c.writeErr
+		case httpjson.IsCode(err, api.CodeNotFound) && !c.json:
+			c.line("This server does not expose leader status yet (it may be an older release).")
+			return c.writeErr
+		default:
+			return err
+		}
+	})
+}
+
+func (c *cli) printStandbyLeaderHint(ctx context.Context) {
+	checkCtx, cancel := withCheckTimeout(ctx)
+	defer cancel()
+	var st api.LeaderStatus
+	if err := c.call(checkCtx, http.MethodGet, "leader", nil, &st); err != nil {
+		return
+	}
+	c.printLeaderDetails(st)
+}
+
+func (c *cli) printLeaderStatus(st api.LeaderStatus) {
+	if st.Role == "leader" {
+		c.line("This server leads.")
+	} else {
+		c.line("This server stands by: another one leads.")
+	}
+	c.printLeaderDetails(st)
+}
+
+func (c *cli) printLeaderDetails(st api.LeaderStatus) {
+	if l := st.Leader; l != nil {
+		label := "Leader"
+		if l.Stale {
+			label = "Last recorded leader (stale)"
+		}
+		parts := []string{}
+		if l.Hostname != "" {
+			parts = append(parts, l.Hostname)
+		}
+		if l.Mode != "" && l.Mode != "normal" {
+			parts = append(parts, l.Mode+" mode")
+		}
+		if len(parts) > 0 {
+			c.line("%s: %s", label, strings.Join(parts, " "))
+		} else {
+			c.line("%s: unknown host", label)
+		}
+		if !l.Since.IsZero() {
+			c.line("  Since: %s", l.Since.UTC().Format(time.RFC3339))
+		}
+		if l.APIURL != "" {
+			c.line("  API:   %s", l.APIURL)
+		}
+		if l.UIURL != "" && l.Mode != "recovery" {
+			c.line("  UI:    %s", l.UIURL)
+		}
+	}
+	if st.ProbeFallback != "" {
+		c.line("Note: %s", st.ProbeFallback)
+	}
+	if st.Role == "standby" {
+		c.line("For location-independent CLI access across failover, use `runherd login` (or RUNHERD_ACCESS) with a token from the leader.")
+	}
+}
+
+func standbyLeaderSummary(ctx context.Context) (string, bool) {
+	checkCtx, cancel := withCheckTimeout(ctx)
+	defer cancel()
+	var st api.LeaderStatus
+	if err := client.Local(filepath.Join(client.ServerDir(), client.SocketName)).Do(checkCtx, http.MethodGet, "leader", nil, &st); err != nil {
+		return "", false
+	}
+	if st.Leader == nil {
+		return "", false
+	}
+	if st.Leader.Stale {
+		if st.Leader.Hostname != "" {
+			return "last recorded leader hint for " + st.Leader.Hostname + " is stale", true
+		}
+		return "recorded leader hint is stale", true
+	}
+	if st.Leader.Hostname != "" {
+		if st.Leader.Mode == "recovery" {
+			return st.Leader.Hostname + " leads in recovery mode", true
+		}
+		return st.Leader.Hostname + " leads", true
+	}
+	if st.Leader.Mode == "recovery" {
+		return "another server leads in recovery mode", true
+	}
+	return "", false
 }
 
 func (c *cli) overview(o api.Overview) {

@@ -102,8 +102,8 @@ func (s *Store) ActivateImage(ctx context.Context, id string) (*Image, error) {
 // updates the named key-value entry in the same transaction. A nil value deletes
 // the key.
 func (s *Store) ActivateImageWithKV(ctx context.Context, id, key string, value []byte) (*Image, error) {
-	if key == leadTokenKey {
-		return nil, fmt.Errorf("key %q is reserved", leadTokenKey)
+	if isReservedLeadKey(key) {
+		return nil, fmt.Errorf("key %q is reserved", key)
 	}
 	return s.activateImage(ctx, id, func(q querier) error {
 		if value == nil {

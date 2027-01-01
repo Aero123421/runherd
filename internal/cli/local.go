@@ -649,7 +649,11 @@ func (c *cli) serviceCommand() *cobra.Command {
 			if s.Installed {
 				if r == service.Server && errors.Is(answers(ctx), client.ErrStandby) {
 					e.Standby = true
-					e.Detail += ", stands by because another server leads"
+					if summary, ok := standbyLeaderSummary(ctx); ok {
+						e.Detail += ", stands by (" + summary + ")"
+					} else {
+						e.Detail += ", stands by because another server leads"
+					}
 				}
 				e.Log = serviceLogs(r)
 			}
@@ -877,7 +881,13 @@ func (c *cli) runSetup(ctx context.Context, s share, o github.ConnectOptions, se
 	}
 	if err := deps.setupServer(ctx); errors.Is(err, client.ErrStandby) {
 		return c.print(setupResult{Server: "standby", Standby: true}, func() {
-			c.line(standsBy + "\nOn the one that leads, `runherd machine add` adds machines, and `runherd github connect` connects GitHub.")
+			c.line(standsBy)
+			c.printStandbyLeaderHint(ctx)
+			if serverOnly {
+				c.line("On the one that leads, `runherd machine add` adds machines, and `runherd github connect` connects GitHub.")
+			} else {
+				c.line("To co-locate an agent on this standby host: run `runherd machine add` on the leader, then run `runherd agent --join <token>` here (and `runherd github connect` on the leader if needed).")
+			}
 		})
 	} else if err != nil {
 		return err

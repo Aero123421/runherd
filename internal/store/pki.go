@@ -49,8 +49,8 @@ func (s *Store) PutValuesIfAbsent(ctx context.Context, values map[string][]byte)
 	}
 	keys := make([]string, 0, len(values))
 	for k, v := range values {
-		if k == leadTokenKey {
-			return fmt.Errorf("key %q is reserved", leadTokenKey)
+		if isReservedLeadKey(k) {
+			return fmt.Errorf("key %q is reserved", k)
 		}
 		if v == nil {
 			return fmt.Errorf("key %q value must not be nil", k)

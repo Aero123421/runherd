@@ -642,7 +642,7 @@ func TestAdminBrowser(t *testing.T) {
 		{"loopback v6", "GET", "/api/v1/whoami", host("[::1]" + port), 401},
 		{"machines", "POST", "/agent/v1/enroll", nil, 404},
 		{"machines, with dots", "POST", "/api/v1/%2e%2e/%2e%2e/agent/v1/enroll", nil, 404},
-		{"health", "GET", "/healthz", nil, 404},
+		{"health", "GET", "/healthz", nil, 200},
 		{"nothing", "GET", "/api/v1/none", nil, 404},
 		// What would outlast the session is only for the command line.
 		{"a token", "POST", "/api/v1/tokens", nil, 403},

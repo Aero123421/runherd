@@ -287,6 +287,28 @@ type WhoAmI struct {
 	Room  Resources `json:"room,omitzero"`
 }
 
+// LeaderInfo describes the server that last claimed leadership on a shared
+// database. It is an advisory hint, not a fencing lock: the database lock and
+// lead.token remain authoritative.
+type LeaderInfo struct {
+	Hostname string    `json:"hostname,omitempty"`
+	APIURL   string    `json:"api_url,omitempty"`
+	UIURL    string    `json:"ui_url,omitempty"`
+	Mode     string    `json:"mode,omitempty"` // "normal" or "recovery"
+	Since    time.Time `json:"since,omitzero"`
+	// Stale is true when the recorded leader metadata does not match the
+	// current fencing token (for example after an older server took over).
+	Stale bool `json:"stale,omitempty"`
+}
+
+// LeaderStatus reports whether this server leads and, when it stands by, what
+// the shared database says about the active leader.
+type LeaderStatus struct {
+	Role          string      `json:"role"` // "leader" or "standby"
+	Leader        *LeaderInfo `json:"leader,omitempty"`
+	ProbeFallback string      `json:"probe_fallback,omitempty"`
+}
+
 // PurgeResponse says how much was dropped.
 type PurgeResponse struct {
 	Entries int64 `json:"entries"`

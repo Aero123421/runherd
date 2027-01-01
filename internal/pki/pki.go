@@ -132,7 +132,7 @@ func Open(ctx context.Context, s *store.Store, box *secrets.Box) (*CA, error) {
 // so missing or tampered state is never silently recreated.
 func OpenWith(ctx context.Context, s *store.Store, box *secrets.Box, initial map[string][]byte) (*CA, error) {
 	for k, v := range initial {
-		if k == "" || k == keyCA || k == keySigning || k == keyInitialized || k == "lead.token" {
+		if k == "" || k == keyCA || k == keySigning || k == keyInitialized || k == "lead.token" || k == "lead.info" {
 			return nil, fmt.Errorf("initial key %q is reserved", k)
 		}
 		if v == nil {

@@ -29,6 +29,124 @@ On a standby, local `runherd status` reports that role. With a remote access tok
 the configured servers and needs a response from the leader to report success. If some endpoints are
 unreachable, check their connection errors even if another server has replied that it is standing by.
 
+## Leader discovery and UI routing
+
+Runherd intentionally keeps standbys thin: they do **not** proxy admin writes, forward `admin.sock` peer credentials,
+or run an embedded consensus database in place of PostgreSQL.
+
+When an upgraded server claims leadership on PostgreSQL, it atomically updates both `lead.token` (authoritative fence)
+and `lead.info` (non-secret advisory metadata: hostname, matched API URL, UI URL, mode and start time) inside one
+transaction while holding `lockLead`. On clean shutdown (when leadership has not been lost), it clears `lead.info`
+before releasing the lock.
+
+- **Local CLI discovery:** On a standby, `admin.sock` still requires verified local peer credentials and still returns
+  `503 not_leader` for every admin endpoint except `GET /api/v1/leader`. Run `runherd leader` (or `runherd leader --json`)
+  on either the leader or a standby. `runherd status` (human output), `runherd doctor`, and `runherd service status`
+  also show the hint while preserving `status --json` returning standby error semantics.
+- **Stale and fallback hints:** `lead.info` stores an internal SHA-256 hash of `lead.token` (never exposed over the
+  API or CLI). If an older server without `lead.info` support takes over by replacing only `lead.token`, standbys flag
+  the hint as **stale** instead of blindly pointing operators at the old host. If no `lead.info` row exists yet (for
+  example when an older server leads or a leader is still starting), `runherd leader` explains the fallback and points
+  you to the configured `urls` or `runherd login`.
+- **Recovery mode:** A foreground `--recovery` server records `mode: "recovery"` with an empty `ui_url` so standbys
+  report recovery mode and never link browsers to it as if it were the normal web interface.
+- **Web UI readiness (`GET /healthz`):** On `ui.listen`, the leader serves unauthenticated `GET`/`HEAD /healthz`
+  returning `200 ok` (after checking `lead.token`) and `503 not_leader` if leadership was lost or the database check
+  fails (`503 unavailable`). A standby also binds `ui.listen` (when not `"off"` and not in recovery mode) and serves
+  `503 not_leader` on `/healthz`. `/healthz` accepts IP `Host` headers so load balancers and Kubernetes probes work
+  without spoofing `ui.url`.
+- **Direct standby page (no load balancer):** A standby's `ui.listen` serves a minimal `503` HTML page on `GET /`
+  (never forwarding writes, `/api/v1/*`, or `/auth/*`). It renders a clickable HTTPS link to the leader **only** when
+  the hint is fresh, not in recovery mode, and its origin matches `ui.urls` or an `https://` hostname in `urls`.
+  With OIDC SSO, prefer a single shared `ui.url` behind a load balancer checking `/healthz`; per-host `ui.url`s require
+  registering every server's `/auth/callback` at the identity provider and signing in again after failover.
+- **Older peers:** Older standbys return `503 not_leader` for `GET /api/v1/leader`, and older leaders return `404`.
+  `runherd leader` handles both cleanly and `runherd status` falls back to its existing standby message.
+
+## Two-host co-located setup
+
+Two always-on Linux runner machines (`rh1` and `rh2`) can each run both `runherd-server` and `runherd-agent` against
+an external PostgreSQL primary. This avoids dedicated server-only hosts while preserving automatic server failover.
+Runherd does not bundle an embedded Raft/SQLite HA store; if you run SQLite without PostgreSQL, use scheduled backups
+and [recovery with live agents](#recover-with-live-agents) for cold DR.
+
+1. **Prepare PostgreSQL and a shared master key.** Create a dedicated database/role reachable from both hosts over TLS
+   and keep the same master key on both hosts (either via `master_key.command` or copying `master.key` from `rh1` to
+   `rh2` with mode `0600` under `/var/lib/runherd/server/`).
+2. **Write `server.yaml` on both hosts.** Always use **non-loopback** addresses in `urls` (if a co-located agent dials
+   `127.0.0.1` or `localhost`, it will not advertise a peer cache URL on port `7444`; `runherd config check server`
+   warns about this).
+
+   ```yaml
+   # server.yaml (same database, master_key and urls on rh1 and rh2)
+   urls:
+     - https://rh1.example.com:7443
+     - https://rh2.example.com:7443
+   database: postgres://runherd@db.example.com/runherd?sslmode=verify-full
+   database_password_file: /etc/runherd/db-password
+   ui:
+     listen: 0.0.0.0:7480
+     url: https://runherd.example.com   # shared LB URL (recommended for OIDC)
+   auth:
+     trusted_proxies: [10.0.0.10/32]   # replace with your LB IP/CIDR
+   ```
+
+   If you skip a load balancer and open each host directly over HTTPS instead, give each host its own `ui.url` (for
+   example `https://rh1.example.com` on `rh1` and `https://rh2.example.com` on `rh2`), set `ui.cert`/`ui.key` on both,
+   and list both origins under `ui.urls` so standby pages render a verified leader link.
+
+   With a reverse proxy (for example Caddy, nginx or HAProxy), point the health check at `GET /healthz` on port `7480`
+   over the server's private address:
+
+   ```text
+   backend runherd_ui
+     option httpchk GET /healthz
+     http-check expect status 200
+     server rh1 10.0.0.11:7480 check inter 2s fall 2 rise 2
+     server rh2 10.0.0.12:7480 check inter 2s fall 2 rise 2
+   ```
+
+3. **Set up `rh1` (first server + co-located agent).**
+
+   ```bash
+   sudo runherd config check server
+   sudo runherd setup
+   ```
+
+   Wait until `sudo runherd leader` reports `This server leads.` and `sudo runherd status` shows `rh1` online. Create a
+   join token for `rh2`'s agent and (optionally) a remote CLI token so your laptop fails over across `urls`:
+
+   ```bash
+   sudo runherd machine add
+   sudo runherd token create ops --role admin --valid 90d
+   ```
+
+4. **Set up `rh2` (standby server + co-located agent).** Copy the same `server.yaml`, database password file and
+   `master.key` (if file-based), then start the standby server:
+
+   ```bash
+   sudo runherd config check server
+   sudo runherd setup --server-only --no-github
+   sudo runherd leader
+   ```
+
+   `runherd leader` on `rh2` confirms it stands by and names `rh1` as the active leader. Now join `rh2`'s co-located
+   agent using the token from step 3 (make sure `runherd-agent` uses non-loopback `urls` so port `7444` peer cache
+   serving works):
+
+   ```bash
+   sudo runherd agent --join -
+   sudo runherd doctor
+   ```
+
+   `runherd-server` runs as user `runherd` (`system.slice`) on ports `7443`/`7480`, and `runherd-agent` runs in
+   `runherd.slice` on ports `7444`/`7470` with its own data directory and logs.
+
+5. **Verify failover.** Stop `runherd-server` on `rh1` (`sudo runherd service stop server`): running GitHub jobs on
+   both hosts continue. Within seconds, `sudo runherd leader` on `rh2` reports `This server leads.`, and the load
+   balancer stops routing to `rh1` (`503`) and routes to `rh2` (`200`). Start `runherd-server` back up on `rh1` and
+   confirm `sudo runherd leader` on `rh1` now points to `rh2`.
+
 ## Upgrades
 
 Back up the database and keep the matching master key and configuration separately. For SQLite, stop and

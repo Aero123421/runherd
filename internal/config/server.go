@@ -83,10 +83,11 @@ type KeySource struct {
 // UI is the web interface. It has its own listener, so that it can stay on this
 // machine while the rest is reachable.
 type UI struct {
-	Listen string `yaml:"listen,omitempty"` // "off" disables it
-	URL    string `yaml:"url,omitempty"`    // how browsers reach it
-	Cert   string `yaml:"cert,omitempty"`
-	Key    string `yaml:"key,omitempty"`
+	Listen string   `yaml:"listen,omitempty"` // "off" disables it
+	URL    string   `yaml:"url,omitempty"`    // how browsers reach it
+	URLs   []string `yaml:"urls,omitempty"`   // optional allowlisted peer UI origins for standby links
+	Cert   string   `yaml:"cert,omitempty"`
+	Key    string   `yaml:"key,omitempty"`
 }
 
 // GitHub is one GitHub App. Every account it is installed on becomes a target.
@@ -625,6 +626,9 @@ func (c *Server) Finish() error {
 	if c.UI.URL != "" {
 		c.UI.URL = strings.TrimRight(c.UI.URL, "/")
 	}
+	for i, u := range c.UI.URLs {
+		c.UI.URLs[i] = strings.TrimRight(u, "/")
+	}
 	for i := range c.GitHub {
 		c.GitHub[i].URL = strings.TrimRight(c.GitHub[i].URL, "/")
 	}
@@ -776,6 +780,11 @@ func (c *Server) validate() error {
 		}
 		if (c.UI.Cert == "") != (c.UI.Key == "") {
 			bad("ui: set both cert and key, or neither")
+		}
+		for i, raw := range c.UI.URLs {
+			if _, err := parseOriginURL(raw, false); err != nil {
+				bad("ui.urls[%d]: %q must look like https://runherd-1.example.com, without a path (%v)", i, redactURL(raw), err)
+			}
 		}
 		if listenErr == nil {
 			host, _, _ := net.SplitHostPort(c.UI.Listen)

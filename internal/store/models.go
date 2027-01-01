@@ -198,8 +198,8 @@ func (s *Store) Get(ctx context.Context, key string) ([]byte, error) {
 
 // Set stores a value. A nil value deletes it.
 func (s *Store) Set(ctx context.Context, key string, value []byte) error {
-	if key == leadTokenKey {
-		return fmt.Errorf("key %q is reserved", leadTokenKey)
+	if isReservedLeadKey(key) {
+		return fmt.Errorf("key %q is reserved", key)
 	}
 	if value == nil {
 		_, err := s.exec(ctx, s.sql("DELETE FROM kv WHERE id = ?"), key)
@@ -212,7 +212,7 @@ func (s *Store) Set(ctx context.Context, key string, value []byte) error {
 // CompareAndSet replaces a value only if the previous bytes still match.
 // A nil previous value requires the key to be absent.
 func (s *Store) CompareAndSet(ctx context.Context, key string, previous, value []byte) (bool, error) {
-	if key == leadTokenKey || value == nil {
+	if isReservedLeadKey(key) || value == nil {
 		return false, fmt.Errorf("cannot replace value for %q", key)
 	}
 	var res sql.Result

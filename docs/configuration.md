@@ -271,6 +271,9 @@ web interface opens with `runherd ui`. [enterprise.md](enterprise.md) shows how 
 ui:
   listen: 127.0.0.1:7480            # "off" turns it off
   url: http://localhost:7480        # how browsers reach it
+  urls:                             # example. Allowlisted HTTPS peer UI origins shown on standby pages.
+    - https://runherd-1.example.com
+    - https://runherd-2.example.com
   cert: /etc/runherd/ui.crt         # example. Needed for any address other than localhost,
   key: /etc/runherd/ui.key          # example. unless a proxy with TLS is in front.
 

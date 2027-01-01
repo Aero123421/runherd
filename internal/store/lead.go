@@ -2,7 +2,10 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -24,8 +27,40 @@ const (
 	lockLead         = 0x7268657200000001
 	lockMigrate      = 0x7268657200000002
 	leadTokenKey     = "lead.token"
+	leadInfoKey      = "lead.info"
 	connCloseTimeout = 2 * time.Second
 )
+
+func isReservedLeadKey(key string) bool {
+	return key == leadTokenKey || key == leadInfoKey
+}
+
+// storedLeadInfo keeps non-secret advisory leader metadata alongside an
+// internal hash of lead.token so standbys can detect stale hints left behind
+// after an older server replaces lead.token without updating lead.info.
+type storedLeadInfo struct {
+	api.LeaderInfo
+	TokenHash string `json:"token_hash,omitempty"`
+}
+
+func hashLeadToken(token []byte) string {
+	sum := sha256.Sum256(token)
+	return hex.EncodeToString(sum[:])
+}
+
+func hasLeaderInfo(info api.LeaderInfo) bool {
+	return info.Hostname != "" || info.APIURL != "" || info.UIURL != "" || info.Mode != "" || !info.Since.IsZero()
+}
+
+func parseLeadInfo(rawInfo, currentToken []byte) (api.LeaderInfo, error) {
+	var stored storedLeadInfo
+	if err := json.Unmarshal(rawInfo, &stored); err != nil {
+		return api.LeaderInfo{}, fmt.Errorf("decode %s: %w", leadInfoKey, err)
+	}
+	info := stored.LeaderInfo
+	info.Stale = len(currentToken) == 0 || stored.TokenHash == "" || stored.TokenHash != hashLeadToken(currentToken)
+	return info, nil
+}
 
 type leadState struct {
 	token []byte
@@ -68,15 +103,49 @@ func setKeepalives(ctx context.Context, conn *pgx.Conn) error {
 	return nil
 }
 
-// claimLead writes a fresh opaque fencing token while holding lockLead.
+// claimLead writes a fresh opaque fencing token while holding lockLead, and
+// atomically updates (or clears) the advisory lead.info entry in the same
+// transaction so standbys never observe a mismatched token/info pair.
 // Updating the non-key value column conflicts with FOR SHARE (not FOR KEY SHARE),
 // so it waits for any in-flight fenced write from a previous leader to finish.
-func claimLead(ctx context.Context, conn *pgx.Conn) ([]byte, error) {
+func claimLead(ctx context.Context, conn *pgx.Conn, info api.LeaderInfo) ([]byte, error) {
 	token := []byte(id.Secret())
-	if _, err := conn.Exec(ctx,
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx,
 		"INSERT INTO kv (id, value) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET value = EXCLUDED.value",
 		leadTokenKey, token,
 	); err != nil {
+		return nil, err
+	}
+	if hasLeaderInfo(info) {
+		clean := info
+		clean.Stale = false
+		if clean.Since.IsZero() {
+			clean.Since = time.Now().UTC()
+		}
+		raw, err := json.Marshal(storedLeadInfo{
+			LeaderInfo: clean,
+			TokenHash:  hashLeadToken(token),
+		})
+		if err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(ctx,
+			"INSERT INTO kv (id, value) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET value = EXCLUDED.value",
+			leadInfoKey, raw,
+		); err != nil {
+			return nil, err
+		}
+	} else {
+		if _, err := tx.Exec(ctx, "DELETE FROM kv WHERE id = $1", leadInfoKey); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 	return token, nil
@@ -128,11 +197,45 @@ func (s *Store) CheckLead(ctx context.Context) error {
 	return err
 }
 
+// LeadInfo reads the advisory leader metadata from a shared PostgreSQL database
+// in a single read-only snapshot alongside lead.token. It marks Stale when the
+// recorded token hash does not match the current fencing token (for example
+// after an older server took over). SQLite stores return (zero, false, nil).
+func (s *Store) LeadInfo(ctx context.Context) (api.LeaderInfo, bool, error) {
+	if !s.postgres {
+		return api.LeaderInfo{}, false, nil
+	}
+	t, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return api.LeaderInfo{}, false, err
+	}
+	defer t.Rollback()
+	vals, err := s.getValues(ctx, t, leadTokenKey, leadInfoKey)
+	if err != nil {
+		return api.LeaderInfo{}, false, err
+	}
+	rawInfo, ok := vals[leadInfoKey]
+	if !ok || len(rawInfo) == 0 {
+		return api.LeaderInfo{}, false, nil
+	}
+	info, err := parseLeadInfo(rawInfo, vals[leadTokenKey])
+	if err != nil {
+		return api.LeaderInfo{}, false, err
+	}
+	return info, true, nil
+}
+
 // Lead waits until this process is the only active server on the database, and
 // calls standby when another one leads. The returned channel closes when that is no
 // longer certain; the caller must then stop at once, best by exiting. GitHub adds a
 // second line of defence: it keeps one message session per scale set.
 func (s *Store) Lead(ctx context.Context, standby func()) (lost <-chan struct{}, release func(), err error) {
+	return s.LeadWithInfo(ctx, api.LeaderInfo{}, standby)
+}
+
+// LeadWithInfo is like Lead and records non-secret advisory metadata in
+// lead.info atomically alongside lead.token while holding lockLead.
+func (s *Store) LeadWithInfo(ctx context.Context, info api.LeaderInfo, standby func()) (lost <-chan struct{}, release func(), err error) {
 	if !s.postgres {
 		unlock, err := lockFile(ctx, s.path+".lock")
 		if err != nil {
@@ -169,7 +272,7 @@ func (s *Store) Lead(ctx context.Context, standby func()) (lost <-chan struct{},
 		case <-time.After(2 * time.Second):
 		}
 	}
-	token, err := claimLead(ctx, conn)
+	token, err := claimLead(ctx, conn, info)
 	if err != nil {
 		closeConn(conn)
 		return nil, nil, fmt.Errorf("claim lead token: %w", err)
@@ -198,9 +301,16 @@ func (s *Store) Lead(ctx context.Context, standby func()) (lost <-chan struct{},
 	var once sync.Once
 	return ls.gone, func() {
 		once.Do(func() {
-			s.lead.CompareAndSwap(ls, lostLeadState)
+			wasCurrent := s.lead.CompareAndSwap(ls, lostLeadState)
 			stop()
 			<-done
+			if wasCurrent && hasLeaderInfo(info) {
+				// Clear only while we still believe we hold lockLead so a clean
+				// shutdown never leaves a stale pointer and never races a successor.
+				ctx, cancel := context.WithTimeout(context.Background(), connCloseTimeout)
+				_, _ = conn.Exec(ctx, "DELETE FROM kv WHERE id = $1", leadInfoKey)
+				cancel()
+			}
 			closeConn(conn)
 		})
 	}, nil
