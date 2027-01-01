@@ -47,6 +47,21 @@ func TestRecoveryIncompleteToCompleteAfterCompleteRoutineLimit(t *testing.T) {
 		}
 	}
 
+	t.Run("unknown agent returns to a complete inventory", func(t *testing.T) {
+		var logs syncBuffer
+		rs := newState(&logs)
+		report := func(req api.SyncRequest) { rs.observeSync("agt-u", nil, "unknown", "2", req) }
+		for i := range recoveryMaxLogUpdates + 2 {
+			report(completeReq(fmt.Sprintf("host-%d", i)))
+		}
+		report(api.SyncRequest{InventoryIncomplete: true})
+		report(completeReq("host-final"))
+		report(completeReq("host-final"))
+		if got := strings.Count(logs.String(), "inventory_transition=incomplete_to_complete"); got != 1 {
+			t.Fatalf("got %d completion transitions, want 1", got)
+		}
+	})
+
 	for _, count := range []int{14, 15, 16, 17} {
 		t.Run(fmt.Sprintf("complete_updates_%d_then_incomplete_then_complete", count), func(t *testing.T) {
 			var logs syncBuffer
