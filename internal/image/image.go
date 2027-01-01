@@ -3,7 +3,6 @@
 package image
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -276,50 +275,13 @@ func (m *Manager) wanted(name string) *api.ImageSpec {
 	return nil
 }
 
-func compareBlobSource(a, b api.BlobSource) int {
-	boolInt := func(v bool) int {
-		if v {
-			return 1
-		}
-		return 0
-	}
-	return cmp.Or(
-		cmp.Compare(a.Agent, b.Agent),
-		cmp.Compare(a.URL, b.URL),
-		cmp.Compare(a.Tier, b.Tier),
-		cmp.Compare(a.Mode, b.Mode),
-		cmp.Compare(boolInt(a.SameSubnet), boolInt(b.SameSubnet)),
-		cmp.Compare(boolInt(a.Partial), boolInt(b.Partial)),
-	)
-}
-
-// sameBlobSources reports whether a and b contain the same sources, ignoring
-// volatile LoadPct hints and slice ordering.
-func sameBlobSources(a, b []api.BlobSource) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	if len(a) == 0 {
-		return true
-	}
-	norm := func(in []api.BlobSource) []api.BlobSource {
-		out := slices.Clone(in)
-		for i := range out {
-			out[i].LoadPct = 0
-		}
-		slices.SortFunc(out, compareBlobSource)
-		return out
-	}
-	return slices.Equal(norm(a), norm(b))
-}
-
 func sameImageSpecs(a, b []api.ImageSpec) bool {
 	if len(a) != len(b) {
 		return false
 	}
 	for i := range a {
 		x, y := a[i], b[i]
-		if !sameBlobSources(x.Sources, y.Sources) {
+		if !api.SameBlobSources(x.Sources, y.Sources) {
 			return false
 		}
 		x.Sources, y.Sources = nil, nil
@@ -362,7 +324,7 @@ func (m *Manager) Want(s api.AgentSettings) {
 		}
 		if spec == nil {
 			delete(m.images, name)
-		} else if spec.Digest != before.Digest || spec.Signature != before.Signature || !sameBlobSources(spec.Sources, before.Sources) {
+		} else if spec.Digest != before.Digest || spec.Signature != before.Signature || !api.SameBlobSources(spec.Sources, before.Sources) {
 			i.fails, i.retry = 0, time.Time{} // what failed may work now
 			if i.phase != "building" {
 				i.phase, i.message = "", ""

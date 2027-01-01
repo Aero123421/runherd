@@ -54,6 +54,27 @@ type BlobSource struct {
 	Partial    bool   `json:"partial,omitempty"`
 }
 
+// SameBlobSources compares transfer plans without restarting work for
+// changes in peer load or preference order.
+func SameBlobSources(a, b []BlobSource) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	counts := make(map[BlobSource]int, len(a))
+	for _, src := range a {
+		src.LoadPct = 0
+		counts[src]++
+	}
+	for _, src := range b {
+		src.LoadPct = 0
+		if counts[src] == 0 {
+			return false
+		}
+		counts[src]--
+	}
+	return true
+}
+
 // CacheLookupRequest finds an entry for a running GitHub job.
 type CacheLookupRequest struct {
 	Instance     string    `json:"instance"`
