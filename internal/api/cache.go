@@ -42,11 +42,16 @@ type CacheEntry struct {
 	UsedAt    time.Time         `json:"used_at"`
 }
 
-// BlobSource is another machine that has a blob.
+// BlobSource is another machine that has a blob (or verified chunks of it while
+// a swarm transfer is in flight).
 type BlobSource struct {
-	Agent string `json:"agent"`
-	URL   string `json:"url"`
-	Tier  string `json:"tier"`
+	Agent      string `json:"agent"`
+	URL        string `json:"url"`
+	Tier       string `json:"tier"`
+	Mode       string `json:"mode,omitempty"`
+	SameSubnet bool   `json:"same_subnet,omitempty"`
+	LoadPct    int    `json:"load_pct,omitempty"`
+	Partial    bool   `json:"partial,omitempty"`
 }
 
 // CacheLookupRequest finds an entry for a running GitHub job.
