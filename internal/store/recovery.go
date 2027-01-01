@@ -65,7 +65,8 @@ func requiredRecoveryTables(version int) []schemaTable {
 
 // OpenExisting opens an already-initialized SQLite or PostgreSQL database
 // without creating a file, changing the SQLite journal mode, or running
-// migrations. It is intended for explicit recovery mode.
+// migrations. For SQLite it also verifies integrity with PRAGMA quick_check.
+// It is intended for explicit recovery mode.
 func OpenExisting(ctx context.Context, address, path string) (*Store, error) {
 	return openStore(ctx, address, path, openRecovery)
 }

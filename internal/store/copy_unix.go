@@ -53,11 +53,18 @@ func syncDir(dir string) error {
 }
 
 func linkNoReplace(from, to string) error {
+	fromInfo, err := os.Lstat(from)
+	if err != nil {
+		return err
+	}
 	if err := os.Link(from, to); err != nil {
 		return err
 	}
 	if err := os.Remove(from); err != nil {
-		return fmt.Errorf("remove staging link after publishing %s: %w", to, err)
+		if rmErr := removeStagedMatch(fromInfo, to); rmErr != nil {
+			return fmt.Errorf("remove staging link after publishing %s: %w", to, errors.Join(err, rmErr))
+		}
+		return fmt.Errorf("remove staging link for %s (destination rolled back): %w", to, err)
 	}
 	return nil
 }

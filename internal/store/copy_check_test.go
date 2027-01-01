@@ -574,3 +574,147 @@ func TestVerifySnapshot(t *testing.T) {
 		}
 	})
 }
+
+func TestValidateWindowsPath(t *testing.T) {
+	valid := []string{
+		`C:\dir\snap.db`,
+		`C:/dir/snap.db`,
+		`C:snap.db`,
+		`\\server\share\dir\snap.db`,
+		`\\?\C:\dir\snap.db`,
+		`\\?\UNC\server\share\dir\snap.db`,
+		`C:\dir\.\snap.db`,
+		`C:\dir\..\snap.db`,
+		`dir\snap.db`,
+		`snap.db`,
+		`C:\dir\console.db`,
+		`C:\dir\null.db`,
+		`C:\dir\com10.db`,
+		`C:\dir\lpt0.db`,
+		`C:\dir\runherd.db`,
+		`C:\dir\my.con.db`,
+	}
+	for _, p := range valid {
+		if err := validateWindowsPath("copy", p); err != nil {
+			t.Errorf("validateWindowsPath(%q) = %v, want nil", p, err)
+		}
+	}
+
+	invalid := []string{
+		`C:\dir\snap.db.`,
+		`C:\dir\snap.db `,
+		"C:\\dir\\snap.db\t",
+		`C:\dir\runherd.db-wal.`,
+		`C:\dir\runherd.db-wal `,
+		`C:\dir\runherd.db-shm.`,
+		`C:\dir\runherd.db-journal `,
+		`C:\dir\snap.db:stream`,
+		`C:\dir\snap.db::$DATA`,
+		`C:\dir\dir:ads\snap.db`,
+		`C:\dir\sub.\snap.db`,
+		`C:\dir\sub \snap.db`,
+		`C:\dir\.. \snap.db`,
+		`C:\dir\...\snap.db`,
+		`\\?\C:\dir\snap.db.`,
+		`\\?\C:\dir\snap.db `,
+		`\\?\UNC\server\share\dir\snap.db.`,
+		`C:\dir\CON`,
+		`C:\dir\con.db`,
+		`C:\dir\NUL.sqlite`,
+		`C:\dir\PRN`,
+		`C:\dir\AUX.db`,
+		`C:\dir\COM1.db`,
+		`C:\dir\COM9.db`,
+		`C:\dir\LPT1.db`,
+		`C:\dir\LPT9.db`,
+		`C:\dir\con .db`,
+		`CON`,
+		`snap.db.`,
+		`\\.\NUL`,
+		`\\.\C:\dir\snap.db`,
+		`\\?\pipe\foo`,
+		`\\?\GLOBALROOT\Device\Harddisk0\snap.db`,
+		`\\server`,
+		`\\server\share:ads\snap.db`,
+	}
+	for _, p := range invalid {
+		if err := validateWindowsPath("copy", p); !errors.Is(err, os.ErrInvalid) {
+			t.Errorf("validateWindowsPath(%q) = %v, want os.ErrInvalid", p, err)
+		}
+	}
+
+	if got := normalizeWindowsName("runherd.db-wal. "); got != "runherd.db-wal" {
+		t.Errorf("normalizeWindowsName trailing dot/space = %q, want runherd.db-wal", got)
+	}
+	if got := normalizeWindowsName("runherd.db-wal::$DATA"); got != "runherd.db-wal" {
+		t.Errorf("normalizeWindowsName ADS = %q, want runherd.db-wal", got)
+	}
+}
+
+func TestPublishCheckedRollbackOnRacingSidecar(t *testing.T) {
+	t.Run("rolls_back_on_sidecar_created_during_publish", func(t *testing.T) {
+		dir := t.TempDir()
+		tmp := filepath.Join(dir, "snapshot.db")
+		dst := filepath.Join(dir, "snap.db")
+		if err := os.WriteFile(tmp, []byte("snapshot"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		err := publishChecked(dst, tmp, dir, dst, func(from, to string) error {
+			if err := os.Rename(from, to); err != nil {
+				return err
+			}
+			// Simulate a conflicting sidecar appearing between pre-check and publish completion.
+			return os.WriteFile(to+"-wal", []byte("stale-wal"), 0o600)
+		})
+		if !errors.Is(err, os.ErrExist) {
+			t.Fatalf("publishChecked = %v, want os.ErrExist", err)
+		}
+		if _, lerr := os.Lstat(dst); !errors.Is(lerr, os.ErrNotExist) {
+			t.Fatalf("dst was not rolled back after sidecar conflict: %v", lerr)
+		}
+		if got, rerr := os.ReadFile(dst + "-wal"); rerr != nil || string(got) != "stale-wal" {
+			t.Fatalf("sidecar changed: %q, %v", got, rerr)
+		}
+	})
+
+	t.Run("succeeds_without_sidecars", func(t *testing.T) {
+		dir := t.TempDir()
+		tmp := filepath.Join(dir, "snapshot.db")
+		dst := filepath.Join(dir, "snap.db")
+		if err := os.WriteFile(tmp, []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := publishChecked(dst, tmp, dir, dst, publishNoReplace); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(dst)
+		if err != nil || string(got) != "ok" {
+			t.Fatalf("dst = %q, %v", got, err)
+		}
+	})
+
+	t.Run("removeStagedMatch_preserves_different_file", func(t *testing.T) {
+		dir := t.TempDir()
+		staged := filepath.Join(dir, "staged.db")
+		other := filepath.Join(dir, "other.db")
+		if err := os.WriteFile(staged, []byte("staged"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(other, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		wantInfo, err := os.Lstat(staged)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := removeStagedMatch(wantInfo, other); err == nil {
+			t.Fatal("expected error when target file does not match staged file")
+		}
+		if got, err := os.ReadFile(other); err != nil || string(got) != "keep" {
+			t.Fatalf("unrelated file changed or removed: %q, %v", got, err)
+		}
+		if err := removeStagedMatch(wantInfo, filepath.Join(dir, "missing.db")); err != nil {
+			t.Fatalf("missing file returned error: %v", err)
+		}
+	})
+}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -111,8 +112,15 @@ func TestLinkNoReplace(t *testing.T) {
 		t.Cleanup(func() { _ = os.Chmod(sub, 0o700) })
 
 		to := filepath.Join(dir, "to")
-		if err := linkNoReplace(from, to); err == nil {
+		err := linkNoReplace(from, to)
+		if err == nil {
 			t.Fatal("expected error when staging link cannot be removed")
+		}
+		if !strings.Contains(err.Error(), "rolled back") {
+			t.Errorf("error = %q, want mention of rollback", err.Error())
+		}
+		if _, lerr := os.Lstat(to); !errors.Is(lerr, os.ErrNotExist) {
+			t.Fatalf("published destination %s was left behind: %v", to, lerr)
 		}
 	})
 }

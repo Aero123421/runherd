@@ -730,3 +730,69 @@ func TestPruneInstancesSkipsRecentlyEndedAcrossBatches(t *testing.T) {
 		}
 	}
 }
+
+func TestPruneSkipsCorruptInstanceAndContinues(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	before := now.Add(-30 * 24 * time.Hour)
+	old := before.Add(-2 * time.Hour)
+	ctx := t.Context()
+
+	rec := &pruneRecorder{}
+	s, _ := openRecordedSQLite(t, rec)
+	s.SetNow(func() time.Time { return now })
+	seedPruneFixture(t, s, before, now, pruneBatch+5)
+
+	// Insert two unreadable JSON instance rows: one at the very start (first batch)
+	// and one in the middle of the second batch.
+	for _, row := range []struct {
+		id  string
+		at  time.Time
+		doc string
+	}{
+		{id: "ins-bad-1", at: old.Add(-time.Hour), doc: "{not-json"},
+		{id: "ins-bad-2", at: old.Add(time.Hour), doc: `{"CreatedAt":`},
+	} {
+		if _, err := s.db.ExecContext(ctx,
+			"INSERT INTO instances (id, doc, state, agent_id, scale_set_id, runner, leftover, created_at) VALUES (?, ?, ?, '', '', '', 0, ?)",
+			row.id, row.doc, string(api.InstanceGone), ms(row.at)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	err := s.Prune(ctx, before)
+	if err == nil {
+		t.Fatal("expected Prune to report skipped unreadable instance rows")
+	}
+	if !strings.Contains(err.Error(), "2 unreadable instance row(s)") || !strings.Contains(err.Error(), "ins-bad-1") {
+		t.Fatalf("unexpected Prune error: %v", err)
+	}
+
+	// Valid jobs, valid eligible instances, expired join_tokens, and expired sessions
+	// must all have been pruned; corrupt and retained rows must remain.
+	if got := tableIDs(t, s, "jobs"); !slices.Equal(got, []string{"job-keep-finished-eq", "job-keep-finished-new", "job-keep-queued", "job-keep-queued-eq", "job-keep-running"}) {
+		t.Errorf("jobs remaining = %v", got)
+	}
+	if got := tableIDs(t, s, "join_tokens"); !slices.Equal(got, []string{"jt-keep-eq", "jt-keep-new"}) {
+		t.Errorf("join_tokens remaining = %v", got)
+	}
+	if got := tableIDs(t, s, "sessions"); !slices.Equal(got, []string{"ses-keep-eq", "ses-keep-new"}) {
+		t.Errorf("sessions remaining = %v", got)
+	}
+	wantInst := []string{
+		"ins-bad-1", "ins-bad-2",
+		"ins-keep-created-eq", "ins-keep-created-new", "ins-keep-ending",
+		"ins-keep-finished-eq", "ins-keep-finished-new", "ins-keep-gone-eq",
+		"ins-keep-gone-new", "ins-keep-running",
+	}
+	if got := tableIDs(t, s, "instances"); !slices.Equal(got, wantInst) {
+		t.Errorf("instances remaining = %v, want %v", got, wantInst)
+	}
+
+	// Control: once unreadable rows are removed, Prune returns nil.
+	if _, err := s.db.ExecContext(ctx, "DELETE FROM instances WHERE id IN ('ins-bad-1', 'ins-bad-2')"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Prune(ctx, before); err != nil {
+		t.Fatalf("Prune after removing corrupt rows: %v", err)
+	}
+}

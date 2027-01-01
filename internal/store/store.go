@@ -79,6 +79,7 @@ type openMode int
 const (
 	openCreate openMode = iota
 	openRecovery
+	openRecoveryVerified
 	openManaged
 )
 
@@ -110,9 +111,9 @@ func openStore(ctx context.Context, address, path string, mode openMode) (*Store
 			s.db.SetConnMaxIdleTime(5 * time.Minute)
 		}
 	} else {
-		existing := mode == openRecovery || mode == openManaged
+		existing := mode == openRecovery || mode == openRecoveryVerified || mode == openManaged
 		label := "database"
-		if mode == openRecovery {
+		if mode == openRecovery || mode == openRecoveryVerified {
 			label = "recovery database"
 		}
 		if existing {
@@ -177,8 +178,13 @@ func openStore(ctx context.Context, address, path string, mode openMode) (*Store
 			return nil, fmt.Errorf("open database: %w", err)
 		}
 	}
-	if mode == openRecovery {
+	if mode == openRecovery || mode == openRecoveryVerified {
 		err = s.checkRecoverySchema(ctx)
+		if err == nil && mode == openRecovery && !s.postgres {
+			if qerr := quickCheckDB(ctx, s.db); qerr != nil {
+				err = fmt.Errorf("recovery database %s: %w", s.path, qerr)
+			}
+		}
 	} else {
 		err = s.migrate(ctx)
 	}
@@ -186,7 +192,7 @@ func openStore(ctx context.Context, address, path string, mode openMode) (*Store
 		s.db.Close()
 		return nil, err
 	}
-	if !s.postgres && mode != openRecovery {
+	if !s.postgres && mode != openRecovery && mode != openRecoveryVerified {
 		var mode string
 		if err := s.db.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode); err == nil {
 			s.wal = strings.EqualFold(mode, "wal")

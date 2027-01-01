@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -260,5 +262,60 @@ func TestRequiredRecoveryTablesMergesVersions(t *testing.T) {
 	v2 := requiredRecoveryTables(2)
 	if len(v2) != 2 || !slices.Equal(v2[0].columns, []string{"id", "a", "b"}) || v2[1].name != "beta" {
 		t.Fatalf("v2 = %+v", v2)
+	}
+}
+
+func TestOpenExistingRejectsCorruptSQLitePages(t *testing.T) {
+	ctx := t.Context()
+	p := filepath.Join(t.TempDir(), File)
+	s, err := Open(ctx, "", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 200 {
+		if err := s.Set(ctx, fmt.Sprintf("key-%04d", i), []byte(strings.Repeat("v", 200))); err != nil {
+			s.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt bytes in the tail data/index page while leaving sqlite_master intact.
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) < 16384 {
+		t.Fatalf("expected multi-page sqlite db, got %d bytes", len(raw))
+	}
+	for i := len(raw) - 512; i < len(raw)-256; i++ {
+		raw[i] ^= 0x55
+	}
+	if err := os.WriteFile(p, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Confirm the schema-only LIMIT 0 check would pass on this damaged file.
+	db, err := sql.Open("sqlite", uri(p, "mode=ro"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.QueryContext(ctx, "SELECT id, value FROM kv LIMIT 0")
+	if err != nil {
+		db.Close()
+		t.Fatalf("expected schema check to pass on corrupted leaf page, got %v", err)
+	}
+	_ = rows.Close()
+	_ = db.Close()
+
+	rs, err := OpenExisting(ctx, "", p)
+	if err == nil {
+		rs.Close()
+		t.Fatal("OpenExisting succeeded on SQLite database with corrupt page")
+	}
+	if !strings.Contains(err.Error(), "quick_check") {
+		t.Fatalf("OpenExisting error = %q, want quick_check failure", err.Error())
 	}
 }

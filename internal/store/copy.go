@@ -8,7 +8,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"unicode"
 
 	"github.com/Aero123421/runherd/internal/private"
 )
@@ -55,7 +57,7 @@ func copySnapshot(ctx context.Context, dir, path string, validate, check func(ct
 	// Even when SQLite has closed and removed its companion files, it
 	// will reuse these names the next time the source is opened.
 	for _, suffix := range sqliteSidecars {
-		if !strings.EqualFold(dstBase, filepath.Base(from)+suffix) {
+		if !matchesSidecarName(dstBase, filepath.Base(from), suffix) {
 			continue
 		}
 		srcParent, err := os.Stat(filepath.Dir(from))
@@ -129,22 +131,178 @@ func copySnapshot(ctx context.Context, dir, path string, validate, check func(ct
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := checkNoDestSidecars(path, dstPath); err != nil {
+	return publishChecked(path, tmpPath, dstDir, dstPath, publishNoReplace)
+}
+
+func publishChecked(displayPath, tmpPath, dstDir, dstPath string, publish func(from, to string) error) error {
+	stagedInfo, err := os.Lstat(tmpPath)
+	if err != nil {
 		return err
 	}
-	if err := publishNoReplace(tmpPath, dstPath); err != nil {
+	if err := checkNoDestSidecars(displayPath, dstPath); err != nil {
 		return err
+	}
+	if err := publish(tmpPath, dstPath); err != nil {
+		return err
+	}
+	// POSIX and Win32 cannot atomically check sibling names during rename/link.
+	// Re-check before returning so a sidecar created in that window rolls back
+	// our own published file instead of silently succeeding.
+	if err := checkNoDestSidecars(displayPath, dstPath); err != nil {
+		if rmErr := removeStagedMatch(stagedInfo, dstPath); rmErr != nil {
+			err = errors.Join(err, rmErr)
+		}
+		return errors.Join(err, syncDir(dstDir))
 	}
 	return syncDir(dstDir)
+}
+
+func removeStagedMatch(want os.FileInfo, path string) error {
+	got, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if !os.SameFile(want, got) {
+		return fmt.Errorf("backup destination %s changed before rollback", path)
+	}
+	return os.Remove(path)
 }
 
 func validateCopyDest(path string) error {
 	if path == "" || os.IsPathSeparator(path[len(path)-1]) {
 		return &os.PathError{Op: "copy", Path: path, Err: os.ErrInvalid}
 	}
+	if runtime.GOOS == "windows" {
+		if err := validateWindowsPath("copy", path); err != nil {
+			return err
+		}
+	}
 	base := filepath.Base(path)
 	if base == "." || base == ".." || (len(base) == 1 && os.IsPathSeparator(base[0])) || filepath.VolumeName(path) == path {
 		return &os.PathError{Op: "copy", Path: path, Err: os.ErrInvalid}
+	}
+	return nil
+}
+
+func matchesSidecarName(dstBase, srcBase, suffix string) bool {
+	if strings.EqualFold(dstBase, srcBase+suffix) {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(normalizeWindowsName(dstBase), normalizeWindowsName(srcBase)+suffix)
+	}
+	return false
+}
+
+func normalizeWindowsName(name string) string {
+	if i := strings.IndexByte(name, ':'); i >= 0 {
+		name = name[:i]
+	}
+	return strings.TrimRightFunc(name, func(r rune) bool {
+		return r == '.' || unicode.IsSpace(r)
+	})
+}
+
+func isWinSep(b byte) bool { return b == '\\' || b == '/' }
+
+func isASCIIAlpha(b byte) bool { return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+func isWindowsReservedName(seg string) bool {
+	if i := strings.IndexByte(seg, '.'); i >= 0 {
+		seg = seg[:i]
+	}
+	seg = strings.ToUpper(strings.TrimRight(seg, " "))
+	switch seg {
+	case "CON", "PRN", "AUX", "NUL":
+		return true
+	}
+	if len(seg) == 4 && (strings.HasPrefix(seg, "COM") || strings.HasPrefix(seg, "LPT")) {
+		return seg[3] >= '1' && seg[3] <= '9'
+	}
+	return false
+}
+
+// windowsPathRest returns the path portion after a valid Windows drive, UNC,
+// or extended-length (\\?\C:, \\?\UNC\server\share) prefix. It returns ok=false
+// for malformed prefixes or device namespaces such as \\.\ or \\?\pipe\.
+func windowsPathRest(path string) (rest string, ok bool) {
+	if len(path) >= 2 && isWinSep(path[0]) && isWinSep(path[1]) {
+		// Extended-length or device namespace prefix.
+		if len(path) >= 4 && (path[2] == '?' || path[2] == '.') && isWinSep(path[3]) {
+			if path[2] == '.' {
+				return "", false
+			}
+			after := path[4:]
+			if len(after) >= 2 && isASCIIAlpha(after[0]) && after[1] == ':' {
+				return after[2:], true
+			}
+			if len(after) >= 4 && strings.EqualFold(after[:3], "UNC") && isWinSep(after[3]) {
+				return skipUNCShare(after[4:])
+			}
+			return "", false
+		}
+		return skipUNCShare(path[2:])
+	}
+	if len(path) >= 2 && isASCIIAlpha(path[0]) && path[1] == ':' {
+		return path[2:], true
+	}
+	return path, true
+}
+
+func skipUNCShare(s string) (string, bool) {
+	i := 0
+	serverStart := i
+	for i < len(s) && !isWinSep(s[i]) {
+		i++
+	}
+	server := s[serverStart:i]
+	if server == "" || strings.IndexByte(server, ':') >= 0 || i >= len(s) {
+		return "", false
+	}
+	for i < len(s) && isWinSep(s[i]) {
+		i++
+	}
+	shareStart := i
+	for i < len(s) && !isWinSep(s[i]) {
+		i++
+	}
+	share := s[shareStart:i]
+	if share == "" || strings.IndexByte(share, ':') >= 0 {
+		return "", false
+	}
+	return s[i:], true
+}
+
+func validateWindowsPath(op, path string) error {
+	rest, ok := windowsPathRest(path)
+	if !ok || strings.IndexByte(rest, ':') >= 0 {
+		return &os.PathError{Op: op, Path: path, Err: os.ErrInvalid}
+	}
+	for start := 0; start < len(rest); {
+		for start < len(rest) && isWinSep(rest[start]) {
+			start++
+		}
+		end := start
+		for end < len(rest) && !isWinSep(rest[end]) {
+			end++
+		}
+		if start == end {
+			break
+		}
+		seg := rest[start:end]
+		start = end
+		if seg == "." || seg == ".." {
+			continue
+		}
+		if strings.TrimRightFunc(seg, func(r rune) bool { return r == '.' || unicode.IsSpace(r) }) != seg {
+			return &os.PathError{Op: op, Path: path, Err: os.ErrInvalid}
+		}
+		if isWindowsReservedName(seg) {
+			return &os.PathError{Op: op, Path: path, Err: os.ErrInvalid}
+		}
 	}
 	return nil
 }
@@ -202,6 +360,11 @@ func VerifySnapshot(ctx context.Context, path string, check func(ctx context.Con
 	if path == "" {
 		return &os.PathError{Op: "verify", Path: path, Err: os.ErrInvalid}
 	}
+	if runtime.GOOS == "windows" {
+		if err := validateWindowsPath("verify", path); err != nil {
+			return err
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -215,6 +378,11 @@ func VerifySnapshot(ctx context.Context, path string, check func(ctx context.Con
 	realPath, err := resolveExistingPath(path)
 	if err != nil {
 		return err
+	}
+	if runtime.GOOS == "windows" {
+		if err := validateWindowsPath("verify", realPath); err != nil {
+			return err
+		}
 	}
 	realInfo, err := os.Stat(realPath)
 	if err != nil {
@@ -280,7 +448,7 @@ func VerifySnapshot(ctx context.Context, path string, check func(ctx context.Con
 	if err := quickCheck(ctx, tmpPath); err != nil {
 		return fmt.Errorf("snapshot %s: %w", path, err)
 	}
-	s, err := OpenExisting(ctx, "", tmpPath)
+	s, err := openStore(ctx, "", tmpPath, openRecoveryVerified)
 	if err != nil {
 		return err
 	}
@@ -359,9 +527,13 @@ func quickCheck(ctx context.Context, path string) error {
 		return err
 	}
 	db.SetMaxOpenConns(1)
+	return errors.Join(quickCheckDB(ctx, db), db.Close())
+}
+
+func quickCheckDB(ctx context.Context, db *sql.DB) error {
 	rows, err := db.QueryContext(ctx, "PRAGMA quick_check")
 	if err != nil {
-		return fmt.Errorf("SQLite quick_check failed: %w", errors.Join(err, db.Close()))
+		return fmt.Errorf("SQLite quick_check failed: %w", err)
 	}
 	const maxProblems = 5
 	var count int
@@ -369,14 +541,14 @@ func quickCheck(ctx context.Context, path string) error {
 	for rows.Next() {
 		var msg string
 		if err := rows.Scan(&msg); err != nil {
-			return fmt.Errorf("SQLite quick_check failed: %w", errors.Join(err, rows.Close(), db.Close()))
+			return fmt.Errorf("SQLite quick_check failed: %w", errors.Join(err, rows.Close()))
 		}
 		count++
 		if msg != "ok" && len(problems) < maxProblems {
 			problems = append(problems, msg)
 		}
 	}
-	if err := errors.Join(rows.Err(), rows.Close(), db.Close()); err != nil {
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return fmt.Errorf("SQLite quick_check failed: %w", err)
 	}
 	if count != 1 || len(problems) > 0 {

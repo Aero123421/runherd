@@ -673,6 +673,18 @@ func (s *Store) Leftovers(ctx context.Context, scaleSetID string) ([]*Instance, 
 // other database work or lose all progress on cancellation.
 const pruneBatch = 500
 
+type corruptInstancesError struct {
+	count    int
+	firstID  string
+	firstErr error
+}
+
+func (e *corruptInstancesError) Error() string {
+	return fmt.Sprintf("skipped %d unreadable instance row(s) during prune (first: instance %s: %v)", e.count, e.firstID, e.firstErr)
+}
+
+func (e *corruptInstancesError) Unwrap() error { return e.firstErr }
+
 // Prune drops finished jobs and instances older than before, and what has expired.
 func (s *Store) Prune(ctx context.Context, before time.Time) error {
 	// The index has no finished_at, but whatever was finished was queued before.
@@ -681,14 +693,20 @@ func (s *Store) Prune(ctx context.Context, before time.Time) error {
 	}
 	// The worker still needs the runner name until GitHub confirms removal,
 	// and retention follows the latest lifecycle timestamp rather than creation.
-	if err := s.pruneInstances(ctx, before); err != nil {
-		return err
+	instErr := s.pruneInstances(ctx, before)
+	if instErr != nil {
+		var ce *corruptInstancesError
+		if !errors.As(instErr, &ce) {
+			return instErr
+		}
 	}
 	now := ms(s.now())
-	if err := s.pruneTable(ctx, joinTokens.name, "expires_at < ?", now); err != nil {
-		return err
+	jtErr := s.pruneTable(ctx, joinTokens.name, "expires_at < ?", now)
+	if jtErr != nil {
+		return errors.Join(instErr, jtErr)
 	}
-	return s.pruneTable(ctx, sessions.name, "expires_at < ?", now)
+	sessErr := s.pruneTable(ctx, sessions.name, "expires_at < ?", now)
+	return errors.Join(instErr, sessErr)
 }
 
 func instanceEndedBefore(doc string, cutoff int64) (bool, error) {
@@ -719,12 +737,19 @@ func (s *Store) pruneInstances(ctx context.Context, before time.Time) error {
 	var cursorAt int64
 	var cursorID string
 	hasCursor := false
+	var corruptCount int
+	var firstCorruptID string
+	var firstCorruptErr error
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		done := false
+		var batchCorrupt int
+		var batchFirstID string
+		var batchFirstErr error
 		err := s.tx(ctx, func(q querier) error {
+			batchCorrupt, batchFirstID, batchFirstErr = 0, "", nil
 			where := "state = ? AND leftover = 0 AND created_at < ?"
 			args := []any{string(api.InstanceGone), cutoff}
 			if hasCursor {
@@ -755,8 +780,13 @@ func (s *Store) pruneInstances(ctx context.Context, before time.Time) error {
 				lastAt, lastID = createdAt, rowID
 				drop, err := instanceEndedBefore(doc, cutoff)
 				if err != nil {
-					rows.Close()
-					return fmt.Errorf("instance %s: %w", rowID, err)
+					// Preserve unreadable rows rather than deleting unverified
+					// data or blocking cleanup of valid rows and later tables.
+					batchCorrupt++
+					if batchFirstErr == nil {
+						batchFirstID, batchFirstErr = rowID, err
+					}
+					continue
 				}
 				if drop {
 					toDelete = append(toDelete, rowID)
@@ -788,7 +818,20 @@ func (s *Store) pruneInstances(ctx context.Context, before time.Time) error {
 		if err != nil {
 			return err
 		}
+		if batchCorrupt > 0 {
+			corruptCount += batchCorrupt
+			if firstCorruptErr == nil {
+				firstCorruptID, firstCorruptErr = batchFirstID, batchFirstErr
+			}
+		}
 		if done {
+			if corruptCount > 0 {
+				return &corruptInstancesError{
+					count:    corruptCount,
+					firstID:  firstCorruptID,
+					firstErr: firstCorruptErr,
+				}
+			}
 			return nil
 		}
 	}
