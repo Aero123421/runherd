@@ -409,3 +409,35 @@ func TestProbeSerializedWithProbeOnChange(t *testing.T) {
 		t.Fatal("probeOnChange did not exit when channel closed")
 	}
 }
+
+type closerHypervisor struct {
+	hypervisor
+	closed atomic.Int32
+	err    error
+}
+
+func (h *closerHypervisor) Close() error {
+	h.closed.Add(1)
+	return h.err
+}
+
+func TestCloseBackend(t *testing.T) {
+	log := slog.New(slog.DiscardHandler)
+	// Non-closer and nil are safe no-ops.
+	closeBackend(nil, log)
+	closeBackend(&hypervisor{}, log)
+
+	// Positive control: closer backend is closed.
+	cb := &closerHypervisor{}
+	closeBackend(cb, log)
+	if got := cb.closed.Load(); got != 1 {
+		t.Fatalf("Close() calls = %d, want 1", got)
+	}
+
+	// Closer returning an error does not panic.
+	cbErr := &closerHypervisor{err: errors.New("close failed")}
+	closeBackend(cbErr, log)
+	if got := cbErr.closed.Load(); got != 1 {
+		t.Fatalf("Close() calls on error = %d, want 1", got)
+	}
+}

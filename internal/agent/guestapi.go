@@ -33,6 +33,7 @@ const (
 	guestStreamIdle   = 2 * time.Minute
 	guestProbeTimeout = 10 * time.Second
 	guestProbeBackoff = 5 * time.Second
+	guestProbeTTL     = time.Minute
 )
 
 type connKey struct{}
@@ -170,16 +171,18 @@ func (g *guestConns) closeVM(id string) {
 // Concurrent callers share one in-flight probe without holding mu during Probe.
 // A single fast transient error stays retryable immediately, while a timed-out
 // probe or repeated consecutive failures back off briefly so one stall cannot
-// block all VMs.
+// block all VMs. Negative results expire after guestProbeTTL so a repaired or
+// upgraded hypervisor can re-enable volume caching without restarting the agent.
 type attachCap struct {
-	mu        sync.Mutex
-	known     bool
-	supported bool
-	failures  int
-	retryAt   time.Time
-	probing   chan struct{}
-	backend   vm.Backend
-	now       func() time.Time
+	mu          sync.Mutex
+	known       bool
+	supported   bool
+	failures    int
+	retryAt     time.Time
+	probing     chan struct{}
+	backend     vm.Backend
+	now         func() time.Time
+	waitTimeout time.Duration
 }
 
 func (c *attachCap) supports(probeCtx, waitCtx context.Context) bool {
@@ -191,17 +194,21 @@ func (c *attachCap) supports(probeCtx, waitCtx context.Context) bool {
 		now = time.Now
 	}
 	c.mu.Lock()
-	if c.known {
+	if c.known && (c.supported || now().Before(c.retryAt)) {
 		ok := c.supported
 		c.mu.Unlock()
 		return ok
 	}
-	if !c.retryAt.IsZero() && now().Before(c.retryAt) {
+	if !c.known && !c.retryAt.IsZero() && now().Before(c.retryAt) {
 		c.mu.Unlock()
 		return false
 	}
 	ch := c.probing
 	if ch == nil {
+		if c.known && !c.supported {
+			c.known = false
+			c.retryAt = time.Time{}
+		}
 		ch = make(chan struct{})
 		c.probing = ch
 		go func() {
@@ -224,18 +231,30 @@ func (c *attachCap) supports(probeCtx, waitCtx context.Context) bool {
 				c.known = true
 				c.supported = facts.AttachDisk
 				c.failures = 0
-				c.retryAt = time.Time{}
+				if facts.AttachDisk {
+					c.retryAt = time.Time{}
+				} else {
+					c.retryAt = now().Add(guestProbeTTL)
+				}
 			}
 			c.mu.Unlock()
 		}()
 	}
 	c.mu.Unlock()
+	waitTimeout := c.waitTimeout
+	if waitTimeout <= 0 {
+		waitTimeout = guestProbeTimeout
+	}
+	timer := time.NewTimer(waitTimeout)
+	defer timer.Stop()
 	select {
 	case <-ch:
 		c.mu.Lock()
 		ok := c.known && c.supported
 		c.mu.Unlock()
 		return ok
+	case <-timer.C:
+		return false
 	case <-waitCtx.Done():
 		return false
 	case <-probeCtx.Done():

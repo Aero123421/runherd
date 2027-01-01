@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -89,9 +90,11 @@ func Run(parent context.Context, cfg config.Agent, log *slog.Logger) error {
 	g.Go(func() error { return runBlobUpkeep(ctx, blobs, restored) })
 	// Startup can fail before the normal shutdown path is reached.
 	wait := sync.OnceValue(g.Wait)
+	var backendToClose backend
 	defer func() {
 		cancel()
 		_ = wait()
+		closeBackend(backendToClose, log)
 	}()
 	store := cache.New(cache.Options{Blobs: blobs, Server: link, Peer: peerTLS, Log: log})
 	images := image.New(image.Options{Dir: ImageDir(cfg), Blobs: blobs, Bring: store.Bring, Server: link, HTTP: internet, Log: log})
@@ -99,6 +102,7 @@ func Run(parent context.Context, cfg config.Agent, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	backendToClose = b
 	info, err := hostinfo.Read()
 	if err != nil {
 		return err
@@ -248,6 +252,7 @@ func Check(ctx context.Context, cfg config.Agent) (f api.Facts, most api.Resourc
 	if err != nil {
 		return f, most, err
 	}
+	defer closeBackend(b, log)
 	found, err := b.Probe(ctx)
 	if err != nil {
 		return f, most, err
@@ -269,6 +274,7 @@ func Clean(ctx context.Context, cfg config.Agent, forGood bool) (ran int, err er
 	if err != nil {
 		return 0, err
 	}
+	defer closeBackend(b, log)
 	if ran, err = end(ctx, b); err != nil {
 		return ran, fmt.Errorf("virtual machines may still run: %w", err)
 	}
@@ -278,6 +284,16 @@ func Clean(ctx context.Context, cfg config.Agent, forGood bool) (ran int, err er
 		}
 	}
 	return ran, nil
+}
+
+func closeBackend(b any, log *slog.Logger) {
+	c, ok := b.(io.Closer)
+	if !ok || c == nil {
+		return
+	}
+	if err := c.Close(); err != nil && log != nil {
+		log.Warn("could not close the hypervisor backend", "error", err)
+	}
 }
 
 func end(ctx context.Context, b vm.Backend) (ran int, err error) {

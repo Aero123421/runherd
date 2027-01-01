@@ -177,6 +177,13 @@ func remaining(s api.AgentState, used api.Resources, vmCount int) api.Resources 
 }
 
 func (c *buildCoordinator) checkVMSpace(requireWork bool) error {
+	if requireWork {
+		return c.checkVMSpaceBytes(buildWorkSpace)
+	}
+	return c.checkVMSpaceBytes(0)
+}
+
+func (c *buildCoordinator) checkVMSpaceBytes(need int64) error {
 	if c.vmSpace == nil {
 		return nil
 	}
@@ -187,12 +194,33 @@ func (c *buildCoordinator) checkVMSpace(requireWork bool) error {
 	if hostinfo.LowDisk(d) {
 		return fmt.Errorf("the disk of %s is almost full, %s are left", c.vmDir, config.Bytes(d.Free))
 	}
-	if requireWork {
+	if need > 0 {
 		reserve := hostinfo.DiskReserve(d.Total)
-		if free := max(d.Free-reserve, 0); free < buildWorkSpace {
+		if free := max(d.Free-reserve, 0); free < need {
 			return fmt.Errorf("not enough free disk space on the disk of %s for building an image: this takes %s, and %s are left besides a reserve of %s",
-				c.vmDir, config.Bytes(buildWorkSpace), config.Bytes(free), config.Bytes(reserve))
+				c.vmDir, config.Bytes(need), config.Bytes(free), config.Bytes(reserve))
 		}
+	}
+	return nil
+}
+
+func (c *buildCoordinator) checkBuildRoom(job vm.Build) error {
+	if err := c.checkVMSpace(c.buildDiskInVMDir); err != nil {
+		return err
+	}
+	state := c.state()
+	used, count := c.currentUsage()
+	avail := remaining(state, used, count)
+	if state.MaxVMs > 0 && count >= state.MaxVMs {
+		return fmt.Errorf("cannot start build %s: %d VMs already run, the limit is %d", job.ID, count, state.MaxVMs)
+	}
+	if job.Resources.CPU > avail.CPU || job.Resources.MemoryMiB > avail.MemoryMiB || job.Resources.DiskGiB > avail.DiskGiB {
+		return fmt.Errorf("cannot start build %s: needs %d CPUs, %s of memory, and %dGiB of disk, but only %d CPUs, %s, and %dGiB are free",
+			job.ID, job.Resources.CPU, api.GiB(job.Resources.MemoryMiB), job.Resources.DiskGiB,
+			avail.CPU, api.GiB(avail.MemoryMiB), avail.DiskGiB)
+	}
+	if c.ownBuilding() != (api.Resources{}) {
+		return fmt.Errorf("cannot start build %s: a macOS image build is already using this machine", job.ID)
 	}
 	return nil
 }
@@ -222,7 +250,7 @@ func (c *buildCoordinator) macOSRoom() api.Resources {
 	if !s.Accepting || c.linuxBusy() {
 		return api.Resources{}
 	}
-	if c.checkVMSpace(true) != nil {
+	if c.checkVMSpaceBytes(int64(minMacOSBuildDiskGiB)<<30) != nil {
 		return api.Resources{}
 	}
 	used, count := c.currentUsage()
@@ -401,6 +429,24 @@ func (c *buildCoordinator) Build(ctx context.Context, job vm.Build) error {
 		c.mu.Unlock()
 		return fmt.Errorf("cannot start build %s: another image build is already running", job.ID)
 	}
+	c.mu.Unlock()
+
+	// Check capacity before setting linuxWanted or pausing the macOS preparer
+	// so builds that cannot fit do not interrupt an in-progress preparation.
+	if err := c.checkBuildRoom(job); err != nil {
+		return err
+	}
+
+	c.mu.Lock()
+	if c.leaked != nil {
+		id := c.leaked.id
+		c.mu.Unlock()
+		return fmt.Errorf("cannot start build %s: previous build VM %s has not been removed", job.ID, id)
+	}
+	if c.active != (api.Resources{}) || c.linuxWanted {
+		c.mu.Unlock()
+		return fmt.Errorf("cannot start build %s: another image build is already running", job.ID)
+	}
 	c.linuxWanted = true
 	c.mu.Unlock()
 
@@ -416,22 +462,8 @@ func (c *buildCoordinator) Build(ctx context.Context, job vm.Build) error {
 	if err := c.pauseOwn(ctx); err != nil {
 		return fmt.Errorf("cannot start build %s: %w", job.ID, err)
 	}
-	if err := c.checkVMSpace(c.buildDiskInVMDir); err != nil {
+	if err := c.checkBuildRoom(job); err != nil {
 		return err
-	}
-	state := c.state()
-	used, count := c.currentUsage()
-	avail := remaining(state, used, count)
-	if state.MaxVMs > 0 && count >= state.MaxVMs {
-		return fmt.Errorf("cannot start build %s: %d VMs already run, the limit is %d", job.ID, count, state.MaxVMs)
-	}
-	if job.Resources.CPU > avail.CPU || job.Resources.MemoryMiB > avail.MemoryMiB || job.Resources.DiskGiB > avail.DiskGiB {
-		return fmt.Errorf("cannot start build %s: needs %d CPUs, %s of memory, and %dGiB of disk, but only %d CPUs, %s, and %dGiB are free",
-			job.ID, job.Resources.CPU, api.GiB(job.Resources.MemoryMiB), job.Resources.DiskGiB,
-			avail.CPU, api.GiB(avail.MemoryMiB), avail.DiskGiB)
-	}
-	if c.ownBuilding() != (api.Resources{}) {
-		return fmt.Errorf("cannot start build %s: a macOS image build is already using this machine", job.ID)
 	}
 
 	c.mu.Lock()

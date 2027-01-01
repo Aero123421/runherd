@@ -223,3 +223,100 @@ func TestCacheRejectsEndingVM(t *testing.T) {
 		t.Fatalf("ServeGuest hits after ending VMs = %d, want 1", got)
 	}
 }
+
+type ignoringCtxProbeBackend struct {
+	vm.Backend
+	started chan struct{}
+	release chan struct{}
+	calls   atomic.Int32
+}
+
+func (b *ignoringCtxProbeBackend) Probe(context.Context) (api.BackendFacts, error) {
+	b.calls.Add(1)
+	if b.started != nil {
+		select {
+		case <-b.started:
+		default:
+			close(b.started)
+		}
+	}
+	<-b.release
+	return api.BackendFacts{AttachDisk: true}, nil
+}
+
+func TestAttachCapWaitTimeoutAndNegativeTTL(t *testing.T) {
+	t.Run("wait timeout bounds hung probe", func(t *testing.T) {
+		release := make(chan struct{})
+		defer close(release)
+		b := &ignoringCtxProbeBackend{started: make(chan struct{}), release: release}
+		cap := &attachCap{backend: b, waitTimeout: 50 * time.Millisecond}
+
+		done := make(chan bool, 1)
+		go func() { done <- cap.supports(t.Context(), t.Context()) }()
+		<-b.started
+		select {
+		case ok := <-done:
+			if ok {
+				t.Fatal("hung probe returned true")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("supports() did not time out waiting for hung probe")
+		}
+		// Positive control: fast backend within waitTimeout returns true.
+		fast := &blockingProbeBackend{facts: api.BackendFacts{AttachDisk: true}}
+		fcap := &attachCap{backend: fast, waitTimeout: 50 * time.Millisecond}
+		if !fcap.supports(t.Context(), t.Context()) {
+			t.Fatal("fast probe returned false")
+		}
+	})
+
+	t.Run("negative result expires after TTL", func(t *testing.T) {
+		nowVal := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+		var clockMu sync.Mutex
+		now := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return nowVal
+		}
+		advance := func(d time.Duration) {
+			clockMu.Lock()
+			nowVal = nowVal.Add(d)
+			clockMu.Unlock()
+		}
+
+		b := &blockingProbeBackend{facts: api.BackendFacts{AttachDisk: false}}
+		cap := &attachCap{backend: b, now: now}
+		if cap.supports(t.Context(), t.Context()) {
+			t.Fatal("expected false for unsupported backend")
+		}
+		// Cached before TTL expires.
+		advance(guestProbeTTL / 2)
+		if cap.supports(t.Context(), t.Context()) {
+			t.Fatal("expected cached false before TTL")
+		}
+		if got := b.calls.Load(); got != 1 {
+			t.Fatalf("probe calls before TTL = %d, want 1", got)
+		}
+
+		// After TTL expires, re-probe picks up repaired AttachDisk=true.
+		b.mu.Lock()
+		b.facts = api.BackendFacts{AttachDisk: true}
+		b.mu.Unlock()
+		advance(guestProbeTTL)
+		if !cap.supports(t.Context(), t.Context()) {
+			t.Fatal("expected true after negative TTL expired and backend recovered")
+		}
+		if got := b.calls.Load(); got != 2 {
+			t.Fatalf("probe calls after recovery = %d, want 2", got)
+		}
+
+		// Positive control: supported=true stays cached past TTL.
+		advance(2 * guestProbeTTL)
+		if !cap.supports(t.Context(), t.Context()) {
+			t.Fatal("expected cached true")
+		}
+		if got := b.calls.Load(); got != 2 {
+			t.Fatalf("probe calls after positive cache = %d, want 2", got)
+		}
+	})
+}

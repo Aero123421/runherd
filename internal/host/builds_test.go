@@ -609,6 +609,138 @@ func TestBuildCoordinatorChecksDiskGiB(t *testing.T) {
 	}
 }
 
+func TestBuildCoordinatorMacOSRequiresPhysicalDiskSpace(t *testing.T) {
+	disk := hostinfo.Disk{Total: 500 << 30, Free: 119 << 30} // reserve=20GiB, usable=99GiB (< 100GiB)
+	c := newBuildCoordinator(buildOptions{
+		backend: &fakeBuildBackend{name: "tart"},
+		state: func() api.AgentState {
+			// Logical Room.DiskGiB overcommits via peak free * 2.
+			return api.AgentState{Accepting: true, Room: api.Resources{CPU: 8, MemoryMiB: 16 << 10, DiskGiB: 200}, CPURatio: 1}
+		},
+		vmDir:   "/vms",
+		vmSpace: func() (hostinfo.Disk, error) { return disk, nil },
+	})
+
+	if got := c.macOSRoom(); got != (api.Resources{}) {
+		t.Fatalf("macOSRoom() with 99GiB physical usable = %+v, want zero", got)
+	}
+	if c.canStartMacOS() {
+		t.Fatal("canStartMacOS() = true with 99GiB physical usable, want false")
+	}
+
+	// Positive control: 100GiB physical usable (Free=120GiB, reserve=20GiB) is allowed.
+	disk.Free = 120 << 30
+	if got := c.macOSRoom(); got != (api.Resources{CPU: 8, MemoryMiB: 16 << 10, DiskGiB: 200}) {
+		t.Fatalf("macOSRoom() with 100GiB physical usable = %+v, want full room", got)
+	}
+	if !c.canStartMacOS() {
+		t.Fatal("canStartMacOS() = false with 100GiB physical usable, want true")
+	}
+}
+
+func TestBuildCoordinatorRejectsBeforePausingMacOS(t *testing.T) {
+	var (
+		mu    sync.Mutex
+		state = api.AgentState{
+			Accepting: true,
+			Room:      api.Resources{CPU: 8, MemoryMiB: 16 << 10, DiskGiB: 200},
+			CPURatio:  1,
+			MaxVMs:    2,
+		}
+		used  api.Resources
+		count int
+		disk  = hostinfo.Disk{Total: 500 << 30, Free: 200 << 30}
+	)
+	prep := &fakePreparer{}
+	b := &fakeBuildBackend{}
+	c := newBuildCoordinator(buildOptions{
+		backend: b,
+		own:     prep,
+		state: func() api.AgentState {
+			mu.Lock()
+			defer mu.Unlock()
+			return state
+		},
+		usage: func() (api.Resources, int) {
+			mu.Lock()
+			defer mu.Unlock()
+			return used, count
+		},
+		vmDir: "/vms",
+		vmSpace: func() (hostinfo.Disk, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return disk, nil
+		},
+		buildDiskInVMDir: true,
+		pollEvery:        10 * time.Millisecond,
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- c.runPreparer(ctx) }()
+	waitUntil(t, "preparer running", func() bool { return prep.active.Load() == 1 })
+
+	// Rejected for insufficient vm_dir space: preparer must keep running.
+	mu.Lock()
+	disk.Free = 35 << 30 // reserve=20GiB, usable=15GiB (< 20GiB buildWorkSpace)
+	mu.Unlock()
+	if err := c.Build(ctx, vm.Build{ID: "bld_space", Resources: api.Resources{CPU: 2, MemoryMiB: 2 << 10, DiskGiB: 64}}); err == nil {
+		t.Fatal("expected space error")
+	}
+	if prep.active.Load() != 1 || prep.runs.Load() != 1 {
+		t.Fatalf("preparer interrupted on space rejection: active=%d runs=%d", prep.active.Load(), prep.runs.Load())
+	}
+
+	// Rejected for MaxVMs: preparer must keep running.
+	mu.Lock()
+	disk.Free = 200 << 30
+	count = 2
+	mu.Unlock()
+	if err := c.Build(ctx, vm.Build{ID: "bld_max", Resources: api.Resources{CPU: 2, MemoryMiB: 2 << 10, DiskGiB: 64}}); err == nil {
+		t.Fatal("expected MaxVMs error")
+	}
+	if prep.active.Load() != 1 || prep.runs.Load() != 1 {
+		t.Fatalf("preparer interrupted on MaxVMs rejection: active=%d runs=%d", prep.active.Load(), prep.runs.Load())
+	}
+
+	// Rejected for insufficient memory: preparer must keep running.
+	mu.Lock()
+	count = 1
+	used = api.Resources{MemoryMiB: 15 << 10}
+	mu.Unlock()
+	if err := c.Build(ctx, vm.Build{ID: "bld_mem", Resources: api.Resources{CPU: 2, MemoryMiB: 2 << 10, DiskGiB: 64}}); err == nil {
+		t.Fatal("expected memory error")
+	}
+	if prep.active.Load() != 1 || prep.runs.Load() != 1 {
+		t.Fatalf("preparer interrupted on memory rejection: active=%d runs=%d", prep.active.Load(), prep.runs.Load())
+	}
+	if b.buildCalls.Load() != 0 {
+		t.Fatalf("backend.Build called %d times, want 0", b.buildCalls.Load())
+	}
+
+	// Positive control: once room is available, Linux build pauses preparer and runs.
+	mu.Lock()
+	used = api.Resources{}
+	count = 0
+	mu.Unlock()
+	b.buildFn = func(context.Context, vm.Build) error {
+		if prep.active.Load() != 0 {
+			t.Error("macOS preparer still active during valid Linux build")
+		}
+		return nil
+	}
+	if err := c.Build(ctx, vm.Build{ID: "bld_ok", Resources: api.Resources{CPU: 2, MemoryMiB: 2 << 10, DiskGiB: 64}}); err != nil {
+		t.Fatalf("valid Build() err = %v", err)
+	}
+	waitUntil(t, "preparer restarted", func() bool { return prep.runs.Load() >= 2 && prep.active.Load() == 1 })
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("runPreparer() = %v", err)
+	}
+}
+
 func TestBuildCoordinatorIsBuildingIncludesPreparing(t *testing.T) {
 	prep := &preparingFakePreparer{}
 	var imgBuild atomic.Bool
