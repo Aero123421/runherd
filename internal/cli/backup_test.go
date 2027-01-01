@@ -138,6 +138,25 @@ func TestBackupCommand(t *testing.T) {
 		}
 	})
 
+	t.Run("literal_file_prefix", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("colon is not a valid filename character on Windows")
+		}
+		f := seedBackupFixture(t, true, true)
+		dir := t.TempDir()
+		t.Chdir(dir)
+		const dst = "file:archive.db"
+		if code, _, stderr := runCLI(t, "backup", dst, "--config", f.configPath); code != 0 {
+			t.Fatalf("backup failed: %s", stderr)
+		}
+		if code, out, stderr := runCLI(t, "backup", "verify", filepath.Join(dir, dst), "--config", f.configPath); code != 0 || !strings.Contains(out, f.fp) {
+			t.Fatalf("verify: %s %s", out, stderr)
+		}
+		if files, err := os.ReadDir(dir); err != nil || len(files) != 1 || files[0].Name() != dst {
+			t.Fatalf("unexpected backup contents %v: %v", files, err)
+		}
+	})
+
 	t.Run("backup_does_not_require_master_key", func(t *testing.T) {
 		f := seedBackupFixture(t, true, true)
 		if err := os.Remove(f.keyPath); err != nil {
@@ -232,6 +251,17 @@ func TestBackupCommand(t *testing.T) {
 					return f.configPath
 				},
 				expect: "pki.signing",
+			},
+			{
+				name: "empty_file",
+				setup: func(t *testing.T) string {
+					dir := t.TempDir()
+					if err := os.WriteFile(filepath.Join(dir, store.File), nil, 0600); err != nil {
+						t.Fatal(err)
+					}
+					return writeServerConfig(t, "data_dir: "+dir+"\n")
+				},
+				expect: "initialized",
 			},
 			{
 				name: "uninitialized_generic_sqlite",
