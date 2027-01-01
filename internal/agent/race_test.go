@@ -23,15 +23,19 @@ import (
 
 type blockingDestroyBackend struct {
 	vm.Backend
-	started   chan string
-	release   chan struct{}
-	startGate chan struct{}
-	mu        sync.Mutex
-	failNext  int
-	destroyed []string
+	started      chan string
+	release      chan struct{}
+	startGate    chan struct{}
+	startEntered chan struct{}
+	mu           sync.Mutex
+	failNext     int
+	destroyed    []string
 }
 
 func (b *blockingDestroyBackend) Start(context.Context, vm.Spec) error {
+	if b.startEntered != nil {
+		b.startEntered <- struct{}{}
+	}
 	if b.startGate != nil {
 		<-b.startGate
 	}
@@ -222,9 +226,10 @@ func TestUnwantedBlocksHandOutAndJobStartedSynchronously(t *testing.T) {
 
 func TestUnwantedBlocksJobStartedAfterHandOutAndWakesWaitingHandOut(t *testing.T) {
 	b := &blockingDestroyBackend{
-		started:   make(chan string, 4),
-		release:   make(chan struct{}),
-		startGate: make(chan struct{}),
+		started:      make(chan string, 4),
+		release:      make(chan struct{}),
+		startGate:    make(chan struct{}),
+		startEntered: make(chan struct{}, 2),
 	}
 	a := &Agent{
 		Options: Options{
@@ -267,7 +272,14 @@ func TestUnwantedBlocksJobStartedAfterHandOutAndWakesWaitingHandOut(t *testing.T
 		_, err := a.handOut(httptest.NewRequest(http.MethodGet, "/", nil), waiting)
 		waitErr <- err
 	}()
-	time.Sleep(10 * time.Millisecond)
+	// Persisting the initial record can outlast a fixed delay. Ensure
+	// cancellation actually overlaps Backend.Start, as the relist below
+	// only models a server response while the old VM is still busy.
+	select {
+	case <-b.startEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("VM never entered Backend.Start")
+	}
 
 	a.apply(t.Context(), &api.SyncResponse{Revision: "rev-drop", Instances: nil})
 

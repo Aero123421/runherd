@@ -468,7 +468,7 @@ func (a *Agent) sweep(ctx context.Context) {
 		if !i.initPending && !i.destroyed && i.save != nil && i.seq > i.savedSeq {
 			a.schedulePersist(i)
 		}
-		if i.gone && a.wanted[id] {
+		if i.gone && i.destroyed && a.wanted[id] {
 			continue // awaiting acknowledgment of the terminal status
 		}
 		if !i.busy && (unwanted || i.Status.Phase.Ended() && !i.gone) {
