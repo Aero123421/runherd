@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -824,7 +825,14 @@ func TestHintsForErrorAndRealSetupHints(t *testing.T) {
 		t.Fatalf("expected windows reboot hint, got %v", winHints)
 	}
 
-	// Real setup emits agent_hints in JSON and stderr when checkHost fails.
+	// Real setup selects hints using the OS of this test runner.
+	hostProblem := "/dev/kvm is missing"
+	switch runtime.GOOS {
+	case "darwin":
+		hostProblem = "Tart is not installed"
+	case "windows":
+		hostProblem = "Hyper-V is installed but not active yet"
+	}
 	var out, errOut strings.Builder
 	c := &cli{out: &out, errOut: &errOut, json: true}
 	deps := setupDeps{
@@ -832,7 +840,7 @@ func TestHintsForErrorAndRealSetupHints(t *testing.T) {
 		loadAgent:   func() (config.Agent, error) { return config.Agent{Name: "box"}, nil },
 		setupServer: func(context.Context) error { return nil },
 		checkHost: func(context.Context, config.Agent) (api.Facts, api.Resources, error) {
-			return api.Facts{}, api.Resources{}, fmt.Errorf("/dev/kvm is missing")
+			return api.Facts{}, api.Resources{}, errors.New(hostProblem)
 		},
 		setupAgent: func(context.Context, config.Agent, api.Facts) error {
 			t.Fatal("setupAgent should not run")

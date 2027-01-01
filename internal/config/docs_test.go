@@ -14,6 +14,15 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
+// The examples describe Linux service paths, network defaults and VFIO
+// devices even when these tests run on a Mac.
+func finishExample(c interface{ Finish() error }) error {
+	if a, ok := c.(*Agent); ok {
+		return a.FinishForOS("linux")
+	}
+	return c.Finish()
+}
+
 // TestDocumentation keeps docs/configuration.md true: every option is in it, the
 // examples are valid, and what is not marked as an example is the default.
 func TestDocumentation(t *testing.T) {
@@ -26,9 +35,6 @@ func TestDocumentation(t *testing.T) {
 	}
 	// The defaults that are documented are those of a service on Linux.
 	server, agent := Server{DataDir: "/var/lib/runherd/server"}, Agent{DataDir: "/var/lib/runherd/agent"}
-	if runtime.GOOS == "darwin" {
-		agent.Network.Subnet = "10.213.0.0/16" // Macs have no default
-	}
 	for name, c := range map[string]struct {
 		documented, defaults interface{ Finish() error }
 	}{
@@ -42,10 +48,10 @@ func TestDocumentation(t *testing.T) {
 		if err := decode([]byte(all.String()), c.documented); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
-		if err := c.documented.Finish(); err != nil {
+		if err := finishExample(c.documented); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
-		if err := c.defaults.Finish(); err != nil {
+		if err := finishExample(c.defaults); err != nil {
 			t.Fatal(err)
 		}
 
@@ -105,7 +111,7 @@ func TestExamples(t *testing.T) {
 			if string(m[1]) == "agent" {
 				c = &Agent{}
 			}
-			if err := errors.Join(decode(m[2], c), c.Finish()); err != nil {
+			if err := errors.Join(decode(m[2], c), finishExample(c)); err != nil {
 				t.Errorf("%s: %v in\n%s", filepath.Base(file), err, m[2])
 			}
 		}
@@ -178,4 +184,27 @@ func options(t reflect.Type, prefix string) []string {
 		}
 	}
 	return out
+}
+
+func TestAgentPlatformDefaultsAndGPU(t *testing.T) {
+	for _, osName := range []string{"linux", "darwin", "windows"} {
+		t.Run(osName, func(t *testing.T) {
+			a := Agent{Name: "example", DataDir: t.TempDir()}
+			if err := a.FinishForOS(osName); err != nil {
+				t.Fatal(err)
+			}
+			if (a.Network.Subnet == "") != (osName == "darwin") {
+				t.Fatalf("unexpected subnet %q", a.Network.Subnet)
+			}
+			a.GPUs = []GPU{{ID: "gpu0", Class: "rtx", Devices: []string{"0000:01:00.0"}}}
+			err := a.FinishForOS(osName)
+			if osName == "linux" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "only supported on Linux") {
+				t.Fatalf("expected unsupported GPU error, got %v", err)
+			}
+		})
+	}
 }

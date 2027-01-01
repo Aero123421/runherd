@@ -149,6 +149,12 @@ func LoadAgent(path string) (Agent, error) {
 // Finish fills in defaults and checks the result. Call it after changing fields
 // from command line flags.
 func (c *Agent) Finish() error {
+	return c.FinishForOS(runtime.GOOS)
+}
+
+// FinishForOS applies platform-specific agent defaults and checks for the
+// selected preflight target. Normal startup uses Finish on the current host.
+func (c *Agent) FinishForOS(goos string) error {
 	if c.Name == "" {
 		c.Name, _ = os.Hostname()
 		c.Name, _, _ = strings.Cut(c.Name, ".")
@@ -185,7 +191,7 @@ func (c *Agent) Finish() error {
 	if c.Peer.Listen == "" {
 		c.Peer.Listen = ":7444"
 	}
-	if c.Network.Subnet == "" && runtime.GOOS != "darwin" {
+	if c.Network.Subnet == "" && goos != "darwin" {
 		c.Network.Subnet = "10.213.0.0/16"
 	}
 	if c.Shared.IdleAfter == 0 {
@@ -197,7 +203,7 @@ func (c *Agent) Finish() error {
 		}
 	}
 	c.Log.setDefaults()
-	if err := c.validate(); err != nil {
+	if err := c.validate(goos); err != nil {
 		return err
 	}
 	if c.Peer.URL != "" {
@@ -206,7 +212,7 @@ func (c *Agent) Finish() error {
 	return nil
 }
 
-func (c *Agent) validate() error {
+func (c *Agent) validate(goos string) error {
 	var errs []error
 	bad := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
 
@@ -269,7 +275,7 @@ func (c *Agent) validate() error {
 		}
 	}
 	if len(c.GPUs) > 0 {
-		if runtime.GOOS != "linux" {
+		if goos != "linux" {
 			bad("gpus: GPU passthrough is only supported on Linux QEMU hosts")
 		}
 		if c.Mode != "dedicated" {

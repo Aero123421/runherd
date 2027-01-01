@@ -1465,7 +1465,7 @@ func defaultAgentForPreflight(base config.Agent, goos string) config.Agent {
 	if def.Name == "" {
 		def.Name = "host"
 	}
-	if err := def.Finish(); err == nil {
+	if err := def.FinishForOS(goos); err == nil {
 		return def
 	}
 	if def.DataDir == "" {
