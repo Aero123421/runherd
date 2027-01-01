@@ -129,6 +129,9 @@ sizes:                              # example
     disk: 200GiB
     image: linux-x64                # an entry of images
     machines: { tier: build }       # example. Only machines with these labels.
+    gpu:                            # example. Dedicated Linux VFIO passthrough; see gpu.md.
+      class: rtx-4090               # optional; empty matches any GPU class
+      count: 1                      # 0 or 1 in v0.2
 
 warm:                               # example. VMs that are booted already, so that jobs start at once. Default: none.
   runherd-linux:
@@ -378,6 +381,14 @@ network:
 
 nested: false                       # lets jobs run VMs themselves, such as the Android emulator. A hostile job gets
                                     # more to attack.
+
+gpus:                               # example. Dedicated Linux QEMU/KVM VFIO passthrough; see gpu.md.
+  - id: gpu0                        # optional stable local slot name (default: primary BDF)
+    class: rtx-4090                 # matched by sizes.<name>.gpu.class
+    devices:                        # every non-bridge PCI BDF in the same IOMMU group
+      - "0000:01:00.0"
+      - "0000:01:00.1"
+    vendor_device: "10de:2684"      # optional guard against PCI renumbering (primary function)
 
 proxy: http://proxy.example.com:3128                    # example. For downloads. Default: as in the environment.
 

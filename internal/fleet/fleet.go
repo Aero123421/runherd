@@ -610,11 +610,11 @@ func (f *Fleet) Launch(ctx context.Context, l Launch) (store.Instance, error) {
 	}
 	i := &store.Instance{
 		ID: id.New("ins"), Purpose: l.Purpose, Size: l.Size,
-		Platform: size.Platform(), Resources: f.sizeResources(size), Image: size.Image,
+		Platform: size.Platform(), Resources: f.sizeResources(size), GPU: size.GPURequest(), Image: size.Image,
 		Machines: mergedLabels, TargetID: l.TargetID, ScaleSetID: l.ScaleSetID, App: l.App, Group: l.Group,
 		SSHKey: l.SSHKey, Max: l.Max, State: api.InstancePending, CreatedAt: f.now(),
 	}
-	if f.paused == nil {
+	if f.paused == nil && i.GPU.Count == 0 {
 		if w := f.warm(i); w != nil {
 			if has := f.placed(); !has.full(i) && !f.warmContended(w, has) {
 				err := f.claim(ctx, w, i)
@@ -642,7 +642,7 @@ func (f *Fleet) Launch(ctx context.Context, l Launch) (store.Instance, error) {
 func (f *Fleet) sameSpecFor(w *store.Instance, a *agent, b *store.Instance) bool {
 	return w.Size == b.Size && w.Platform == b.Platform &&
 		f.floorResources(w.Resources, w.Image) == f.floorResourcesFor(a, b.Resources, b.Image) &&
-		w.Image == b.Image
+		w.GPU == b.GPU && w.Image == b.Image
 }
 
 // staleWarm reports whether an idle warm VM no longer matches the configured
@@ -657,6 +657,9 @@ func (f *Fleet) staleWarm(i *store.Instance) (string, bool) {
 	size, ok := f.cfg.Sizes[i.Size]
 	if !ok {
 		return "its size is no longer configured", true
+	}
+	if size.GPU.Count > 0 || i.GPU.Count > 0 {
+		return "GPU sizes cannot be kept warm", true
 	}
 	expected := f.sizeResources(size)
 	if i.AgentID != "" {
@@ -839,7 +842,7 @@ func (f *Fleet) warmContended(w *store.Instance, has share) bool {
 func (f *Fleet) alike(a, b *store.Instance) bool {
 	return a.Purpose == b.Purpose && a.Size == b.Size && a.Platform == b.Platform &&
 		f.floorResources(a.Resources, a.Image) == f.floorResources(b.Resources, b.Image) &&
-		a.Image == b.Image && maps.Equal(a.Machines, b.Machines)
+		a.GPU == b.GPU && a.Image == b.Image && maps.Equal(a.Machines, b.Machines)
 }
 
 func hasLabels(have, want map[string]string) bool {
@@ -1026,6 +1029,7 @@ func (f *Fleet) request(i *store.Instance) scheduler.Request {
 	return scheduler.Request{
 		Platform:  i.Platform,
 		Resources: f.floorResources(i.Resources, i.Image),
+		GPU:       i.GPU,
 		Image:     i.Image,
 		Labels:    i.Machines,
 	}
@@ -1035,6 +1039,7 @@ func (f *Fleet) requestFor(a *agent, i *store.Instance) scheduler.Request {
 	return scheduler.Request{
 		Platform:  i.Platform,
 		Resources: f.floorResourcesFor(a, i.Resources, i.Image),
+		GPU:       i.GPU,
 		Image:     i.Image,
 		Labels:    i.Machines,
 	}
@@ -1045,6 +1050,7 @@ func (f *Fleet) machineFor(now time.Time, a *agent, withUsed bool) *scheduler.Ma
 		ID: a.row.ID, Name: a.row.Name, Labels: a.row.Labels,
 		Accepting: true, RestUntil: f.restUntilFor(a),
 		Room: a.row.State.Room, CPURatio: a.row.State.CPURatio, MaxVCPUs: a.row.State.MaxVCPUs, MaxVMs: a.row.State.MaxVMs,
+		GPUs: maps.Clone(a.row.State.GPUs),
 	}
 	switch {
 	case !a.online(now):
@@ -1248,7 +1254,7 @@ func (f *Fleet) placeWith(ctx context.Context, requested *store.Instance, prefer
 				continue
 			}
 			// Existing gitlab-runner VMs already have their ID and cannot use another.
-			canWarm := i.Purpose == api.PurposeGitHub || (i == requested && i.Purpose != api.PurposeWarm)
+			canWarm := i.GPU.Count == 0 && (i.Purpose == api.PurposeGitHub || (i == requested && i.Purpose != api.PurposeWarm))
 			aged := now.Sub(i.CreatedAt) > holdAfter
 			if idx := slices.IndexFunc(nowhere, func(v *miss) bool { return f.alike(v.sample, i) }); idx >= 0 {
 				v := nowhere[idx]
@@ -1440,7 +1446,7 @@ func (f *Fleet) Offered(size string, labels map[string]string) bool {
 	defer f.mu.Unlock()
 	need := s.Resources()
 	need.DiskGiB = 0
-	impossible, _ := scheduler.Impossible(f.now(), f.machines(), scheduler.Request{Platform: s.Platform(), Resources: need, Labels: merged})
+	impossible, _ := scheduler.Impossible(f.now(), f.machines(), scheduler.Request{Platform: s.Platform(), Resources: need, GPU: s.GPURequest(), Labels: merged})
 	return !impossible
 }
 
@@ -1741,7 +1747,7 @@ func (f *Fleet) desiredLocked(a *agent) (api.SyncResponse, error) {
 			continue
 		}
 		spec := api.InstanceSpec{
-			ID: i.ID, Purpose: i.Purpose, Size: i.Size, Platform: i.Platform, Resources: i.Resources,
+			ID: i.ID, Purpose: i.Purpose, Size: i.Size, Platform: i.Platform, Resources: i.Resources, GPU: i.GPU,
 			Image: i.Image, BootSeconds: int64(f.cfg.Jobs.BootTimeout.D() / time.Second),
 		}
 		if i.Assignment != nil {
@@ -2152,7 +2158,7 @@ func (f *Fleet) adaptiveWarm(i *store.Instance, now time.Time) (config.Warm, boo
 		return config.Warm{}, false
 	}
 	size, ok := f.cfg.Sizes[i.Size]
-	if !ok {
+	if !ok || size.GPU.Count > 0 || i.GPU.Count > 0 {
 		return config.Warm{}, false
 	}
 	wantMachines, err := config.MergeLabels(size.Machines, w.Machines)
@@ -2292,7 +2298,7 @@ func (f *Fleet) keepWarm(ctx context.Context) error {
 		w := f.cfg.Warm[name]
 		size, ok := f.cfg.Sizes[name]
 		want := 0
-		if !ok {
+		if !ok || size.GPU.Count > 0 {
 			delete(f.demand, name)
 		} else if w.Hours.Contains(now) && f.paused == nil {
 			want = f.warmTarget(name, w, now)

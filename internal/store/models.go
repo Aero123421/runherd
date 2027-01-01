@@ -113,6 +113,7 @@ type Instance struct {
 	Size       string
 	Platform   api.Platform
 	Resources  api.Resources
+	GPU        api.GPURequest `json:",omitzero"`
 	Image      string
 	Machines   map[string]string // labels the machine must have
 	TargetID   string            // empty while warm

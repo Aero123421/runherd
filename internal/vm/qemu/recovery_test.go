@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Aero123421/runherd/internal/api"
 	"github.com/Aero123421/runherd/internal/config"
 	"github.com/Aero123421/runherd/internal/netiso"
 	"github.com/Aero123421/runherd/internal/vm"
@@ -694,7 +695,7 @@ func TestRecoveryConservativeAndSafeOrphanCleanup(t *testing.T) {
 			return map[int]*survivor{}, nil
 		}, nil)
 		must(t, err)
-		g, err := b.add("atomic-vm")
+		g, err := b.add("atomic-vm", api.Resources{}, api.GPURequest{})
 		must(t, err)
 		data, err := os.ReadFile(g.file("vm.json"))
 		must(t, err)
@@ -1209,11 +1210,11 @@ func TestReservePersistsAcrossRestart(t *testing.T) {
 	}, nil)
 	must(t, err)
 
-	gLegacy, err := b.addWithReserve("legacy", 4, 0)
+	gLegacy, err := b.add("legacy", api.Resources{CPU: 4, CPUReserveMilli: 0}, api.GPURequest{})
 	must(t, err)
-	gFull, err := b.addWithReserve("full", 4, 4000)
+	gFull, err := b.add("full", api.Resources{CPU: 4, CPUReserveMilli: 4000}, api.GPURequest{})
 	must(t, err)
-	gLight, err := b.addWithReserve("light", 4, 1000)
+	gLight, err := b.add("light", api.Resources{CPU: 4, CPUReserveMilli: 1000}, api.GPURequest{})
 	must(t, err)
 
 	legacyData, err := os.ReadFile(gLegacy.file("vm.json"))

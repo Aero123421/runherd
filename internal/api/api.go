@@ -79,6 +79,13 @@ func (r Resources) Add(o Resources) Resources {
 	}
 }
 
+// GPURequest asks for dedicated pass-through GPU devices of an optional class.
+// It is kept separate from Resources so CPU/memory/disk accounting stays independent.
+type GPURequest struct {
+	Class string `json:"class,omitempty"`
+	Count int    `json:"count,omitempty"`
+}
+
 // GiB writes an amount of memory for people, such as 8 GiB or 1.5 GiB.
 func GiB(mib int64) string {
 	return strings.TrimSuffix(strconv.FormatFloat(float64(mib)/1024, 'f', 1, 64), ".0") + " GiB"

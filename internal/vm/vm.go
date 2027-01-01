@@ -15,6 +15,7 @@ type Spec struct {
 	ID        string
 	Platform  api.Platform
 	Resources api.Resources
+	GPU       api.GPURequest
 	Image     string // name, as in api.ImageSpec
 	// Bootstrap and GuestBinary go into the VM on a read-only medium labelled
 	// RUNHERD, as bootstrap.json and runherd-guest (runherd-guest.exe). The image
@@ -90,6 +91,13 @@ type Backend interface {
 type Console interface {
 	// Console returns the end of it, to explain why a VM has failed.
 	Console(id string) string
+}
+
+// GPUs is a backend that exposes preconfigured pass-through GPU slots.
+type GPUs interface {
+	// GPUs returns healthy total GPU slots by class available for scheduling.
+	// Slots that are quarantined or blocked by unverified recovery are omitted.
+	GPUs() map[string]int
 }
 
 // Images keeps the images of one backend. All methods return at once; the work

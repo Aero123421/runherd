@@ -434,7 +434,7 @@ func (a *Agent) create(ctx context.Context, spec api.InstanceSpec) *instance {
 			// Starting must not stop halfway when the agent does; the next
 			// process adopts the VM.
 			err = a.Backend.Start(context.WithoutCancel(ctx), vm.Spec{
-				ID: spec.ID, Platform: spec.Platform, Resources: spec.Resources, Image: spec.Image,
+				ID: spec.ID, Platform: spec.Platform, Resources: spec.Resources, GPU: spec.GPU, Image: spec.Image,
 				Bootstrap: boot, GuestBinary: helper,
 			})
 		}

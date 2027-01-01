@@ -81,9 +81,13 @@ type AgentState struct {
 	// Zero means no separate ceiling beyond the legacy CPURatio <= 1 guard.
 	MaxVCPUs int `json:"max_vcpus,omitempty"`
 	// MaxVMs bounds the number of VMs. Zero means that only Room does.
-	MaxVMs int          `json:"max_vms,omitempty"`
-	Images []ImageState `json:"images,omitempty"`
-	Tiers  []TierState  `json:"tiers,omitempty"`
+	MaxVMs int `json:"max_vms,omitempty"`
+	// GPUs reports healthy pass-through GPU slots by class available on this
+	// machine. Absent on legacy or non-GPU agents, and excludes quarantined or
+	// unverified slots.
+	GPUs   map[string]int `json:"gpus,omitempty"`
+	Images []ImageState   `json:"images,omitempty"`
+	Tiers  []TierState    `json:"tiers,omitempty"`
 }
 
 // ImageState says how far an image is on this machine.
@@ -286,8 +290,9 @@ type InstanceSpec struct {
 	Purpose   Purpose   `json:"purpose"`
 	Size      string    `json:"size"`
 	Platform  Platform  `json:"platform"`
-	Resources Resources `json:"resources"`
-	Image     string    `json:"image"`
+	Resources Resources  `json:"resources"`
+	GPU       GPURequest `json:"gpu,omitzero"`
+	Image     string     `json:"image"`
 	// BootSeconds is how long the guest may take to report. Then it counts as
 	// failed.
 	BootSeconds int64 `json:"boot_seconds"`

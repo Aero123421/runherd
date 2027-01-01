@@ -37,6 +37,9 @@ type Definition struct {
 	Writable []string
 	// Files are the settings and what they name, which the service has to read.
 	Files []string
+	// GPU enables VFIO/iommufd device access and memlock for dedicated Linux
+	// GPU passthrough hosts. Non-GPU agents keep the narrower default policy.
+	GPU bool
 	// keepStart preserves the existing boot/login startup setting when renewing
 	// an already installed service via Restart.
 	keepStart bool

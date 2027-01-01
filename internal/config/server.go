@@ -148,6 +148,13 @@ type Size struct {
 	Disk       Bytes             `yaml:"disk,omitempty"`
 	Image      string            `yaml:"image,omitempty"`
 	Machines   map[string]string `yaml:"machines,omitempty"`
+	GPU        GPUSize           `yaml:"gpu,omitempty"`
+}
+
+// GPUSize asks for dedicated pass-through GPU devices on a Linux VM.
+type GPUSize struct {
+	Class string `yaml:"class,omitempty"`
+	Count int    `yaml:"count,omitempty"`
 }
 
 // Platform is what the size runs.
@@ -187,6 +194,14 @@ func MergeLabels(a, b map[string]string) (map[string]string, error) {
 		out[k] = v
 	}
 	return out, nil
+}
+
+// GPURequest is the GPU requirement of the size.
+func (s Size) GPURequest() api.GPURequest {
+	if s.GPU.Count == 0 {
+		return api.GPURequest{}
+	}
+	return api.GPURequest{Class: s.GPU.Class, Count: s.GPU.Count}
 }
 
 // Warm keeps booted VMs waiting, so that jobs start at once.
@@ -864,6 +879,8 @@ func (c *Server) validate() error {
 		s, ok := c.Sizes[name]
 		if !ok {
 			bad("warm: there is no size %q", name)
+		} else if s.GPU.Count > 0 {
+			bad("warm.%s: GPU sizes cannot be kept warm", name)
 		}
 		if w.Count < 0 || w.Count > 100 {
 			bad("warm.%s.count: must be between 0 and 100", name)
@@ -1049,6 +1066,22 @@ func (c *Server) validateSize(name string, s Size) error {
 		bad(".image: there is no image %q", s.Image)
 	} else if img.OS != s.OS || img.Arch != s.Arch {
 		bad(".image: %s is for %s/%s", s.Image, img.OS, img.Arch)
+	}
+	if s.GPU.Count < 0 {
+		bad(".gpu.count: must not be negative")
+	} else if s.GPU.Count > 1 {
+		bad(".gpu.count: only 0 or 1 GPU per VM is supported")
+	}
+	if s.GPU.Class != "" {
+		if s.GPU.Count == 0 {
+			bad(".gpu.class: requires gpu.count to be set")
+		}
+		if !labelPattern.MatchString(s.GPU.Class) {
+			bad(".gpu.class: must have 1 to 40 lower case letters, digits, dots, dashes and underscores")
+		}
+	}
+	if s.GPU.Count > 0 && s.OS != api.Linux {
+		bad(".gpu: GPU passthrough is only supported for Linux VMs")
 	}
 	return errors.Join(errs...)
 }

@@ -430,7 +430,7 @@ func (a adminAPI) stop(ctx context.Context, who auth.Identity, action, object, v
 
 func adminInstance(i *store.Instance, machines map[string]string) api.Instance {
 	return api.Instance{
-		ID: i.ID, Purpose: i.Purpose, Size: i.Size, Platform: i.Platform, Resources: i.Resources,
+		ID: i.ID, Purpose: i.Purpose, Size: i.Size, Platform: i.Platform, Resources: i.Resources, GPU: i.GPU,
 		Machine: cmp.Or(machines[i.AgentID], i.AgentID), State: i.State, Reason: i.Reason, Job: i.JobID,
 		CreatedAt: i.CreatedAt.UTC(), ReadyAt: i.ReadyAt.UTC(), StartedAt: i.StartedAt.UTC(), FinishedAt: i.FinishedAt.UTC(),
 	}
@@ -477,9 +477,9 @@ func adminAble(m api.Machine, size config.Size) bool {
 		}
 	}
 	never, _ := scheduler.Impossible(m.LastSeen, []*scheduler.Machine{{
-		Labels: m.Labels, Guests: guests, Room: m.State.Room,
+		GPUs: m.State.GPUs, Labels: m.Labels, Guests: guests, Room: m.State.Room,
 		CPURatio: m.State.CPURatio, MaxVCPUs: m.State.MaxVCPUs,
-	}}, scheduler.Request{Platform: size.Platform(), Resources: size.Resources(), Labels: size.Machines})
+	}}, scheduler.Request{Platform: size.Platform(), Resources: size.Resources(), GPU: size.GPURequest(), Labels: size.Machines})
 	return !never
 }
 
@@ -488,7 +488,7 @@ func (a adminAPI) listSizes(r *http.Request, who auth.Identity) (any, error) {
 	out := []api.Size{}
 	for _, name := range slices.Sorted(maps.Keys(a.cfg.Sizes)) {
 		size := a.cfg.Sizes[name]
-		s := api.Size{Name: name, Platform: size.Platform(), Resources: a.fleet.EffectiveResources(size), Image: size.Image}
+		s := api.Size{Name: name, Platform: size.Platform(), Resources: a.fleet.EffectiveResources(size), GPU: size.GPURequest(), Image: size.Image}
 		for _, m := range machines {
 			if adminAble(m, size) {
 				s.Machines++
@@ -497,7 +497,7 @@ func (a adminAPI) listSizes(r *http.Request, who auth.Identity) (any, error) {
 		// A machine that is only busy is no problem: jobs wait for their turn.
 		verdicts, never := a.fleet.Blocked(name, nil)
 		busy := slices.ContainsFunc(verdicts, func(v scheduler.Verdict) bool {
-			return v.Reason == "is full" || strings.HasPrefix(v.Reason, "already runs")
+			return v.Reason == "is full" || strings.HasPrefix(v.Reason, "already ")
 		})
 		switch {
 		case len(machines) == 0:

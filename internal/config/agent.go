@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 
@@ -38,7 +39,10 @@ type Agent struct {
 	VMDir string `yaml:"vm_dir,omitempty"`
 	// Nested lets guests use hardware virtualization themselves, as Android
 	// emulators do. It gives a hostile guest more to attack.
-	Nested  bool         `yaml:"nested,omitempty"`
+	Nested bool `yaml:"nested,omitempty"`
+	// GPUs opts preconfigured Linux VFIO IOMMU groups into dedicated QEMU
+	// passthrough. Runherd never binds, unbinds, or modifies host GPU devices.
+	GPUs    []GPU        `yaml:"gpus,omitempty"`
 	Cache   AgentCache   `yaml:"cache,omitempty"`
 	Peer    Peer         `yaml:"peer,omitempty"`
 	Network AgentNetwork `yaml:"network,omitempty"`
@@ -55,6 +59,27 @@ type Limits struct {
 	Disk   Bytes `yaml:"disk,omitempty"`
 	VMs    int   `yaml:"vms,omitempty"`
 }
+
+// GPU opts one preconfigured Linux VFIO IOMMU group into dedicated QEMU
+// passthrough. Operators must bind every function in the group to vfio-pci
+// before starting the agent.
+type GPU struct {
+	// ID is an optional stable local slot name (defaults to the first BDF).
+	ID string `yaml:"id,omitempty"`
+	// Class names the GPU model/pool matched by sizes.<name>.gpu.class.
+	Class string `yaml:"class"`
+	// Devices lists every non-bridge PCI BDF (domain:bus:slot.func) in the
+	// GPU's IOMMU group.
+	Devices []string `yaml:"devices"`
+	// VendorDevice optionally pins the expected PCI vendor:device ID of the
+	// primary function (for example "10de:2684").
+	VendorDevice string `yaml:"vendor_device,omitempty"`
+}
+
+var (
+	pciBDFPattern       = regexp.MustCompile(`^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$`)
+	vendorDevicePattern = regexp.MustCompile(`^[0-9a-f]{4}:[0-9a-f]{4}$`)
+)
 
 // AgentCache is where cached data lives on this machine.
 type AgentCache struct {
@@ -166,6 +191,11 @@ func (c *Agent) Finish() error {
 	if c.Shared.IdleAfter == 0 {
 		c.Shared.IdleAfter = Duration(5 * 60 * 1e9)
 	}
+	for i := range c.GPUs {
+		if c.GPUs[i].ID == "" && len(c.GPUs[i].Devices) > 0 {
+			c.GPUs[i].ID = strings.ReplaceAll(c.GPUs[i].Devices[0], ":", "-")
+		}
+	}
 	c.Log.setDefaults()
 	if err := c.validate(); err != nil {
 		return err
@@ -236,6 +266,49 @@ func (c *Agent) validate() error {
 	for i, d := range c.Network.DNS {
 		if a, err := netip.ParseAddr(d); err != nil || a.IsUnspecified() || a.IsMulticast() {
 			bad("network.dns[%d]: %q is not an IP address", i, d)
+		}
+	}
+	if len(c.GPUs) > 0 {
+		if runtime.GOOS != "linux" {
+			bad("gpus: GPU passthrough is only supported on Linux QEMU hosts")
+		}
+		if c.Mode != "dedicated" {
+			bad("gpus: GPU passthrough requires mode: dedicated")
+		}
+		if len(c.GPUs) > 1 {
+			bad("gpus: only one dedicated GPU group per host is supported")
+		}
+		seenIDs := map[string]bool{}
+		seenBDFs := map[string]bool{}
+		for i, g := range c.GPUs {
+			where := fmt.Sprintf("gpus[%d]", i)
+			if !labelPattern.MatchString(g.Class) {
+				bad("%s.class: must have 1 to 40 lower case letters, digits, dots, dashes and underscores", where)
+			}
+			if g.ID != "" {
+				if !labelPattern.MatchString(g.ID) {
+					bad("%s.id: must have 1 to 40 lower case letters, digits, dots, dashes and underscores", where)
+				} else if seenIDs[g.ID] {
+					bad("%s.id: %q is listed twice", where, g.ID)
+				} else {
+					seenIDs[g.ID] = true
+				}
+			}
+			if len(g.Devices) == 0 {
+				bad("%s.devices: list at least one PCI BDF such as 0000:01:00.0", where)
+			}
+			for j, bdf := range g.Devices {
+				if !pciBDFPattern.MatchString(bdf) {
+					bad("%s.devices[%d]: %q must be a lower case PCI BDF such as 0000:01:00.0", where, j, bdf)
+				} else if seenBDFs[bdf] {
+					bad("%s.devices[%d]: %s is listed twice", where, j, bdf)
+				} else {
+					seenBDFs[bdf] = true
+				}
+			}
+			if g.VendorDevice != "" && !vendorDevicePattern.MatchString(g.VendorDevice) {
+				bad("%s.vendor_device: %q must look like 10de:2684", where, g.VendorDevice)
+			}
 		}
 	}
 	return errors.Join(errs...)

@@ -9,5 +9,5 @@ import (
 )
 
 func openBackend(cfg config.Agent, images vm.ImageFiles, _ spaceFunc, log *slog.Logger) (backend, error) {
-	return qemu.New(qemu.Options{Dir: cfg.VMDir, Images: images, Network: cfg.Network, Nested: cfg.Nested, Log: log})
+	return qemu.New(qemu.Options{Dir: cfg.VMDir, Images: images, Network: cfg.Network, Nested: cfg.Nested, GPUs: cfg.GPUs, Log: log})
 }

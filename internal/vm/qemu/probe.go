@@ -17,17 +17,32 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
 )
 
 // Probe implements vm.Backend.
 func (b *Backend) Probe(ctx context.Context) (api.BackendFacts, error) {
 	arch := api.HostPlatform().Arch
-	problems := []error{checkProgram(ctx), checkPidfd()}
+	problems := []error{b.checkProgram(ctx), checkPidfd()}
 	if !b.emulate {
 		_, err := kvm()
 		problems = append(problems, err, checkVhost())
 		if b.nested {
 			problems = append(problems, checkNested(arch))
+		}
+	}
+	if len(b.gpuSlots) > 0 && (!b.emulate || b.gpuFS.sysfsPCI != "") {
+		cfgs := make([]config.GPU, 0, len(b.gpuSlots))
+		for _, s := range b.gpuSlots {
+			cfgs = append(cfgs, s.cfg)
+		}
+		if _, err := validateGPUSlots(b.gpuFSOrDefault(), arch, cfgs); err != nil {
+			problems = append(problems, err)
+		}
+		if !b.emulate {
+			if err := checkMemlock(512); err != nil {
+				problems = append(problems, err)
+			}
 		}
 	}
 	if arch == api.ARM64 {
@@ -54,7 +69,7 @@ func program() (string, error) {
 	return "", errors.New("QEMU is missing, install the package qemu-system-x86 or qemu-system-arm (Debian, Ubuntu), qemu-kvm (Fedora, Red Hat) or qemu-base (Arch)")
 }
 
-func checkProgram(ctx context.Context) error {
+func (b *Backend) checkProgram(ctx context.Context) error {
 	path, err := program()
 	if err != nil {
 		return err
@@ -65,7 +80,7 @@ func checkProgram(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("%s does not work, install it again: %w", path, err)
 	}
-	return checkVersion(string(out))
+	return b.checkGPUVersion(string(out))
 }
 
 func checkVersion(text string) error {

@@ -310,6 +310,7 @@ func defineAgent(file string, cfg config.Agent, goos string) (service.Definition
 			return d, nil, fmt.Errorf("%s: %w", file, err)
 		}
 		d.Writable = writable
+		d.GPU = len(cfg.GPUs) > 0
 		return d, active, nil
 	}
 	return d, nil, nil

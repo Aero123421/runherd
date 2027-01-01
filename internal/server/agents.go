@@ -42,7 +42,7 @@ func (s *Server) agentRoutes(mux *http.ServeMux) {
 func (s *Server) sizes() (out []api.Size) {
 	for _, name := range slices.Sorted(maps.Keys(s.cfg.Sizes)) {
 		size := s.cfg.Sizes[name]
-		out = append(out, api.Size{Name: name, Platform: size.Platform(), Resources: s.fleet.EffectiveResources(size), Image: size.Image})
+		out = append(out, api.Size{Name: name, Platform: size.Platform(), Resources: s.fleet.EffectiveResources(size), GPU: size.GPURequest(), Image: size.Image})
 	}
 	return out
 }

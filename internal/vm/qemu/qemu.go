@@ -51,32 +51,37 @@ type Options struct {
 	Dir     string        // vm_dir: everything about VMs lives here
 	Images  vm.ImageFiles // QCOW2 files
 	Network config.AgentNetwork
-	Nested  bool // guests may use virtualization themselves
+	Nested  bool         // guests may use virtualization themselves
+	GPUs    []config.GPU // preconfigured VFIO GPU groups (opt-in, dedicated Linux only)
 	Log     *slog.Logger
 }
 
 // Backend implements vm.Backend and vm.Builder.
 type Backend struct {
-	dir              string
-	images           vm.ImageFiles
-	nested           bool
-	log              *slog.Logger
-	net              *netiso.Network
-	emulate          bool          // do without KVM, for tests
-	reconcileTimeout time.Duration // bounded QMP reconcile timeout; 0 uses defaultReconcileTimeout
-	scan             func() (map[int]*survivor, error)
-	observe          func(*os.Process, procIdent) (processState, error)
-	closeNet         func(int) error
-	mu               sync.Mutex
-	guests           map[string]*guest
-	last             int  // the number that was given out last
-	yield            bool // see Yield
+	dir                string
+	images             vm.ImageFiles
+	nested             bool
+	log                *slog.Logger
+	net                *netiso.Network
+	emulate            bool          // do without KVM, for tests
+	gpuFS              gpuFS         // zero uses real Linux sysfs and /dev paths
+	reconcileTimeout   time.Duration // bounded QMP reconcile timeout; 0 uses defaultReconcileTimeout
+	scan               func() (map[int]*survivor, error)
+	observe            func(*os.Process, procIdent) (processState, error)
+	closeNet           func(int) error
+	mu                 sync.Mutex
+	guests             map[string]*guest
+	gpuSlots           []*gpuSlot
+	gpuRecoveryBlocked bool // true if startup recovery could not rule out live GPU use
+	last               int  // the number that was given out last
+	yield              bool // see Yield
 }
 
 var _ interface {
 	vm.Backend
 	vm.Builder
 	vm.Console
+	vm.GPUs
 } = (*Backend)(nil)
 
 type adoptedExtra struct {
@@ -108,16 +113,18 @@ type guest struct {
 	result        *os.ProcessState // how QEMU has ended, if this process had started it
 	waitErr       error            // Wait() error for an owned child
 	uncertain     map[string]bool  // serials whose last attach or orphan cleanup was uncertain
+	gpuSlots      []string         // local GPU slot IDs reserved by this VM
 }
 
 func (g *guest) file(name string) string { return filepath.Join(g.dir, name) }
 
 // record is vm.json.
 type record struct {
-	Number          int    `json:"number"`
-	Address         string `json:"address"`
-	CPU             int    `json:"cpu,omitempty"`
-	CPUReserveMilli int    `json:"cpu_reserve_milli,omitempty"`
+	Number          int      `json:"number"`
+	Address         string   `json:"address"`
+	CPU             int      `json:"cpu,omitempty"`
+	CPUReserveMilli int      `json:"cpu_reserve_milli,omitempty"`
+	GPUSlots        []string `json:"gpu_slots,omitempty"`
 }
 
 var privateNetworks = []netip.Prefix{
@@ -202,7 +209,7 @@ func newBackend(o Options, scan func() (map[int]*survivor, error), observe func(
 	// Starting anywhere keeps numbers from being used again soon after a restart.
 	b := &Backend{
 		dir: dir, images: o.Images, nested: o.Nested, log: o.Log, net: network,
-		guests: map[string]*guest{}, last: rand.IntN(network.Max()),
+		guests: map[string]*guest{}, gpuSlots: newGPUSlots(o.GPUs), last: rand.IntN(network.Max()),
 		scan: scan, observe: observe,
 	}
 
@@ -253,6 +260,20 @@ func newBackend(o Options, scan func() (map[int]*survivor, error), observe func(
 		if r.CPUReserveMilli > 0 {
 			g.cpu = r.CPU
 			g.cpuReserveMilli = r.CPUReserveMilli
+		}
+		if len(r.GPUSlots) > 0 {
+			g.gpuSlots = slices.Clone(r.GPUSlots)
+			for _, slotID := range g.gpuSlots {
+				if slot := b.gpuSlotByIDLocked(slotID); slot != nil {
+					if slot.inUseBy == "" {
+						slot.inUseBy = g.id
+					} else if slot.inUseBy != g.id && len(b.gpuSlots) > 0 {
+						b.gpuRecoveryBlocked = true
+					}
+				} else if len(b.gpuSlots) > 0 {
+					b.gpuRecoveryBlocked = true
+				}
+			}
 		}
 		if s := running[r.Number]; s != nil {
 			if dirID := s.vmDirID(dir); dirID != "" && dirID != g.id {
@@ -308,6 +329,9 @@ func newBackend(o Options, scan func() (map[int]*survivor, error), observe func(
 	var unmatchedBad []badEntry
 	for _, item := range bad {
 		if matchByDir(item.g) {
+			if len(b.gpuSlots) > 0 {
+				b.gpuRecoveryBlocked = true
+			}
 			o.Log.Error("cannot read what is known about a VM, but a QEMU process still uses its directory", "vm", item.g.id, "pid", item.g.qemu.Pid, "error", item.err)
 			b.guests[item.g.id] = item.g
 			continue
@@ -318,6 +342,9 @@ func newBackend(o Options, scan func() (map[int]*survivor, error), observe func(
 	var unmatchedMissing []*guest
 	for _, g := range missing {
 		if matchByDir(g) {
+			if len(b.gpuSlots) > 0 {
+				b.gpuRecoveryBlocked = true
+			}
 			o.Log.Error("a VM directory has no vm.json, but a QEMU process still uses it", "vm", g.id, "pid", g.qemu.Pid)
 			b.guests[g.id] = g
 			continue
@@ -333,18 +360,30 @@ func newBackend(o Options, scan func() (map[int]*survivor, error), observe func(
 		o.Log.Warn("there is a VM that does not belong to vm_dir; stop its process if vm_dir has changed", "pid", s.proc.Pid, "interface", netiso.LinkName(number))
 		s.release()
 	}
+	if hasUnverifiedSurvivor && len(b.gpuSlots) > 0 {
+		b.gpuRecoveryBlocked = true
+	}
 
 	for _, item := range unmatchedBad {
 		if item.readErr {
 			item.g.unverified = true
 			item.g.vmJSONReadErr = true
 			item.g.recoverErr = item.err
+			if len(b.gpuSlots) > 0 {
+				b.gpuRecoveryBlocked = true
+			}
 			o.Log.Warn("cannot read what is known about a VM, holding recovery and deletion until confirmed", "vm", item.g.id, "error", item.err)
 		} else if hasUnverifiedSurvivor {
 			item.g.unverified = true
 			item.g.recoverErr = item.err
+			if len(b.gpuSlots) > 0 {
+				b.gpuRecoveryBlocked = true
+			}
 			o.Log.Warn("cannot read what is known about a VM, and cannot rule out a running QEMU process", "vm", item.g.id, "error", item.err)
 		} else {
+			if len(b.gpuSlots) > 0 {
+				b.gpuRecoveryBlocked = true
+			}
 			o.Log.Warn("cannot read what is known about a VM, so it counts as stopped", "vm", item.g.id, "error", item.err)
 		}
 		b.guests[item.g.id] = item.g
@@ -697,17 +736,20 @@ func valid(id string) error {
 }
 
 // add makes the directory of a new VM and gives it a number.
-func (b *Backend) add(id string) (*guest, error) {
-	return b.addWithReserve(id, 0, 0)
-}
-
-func (b *Backend) addWithReserve(id string, cpu, reserveMilli int) (*guest, error) {
+func (b *Backend) add(id string, res api.Resources, gpu api.GPURequest) (*guest, error) {
 	if err := valid(id); err != nil {
 		return nil, err
 	}
 	g := b.guest(id)
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if gpu.Count > 0 {
+		slot, err := b.reserveGPUSlotLocked(id, gpu)
+		if err != nil {
+			return nil, err
+		}
+		g.gpuSlots = []string{slot.id}
+	}
 	taken := map[int]bool{}
 	for _, other := range b.guests {
 		taken[other.number] = true
@@ -720,21 +762,24 @@ func (b *Backend) addWithReserve(id string, cpu, reserveMilli int) (*guest, erro
 		}
 	}
 	if g.number == 0 {
+		b.releaseGPUSlotsLocked(id, g.gpuSlots, nil)
 		return nil, errors.New("there are no addresses left for more VMs; set a larger network.subnet in agent.yaml")
 	}
 	if err := os.Mkdir(g.dir, 0o700); err != nil {
+		b.releaseGPUSlotsLocked(id, g.gpuSlots, nil)
 		return nil, err
 	}
-	r := record{Number: g.number, Address: b.net.Guest(g.number).Address}
-	if reserveMilli > 0 {
-		r.CPU, r.CPUReserveMilli = cpu, reserveMilli
-		g.cpu, g.cpuReserveMilli = cpu, reserveMilli
+	r := record{Number: g.number, GPUSlots: g.gpuSlots, Address: b.net.Guest(g.number).Address}
+	if res.CPUReserveMilli > 0 {
+		r.CPU, r.CPUReserveMilli = res.CPU, res.CPUReserveMilli
+		g.cpu, g.cpuReserveMilli = res.CPU, res.CPUReserveMilli
 	}
 	text, err := json.Marshal(r)
 	if err == nil {
 		err = private.Write(g.file("vm.json"), text)
 	}
 	if err != nil {
+		b.releaseGPUSlotsLocked(id, g.gpuSlots, nil)
 		return nil, errors.Join(err, os.RemoveAll(g.dir))
 	}
 	g.starting = true
@@ -744,7 +789,7 @@ func (b *Backend) addWithReserve(id string, cpu, reserveMilli int) (*guest, erro
 
 // Start implements vm.Backend.
 func (b *Backend) Start(ctx context.Context, s vm.Spec) error {
-	g, err := b.addWithReserve(s.ID, s.Resources.CPU, s.Resources.CPUReserveMilli)
+	g, err := b.add(s.ID, s.Resources, s.GPU)
 	if err != nil {
 		return err
 	}
@@ -798,6 +843,24 @@ func (b *Backend) start(g *guest, s vm.Spec) error {
 	})
 	if err := tasks.Wait(); err != nil {
 		return err
+	}
+	if len(g.gpuSlots) > 0 {
+		b.mu.Lock()
+		slot := b.gpuSlotByIDLocked(g.gpuSlots[0])
+		b.mu.Unlock()
+		if slot == nil {
+			return fmt.Errorf("GPU slot %s is not configured", g.gpuSlots[0])
+		}
+		if !b.emulate {
+			if err := checkMemlock(s.Resources.MemoryMiB); err != nil {
+				return err
+			}
+		}
+		att, err := openGPUAttach(b.gpuFSOrDefault(), api.HostPlatform().Arch, g.dir, slot)
+		if err != nil {
+			return err
+		}
+		m.gpu = att
 	}
 	return b.boot(g, m)
 }
@@ -944,7 +1007,24 @@ func (b *Backend) Destroy(_ context.Context, id string) error {
 	}
 	b.mu.Lock()
 	number := g.number
+	gpuSlots := slices.Clone(g.gpuSlots)
+	var verifySlot *gpuSlot
+	if len(gpuSlots) > 0 {
+		verifySlot = b.gpuSlotByIDLocked(gpuSlots[0])
+	}
 	b.mu.Unlock()
+	if len(gpuSlots) > 0 {
+		var qErr error
+		if verifySlot != nil && (!b.emulate || b.gpuFS.sysfsPCI != "") {
+			qErr = verifyGPUHealthy(b.gpuFSOrDefault(), verifySlot)
+			if qErr != nil {
+				b.log.Error("quarantining GPU slot after VM teardown", "vm", id, "slot", verifySlot.id, "error", qErr)
+			}
+		}
+		b.mu.Lock()
+		b.releaseGPUSlotsLocked(id, gpuSlots, qErr)
+		b.mu.Unlock()
+	}
 	if number > 0 && (b.net == nil || number <= b.net.Max()) {
 		if err := b.closeNetwork(number); err != nil {
 			return err
@@ -1188,7 +1268,7 @@ func (b *Backend) confirmNoSurvivor(g *guest) (matched bool, err error) {
 
 // Build implements vm.Builder.
 func (b *Backend) Build(ctx context.Context, build vm.Build) (err error) {
-	g, err := b.add(build.ID)
+	g, err := b.add(build.ID, api.Resources{}, api.GPURequest{})
 	if err != nil {
 		return err
 	}

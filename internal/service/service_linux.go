@@ -198,6 +198,14 @@ WantedBy=multi-user.target
 			break
 		}
 	}
+	gpuSettings := ""
+	if d.GPU {
+		gpuSettings = "LimitMEMLOCK=infinity\n"
+	}
+	gpuDevices := ""
+	if d.GPU {
+		gpuDevices = "DeviceAllow=/dev/iommu rw\nDeviceAllow=char-vfio-dev rw\n"
+	}
 	return `[Unit]
 Description=Runherd agent
 After=network-online.target nftables.service docker.service
@@ -215,7 +223,7 @@ StateDirectory=runherd/agent
 StateDirectoryMode=0700
 ` + writable + `UMask=0077
 LimitNOFILE=1048576
-TasksMax=infinity
+` + gpuSettings + `TasksMax=infinity
 OOMScoreAdjust=-500
 NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_SYS_ADMIN CAP_SYS_NICE CAP_SYS_RESOURCE CAP_KILL CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
@@ -223,7 +231,7 @@ DevicePolicy=closed
 DeviceAllow=/dev/kvm rw
 DeviceAllow=/dev/vhost-net rw
 DeviceAllow=/dev/net/tun rw
-ProtectSystem=strict
+` + gpuDevices + `ProtectSystem=strict
 ` + protectHome + `ProtectClock=yes
 ProtectHostname=yes
 ProtectKernelLogs=yes

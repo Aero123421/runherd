@@ -16,7 +16,8 @@ type Options struct {
 	Dir     string        // vm_dir: everything about VMs lives here
 	Images  vm.ImageFiles // QCOW2 files
 	Network config.AgentNetwork
-	Nested  bool // guests may use virtualization themselves
+	Nested  bool         // guests may use virtualization themselves
+	GPUs    []config.GPU // preconfigured VFIO GPU groups (opt-in, dedicated Linux only)
 	Log     *slog.Logger
 }
 

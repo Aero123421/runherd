@@ -40,6 +40,9 @@ type Machine struct {
 	UsedImplicitCPU int
 	Count           map[api.OS]int   // VMs by OS
 	Images          []string         // images that are ready
+	GPUs            map[string]int   // healthy pass-through GPU slots by class
+	UsedGPUs        map[string]int   // reserved GPU slots by requested class
+	UsedAnyGPU      int              // reserved GPU requests with an empty class
 	ImageDiskGiB    map[string]int64 // optional per-image virtual disk floor on this machine
 }
 
@@ -63,6 +66,7 @@ type Guest struct {
 type Request struct {
 	Platform  api.Platform
 	Resources api.Resources
+	GPU       api.GPURequest
 	Image     string
 	Labels    map[string]string // the machine must have all of them
 }
@@ -177,6 +181,17 @@ func judge(now time.Time, m *Machine, r Request) (Verdict, bool) {
 	if need.DiskGiB > m.Room.DiskGiB {
 		return no(false, "has %d GiB of disk for jobs, %d needed", m.Room.DiskGiB, need.DiskGiB)
 	}
+	if r.GPU.Count > 0 {
+		if r.GPU.Count > 1 {
+			return no(true, "only 1 GPU per VM is supported, %d needed", r.GPU.Count)
+		}
+		if have := m.totalGPUs(r.GPU.Class); have < r.GPU.Count {
+			if r.GPU.Class == "" {
+				return no(true, "has %d GPUs, %d needed", have, r.GPU.Count)
+			}
+			return no(true, "has %d %s GPUs, %d needed", have, r.GPU.Class, r.GPU.Count)
+		}
+	}
 	switch {
 	case !m.Accepting:
 		return no(false, "%s", m.Reason)
@@ -186,12 +201,51 @@ func judge(now time.Time, m *Machine, r Request) (Verdict, bool) {
 		return no(false, "already runs %d %s VMs", m.Count[r.Platform.OS], r.Platform.OS)
 	case m.MaxVMs > 0 && m.vms() >= m.MaxVMs:
 		return no(false, "already runs %d VMs", m.vms())
+	case r.GPU.Count > 0 && m.totalUsedGPUs() > 0:
+		return no(false, "already uses a GPU")
+	case r.GPU.Count > 0 && m.freeGPUs(r.GPU.Class) < r.GPU.Count:
+		return no(false, "already uses a GPU")
 	case !m.cpuFits(r), m.Used.MemoryMiB+need.MemoryMiB > m.Room.MemoryMiB, m.Used.DiskGiB+need.DiskGiB > m.Room.DiskGiB:
 		return no(false, "is full")
 	case r.Image != "" && !slices.Contains(m.Images, r.Image):
 		return no(false, "does not have the image %s yet", r.Image)
 	}
 	return Verdict{}, true
+}
+
+func (m *Machine) totalGPUs(class string) int {
+	if class != "" {
+		return max(m.GPUs[class], 0)
+	}
+	total := 0
+	for _, n := range m.GPUs {
+		if n > 0 {
+			total += n
+		}
+	}
+	return total
+}
+
+func (m *Machine) totalUsedGPUs() int {
+	used := max(m.UsedAnyGPU, 0)
+	for _, n := range m.UsedGPUs {
+		if n > 0 {
+			used += n
+		}
+	}
+	return used
+}
+
+func (m *Machine) freeGPUs(class string) int {
+	total := m.totalGPUs(class)
+	if class == "" {
+		return max(total-m.totalUsedGPUs(), 0)
+	}
+	return max(total-max(m.UsedGPUs[class], 0)-max(m.UsedAnyGPU, 0), 0)
+}
+
+func (m *Machine) hasFreeGPU() bool {
+	return m.totalGPUs("") > 0 && m.totalUsedGPUs() == 0
 }
 
 func (m *Machine) vms() (n int) {
@@ -218,6 +272,7 @@ func Pick(now time.Time, machines []*Machine, r Request, prefer ...string) (*Mac
 	if len(fit) == 0 {
 		return nil, verdicts
 	}
+	avoidGPU := func(m *Machine) bool { return r.GPU.Count == 0 && m.hasFreeGPU() }
 	// Preserve exact legacy selection when neither the request nor any
 	// candidate machine uses explicit cpu_reserve.
 	useReserve := r.Resources.CPUReserveMilli > 0
@@ -235,6 +290,7 @@ func Pick(now time.Time, machines []*Machine, r Request, prefer ...string) (*Mac
 		}
 		return slices.MinFunc(fit, func(a, b *Machine) int {
 			return cmp.Or(
+				compareBool(avoidGPU(a), avoidGPU(b)),
 				cmp.Compare(load(a), load(b)),
 				-compareBool(slices.Contains(prefer, a.ID), slices.Contains(prefer, b.ID)),
 				cmp.Compare(a.Used.CPU*b.Room.CPU, b.Used.CPU*a.Room.CPU),
@@ -251,6 +307,7 @@ func Pick(now time.Time, machines []*Machine, r Request, prefer ...string) (*Mac
 	}
 	return slices.MinFunc(fit, func(a, b *Machine) int {
 		return cmp.Or(
+			compareBool(avoidGPU(a), avoidGPU(b)),
 			cmp.Compare(load(a), load(b)),
 			-compareBool(slices.Contains(prefer, a.ID), slices.Contains(prefer, b.ID)),
 			cmp.Compare(int64(a.ReservedMilli())*int64(b.Room.CPU), int64(b.ReservedMilli())*int64(a.Room.CPU)),
@@ -281,6 +338,16 @@ func (m *Machine) Reserve(r Request) {
 		m.Count = map[api.OS]int{}
 	}
 	m.Count[r.Platform.OS]++
+	if r.GPU.Count > 0 {
+		if r.GPU.Class == "" {
+			m.UsedAnyGPU += r.GPU.Count
+		} else {
+			if m.UsedGPUs == nil {
+				m.UsedGPUs = map[string]int{}
+			}
+			m.UsedGPUs[r.GPU.Class] += r.GPU.Count
+		}
+	}
 }
 
 // ReserveBuild books an image build VM on a machine in the caller's copy. Build
@@ -304,6 +371,15 @@ func (m *Machine) Release(r Request) {
 		m.UsedImplicitCPU -= r.Resources.CPU
 	}
 	m.Count[r.Platform.OS]--
+	if r.GPU.Count > 0 {
+		if r.GPU.Class == "" {
+			m.UsedAnyGPU = max(m.UsedAnyGPU-r.GPU.Count, 0)
+		} else if left := m.UsedGPUs[r.GPU.Class] - r.GPU.Count; left > 0 {
+			m.UsedGPUs[r.GPU.Class] = left
+		} else {
+			delete(m.UsedGPUs, r.GPU.Class)
+		}
+	}
 }
 
 // Fits reports whether m can take r right now.
@@ -315,7 +391,7 @@ func (m *Machine) Fits(now time.Time, r Request) bool {
 // Could reports whether m would take r if it had nothing else to do.
 func (m *Machine) Could(now time.Time, r Request) bool {
 	idle := *m
-	idle.Used, idle.Count = api.Resources{}, nil
+	idle.Used, idle.Count, idle.UsedGPUs, idle.UsedAnyGPU = api.Resources{}, nil, nil, 0
 	idle.UsedExplicitReserveMilli, idle.UsedImplicitCPU = 0, 0
 	return idle.Fits(now, r)
 }
@@ -360,6 +436,9 @@ func (m *Machine) lacks(r Request) float64 {
 	if i := slices.IndexFunc(m.Guests, func(g Guest) bool { return g.Platform == r.Platform }); i >= 0 && m.Guests[i].Max > 0 {
 		miss = max(miss, share(int64(m.Count[r.Platform.OS]), 1, int64(m.Guests[i].Max)))
 	}
+	if r.GPU.Count > 0 {
+		miss = max(miss, share(int64(m.totalUsedGPUs()), int64(r.GPU.Count), int64(m.totalGPUs(r.GPU.Class))))
+	}
 	return miss
 }
 
@@ -374,6 +453,7 @@ func (m *Machine) Clone() *Machine {
 		c.Count[k] = v
 	}
 	c.ImageDiskGiB = maps.Clone(m.ImageDiskGiB)
+	c.UsedGPUs = maps.Clone(m.UsedGPUs)
 	return &c
 }
 

@@ -39,6 +39,17 @@ func TestUnit(t *testing.T) {
 	if home := unit("/bin/true", Definition{Role: Agent, Writable: []string{"/home/alice/vms"}}); strings.Contains(home, "ProtectHome=yes") {
 		t.Errorf("agent unit hid /home when writable path is in /home:\n%s", home)
 	}
+	for _, forbidden := range []string{"LimitMEMLOCK=", "/dev/iommu", "char-vfio-dev"} {
+		if strings.Contains(u, forbidden) {
+			t.Errorf("non-GPU agent unit unexpectedly contains %q:\n%s", forbidden, u)
+		}
+	}
+	gpuUnit := unit("/bin/true", Definition{Role: Agent, GPU: true, Writable: []string{"/srv/my data"}})
+	for _, want := range []string{"LimitMEMLOCK=infinity\n", "DeviceAllow=/dev/iommu rw\n", "DeviceAllow=char-vfio-dev rw\n"} {
+		if !strings.Contains(gpuUnit, want) {
+			t.Errorf("GPU agent unit missing %q:\n%s", want, gpuUnit)
+		}
+	}
 	for _, bad := range []Definition{
 		{Role: Agent, Args: []string{"--config\nUser=root"}},
 		{Role: Server, Writable: []string{"/srv/data\r\nExecStart=/bin/sh"}},

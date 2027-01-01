@@ -154,6 +154,7 @@ type Instance struct {
 	Size       string        `json:"size"`
 	Platform   Platform      `json:"platform"`
 	Resources  Resources     `json:"resources"`
+	GPU        GPURequest    `json:"gpu,omitzero"`
 	Machine    string        `json:"machine,omitempty"` // name
 	State      InstanceState `json:"state"`
 	Reason     string        `json:"reason,omitempty"`
@@ -248,9 +249,10 @@ type ResolvePendingScaleSetRequest struct {
 // Size is a label with its shape and whether it can be used right now.
 type Size struct {
 	Name      string    `json:"name"`
-	Platform  Platform  `json:"platform"`
-	Resources Resources `json:"resources"`
-	Image     string    `json:"image"`
+	Platform  Platform   `json:"platform"`
+	Resources Resources  `json:"resources"`
+	GPU       GPURequest `json:"gpu,omitzero"`
+	Image     string     `json:"image"`
 	Machines  int       `json:"machines"` // that could run it
 	Problem   string    `json:"problem,omitempty"`
 }

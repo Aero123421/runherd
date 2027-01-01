@@ -27,6 +27,7 @@ type machine struct {
 	control *os.File   // listening socket
 	queues  []*os.File // of the network interface
 	vhost   []*os.File // one for each queue
+	gpu     *gpuAttach // optional dedicated VFIO GPU attachment
 }
 
 // close closes the files, which QEMU has open as well by now.
@@ -35,6 +36,7 @@ func (m *machine) close() {
 	for _, f := range files {
 		f.Close() // nil is fine
 	}
+	m.gpu.close()
 }
 
 // host is what the command line depends on besides the VM.
@@ -97,7 +99,21 @@ func (h host) command(m *machine) command {
 		if !h.nested {
 			cpu += ",vmx=off,svm=off"
 		}
-		c.add("-machine", "q35,accel="+accelerator+",vmport=off,hpet=off,sata=off,smbus=off,i8042=off,usb=off"+common, "-cpu", cpu)
+		machineOpts := "q35,accel=" + accelerator + ",vmport=off,hpet=off,sata=off,smbus=off,i8042=off,usb=off" + common
+		if m.gpu != nil && m.gpu.ovmfCode != nil && m.gpu.ovmfVars != nil {
+			codeFD := c.open(m.gpu.ovmfCode)
+			varsFD := c.open(m.gpu.ovmfVars)
+			c.json("-blockdev", readOnly("ovmf_code", codeFD))
+			c.json("-blockdev", map[string]any{
+				"node-name": "ovmf_vars", "driver": "raw",
+				"file": map[string]any{"driver": "file", "filename": varsFD},
+			})
+			machineOpts += ",pflash0=ovmf_code,pflash1=ovmf_vars"
+		}
+		c.add("-machine", machineOpts, "-cpu", cpu)
+		if m.gpu != nil {
+			c.add("-global", "q35-pcihost.pci-hole64-size="+pciHole64Size)
+		}
 	}
 	c.add("-chardev", "socket,id=control,server=on,wait=off,fd="+c.pass(m.control), "-qmp", "chardev:control")
 	c.add("-chardev", "file,id=console,append=on,path="+c.open(m.console), "-serial", "chardev:console")
@@ -140,13 +156,38 @@ func (h host) command(m *machine) command {
 		"mq": n > 1, "vectors": 2*n + 2, "romfile": "", // it does not boot from the network
 	})
 	c.add("-device", "virtio-rng-pci,disable-legacy=on")
-	// Memory that the guest does not use goes back to this machine.
-	c.add("-device", "virtio-balloon-pci,disable-legacy=on,free-page-reporting=on")
+	if m.gpu == nil {
+		// Memory that the guest does not use goes back to this machine.
+		// Omit for VFIO GPU VMs because DMA-pinned guest memory is incompatible
+		// with free-page reporting.
+		c.add("-device", "virtio-balloon-pci,disable-legacy=on,free-page-reporting=on")
+	}
 	for i := range ports {
 		c.json("-device", map[string]any{
 			"driver": "pcie-root-port", "id": port(i), "chassis": i + 1, "bus": "pcie.0",
 			"addr": fmt.Sprintf("%#x.%d", 0x10+i/8, i%8), "multifunction": true, "io-reserve": 0,
 		})
+	}
+	if m.gpu != nil && m.gpu.iommu != nil && len(m.gpu.devices) > 0 {
+		c.add("-object", "iommufd,id=iommufd0,fd="+c.pass(m.gpu.iommu))
+		c.json("-device", map[string]any{
+			"driver": "pcie-root-port", "id": "gpuport0", "chassis": gpuChassis(), "bus": "pcie.0",
+			"addr": gpuPortAddr(), "multifunction": true, "io-reserve": 0,
+		})
+		for i, dev := range m.gpu.devices {
+			opts := map[string]any{
+				"driver":  "vfio-pci",
+				"id":      fmt.Sprintf("gpu%d", i),
+				"iommufd": "iommufd0",
+				"fd":      c.pass(dev),
+				"bus":     "gpuport0",
+				"addr":    fmt.Sprintf("0x0.%d", i),
+			}
+			if i == 0 && len(m.gpu.devices) > 1 {
+				opts["multifunction"] = true
+			}
+			c.json("-device", opts)
+		}
 	}
 	return c
 }

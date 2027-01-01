@@ -110,6 +110,7 @@ func cloneFacts(in api.Facts) api.Facts {
 
 func cloneAgentState(in api.AgentState) api.AgentState {
 	out := in
+	out.GPUs = maps.Clone(in.GPUs)
 	out.Images = slices.Clone(in.Images)
 	out.Tiers = slices.Clone(in.Tiers)
 	return out
@@ -205,7 +206,7 @@ func (f *Fleet) Blocked(size string, labels map[string]string) (verdicts []sched
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	r := scheduler.Request{Platform: s.Platform(), Resources: f.sizeResources(s), Image: s.Image, Labels: merged}
+	r := scheduler.Request{Platform: s.Platform(), Resources: f.sizeResources(s), GPU: s.GPURequest(), Image: s.Image, Labels: merged}
 	machines := f.machines()
 	never, _ = scheduler.Impossible(f.now(), machines, r)
 	m, verdicts := scheduler.Pick(f.now(), machines, r)

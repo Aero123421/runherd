@@ -546,6 +546,9 @@ type machine struct {
 
 // Start implements vm.Backend.
 func (b *Backend) Start(ctx context.Context, s vm.Spec) (err error) {
+	if s.GPU.Count > 0 {
+		return fmt.Errorf("%w: GPU passthrough", vm.ErrUnsupported)
+	}
 	if templates[s.Platform] == "" {
 		return fmt.Errorf("Hyper-V cannot run %s/%s guests on this machine", s.Platform.OS, s.Platform.Arch)
 	}

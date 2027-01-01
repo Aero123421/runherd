@@ -609,10 +609,20 @@ func (m *machine) look() {
 	if m.cfg.Limits.CPU > 0 {
 		s.MaxVCPUs = int(float64(s.Room.CPU) * max(m.cfg.CPURatio, 1))
 	}
+	if gb, ok := m.backend.(vm.GPUs); ok {
+		if gpus := gb.GPUs(); len(gpus) > 0 {
+			s.GPUs = gpus
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.problem != "" {
 		s.Accepting, s.Reason = false, m.problem
+		s.GPUs = nil
+	} else if gp, ok := m.backend.(interface{ GPUProblem() string }); ok {
+		if msg := gp.GPUProblem(); msg != "" && s.Accepting && len(s.GPUs) == 0 {
+			s.Reason = msg
+		}
 	}
 	if !reflect.DeepEqual(s, m.state) {
 		m.state = s

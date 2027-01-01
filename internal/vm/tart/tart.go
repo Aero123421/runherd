@@ -439,6 +439,9 @@ func (b *Backend) releaseMacOSBuild() bool {
 
 // Start boots a clone of an image.
 func (b *Backend) Start(ctx context.Context, s vm.Spec) error {
+	if s.GPU.Count > 0 {
+		return fmt.Errorf("%w: GPU passthrough", vm.ErrUnsupported)
+	}
 	if s.Platform != (api.Platform{OS: api.MacOS, Arch: api.ARM64}) && s.Platform != (api.Platform{OS: api.Linux, Arch: api.ARM64}) {
 		return fmt.Errorf("%w: platform %s/%s", vm.ErrUnsupported, s.Platform.OS, s.Platform.Arch)
 	}
