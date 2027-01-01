@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 	"time"
 
@@ -16,12 +17,26 @@ const standsBy = "This server stands by: another one leads, and this one takes o
 
 func (c *cli) statusCommand() *cobra.Command {
 	return command("status", "Show what is going on and what needs attention", cobra.NoArgs, func(ctx context.Context, _ []string) error {
-		err := show(ctx, c, "overview", c.overview)
-		if errors.Is(err, client.ErrStandby) && !c.json {
-			c.line(standsBy)
-			return c.writeErr
+		cl, err := c.open()
+		if err != nil {
+			return err
 		}
-		return err
+		var o api.Overview
+		err = cl.Do(ctx, http.MethodGet, "overview", nil, &o)
+		if errors.Is(err, client.ErrStandby) {
+			if cl.IsLocal() {
+				if !c.json {
+					c.line(standsBy)
+					return c.writeErr
+				}
+				return err
+			}
+			return errors.New("no configured server leads right now: every server answered that it stands by")
+		}
+		if err != nil {
+			return err
+		}
+		return c.print(o, func() { c.overview(o) })
 	})
 }
 

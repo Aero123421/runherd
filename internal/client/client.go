@@ -30,6 +30,7 @@ type Client struct {
 	mu      sync.Mutex
 	servers []string // the one that worked last comes first
 	token   api.Secret
+	local   bool
 	// Name says in messages where this leads.
 	Name string
 }
@@ -57,8 +58,13 @@ func Local(socket string) *Client {
 				return (&net.Dialer{}).DialContext(ctx, "unix", socket)
 			},
 		}},
-		servers: []string{"http://runherd"}, Name: socket,
+		servers: []string{"http://runherd"}, local: true, Name: socket,
 	}
+}
+
+// IsLocal reports whether the client talks directly to the local admin socket.
+func (c *Client) IsLocal() bool {
+	return c != nil && c.local
 }
 
 // wsaEACCES is what Windows says instead of fs.ErrPermission.
@@ -170,6 +176,8 @@ func (c *Client) prefer(server string) {
 // leads.
 func (c *Client) Do(ctx context.Context, method, path string, in, out any) error {
 	var errs []error
+	var firstErr error
+	allStandby := true
 	for _, server := range c.serverList() {
 		h := httpjson.Client{HTTP: c.http, Base: server, Token: c.token}
 		_, err := h.Do(ctx, method, "/api/v1/"+path, in, out)
@@ -189,16 +197,27 @@ func (c *Client) Do(ctx context.Context, method, path string, in, out any) error
 			}
 			return fmt.Errorf("lost the server's answer: %w", err)
 		}
-		errs = append(errs, err)
+		if !httpjson.IsCode(err, api.CodeNotLeader) {
+			allStandby = false
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+		errs = append(errs, fmt.Errorf("%s: %w", server, err))
 	}
-	err := errors.Join(errs...)
-	if httpjson.IsCode(err, api.CodeNotLeader) {
+	if len(errs) == 0 {
+		return errors.New("cannot reach the server: no server addresses configured")
+	}
+	if allStandby {
 		return ErrStandby
 	}
-	if e, ok := errors.AsType[*api.Error](err); ok {
-		return serverError{e}
+	if len(errs) == 1 {
+		if e, ok := errors.AsType[*api.Error](firstErr); ok {
+			return serverError{e}
+		}
+		return fmt.Errorf("cannot reach the server: %w", firstErr)
 	}
-	return fmt.Errorf("cannot reach the server: %w", err)
+	return fmt.Errorf("cannot reach the server: %w", errors.Join(errs...))
 }
 
 // Get fetches an answer of type T.
