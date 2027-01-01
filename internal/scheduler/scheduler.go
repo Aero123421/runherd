@@ -5,6 +5,7 @@ package scheduler
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -21,14 +22,25 @@ type Machine struct {
 	Accepting bool
 	Reason    string
 	// RestUntil keeps VMs away from a machine where they recently failed.
-	RestUntil time.Time
-	Guests    []Guest
-	Room      api.Resources // all that guests may use together
-	CPURatio  float64
-	MaxVMs    int            // 0: no limit
-	Used      api.Resources  // by VMs that are there or on their way
-	Count     map[api.OS]int // VMs by OS
-	Images    []string       // images that are ready
+	RestUntil    time.Time
+	Guests       []Guest
+	Room         api.Resources // all that guests may use together
+	CPURatio     float64
+	MaxVMs       int              // 0: no limit
+	Used         api.Resources    // by VMs that are there or on their way
+	Count        map[api.OS]int   // VMs by OS
+	Images       []string         // images that are ready
+	ImageDiskGiB map[string]int64 // optional per-image virtual disk floor on this machine
+}
+
+func (m *Machine) need(r Request) api.Resources {
+	res := r.Resources
+	if r.Image != "" {
+		if floor := m.ImageDiskGiB[r.Image]; floor > res.DiskGiB {
+			res.DiskGiB = floor
+		}
+	}
+	return res
 }
 
 // Guest is a platform a machine can run.
@@ -66,16 +78,17 @@ func judge(now time.Time, m *Machine, r Request) (Verdict, bool) {
 	if i < 0 {
 		return no(true, "cannot run %s", r.Platform)
 	}
+	need := m.need(r)
 	// A guest never gets more CPUs than the machine has: its threads would only
 	// wait for each other.
-	if r.Resources.CPU > m.Room.CPU {
-		return no(true, "has %d CPUs, %d needed", m.Room.CPU, r.Resources.CPU)
+	if need.CPU > m.Room.CPU {
+		return no(true, "has %d CPUs, %d needed", m.Room.CPU, need.CPU)
 	}
-	if r.Resources.MemoryMiB > m.Room.MemoryMiB {
-		return no(true, "has %s of memory for jobs, %s needed", api.GiB(m.Room.MemoryMiB), api.GiB(r.Resources.MemoryMiB))
+	if need.MemoryMiB > m.Room.MemoryMiB {
+		return no(true, "has %s of memory for jobs, %s needed", api.GiB(m.Room.MemoryMiB), api.GiB(need.MemoryMiB))
 	}
-	if r.Resources.DiskGiB > m.Room.DiskGiB {
-		return no(false, "has %d GiB of disk for jobs, %d needed", m.Room.DiskGiB, r.Resources.DiskGiB)
+	if need.DiskGiB > m.Room.DiskGiB {
+		return no(false, "has %d GiB of disk for jobs, %d needed", m.Room.DiskGiB, need.DiskGiB)
 	}
 	switch {
 	case !m.Accepting:
@@ -86,7 +99,7 @@ func judge(now time.Time, m *Machine, r Request) (Verdict, bool) {
 		return no(false, "already runs %d %s VMs", m.Count[r.Platform.OS], r.Platform.OS)
 	case m.MaxVMs > 0 && m.vms() >= m.MaxVMs:
 		return no(false, "already runs %d VMs", m.vms())
-	case m.Used.CPU+r.Resources.CPU > m.cpus(), m.Used.MemoryMiB+r.Resources.MemoryMiB > m.Room.MemoryMiB, m.Used.DiskGiB+r.Resources.DiskGiB > m.Room.DiskGiB:
+	case m.Used.CPU+need.CPU > m.cpus(), m.Used.MemoryMiB+need.MemoryMiB > m.Room.MemoryMiB, m.Used.DiskGiB+need.DiskGiB > m.Room.DiskGiB:
 		return no(false, "is full")
 	case r.Image != "" && !slices.Contains(m.Images, r.Image):
 		return no(false, "does not have the image %s yet", r.Image)
@@ -188,11 +201,12 @@ func Hold(now time.Time, machines []*Machine, r Request) *Machine {
 
 // lacks returns how much room is missing for r, as a share of what r needs.
 func (m *Machine) lacks(r Request) float64 {
+	need := m.need(r)
 	share := func(used, need, room int64) float64 { return float64(used+need-room) / float64(max(need, 1)) }
 	miss := max(0,
-		share(int64(m.Used.CPU), int64(r.Resources.CPU), int64(m.cpus())),
-		share(m.Used.MemoryMiB, r.Resources.MemoryMiB, m.Room.MemoryMiB),
-		share(m.Used.DiskGiB, r.Resources.DiskGiB, m.Room.DiskGiB))
+		share(int64(m.Used.CPU), int64(need.CPU), int64(m.cpus())),
+		share(m.Used.MemoryMiB, need.MemoryMiB, m.Room.MemoryMiB),
+		share(m.Used.DiskGiB, need.DiskGiB, m.Room.DiskGiB))
 	if m.MaxVMs > 0 {
 		miss = max(miss, share(int64(m.vms()), 1, int64(m.MaxVMs)))
 	}
@@ -212,6 +226,7 @@ func (m *Machine) Clone() *Machine {
 	for k, v := range m.Count {
 		c.Count[k] = v
 	}
+	c.ImageDiskGiB = maps.Clone(m.ImageDiskGiB)
 	return &c
 }
 

@@ -189,6 +189,39 @@ func TestFollowDoesNotReviveIneligibleEndingVM(t *testing.T) {
 	}
 }
 
+func TestStartedDoesNotReviveSilentRunnerDone(t *testing.T) {
+	p := newPool(t, Config{})
+	p.add("m", 8, 16)
+	p.step(0)
+
+	id := p.launch("small", "ss")
+	p.step(0)
+	p.assign(id)
+	finishedAt := p.clock
+	if err := p.Update(t.Context(), id, func(i *store.Instance) {
+		i.State = api.InstanceEnding
+		i.Silent = true
+		i.Runner = "runner-done"
+		i.RunnerDone = true
+		i.Reason = "the machine stopped answering"
+		i.FinishedAt = finishedAt
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.Started(t.Context(), id, "job-stale"); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := p.Instance(id)
+	if !ok {
+		t.Fatal("instance disappeared")
+	}
+	if got.State != api.InstanceEnding || !got.FinishedAt.Equal(finishedAt) || !got.RunnerDone {
+		t.Fatalf("Started revived RunnerDone silent VM: state=%s finishedAt=%v runnerDone=%v, want ending/%v/true",
+			got.State, got.FinishedAt, got.RunnerDone, finishedAt)
+	}
+}
+
 func TestUncertainErrPreservesUncertainMarker(t *testing.T) {
 	p := newPool(t, Config{})
 	p.add("m", 8, 16)

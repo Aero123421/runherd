@@ -108,3 +108,50 @@ func TestDiskShortageIsNotNever(t *testing.T) {
 		t.Fatalf("memory shortage: bad=%v why=%+v, want Never=true", bad, why)
 	}
 }
+
+func TestHoldAndVerdictUseImageDiskGiB(t *testing.T) {
+	// retired64 holds a 64 GiB image digest: Room=100, Used=40 -> lacks 4/64 = 0.0625.
+	// active16 holds a 16 GiB active digest: Room=100, Used=86 -> lacks 2/16 = 0.125.
+	// Subtracting extra (48) from Room.DiskGiB would wrongly report retired64 lacking
+	// 4/16 = 0.25 and pick active16.
+	retired64 := machine("retired64", 16, 64, func(m *Machine) {
+		m.Room.DiskGiB = 100
+		m.Used = api.Resources{CPU: 2, MemoryMiB: 4 * 1024, DiskGiB: 40}
+		m.Images = []string{"linux"}
+		m.ImageDiskGiB = map[string]int64{"linux": 64}
+	})
+	active16 := machine("active16", 16, 64, func(m *Machine) {
+		m.Room.DiskGiB = 100
+		m.Used = api.Resources{CPU: 2, MemoryMiB: 4 * 1024, DiskGiB: 86}
+		m.Images = []string{"linux"}
+		m.ImageDiskGiB = map[string]int64{"linux": 16}
+	})
+	req := Request{
+		Platform:  linux,
+		Resources: api.Resources{CPU: 2, MemoryMiB: 4 * 1024, DiskGiB: 16},
+		Image:     "linux",
+	}
+	if got := Hold(now, []*Machine{active16, retired64}, req); got != retired64 {
+		t.Fatalf("Hold = %v, want retired64 (lacks 4/64 < 2/16)", got)
+	}
+
+	// Verdict reports actual Room.DiskGiB and effective ImageDiskGiB need (including 0 GiB room).
+	for _, room := range []int64{40, 0} {
+		m := machine("low", 8, 64, func(m *Machine) {
+			m.Room.DiskGiB = room
+			m.Images = []string{"linux"}
+			m.ImageDiskGiB = map[string]int64{"linux": 64}
+		})
+		picked, verdicts := Pick(now, []*Machine{m}, req)
+		if picked != nil || len(verdicts) != 1 || verdicts[0].Never {
+			t.Fatalf("room=%d: Pick = (%+v, %+v), want single temporary verdict", room, picked, verdicts)
+		}
+		want := "has 40 GiB of disk for jobs, 64 needed"
+		if room == 0 {
+			want = "has 0 GiB of disk for jobs, 64 needed"
+		}
+		if verdicts[0].Reason != want {
+			t.Fatalf("room=%d: Reason = %q, want %q", room, verdicts[0].Reason, want)
+		}
+	}
+}

@@ -56,6 +56,9 @@ const (
 	// maxRest bounds how long a machine rests after repeated pre-job failures.
 	maxRest = 15 * time.Minute
 
+	// maxUnknownDigests caps negative-cached image digests absent from the store.
+	maxUnknownDigests = 1024
+
 	keyPaused = "paused"
 )
 
@@ -212,6 +215,20 @@ func (f *Fleet) restUntilFor(a *agent) time.Time {
 	return a.restUntil
 }
 
+func (f *Fleet) clampRestLocked(a *agent) {
+	if !a.restRestored {
+		return
+	}
+	if limit := f.opened.Add(restDuration(a.failures)); !a.restUntil.IsZero() && a.restUntil.After(limit) {
+		a.restUntil = limit
+		a.restDirty = true
+	}
+	if !a.failedAt.IsZero() && a.failedAt.After(f.opened) {
+		a.failedAt = f.opened
+		a.restDirty = true
+	}
+}
+
 func (f *Fleet) restingSinceFor(a *agent) time.Time {
 	if a.restRestored && a.failedAt.After(f.opened) {
 		return f.opened
@@ -225,7 +242,7 @@ func (f *Fleet) restingSinceFor(a *agent) time.Time {
 // while pre-restart siblings placed at or before a.failedAt do not double-count.
 func (f *Fleet) countsAsNewFailure(a *agent, i *store.Instance, now time.Time) bool {
 	if i.PlacedAt.After(a.failedAt) {
-		return true
+		return a.failedAt.IsZero() || !i.PlacedAt.After(now)
 	}
 	return a.restRestored && a.failedAt.After(f.opened) &&
 		!i.PlacedAt.Before(f.opened) && !i.PlacedAt.After(now)
@@ -263,9 +280,9 @@ func Open(ctx context.Context, db *store.Store, box *secrets.Box, cfg Config, lo
 	}
 	for _, i := range live {
 		if a := f.agents[i.AgentID]; a != nil && i.HadJob() && !i.StartedAt.IsZero() && !a.failedAt.IsZero() &&
-			i.StartedAt.After(a.failedAt) && (a.failures != 0 || !a.restUntil.IsZero() || a.failure != "") {
+			i.StartedAt.After(a.failedAt) {
 			// Recover a rest reset whose instance start committed just before a crash.
-			a.failures, a.restUntil, a.failure = 0, time.Time{}, ""
+			a.failures, a.failedAt, a.restUntil, a.failure = 0, time.Time{}, time.Time{}, ""
 			a.restRestored = false
 			a.restDirty = true
 		}
@@ -279,6 +296,16 @@ func Open(ctx context.Context, db *store.Store, box *secrets.Box, cfg Config, lo
 		} else if reason, stale := f.staleWarm(i); stale {
 			if err := f.end(ctx, i, reason); err != nil {
 				return nil, err
+			}
+		}
+	}
+	for _, a := range f.agents {
+		if a.restDirty {
+			if err := f.flushRest(ctx, a); err != nil {
+				if errors.Is(err, store.ErrCommitUncertain) {
+					return nil, err
+				}
+				f.log.Warn("could not persist rest update; will retry", "machine", a.row.Name, "error", err)
 			}
 		}
 	}
@@ -481,9 +508,9 @@ func (f *Fleet) applySaved(i *store.Instance, c store.Instance) *agent {
 	var resetAgent *agent
 	a := f.agents[i.AgentID]
 	if a != nil && c.HadJob() && !i.HadJob() {
-		if a.failures != 0 || !a.restUntil.IsZero() || a.failure != "" ||
-			a.row.RestFailures != 0 || !a.row.RestUntil.IsZero() || a.row.RestReason != "" {
-			a.failures, a.restUntil, a.failure = 0, time.Time{}, ""
+		if a.failures != 0 || !a.failedAt.IsZero() || !a.restUntil.IsZero() || a.failure != "" ||
+			a.row.RestFailures != 0 || !a.row.RestFailedAt.IsZero() || !a.row.RestUntil.IsZero() || a.row.RestReason != "" {
+			a.failures, a.failedAt, a.restUntil, a.failure = 0, time.Time{}, time.Time{}, ""
 			a.restRestored = false
 			a.restDirty = true
 			resetAgent = a
@@ -794,8 +821,7 @@ func (f *Fleet) warmContended(w *store.Instance, has share) bool {
 		if m == nil {
 			m = f.machineFor(now, a, false)
 		}
-		r := f.request(p)
-		if f.adjustMachineFor(m, r).Could(now, r) {
+		if m.Could(now, f.request(p)) {
 			return true
 		}
 	}
@@ -861,7 +887,35 @@ func (f *Fleet) loadImageDisks(ctx context.Context) error {
 	}
 	f.imageDisks = buildImageDiskMap(rows)
 	f.imagesDirty = false
+	f.rebuildUnknownDigests()
 	return nil
+}
+
+func (f *Fleet) rebuildUnknownDigests() {
+	if len(f.unknownDigests) == 0 {
+		return
+	}
+	kept := map[[2]string]bool{}
+	for _, a := range f.agents {
+		for _, img := range a.row.State.Images {
+			if img.Phase != "ready" || img.Digest == "" {
+				continue
+			}
+			if f.imageDisks.byDigest[img.Name][img.Digest] > 0 {
+				continue
+			}
+			kept[[2]string{img.Name, img.Digest}] = true
+			if len(kept) >= maxUnknownDigests {
+				f.unknownDigests = kept
+				return
+			}
+		}
+	}
+	if len(kept) == 0 {
+		f.unknownDigests = nil
+		return
+	}
+	f.unknownDigests = kept
 }
 
 func (f *Fleet) hasUnseenReadyDigest(images []api.ImageState) bool {
@@ -880,7 +934,6 @@ func (f *Fleet) hasUnseenReadyDigest(images []api.ImageState) bool {
 }
 
 func (f *Fleet) markUnknownReadyDigests(images []api.ImageState) {
-	const maxUnknownDigests = 1024
 	for _, img := range images {
 		if img.Phase != "ready" || img.Digest == "" {
 			continue
@@ -888,10 +941,20 @@ func (f *Fleet) markUnknownReadyDigests(images []api.ImageState) {
 		if f.imageDisks.byDigest[img.Name][img.Digest] > 0 {
 			continue
 		}
-		if f.unknownDigests == nil || len(f.unknownDigests) >= maxUnknownDigests {
+		key := [2]string{img.Name, img.Digest}
+		if f.unknownDigests[key] {
+			continue
+		}
+		if len(f.unknownDigests) >= maxUnknownDigests {
+			f.rebuildUnknownDigests()
+			if len(f.unknownDigests) >= maxUnknownDigests {
+				f.unknownDigests = map[[2]string]bool{}
+			}
+		}
+		if f.unknownDigests == nil {
 			f.unknownDigests = map[[2]string]bool{}
 		}
-		f.unknownDigests[[2]string{img.Name, img.Digest}] = true
+		f.unknownDigests[key] = true
 	}
 }
 
@@ -970,48 +1033,6 @@ func (f *Fleet) requestFor(a *agent, i *store.Instance) scheduler.Request {
 	}
 }
 
-func (f *Fleet) extraImageDiskGiB(a *agent, r scheduler.Request) int64 {
-	need := f.agentImageDiskGiB(a, r.Image)
-	if need <= r.Resources.DiskGiB {
-		return 0
-	}
-	return need - r.Resources.DiskGiB
-}
-
-func (f *Fleet) adjustMachineFor(m *scheduler.Machine, r scheduler.Request) *scheduler.Machine {
-	a := f.agents[m.ID]
-	extra := f.extraImageDiskGiB(a, r)
-	if extra == 0 {
-		return m.Clone()
-	}
-	c := m.Clone()
-	// Subtract extra from Room.DiskGiB so Fits, Could, Pick, and Hold all
-	// enforce the machine's actual ready image floor without altering Used.
-	if c.Room.DiskGiB < extra {
-		c.Room.DiskGiB = -1
-	} else {
-		c.Room.DiskGiB -= extra
-	}
-	return c
-}
-
-func (f *Fleet) adjustMachinesFor(machines []*scheduler.Machine, r scheduler.Request) []*scheduler.Machine {
-	out := make([]*scheduler.Machine, len(machines))
-	for idx, m := range machines {
-		out[idx] = f.adjustMachineFor(m, r)
-	}
-	return out
-}
-
-func findMachine(machines []*scheduler.Machine, id string) *scheduler.Machine {
-	for _, m := range machines {
-		if m.ID == id {
-			return m
-		}
-	}
-	return nil
-}
-
 func (f *Fleet) machineFor(now time.Time, a *agent, withUsed bool) *scheduler.Machine {
 	m := &scheduler.Machine{
 		ID: a.row.ID, Name: a.row.Name, Labels: a.row.Labels,
@@ -1038,6 +1059,12 @@ func (f *Fleet) machineFor(now time.Time, a *agent, withUsed bool) *scheduler.Ma
 	for _, img := range a.row.State.Images {
 		if img.Phase == "ready" {
 			m.Images = append(m.Images, img.Name)
+			if d := f.agentImageDiskGiB(a, img.Name); d > 0 {
+				if m.ImageDiskGiB == nil {
+					m.ImageDiskGiB = map[string]int64{}
+				}
+				m.ImageDiskGiB[img.Name] = max(m.ImageDiskGiB[img.Name], d)
+			}
 		}
 	}
 	if withUsed {
@@ -1045,7 +1072,7 @@ func (f *Fleet) machineFor(now time.Time, a *agent, withUsed bool) *scheduler.Ma
 			m.Reserve(scheduler.Request{Resources: b})
 		}
 		for _, i := range f.byAgent[a.row.ID] {
-			m.Reserve(f.request(i))
+			m.Reserve(f.requestFor(a, i))
 		}
 	}
 	return m
@@ -1136,14 +1163,14 @@ func (f *Fleet) placeWith(ctx context.Context, requested *store.Instance, prefer
 		var avail []*scheduler.Machine
 		if len(helped) == 0 {
 			for _, m := range machines {
-				if f.adjustMachineFor(m, r).Could(now, r) {
+				if m.Could(now, r) {
 					wanted[m.ID], possible = true, true
 				}
 			}
 			avail = machines
 		} else {
 			for _, m := range machines {
-				if f.adjustMachineFor(m, r).Could(now, r) {
+				if m.Could(now, r) {
 					wanted[m.ID], possible = true, true
 					if !helped[m.ID] {
 						avail = append(avail, m)
@@ -1268,7 +1295,7 @@ func (f *Fleet) placeWith(ctx context.Context, requested *store.Instance, prefer
 			if i.Purpose == api.PurposeWarm && len(wanted) > 0 {
 				from = slices.DeleteFunc(slices.Clone(machines), func(m *scheduler.Machine) bool { return wanted[m.ID] })
 			}
-			picked, _ := scheduler.Pick(now, f.adjustMachinesFor(from, r), r, f.preferFor(now, i, requested, prefer)...)
+			picked, _ := scheduler.Pick(now, from, r, f.preferFor(now, i, requested, prefer)...)
 			if picked == nil {
 				if i.Purpose != api.PurposeWarm && inFloorPass && !needFloorRoom(i) {
 					continue
@@ -1290,7 +1317,7 @@ func (f *Fleet) placeWith(ctx context.Context, requested *store.Instance, prefer
 				nowhere = append(nowhere, v)
 				continue
 			}
-			m := findMachine(machines, picked.ID)
+			m := picked
 			actual := f.requestFor(f.agents[m.ID], i)
 			m.Reserve(actual)
 			if err := f.save(ctx, i, func(i *store.Instance) {
@@ -1328,9 +1355,10 @@ func (f *Fleet) makeRoom(ctx context.Context, now time.Time, machines []*schedul
 		if len(ending[m.ID]) == 0 && len(idle[m.ID]) == 0 {
 			continue
 		}
-		plan := f.adjustMachineFor(m, r)
+		plan := m.Clone()
+		a := f.agents[m.ID]
 		for _, v := range ending[m.ID] {
-			plan.Release(f.request(v))
+			plan.Release(f.requestFor(a, v))
 		}
 		idleOn := slices.Clone(idle[m.ID])
 		slices.SortFunc(idleOn, warmEvictOrder)
@@ -1342,7 +1370,7 @@ func (f *Fleet) makeRoom(ctx context.Context, now time.Time, machines []*schedul
 			if v.Purpose != api.PurposeWarm || v.State == api.InstanceEnding || v.HadJob() || v.Runner != "" || !v.AssignedAt.IsZero() {
 				continue
 			}
-			plan.Release(f.request(v))
+			plan.Release(f.requestFor(a, v))
 			cand = append(cand, v)
 		}
 		if plan.Fits(now, r) && (hold == nil || cmp.Or(
@@ -1360,9 +1388,7 @@ func (f *Fleet) makeRoom(ctx context.Context, now time.Time, machines []*schedul
 		ending[v.AgentID] = append(ending[v.AgentID], v)
 	}
 	if hold == nil && now.Sub(i.CreatedAt) > holdAfter {
-		if h := scheduler.Hold(now, f.adjustMachinesFor(machines, r), r); h != nil {
-			hold = findMachine(machines, h.ID)
-		}
+		hold = scheduler.Hold(now, machines, r)
 	}
 	if hold != nil {
 		hold.Reserve(f.requestFor(f.agents[hold.ID], i)) // or others would be faster
@@ -1497,7 +1523,7 @@ func (f *Fleet) Started(ctx context.Context, id, jobID string) error {
 	}
 	return f.save(ctx, i, func(i *store.Instance) {
 		i.JobID = jobID
-		if i.Silent {
+		if i.Silent && !i.RunnerDone {
 			revive(i)
 		} else if i.State == api.InstanceAssigned {
 			i.State = api.InstanceRunning
@@ -1763,12 +1789,24 @@ func (f *Fleet) observe(ctx context.Context, agentID string, req api.SyncRequest
 	if incomplete && req.Generation == 0 && !a.unsynced && !a.incomplete && a.session != "" && req.Session != a.session && a.online(f.now()) {
 		return errIgnoredProbe
 	}
+	refreshedImages := false
+	if f.imagesDirty || f.hasUnseenReadyDigest(req.State.Images) {
+		if err := f.loadImageDisks(ctx); err != nil {
+			if ctx.Err() != nil {
+				return err
+			}
+			f.log.Warn("could not refresh image disk sizes; keeping cached values", "error", err)
+		} else {
+			refreshedImages = true
+		}
+	}
 	now := f.now()
 	prevReady := !a.unsynced && !a.incomplete && a.row.State.Accepting && a.online(now)
 	prevSeen, prevHeard, prevIncomplete := a.seen, a.heard, a.incomplete
 	prevFacts, prevState := a.row.Facts, a.row.State
 	a.seen, a.heard, a.incomplete = now, true, incomplete
 	a.row.Facts, a.row.State = req.Facts, req.State
+	f.clampRestLocked(a)
 	// A report can keep a VM alive even when none of its fields change.
 	// Persist its sequence before following the inventory so an older empty
 	// report cannot erase it after failover. Leave unchanged idle polls cheap.
@@ -1784,16 +1822,6 @@ func (f *Fleet) observe(ctx context.Context, agentID string, req api.SyncRequest
 		if err := f.saveAgent(ctx, a, req); err != nil {
 			restore()
 			return err
-		}
-	}
-	if f.imagesDirty || f.hasUnseenReadyDigest(req.State.Images) {
-		if err := f.loadImageDisks(ctx); err != nil {
-			if ctx.Err() != nil {
-				return err
-			}
-			f.log.Warn("could not refresh image disk sizes; keeping cached values", "error", err)
-		} else {
-			f.markUnknownReadyDigests(req.State.Images)
 		}
 	}
 
@@ -1817,6 +1845,10 @@ func (f *Fleet) observe(ctx context.Context, agentID string, req api.SyncRequest
 			}
 		}
 		a.unsynced = false
+	}
+	if refreshedImages {
+		f.rebuildUnknownDigests()
+		f.markUnknownReadyDigests(req.State.Images)
 	}
 	if req.Generation != 0 {
 		a.session, a.seq = req.Session, req.Seq
@@ -2036,6 +2068,7 @@ func (f *Fleet) Tick(ctx context.Context) error {
 		}
 	}
 	for _, a := range f.agents {
+		f.clampRestLocked(a)
 		if a.restDirty {
 			if err := f.flushRest(ctx, a); err != nil {
 				if errors.Is(err, store.ErrCommitUncertain) {

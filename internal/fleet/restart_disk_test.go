@@ -678,3 +678,361 @@ func TestRestStateBackwardClockJumpAndCrashRecovery(t *testing.T) {
 		t.Fatalf("expected recovered rest clear flushed to DB, got (%d, %v, %q)", row.RestFailures, row.RestUntil, row.RestReason)
 	}
 }
+
+func TestObserveCanceledDuringLoadImageDisks(t *testing.T) {
+	db := storetest.Open(t)
+	p := newPoolWithDB(t, Config{}, db)
+	p.add("a", 8, 16)
+	p.step(0)
+
+	// Mark agent incomplete from a previous report (unsynced is already false).
+	incompleteState := *p.state["a"]
+	incompleteState.Accepting = false
+	incompleteState.Reason = "probe failed"
+	if _, err := p.Sync(t.Context(), "a", api.SyncRequest{
+		Generation: 1, Session: "s1", Seq: 2,
+		Facts: api.Facts{Backends: []api.BackendFacts{{Name: "qemu", Guests: []api.Platform{{OS: api.Linux, Arch: api.X64}}}}},
+		State: incompleteState, InventoryIncomplete: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p.mu.Lock()
+	ag := p.agents["a"]
+	prevSeen, prevHeard, prevIncomplete := ag.seen, ag.heard, ag.incomplete
+	prevFacts, prevState := ag.row.Facts, ag.row.State
+	prevSession, prevSeq := ag.session, ag.seq
+	prevDBSeq := ag.row.SyncSeq
+	prevDBLastSeen := ag.row.LastSeen
+	p.mu.Unlock()
+	if !prevIncomplete {
+		t.Fatal("expected agent to be incomplete before canceled observe")
+	}
+
+	// Cancel ctx with imagesDirty=true (and also check an unseen ready digest):
+	// observe must return context.Canceled without mutating agent memory or DB.
+	for _, tc := range []struct {
+		name   string
+		dirty  bool
+		images []api.ImageState
+		seq    uint64
+	}{
+		{name: "images_dirty", dirty: true, images: []api.ImageState{{Name: "linux", Phase: "ready"}}, seq: 3},
+		{name: "unseen_digest", dirty: false, images: []api.ImageState{{Name: "linux", Phase: "ready", Digest: "sha256:new"}}, seq: 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p.mu.Lock()
+			p.imagesDirty = tc.dirty
+			p.mu.Unlock()
+
+			nextState := *p.state["a"]
+			nextState.Accepting = true
+			nextState.Reason = ""
+			nextState.Images = tc.images
+			nextFacts := api.Facts{Hostname: "changed", Backends: prevFacts.Backends}
+
+			canceled, cancel := context.WithCancel(t.Context())
+			cancel()
+			_, err := p.Sync(canceled, "a", api.SyncRequest{
+				Generation: 1, Session: "s1", Seq: tc.seq,
+				Facts: nextFacts, State: nextState,
+			})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("Sync err = %v, want context.Canceled", err)
+			}
+
+			p.mu.Lock()
+			ag := p.agents["a"]
+			gotSeen, gotHeard, gotIncomplete := ag.seen, ag.heard, ag.incomplete
+			gotFacts, gotState := ag.row.Facts, ag.row.State
+			gotSession, gotSeq := ag.session, ag.seq
+			gotDBSeq, gotDBLastSeen := ag.row.SyncSeq, ag.row.LastSeen
+			p.mu.Unlock()
+
+			if !gotSeen.Equal(prevSeen) || gotHeard != prevHeard || gotIncomplete != prevIncomplete {
+				t.Fatalf("agent flags mutated: seen=%v heard=%v incomplete=%v, want seen=%v heard=%v incomplete=%v",
+					gotSeen, gotHeard, gotIncomplete, prevSeen, prevHeard, prevIncomplete)
+			}
+			if gotFacts.Hostname != prevFacts.Hostname || gotState.Accepting != prevState.Accepting || gotState.Reason != prevState.Reason {
+				t.Fatalf("agent facts/state mutated: hostname=%q state=%+v, want hostname=%q state=%+v",
+					gotFacts.Hostname, gotState, prevFacts.Hostname, prevState)
+			}
+			if gotSession != prevSession || gotSeq != prevSeq || gotDBSeq != prevDBSeq || !gotDBLastSeen.Equal(prevDBLastSeen) {
+				t.Fatalf("agent session/db mutated: session=%q seq=%d dbSeq=%d dbLastSeen=%v, want session=%q seq=%d dbSeq=%d dbLastSeen=%v",
+					gotSession, gotSeq, gotDBSeq, gotDBLastSeen, prevSession, prevSeq, prevDBSeq, prevDBLastSeen)
+			}
+			if id := p.launch("small", "s1"); p.on(id) != "" {
+				t.Fatalf("VM unexpectedly scheduled on canceled incomplete agent: %s", p.on(id))
+			} else {
+				p.end(id)
+			}
+		})
+	}
+}
+
+func TestRestStateRepeatedRestartAfterBackwardClockJump(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "state.db")
+	box, err := secrets.Open(t.Context(), config.KeySource{File: filepath.Join(dir, "key")}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{
+		Sizes: map[string]config.Size{
+			"small": {OS: api.Linux, Arch: api.X64, CPU: 2, Memory: 4 * config.GiB, Disk: 10 * config.GiB, Image: "linux"},
+		},
+		Jobs: config.Jobs{
+			MaxDuration: config.Duration(6 * time.Hour),
+			BootTimeout: config.Duration(5 * time.Minute),
+		},
+	}
+
+	clock := time.Now().UTC().Truncate(time.Millisecond)
+	open := func(initial bool) (*store.Store, *Fleet) {
+		t.Helper()
+		var db *store.Store
+		var err error
+		if initial {
+			db, err = store.Open(t.Context(), "", dbPath)
+		} else {
+			db, err = store.OpenManaged(t.Context(), "", dbPath)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := Open(t.Context(), db, box, cfg, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.now, f.opened = func() time.Time { return clock }, clock
+		return db, f
+	}
+	var seq uint64
+	syncA := func(f *Fleet, vms ...api.InstanceStatus) {
+		t.Helper()
+		seq++
+		if _, err := f.Sync(t.Context(), "a", api.SyncRequest{
+			Generation: 1, Session: "s1", Seq: seq,
+			Facts: api.Facts{Backends: []api.BackendFacts{{Name: "qemu", Guests: []api.Platform{{OS: api.Linux, Arch: api.X64}}}}},
+			State: api.AgentState{
+				Accepting: true, Room: api.Resources{CPU: 8, MemoryMiB: 16 << 10, DiskGiB: 1000}, CPURatio: 1,
+				Images: []api.ImageState{{Name: "linux", Phase: "ready"}},
+			},
+			Instances: vms,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	db, f := open(true)
+	if err := f.AddAgent(t.Context(), &store.Agent{ID: "a", Name: "a", CreatedAt: clock}); err != nil {
+		t.Fatal(err)
+	}
+	// Persist failure from a clock 2 hours ahead.
+	future := clock.Add(2 * time.Hour)
+	if _, err := db.UpdateAgent(t.Context(), "a", func(a *store.Agent) error {
+		a.RestFailures = 2
+		a.RestFailedAt = future
+		a.RestUntil = future.Add(2 * time.Minute)
+		a.RestReason = "clock skew fail"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Add a pre-restart sibling placed before future failedAt.
+	sib := &store.Instance{
+		ID: "ins_sib", AgentID: "a", Purpose: api.PurposeGitHub, Size: "small",
+		Platform:  api.Platform{OS: api.Linux, Arch: api.X64},
+		Resources: api.Resources{CPU: 2, MemoryMiB: 4 << 10, DiskGiB: 10},
+		Image:     "linux", State: api.InstanceReady, CreatedAt: future.Add(-time.Second), PlacedAt: future.Add(-time.Second),
+	}
+	if err := db.PutInstance(t.Context(), sib); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// First restart: Tick clamps and persists RestFailedAt and RestUntil,
+	// and a pre-restart sibling from before the backward clock jump must not double-count.
+	db, f = open(false)
+	if err := f.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	row1 := f.Agent("a")
+	if !row1.RestFailedAt.Equal(clock) || !row1.RestUntil.Equal(clock.Add(2*time.Minute)) {
+		t.Fatalf("first restart did not persist clamped rest: failedAt=%v until=%v (clock=%v)",
+			row1.RestFailedAt, row1.RestUntil, clock)
+	}
+	syncA(f, api.InstanceStatus{ID: sib.ID, Phase: api.PhaseFailed, Message: "old sibling"})
+	if got := f.Agent("a").RestFailures; got != 2 {
+		t.Fatalf("old sibling double-counted: RestFailures=%d, want 2", got)
+	}
+
+	// After capped rest expires, place a fresh VM and restart a second time before it fails.
+	clock = clock.Add(2*time.Minute + 10*time.Second)
+	syncA(f)
+	fresh, err := f.Launch(t.Context(), Launch{Purpose: api.PurposeGitHub, Size: "small", ScaleSetID: "ss"})
+	if err != nil || fresh.AgentID != "a" {
+		t.Fatalf("fresh VM = %+v (err=%v), want placed on a after capped rest expired", fresh, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Second restart: must NOT re-arm the expired cooldown.
+	db, f = open(false)
+	syncA(f, api.InstanceStatus{ID: fresh.ID, Phase: api.PhaseReady})
+	if m := f.Machines()[0]; !m.RestingUntil.IsZero() {
+		t.Fatalf("second restart re-armed expired cooldown: RestingUntil=%v (clock=%v)", m.RestingUntil, clock)
+	}
+	// Failure of fresh VM placed after capped rest expiry MUST count as failure #3 (4m).
+	syncA(f, api.InstanceStatus{ID: fresh.ID, Phase: api.PhaseFailed, Message: "fresh fail"})
+	if got := f.Agent("a"); got.RestFailures != 3 || got.RestUntil.Sub(clock) != 4*time.Minute {
+		t.Fatalf("fresh failure after second restart = (failures=%d rem=%v), want (3, 4m)",
+			got.RestFailures, got.RestUntil.Sub(clock))
+	}
+
+	// Job start clears ALL rest fields including RestFailedAt so restRestored is false after restart.
+	okVM, err := f.Launch(t.Context(), Launch{Purpose: api.PurposeGitHub, Size: "small", ScaleSetID: "ss"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Update(t.Context(), okVM.ID, func(i *store.Instance) {
+		i.AgentID, i.State, i.PlacedAt = "a", api.InstanceAssigned, clock
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Started(t.Context(), okVM.ID, "job-ok"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, f = open(false)
+	row3 := f.Agent("a")
+	if row3.RestFailures != 0 || !row3.RestFailedAt.IsZero() || !row3.RestUntil.IsZero() || row3.RestReason != "" {
+		t.Fatalf("after job start + restart, rest row = %+v, want all zero", row3)
+	}
+	f.mu.Lock()
+	restRestored := f.agents["a"].restRestored
+	f.mu.Unlock()
+	if restRestored {
+		t.Fatal("expected restRestored=false after job start cleared RestFailedAt")
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestImageDiskPreUpgradeLiveVMAndMakeRoom(t *testing.T) {
+	db := storetest.Open(t)
+	now := time.Now().UTC()
+	const (
+		digest64 = "sha256:old64"
+		digest16 = "sha256:new16"
+	)
+	putTestImage(t, db, "img_old64", "linux", digest64, 64, "rec1", false, now.Add(-time.Minute))
+	putTestImage(t, db, "img_new16", "linux", digest16, 16, "rec2", true, time.Time{})
+
+	cfg := Config{
+		Sizes: map[string]config.Size{
+			"tiny": {OS: api.Linux, Arch: api.X64, CPU: 2, Memory: 4 * config.GiB, Disk: 10 * config.GiB, Image: "linux"},
+		},
+		ImageDiskGiB: func(name string) int64 {
+			if name == "linux" {
+				return 16
+			}
+			return 0
+		},
+	}
+	p := newPoolWithDB(t, cfg, db)
+	p.add("old", 8, 64)
+	p.state["old"].Room.DiskGiB = 100
+	p.state["old"].Images = []api.ImageState{{Name: "linux", Phase: "ready", Digest: digest64}}
+	p.step(0)
+
+	// Simulate upgrading from v0.1.1 with a live VM saved at active 16 GiB on a worker
+	// still holding retired digest64 (64 GiB).
+	preUpgrade := &store.Instance{
+		ID: "ins_preupgrade", AgentID: "old", Purpose: api.PurposeGitHub, Size: "tiny",
+		Platform:  api.Platform{OS: api.Linux, Arch: api.X64},
+		Resources: api.Resources{CPU: 2, MemoryMiB: 4 << 10, DiskGiB: 16},
+		Image:     "linux", State: api.InstanceRunning, CreatedAt: p.clock, PlacedAt: p.clock, StartedAt: p.clock,
+	}
+	if err := p.db.PutInstance(t.Context(), preUpgrade); err != nil {
+		t.Fatal(err)
+	}
+	p.vms["old"][preUpgrade.ID] = api.InstanceStatus{ID: preUpgrade.ID, Phase: api.PhaseRunning}
+	p.restart(cfg)
+	p.step(0)
+
+	if got := p.Machines()[0].Used.DiskGiB; got != 64 {
+		t.Fatalf("Used.DiskGiB for pre-upgrade live VM on digest64 = %d, want 64", got)
+	}
+	// Second tiny VM (64 GiB on digest64) must not overbook 100 GiB (64+64 > 100).
+	second := p.launch("tiny", "s2")
+	if p.on(second) != "" {
+		t.Fatalf("second VM overbooked pre-upgrade live VM on %s", p.on(second))
+	}
+	p.end(second)
+
+	// When the pre-upgrade VM is ending, makeRoom releases the full 64 GiB so a waiting job can hold/fit old.
+	if err := p.End(t.Context(), preUpgrade.ID, "done"); err != nil {
+		t.Fatal(err)
+	}
+	waiting := &store.Instance{
+		ID: "ins_wait", Purpose: api.PurposeGitHub, Size: "tiny",
+		Platform:  api.Platform{OS: api.Linux, Arch: api.X64},
+		Resources: api.Resources{CPU: 2, MemoryMiB: 4 << 10, DiskGiB: 16},
+		Image:     "linux", State: api.InstancePending, CreatedAt: p.clock.Add(-holdAfter - time.Second),
+	}
+	if err := p.db.PutInstance(t.Context(), waiting); err != nil {
+		t.Fatal(err)
+	}
+	p.addLive(waiting)
+	p.mu.Lock()
+	machines := p.machines()
+	hold, err := p.makeRoom(t.Context(), p.clock, machines, waiting,
+		map[string][]*store.Instance{"old": {p.live[preUpgrade.ID]}},
+		map[string][]*store.Instance{},
+	)
+	p.mu.Unlock()
+	if err != nil || hold == nil || hold.ID != "old" {
+		t.Fatalf("makeRoom = (%+v, err=%v), want hold on old after releasing 64 GiB", hold, err)
+	}
+
+	// Blocked reports real Room.DiskGiB = 0 and need = 64 (not -1 sentinel).
+	p.state["old"].Room.DiskGiB = 0
+	p.step(time.Second)
+	verdicts, never := p.Blocked("tiny", nil)
+	if never || len(verdicts) != 1 || verdicts[0].Reason != "has 0 GiB of disk for jobs, 64 needed" {
+		t.Fatalf("Blocked(tiny) at 0 GiB = (%+v, never=%v), want exact 0 vs 64 verdict", verdicts, never)
+	}
+}
+
+func TestUnknownDigestsPrunedOnLoadImageDisks(t *testing.T) {
+	db := storetest.Open(t)
+	p := newPoolWithDB(t, Config{}, db)
+	p.add("a", 8, 16)
+	p.state["a"].Images = []api.ImageState{{Name: "linux", Phase: "ready", Digest: "sha256:d1"}}
+	p.step(0)
+
+	p.mu.Lock()
+	if !p.unknownDigests[[2]string{"linux", "sha256:d1"}] {
+		p.mu.Unlock()
+		t.Fatal("expected sha256:d1 in unknownDigests")
+	}
+	p.mu.Unlock()
+
+	// Drop d1 and report d2: loadImageDisks runs for d2 and prunes stale d1.
+	p.state["a"].Images = []api.ImageState{{Name: "linux", Phase: "ready", Digest: "sha256:d2"}}
+	p.step(time.Second)
+
+	p.mu.Lock()
+	hasD1 := p.unknownDigests[[2]string{"linux", "sha256:d1"}]
+	hasD2 := p.unknownDigests[[2]string{"linux", "sha256:d2"}]
+	p.mu.Unlock()
+	if hasD1 || !hasD2 {
+		t.Fatalf("unknownDigests = (d1=%v, d2=%v), want (false, true)", hasD1, hasD2)
+	}
+}

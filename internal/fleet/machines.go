@@ -4,10 +4,8 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"fmt"
 	"maps"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/Aero123421/runherd/internal/api"
@@ -179,7 +177,7 @@ func (f *Fleet) Machines() []api.Machine {
 			m.RestingSince, m.RestingUntil, m.RestReason = f.restingSinceFor(a), until, a.failure
 		}
 		for _, i := range f.byAgent[a.row.ID] {
-			m.Used = m.Used.Add(f.floorResources(i.Resources, i.Image))
+			m.Used = m.Used.Add(f.floorResourcesFor(a, i.Resources, i.Image))
 			m.Instances++
 		}
 		out = append(out, m)
@@ -198,22 +196,11 @@ func (f *Fleet) Blocked(size string, labels map[string]string) (verdicts []sched
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	r := scheduler.Request{Platform: s.Platform(), Resources: f.sizeResources(s), Image: s.Image, Labels: labels}
-	raw := f.machines()
-	adj := f.adjustMachinesFor(raw, r)
-	never, _ = scheduler.Impossible(f.now(), adj, r)
-	m, verdicts := scheduler.Pick(f.now(), adj, r)
+	machines := f.machines()
+	never, _ = scheduler.Impossible(f.now(), machines, r)
+	m, verdicts := scheduler.Pick(f.now(), machines, r)
 	if m != nil {
 		return nil, false
-	}
-	for idx := range verdicts {
-		if !strings.Contains(verdicts[idx].Reason, "disk for jobs") {
-			continue
-		}
-		if orig := raw[idx]; orig != nil {
-			if extra := f.extraImageDiskGiB(f.agents[orig.ID], r); extra > 0 {
-				verdicts[idx].Reason = fmt.Sprintf("has %d GiB of disk for jobs, %d needed", orig.Room.DiskGiB, r.Resources.DiskGiB+extra)
-			}
-		}
 	}
 	return verdicts, never
 }
