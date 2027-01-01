@@ -1419,3 +1419,212 @@ func TestQCOW2ValidateSeenL2Limit(t *testing.T) {
 		t.Fatalf("L2 reads = %d, want 2 (one per distinct table)", l2Reads)
 	}
 }
+
+func TestVHDXMetadataBudget(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	const metaOverhead = vhdxTableSize + 40 + 2*vhdxHeaderSize + 2*vhdxTableSize + 22 // 204,862 bytes
+
+	// Zero-data VHDX still writes BAT (1 MiB) + metadata/headers/regions/head.
+	zeroRaw := filepath.Join(dir, "zero.raw")
+	if err := os.WriteFile(zeroRaw, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(zeroRaw, mib); err != nil {
+		t.Fatal(err)
+	}
+	exactZero := int64(mib) + metaOverhead
+	dst := filepath.Join(dir, "zero-minus1.vhdx")
+	if err := ConvertWithOptions(t.Context(), dst, VHDX, zeroRaw, ConvertOptions{
+		MaxWritten: exactZero - 1,
+	}); !errors.Is(err, ErrWriteLimit) {
+		t.Fatalf("zero VHDX exact-1: want ErrWriteLimit, got %v", err)
+	}
+	if _, err := os.Lstat(dst); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("zero VHDX exact-1 left dst behind: %v", err)
+	}
+
+	var zeroCalls [][2]int64
+	dst = filepath.Join(dir, "zero-exact.vhdx")
+	if err := ConvertWithOptions(t.Context(), dst, VHDX, zeroRaw, ConvertOptions{
+		MaxWritten: exactZero,
+		CheckSpace: func(written, needed int64) error {
+			zeroCalls = append(zeroCalls, [2]int64{written, needed})
+			return nil
+		},
+	}); err != nil {
+		t.Fatalf("zero VHDX exact budget (%d) failed: %v", exactZero, err)
+	}
+	if len(zeroCalls) != 2 || zeroCalls[0] != [2]int64{0, mib} || zeroCalls[1] != [2]int64{mib, metaOverhead} {
+		t.Fatalf("zero VHDX CheckSpace calls = %v, want [[0 %d] [%d %d]]", zeroCalls, mib, mib, metaOverhead)
+	}
+	if err := Validate(t.Context(), dst); err != nil {
+		t.Fatalf("Validate zero VHDX: %v", err)
+	}
+
+	// Failing CheckSpace on finish metadata removes dst.
+	sentinel := errors.New("no space for vhdx metadata")
+	dst = filepath.Join(dir, "zero-fail-finish.vhdx")
+	if err := ConvertWithOptions(t.Context(), dst, VHDX, zeroRaw, ConvertOptions{
+		CheckSpace: func(written, needed int64) error {
+			if written == mib {
+				return sentinel
+			}
+			return nil
+		},
+	}); !errors.Is(err, sentinel) {
+		t.Fatalf("zero VHDX finish CheckSpace: want sentinel, got %v", err)
+	}
+	if _, err := os.Lstat(dst); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("zero VHDX finish failure left dst behind: %v", err)
+	}
+
+	// Dense 1 MiB VHDX: BAT (1 MiB) + 1 MiB data + metaOverhead.
+	fullRaw := filepath.Join(dir, "full.raw")
+	full := bytes.Repeat([]byte{0xcd}, mib)
+	if err := os.WriteFile(fullRaw, full, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	exactDense := int64(2*mib) + metaOverhead
+	dst = filepath.Join(dir, "dense-minus1.vhdx")
+	if err := ConvertWithOptions(t.Context(), dst, VHDX, fullRaw, ConvertOptions{
+		MaxWritten: exactDense - 1,
+	}); !errors.Is(err, ErrWriteLimit) {
+		t.Fatalf("dense VHDX exact-1: want ErrWriteLimit, got %v", err)
+	}
+	dst = filepath.Join(dir, "dense-exact.vhdx")
+	if err := ConvertWithOptions(t.Context(), dst, VHDX, fullRaw, ConvertOptions{
+		MaxWritten: exactDense,
+	}); err != nil {
+		t.Fatalf("dense VHDX exact budget (%d) failed: %v", exactDense, err)
+	}
+	if !bytes.Equal(content(t, dst), full) {
+		t.Fatal("dense VHDX exact budget changed content")
+	}
+}
+
+func TestValidateRefTableAndCompressedRange(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	raw, _ := newDisk(t, 1<<20, 11)
+	qcow := convert(t, QCOW2, raw)
+	good, err := os.ReadFile(qcow)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writeAndValidate := func(name string, b []byte) error {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return Validate(t.Context(), p)
+	}
+
+	// Valid control.
+	if err := writeAndValidate("good.qcow2", good); err != nil {
+		t.Fatalf("valid QCOW2 failed Validate: %v", err)
+	}
+
+	// Misaligned RefTableAt.
+	b := bytes.Clone(good)
+	binary.BigEndian.PutUint64(b[48:], pieceSize+512)
+	if err := writeAndValidate("misaligned-reftable.qcow2", b); err == nil || !strings.Contains(err.Error(), "reference counts") {
+		t.Fatalf("misaligned RefTableAt: got %v", err)
+	}
+
+	// RefTableClusters set with RefTableAt == 0.
+	b = bytes.Clone(good)
+	clear(b[48:56])
+	if err := writeAndValidate("zero-reftable-at.qcow2", b); err == nil || !strings.Contains(err.Error(), "reference counts") {
+		t.Fatalf("RefTableAt=0: got %v", err)
+	}
+
+	// RefTableAt set past EOF.
+	b = bytes.Clone(good)
+	binary.BigEndian.PutUint64(b[48:], uint64(len(b)))
+	if err := writeAndValidate("eof-reftable.qcow2", b); err == nil || !strings.Contains(err.Error(), "ends too early") {
+		t.Fatalf("RefTableAt past EOF: got %v", err)
+	}
+
+	// Invalid refcount order (> 6).
+	b = bytes.Clone(good)
+	binary.BigEndian.PutUint32(b[96:], 7)
+	if err := writeAndValidate("bad-reforder.qcow2", b); err == nil || !strings.Contains(err.Error(), "refcount order") {
+		t.Fatalf("RefcountOrder=7: got %v", err)
+	}
+
+	// Refcount table entry pointing past EOF.
+	b = bytes.Clone(good)
+	refAt := int(binary.BigEndian.Uint64(b[48:]))
+	binary.BigEndian.PutUint64(b[refAt:], uint64(len(b)))
+	if err := writeAndValidate("eof-refblock.qcow2", b); err == nil || !strings.Contains(err.Error(), "ends too early") {
+		t.Fatalf("refblock past EOF: got %v", err)
+	}
+
+	// Compressed cluster claiming 4 sectors near EOF (last sector starts past EOF).
+	b = bytes.Clone(good)
+	l2At := int(binary.BigEndian.Uint64(b[pieceSize:]) & entryAt)
+	sizeBits := 16 - 8
+	atBits := 62 - sizeBits
+	at := uint64(len(b) - 10)
+	extraSectors := uint64(3) // 4 sectors total
+	binary.BigEndian.PutUint64(b[l2At:], entryCompressed|(extraSectors<<atBits)|at)
+	if err := writeAndValidate("cut-compressed.qcow2", b); err == nil || !strings.Contains(err.Error(), "ends too early") {
+		t.Fatalf("truncated multi-sector compressed cluster: got %v", err)
+	}
+
+	// Legitimate 1-sector compressed cluster ending inside final sector passes.
+	b = bytes.Clone(good)
+	at = uint64(len(b) - 10)
+	binary.BigEndian.PutUint64(b[l2At:], entryCompressed|at)
+	if err := writeAndValidate("partial-last-sector-compressed.qcow2", b); err != nil {
+		t.Fatalf("valid 1-sector compressed cluster at EOF rejected: %v", err)
+	}
+}
+
+func TestCreateOverlayPreservesExisting(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	raw, want := newDisk(t, 1<<20, 13)
+	base := convert(t, QCOW2, raw)
+
+	// Existing file at dst is untouched when CreateOverlay fails.
+	dst := filepath.Join(dir, "existing.qcow2")
+	if err := os.WriteFile(dst, []byte("keep-me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := CreateOverlay(dst, base, 512<<10); err == nil {
+		t.Fatal("expected error for size smaller than base")
+	}
+	if got, err := os.ReadFile(dst); err != nil || string(got) != "keep-me" {
+		t.Fatalf("existing file altered on failed CreateOverlay: err=%v got=%q", err, got)
+	}
+
+	// Existing directory at dst is untouched when Rename fails, and no temp file leaks.
+	dirDst := filepath.Join(dir, "dir-dst")
+	if err := os.Mkdir(dirDst, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := CreateOverlay(dirDst, base, 1<<20); err == nil {
+		t.Fatal("expected error when dst is a directory")
+	}
+	if entries, err := os.ReadDir(dir); err != nil {
+		t.Fatal(err)
+	} else {
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".overlay-") {
+				t.Fatalf("temp overlay file leaked: %s", e.Name())
+			}
+		}
+	}
+
+	// Valid overlay still works and preserves base contents.
+	okDst := filepath.Join(dir, "ok.qcow2")
+	if err := CreateOverlay(okDst, base, 2<<20); err != nil {
+		t.Fatalf("CreateOverlay valid failed: %v", err)
+	}
+	if got := content(t, okDst); len(got) != 2<<20 || !bytes.Equal(got[:len(want)], want) || !isEmpty(got[len(want):]) {
+		t.Fatal("valid overlay content mismatch")
+	}
+}

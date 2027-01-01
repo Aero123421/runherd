@@ -356,6 +356,7 @@ func (v *vhdx) validate(ctx context.Context) error {
 type vhdxLayout struct {
 	f          *os.File
 	ctx        context.Context
+	budget     *writeBudget
 	size       int64
 	entries    int64
 	batLen     int64
@@ -484,7 +485,17 @@ func (v *vhdxLayout) finish() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := v.f.WriteAt(metadata, vhdxMetadataAt); err != nil {
+	head := []byte("vhdxfile")
+	for _, u := range utf16.Encode([]rune("runherd")) {
+		head = binary.LittleEndian.AppendUint16(head, u)
+	}
+	if v.budget != nil {
+		remaining := int64(len(metadata)) + 2*vhdxHeaderSize + 2*vhdxTableSize + int64(len(head))
+		if err := v.budget.checkNow(remaining); err != nil {
+			return nil, err
+		}
+	}
+	if err := v.writeAt(metadata, vhdxMetadataAt); err != nil {
 		return nil, err
 	}
 
@@ -515,11 +526,30 @@ func (v *vhdxLayout) finish() ([]byte, error) {
 			return nil, err
 		}
 	}
-	head := []byte("vhdxfile")
-	for _, u := range utf16.Encode([]rune("runherd")) {
-		head = binary.LittleEndian.AppendUint16(head, u)
+	if v.budget != nil {
+		headLen := int64(len(head))
+		if err := v.budget.check(headLen); err != nil {
+			return nil, err
+		}
+		v.budget.add(headLen)
 	}
 	return head, nil
+}
+
+func (v *vhdxLayout) writeAt(p []byte, off int64) error {
+	n := int64(len(p))
+	if v.budget != nil {
+		if err := v.budget.check(n); err != nil {
+			return err
+		}
+	}
+	if _, err := v.f.WriteAt(p, off); err != nil {
+		return err
+	}
+	if v.budget != nil {
+		v.budget.add(n)
+	}
+	return nil
 }
 
 // writePart writes what vhdxPart reads.
@@ -529,6 +559,5 @@ func (v *vhdxLayout) writePart(at int64, size int, part any) error {
 		return err
 	}
 	binary.LittleEndian.PutUint32(b[4:], crc32.Checksum(b, castagnoli))
-	_, err := v.f.WriteAt(b, at)
-	return err
+	return v.writeAt(b, at)
 }

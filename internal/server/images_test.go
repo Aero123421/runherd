@@ -48,7 +48,7 @@ func (s *testServer) imagesAgent(name, backend string, guests ...api.Platform) *
 	m := &imagesAgent{
 		s: s, name: name,
 		facts: api.Facts{Hostname: name, PeerURL: "https://" + name + ":7471", Backends: []api.BackendFacts{{Name: backend, Guests: guests}}},
-		state: api.AgentState{Accepting: true},
+		state: api.AgentState{Accepting: true, Room: api.Resources{CPU: 2, MemoryMiB: 2 << 10, DiskGiB: 64}},
 	}
 	m.link = s.machine(name, m.facts)
 	m.settings()

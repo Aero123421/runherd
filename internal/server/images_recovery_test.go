@@ -449,7 +449,7 @@ func TestImagesSizesChangeDropsStaleWork(t *testing.T) {
 		Name:   "one",
 		Online: true,
 		Facts:  one.facts,
-		State:  api.AgentState{Accepting: true},
+		State:  api.AgentState{Accepting: true, Room: api.Resources{CPU: 2, MemoryMiB: 2 << 10, DiskGiB: 64}},
 	}}, s2.cfg.Images["linux-arm64"], "", time.Now().UTC())
 	agentRow, err := s2.db.Agent(t.Context(), oneID)
 	if err != nil {

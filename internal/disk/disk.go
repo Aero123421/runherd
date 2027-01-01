@@ -54,7 +54,10 @@ type Info struct {
 }
 
 // Stat finds out what an image file is. Everything unknown is Raw. An image that
-// Convert cannot read is an error, which says what to do about it.
+// Convert cannot read is an error, which says what to do about it. For QCOW2
+// files with a backing reference, Stat follows backing paths via beside
+// (including absolute paths); callers handling untrusted input must reject
+// Info.Backing != "".
 func Stat(path string) (Info, error) {
 	var s source
 	defer s.close()
@@ -67,7 +70,9 @@ func Stat(path string) (Info, error) {
 
 // Convert copies the disk in the file src to a new file dst. Areas of zeros take
 // up no space, nothing is compressed, and dst depends on no other file. On
-// failure dst is removed.
+// failure dst is removed. Callers handling untrusted input should use
+// ConvertWithOptions with RejectBacking set, because QCOW2 backing paths may
+// be absolute or escape src's directory via beside.
 func Convert(ctx context.Context, dst string, format Format, src string) error {
 	return ConvertWithOptions(ctx, dst, format, src, ConvertOptions{})
 }
@@ -143,7 +148,8 @@ func ConvertWithOptions(ctx context.Context, dst string, format Format, src stri
 
 // Validate checks the structure and referenced table/data ranges of an image
 // file (and any backing files it depends on) without materializing sparse
-// contents.
+// contents. Because backing paths follow beside (including absolute paths),
+// callers handling untrusted input must verify Info.Backing == "" first.
 func Validate(ctx context.Context, path string) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -198,18 +204,36 @@ func CreateOverlay(path, backing string, size int64) error {
 	case len(backing) > maxBacking:
 		return fmt.Errorf("the path of a backing file can have %d bytes at most", maxBacking)
 	}
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	f, err := os.CreateTemp(filepath.Dir(path), ".overlay-*")
 	if err != nil {
 		return err
 	}
+	tmp := f.Name()
+	keep := false
+	defer func() {
+		if !keep {
+			_ = os.Remove(tmp)
+		}
+	}()
 	head, err := newQCOW2(f, size, backing).finish()
+	if err == nil {
+		// Make metadata durable before writing the magic header, matching Convert.
+		err = f.Sync()
+	}
 	if err == nil {
 		_, err = f.WriteAt(head, 0)
 	}
-	if err = errors.Join(err, f.Close()); err != nil {
-		os.Remove(path)
+	if err == nil {
+		err = f.Sync()
 	}
-	return err
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	keep = true
+	return nil
 }
 
 // Grow makes the disk in a file that no VM uses larger. The new part is zero.
@@ -257,7 +281,10 @@ func diskSize(n uint64) (int64, error) {
 // roundUp returns the next multiple of unit, which has to be a power of two.
 func roundUp(n, unit int64) int64 { return (n + unit - 1) &^ (unit - 1) }
 
-// beside returns where the file is that the one at path calls name.
+// beside returns where the file is that the one at path calls name. Absolute
+// and parent-relative names are honored (for example, overlays referencing a
+// blob store path), so callers handling untrusted images must reject backing
+// references.
 func beside(path, name string) string {
 	if filepath.IsAbs(name) {
 		return name

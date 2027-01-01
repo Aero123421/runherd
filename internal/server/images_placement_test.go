@@ -990,3 +990,23 @@ func TestImagesPeerBuilderEligibilityAndHolders(t *testing.T) {
 		}
 	})
 }
+
+func TestImagesChooseExcludesTooSmall(t *testing.T) {
+	s := startServer(t)
+	small := s.imagesAgent("small", "qemu", imagesLinux)
+	small.setMode("dedicated", api.Resources{CPU: 1, MemoryMiB: 4 << 10, DiskGiB: 64})
+	s.images.mu.Lock()
+	*s.images.task("linux-x64") = imagesWork{}
+	s.images.mu.Unlock()
+	s.step()
+	if order := small.spec("linux-x64").Build; order != nil {
+		t.Fatalf("machine failing CanBuild must not be assigned a build, got %+v", order)
+	}
+
+	// Once a capable machine joins, it gets the build immediately without backoff.
+	capable := s.imagesAgent("capable", "qemu", imagesLinux)
+	capable.setMode("dedicated", buildRoom)
+	if order := capable.spec("linux-x64").Build; order == nil {
+		t.Fatal("capable machine should be assigned the build immediately")
+	}
+}

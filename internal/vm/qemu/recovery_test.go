@@ -1248,3 +1248,67 @@ func TestReservePersistsAcrossRestart(t *testing.T) {
 		}
 	}
 }
+
+func TestDuplicateVMJSONWithUnreadableFDsDoesNotClaimSurvivor(t *testing.T) {
+	dir := t.TempDir()
+	vmA := filepath.Join(dir, "vm-a")
+	vmB := filepath.Join(dir, "vm-b")
+	must(t, os.MkdirAll(vmA, 0o700))
+	must(t, os.MkdirAll(vmB, 0o700))
+	rec, err := json.Marshal(record{Number: 5, Address: "10.213.0.6/32"})
+	must(t, err)
+	must(t, os.WriteFile(filepath.Join(vmA, "vm.json"), rec, 0o600))
+	must(t, os.WriteFile(filepath.Join(vmB, "vm.json"), rec, 0o600))
+	must(t, os.WriteFile(filepath.Join(vmA, "disk.qcow2"), []byte("keep-a"), 0o600))
+	must(t, os.WriteFile(filepath.Join(vmB, "disk.qcow2"), []byte("keep-b"), 0o600))
+
+	p := startSleep(t)
+	pAdopted, err := os.FindProcess(p.Pid)
+	must(t, err)
+	fdErr := errors.New("permission denied")
+	log, _ := testLogger()
+	b, err := newBackend(testOptions(dir, "10.213.0.0/16", log), func() (map[int]*survivor, error) {
+		return map[int]*survivor{
+			5: {
+				ident: procIdent{pid: pAdopted.Pid, number: 5},
+				proc:  pAdopted,
+				fdErr: fdErr,
+			},
+		}, nil
+	}, nil)
+	must(t, err)
+	b.scan = func() (map[int]*survivor, error) {
+		proc, err := os.FindProcess(p.Pid)
+		if err != nil {
+			return nil, err
+		}
+		return map[int]*survivor{
+			5: {
+				ident: procIdent{pid: p.Pid, number: 5},
+				proc:  proc,
+				fdErr: fdErr,
+			},
+		}, nil
+	}
+	var closed []int
+	b.closeNet = func(num int) error {
+		closed = append(closed, num)
+		return nil
+	}
+
+	for _, id := range []string{"vm-a", "vm-b"} {
+		g := b.guests[id]
+		if g == nil || g.number != 0 || !g.unverified || g.qemu != nil {
+			t.Fatalf("%s should be unverified with number 0 and nil qemu, got %+v", id, g)
+		}
+		if err := b.Destroy(context.Background(), id); err == nil {
+			t.Fatalf("Destroy(%s) should fail while survivor open files are unreadable", id)
+		}
+	}
+	if len(closed) != 0 {
+		t.Fatalf("closed network numbers %v, want none", closed)
+	}
+	if s, err := pollProcess(p); err != nil || s != processRunning {
+		t.Fatalf("survivor process should still be running: state=%v err=%v", s, err)
+	}
+}

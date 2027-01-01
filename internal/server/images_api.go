@@ -118,10 +118,12 @@ var (
 	imagesSourceDigest = regexp.MustCompile(`^(?:sha256:[0-9a-f]{64}|sha512:[0-9a-f]{128})$`)
 )
 
+const maxImageDiskGiB = 64 << 10 // 64 TiB format limit matching disk.maxSize and hyperv.maxVHDXBytes
+
 // record signs what a machine says about a build and keeps it.
 func (p *imagesPart) record(ctx context.Context, s *Server, a *store.Agent, name, id, recipe string, m *api.ImageManifest) (*store.Image, error) {
 	platform := imagesPlatform(s.cfg.Images[name])
-	if m == nil || m.Name != name || m.Platform != platform || !imagesDigest.MatchString(m.Digest) || m.Size <= 0 || m.DiskGiB <= 0 {
+	if m == nil || m.Name != name || m.Platform != platform || !imagesDigest.MatchString(m.Digest) || m.Size <= 0 || m.DiskGiB <= 0 || m.DiskGiB > maxImageDiskGiB {
 		return nil, httpjson.Errorf(api.CodeBadRequest, "the manifest does not describe a build of %s for %s", name, platform)
 	}
 	if m.SourceDigest != "" && !imagesSourceDigest.MatchString(m.SourceDigest) {

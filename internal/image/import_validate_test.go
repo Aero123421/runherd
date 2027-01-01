@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Aero123421/runherd/internal/api"
 	"github.com/Aero123421/runherd/internal/disk"
@@ -96,5 +97,74 @@ func TestEnoughForWriteBoundsTotalCapacity(t *testing.T) {
 	}
 	if err := enoughForWrite(space, "/tmp", 9<<20, 1<<20); err == nil || !strings.Contains(err.Error(), "usable capacity") {
 		t.Fatalf("expected usable capacity error, got %v", err)
+	}
+}
+
+func TestNextImportCleansOrphanedClaims(t *testing.T) {
+	t.Parallel()
+	x := newMachine(t)
+	x.initManager()
+	prepareImportDirs(t, x.dir)
+	impDir := filepath.Join(x.dir, importDir)
+	now := time.Now()
+	old := now.Add(-2 * time.Hour)
+
+	makeClaim := func(name string, mod time.Time) string {
+		c, err := newClaimName(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(impDir, c)
+		if err := os.WriteFile(p, []byte("data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, mod, mod); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	orphanOld := makeClaim("linux", old)
+	orphanFresh := makeClaim("linux", now)
+	trackedOld := makeClaim("linux", old)
+	stagedOld := makeClaim("linux", old)
+
+	x.Manager.mu.Lock()
+	x.Manager.recovered = true
+	x.Manager.kept.Results = []*result{
+		{Name: "linux", importFile: trackedOld},
+		{Name: "linux", Staged: &stagedImport{File: filepath.Base(stagedOld)}},
+	}
+	_ = x.Manager.nextImport(now)
+	x.Manager.mu.Unlock()
+
+	if _, err := os.Lstat(orphanOld); !os.IsNotExist(err) {
+		t.Fatalf("expected old orphaned claim %s to be removed, err=%v", orphanOld, err)
+	}
+	for _, keep := range []string{orphanFresh, trackedOld, stagedOld} {
+		if _, err := os.Lstat(keep); err != nil {
+			t.Fatalf("expected claim %s to be kept, err=%v", keep, err)
+		}
+	}
+}
+
+func TestImportRejectsOversizedLogicalDisk(t *testing.T) {
+	t.Parallel()
+	x := newMachine(t)
+	x.cloud("")
+	x.start(nil)
+	linux := api.ImageSpec{Name: "linux", Platform: linuxX64}
+	x.want(linux)
+
+	// Empty raw file has logical size 0 (rejected early by Import/convert).
+	empty := filepath.Join(t.TempDir(), "empty.raw")
+	if err := os.WriteFile(empty, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Import(t.Context(), x.dir, "linux", empty); err == nil || !strings.Contains(err.Error(), "must be positive and at most") {
+		t.Fatalf("Import empty raw: got %v", err)
+	}
+	if _, _, err := x.convert(t.Context(), linux, empty); err == nil || !strings.Contains(err.Error(), "must be positive and at most") {
+		t.Fatalf("convert empty raw: got %v", err)
 	}
 }

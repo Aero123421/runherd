@@ -179,3 +179,21 @@ func TestRestoreImportFallbackOnNoSupport(t *testing.T) {
 		t.Fatalf("staged2 lost on fallback conflict: err=%v got=%q want=%q", err, got, want)
 	}
 }
+
+func TestPublishImportIgnoresUmask(t *testing.T) {
+	old := unix.Umask(0o077)
+	t.Cleanup(func() { unix.Umask(old) })
+
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "linux")
+	if err := publishImport(t.Context(), dst, bytes.NewReader([]byte("image-bytes"))); err != nil {
+		t.Fatalf("publishImport failed: %v", err)
+	}
+	fi, err := os.Stat(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fi.Mode().Perm(); got != 0o644 {
+		t.Fatalf("publishImport mode = %o under umask 077, want 644", got)
+	}
+}

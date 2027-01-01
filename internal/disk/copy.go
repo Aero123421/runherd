@@ -125,6 +125,7 @@ func copyData(ctx context.Context, f *os.File, to layout, from image, opts Conve
 	switch t := to.(type) {
 	case *vhdxLayout:
 		t.ctx = ctx
+		t.budget = budget
 		if err := budget.reserve(t.batLen); err != nil {
 			return err
 		}

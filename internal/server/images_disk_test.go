@@ -78,3 +78,26 @@ func TestServerImageDiskFloorUsesVirtualSizeNotCompressedBytes(t *testing.T) {
 		t.Fatalf("after seedDiskGiB, diskGiB(linux-x64) = %d, want 64", got)
 	}
 }
+
+func TestServerImageRecordBoundsDiskGiB(t *testing.T) {
+	s := startServer(t)
+	m := s.imagesAgent("m1", "qemu", imagesLinux)
+	order := m.spec("linux-x64").Build
+	if order == nil {
+		t.Fatal("expected build order")
+	}
+
+	// Oversized DiskGiB (> 64 TiB format limit) is rejected.
+	bad := imagesManifest("linux-x64", imagesLinux, "f")
+	bad.DiskGiB = maxImageDiskGiB + 1
+	if _, err := m.report(api.ImageBuiltRequest{Build: order.ID, Manifest: bad}); err == nil {
+		t.Fatal("expected oversized DiskGiB to be rejected")
+	}
+
+	// Valid boundary (64 TiB format limit) is accepted.
+	okMan := imagesManifest("linux-x64", imagesLinux, "e")
+	okMan.DiskGiB = maxImageDiskGiB
+	if _, err := m.report(api.ImageBuiltRequest{Build: order.ID, Manifest: okMan}); err != nil {
+		t.Fatalf("expected maxImageDiskGiB=%d to be accepted, got %v", maxImageDiskGiB, err)
+	}
+}

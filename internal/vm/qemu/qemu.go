@@ -285,6 +285,20 @@ func newBackend(o Options, scan func() (map[int]*survivor, error), observe func(
 					b.gpuRecoveryBlocked = true
 				}
 				o.Log.Error("cannot match a running VM to its directory", "vm", g.id, "pid", s.ident.pid, "dir", dirID)
+			} else if dirID == "" && s.hasUnknownFiles() {
+				// Open files could not be inspected, so a duplicate vm.json
+				// must not claim this survivor by number alone. Keep g.number
+				// at 0 so Destroy cannot close the live VM's TAP.
+				g.unverified = true
+				if s.fdErr != nil {
+					g.recoverErr = fmt.Errorf("cannot inspect open files of process %d for VM number %d: %w", s.ident.pid, r.Number, s.fdErr)
+				} else {
+					g.recoverErr = fmt.Errorf("cannot inspect open files of process %d for VM number %d", s.ident.pid, r.Number)
+				}
+				if len(b.gpuSlots) > 0 {
+					b.gpuRecoveryBlocked = true
+				}
+				o.Log.Warn("could not inspect open files of a running VM", "vm", g.id, "pid", s.ident.pid, "error", s.fdErr)
 			} else {
 				delete(running, r.Number)
 				claimed[r.Number] = g
@@ -1232,8 +1246,12 @@ func (b *Backend) confirmNoSurvivor(g *guest) (matched bool, err error) {
 			var r record
 			if err := json.Unmarshal(text, &r); err == nil && r.Number > 0 && r.Number <= maxVMNumber {
 				if s := found[r.Number]; s != nil {
-					if dirID := s.vmDirID(b.dir); dirID != "" && dirID != g.id {
+					dirID := s.vmDirID(b.dir)
+					if dirID != "" && dirID != g.id {
 						return false, fmt.Errorf("cannot verify VM %s before deletion: process %d for VM number %d uses directory %s", g.id, s.ident.pid, r.Number, dirID)
+					}
+					if dirID == "" && s.hasUnknownFiles() {
+						return false, fmt.Errorf("cannot verify VM %s before deletion: open files of process %d for VM number %d could not be inspected", g.id, s.ident.pid, r.Number)
 					}
 					b.mu.Lock()
 					if owner := b.numberOwnerLocked(g, r.Number); owner != nil {

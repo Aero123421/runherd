@@ -25,6 +25,7 @@ const (
 	partial              = ".part"            // the ending of a file that is still being copied
 	importClaimPrefix    = ".runherd-import-" // private staging prefix inside Dir/import
 	importConvertTimeout = 30 * time.Minute
+	maxImportDiskGiB     = 64 << 10 // 64 TiB format limit matching disk.maxSize and hyperv.maxVHDXBytes
 )
 
 var diskSpace = hostinfo.Space // tests have their own
@@ -58,6 +59,9 @@ func Import(ctx context.Context, dir, name, file string) error {
 	info, err := standalone(file)
 	if err != nil {
 		return err
+	}
+	if info.Size <= 0 || info.Size > maxImportDiskGiB<<30 {
+		return fmt.Errorf("%s: virtual disk size %s must be positive and at most %d GiB", file, config.Bytes(info.Size), maxImportDiskGiB)
 	}
 	if info.Format == disk.Raw && !bootable(file) {
 		return fmt.Errorf("%s is not a disk image; use a QCOW2, VHDX or raw file", file)
@@ -93,7 +97,9 @@ func publishImport(ctx context.Context, to string, in io.Reader) error {
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(out, reader{ctx, in})
+	if err = out.Chmod(0o644); err == nil {
+		_, err = io.Copy(out, reader{ctx, in})
+	}
 	if err = errors.Join(err, out.Sync(), out.Close(), ctx.Err()); err == nil {
 		err = os.Rename(tmp, to)
 	}
@@ -181,9 +187,36 @@ type importCleanup struct {
 func (m *Manager) nextImport(now time.Time) string {
 	dir := filepath.Join(m.o.Dir, importDir)
 	files, _ := os.ReadDir(dir)
+	var referenced map[string]bool
+	if m.recovered && !m.importing {
+		referenced = make(map[string]bool, len(m.kept.Results)*2)
+		for _, r := range m.kept.Results {
+			if r == nil {
+				continue
+			}
+			if r.importFile != "" {
+				referenced[filepath.Base(r.importFile)] = true
+			}
+			if r.Staged != nil && r.Staged.File != "" {
+				referenced[r.Staged.File] = true
+			}
+		}
+	}
 	for _, f := range files {
 		name := f.Name()
 		if strings.HasPrefix(name, importClaimPrefix) {
+			if m.recovered && !m.importing && !referenced[name] {
+				if _, ok := parseClaimName(name); ok {
+					if info, err := f.Info(); err == nil && info.Mode().IsRegular() && now.Sub(info.ModTime()) > time.Hour {
+						path := filepath.Join(dir, name)
+						if err := os.Remove(path); err == nil {
+							m.o.Log.Warn("removed an orphaned staged import file", "dir", importDir, "file", name)
+						} else if !errors.Is(err, fs.ErrNotExist) {
+							m.o.Log.Warn("cannot remove an orphaned staged import file", "dir", importDir, "file", name, "error", err)
+						}
+					}
+				}
+			}
 			continue
 		}
 		path := filepath.Join(dir, name)
@@ -647,6 +680,9 @@ func (m *Manager) convert(ctx context.Context, spec api.ImageSpec, file string) 
 	if err != nil {
 		return nil, nil, err
 	}
+	if info.Size <= 0 || info.Size > maxImportDiskGiB<<30 {
+		return nil, nil, fmt.Errorf("%s: virtual disk size %s must be positive and at most %d GiB", file, config.Bytes(info.Size), maxImportDiskGiB)
+	}
 	format := disk.QCOW2
 	if spec.Platform.OS == api.Windows {
 		format = disk.VHDX
@@ -665,7 +701,8 @@ func (m *Manager) convert(ctx context.Context, spec api.ImageSpec, file string) 
 		to := filepath.Join(m.o.Dir, workDir, "imported")
 		defer os.Remove(to)
 		opts := disk.ConvertOptions{
-			RejectBacking: true,
+			MaxLogicalSize: maxImportDiskGiB << 30,
+			RejectBacking:  true,
 			CheckSpace: func(written, needed int64) error {
 				return m.fit(func() error { return enoughForWrite(m.o.Blobs.Space, m.o.Dir, written, needed) })
 			},

@@ -712,8 +712,8 @@ func (p *imagesPart) choose(able []api.Machine, img config.Image, failed string,
 	return p.chooseFor(able, img, failed, now, false)
 }
 
-// chooseFor picks the machine for a build. Ranking order (worst first):
-//   - too small to build (api.CanBuild)
+// chooseFor picks the machine for a build. Machines that fail api.CanBuild are
+// excluded because the agent rejects them. Ranking order (worst first):
 //   - failed the previous attempt or currently resting
 //   - shared workstation (mode: shared); dedicated and schedule are preferred,
 //     while a single-machine shared setup remains eligible
@@ -727,7 +727,6 @@ func (p *imagesPart) choose(able []api.Machine, img config.Image, failed string,
 func (p *imagesPart) chooseFor(able []api.Machine, img config.Image, failed string, now time.Time, needPeer bool) *api.Machine {
 	rank := func(m *api.Machine) (n int) {
 		for _, bad := range []bool{
-			!api.CanBuild(m.State.Room),
 			m.ID == failed || now.Before(m.RestingUntil),
 			m.State.Mode == "shared",
 			m.Instances > 0,
@@ -747,7 +746,7 @@ func (p *imagesPart) chooseFor(able []api.Machine, img config.Image, failed stri
 	var best *api.Machine
 	for i := range able {
 		m := &able[i]
-		if p.busy(m.ID) || !m.Online || m.Drained || !m.State.Accepting || !imagesLabels(m.Labels, img.Builders) {
+		if p.busy(m.ID) || !m.Online || m.Drained || !m.State.Accepting || !api.CanBuild(m.State.Room) || !imagesLabels(m.Labels, img.Builders) {
 			continue
 		}
 		if needPeer && !imagesPeerEligible(m, img, hasDedicated) {

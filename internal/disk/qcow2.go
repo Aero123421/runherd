@@ -290,6 +290,41 @@ func (q *qcow2) validate(ctx context.Context) error {
 }
 
 func (q *qcow2) validateWithLimit(ctx context.Context, maxSeenL2 int) error {
+	if q.RefcountOrder > 6 {
+		return damaged("refcount order %d", q.RefcountOrder)
+	}
+	if q.RefTableAt != 0 || q.RefTableClusters != 0 {
+		if q.RefTableAt == 0 || q.RefTableClusters == 0 || q.RefTableAt%uint64(q.cluster) != 0 || uint64(q.RefTableClusters) > uint64(maxRefTable)/uint64(q.cluster) {
+			return damaged("the table of the reference counts has no valid place")
+		}
+		refBytes := int64(q.RefTableClusters) * q.cluster
+		if q.RefTableAt > uint64(q.file.Size()) || refBytes > q.file.Size()-int64(q.RefTableAt) {
+			return errCut
+		}
+		refBuf := make([]byte, min(refBytes, 64<<10))
+		for off := int64(0); off < refBytes; {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			n := min(int64(len(refBuf)), refBytes-off)
+			if err := readFull(q.file, refBuf[:n], int64(q.RefTableAt)+off); err != nil {
+				return err
+			}
+			for i := int64(0); i < n; i += 8 {
+				block := int64(binary.BigEndian.Uint64(refBuf[i:]))
+				if block == 0 {
+					continue
+				}
+				if block&^entryAt != 0 || block%q.cluster != 0 {
+					return damaged("the refcount block at byte %d is not at the beginning of a cluster", block)
+				}
+				if block >= q.file.Size() || q.cluster > q.file.Size()-block {
+					return errCut
+				}
+			}
+			off += n
+		}
+	}
 	l1Bytes := int64(q.L1Size) * 8
 	if l1Bytes == 0 {
 		return nil
@@ -339,7 +374,7 @@ func (q *qcow2) validateWithLimit(ctx context.Context, maxSeenL2 int) error {
 				if err != nil {
 					return err
 				}
-				if e.kind == packed && (e.at == 0 || e.at >= q.file.Size()) {
+				if e.kind == packed && (e.at == 0 || e.size <= 0 || e.at >= q.file.Size() || e.size-sector >= q.file.Size()-e.at) {
 					return errCut
 				}
 			}
