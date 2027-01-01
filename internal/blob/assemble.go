@@ -183,7 +183,7 @@ func (s *Store) Assemble(ctx context.Context, o AssembleOptions) (*File, error) 
 			return f, err
 		}
 		s.mu.Lock()
-		t := s.transfers[o.Digest]
+		t := s.transferFor(o.Digest, false)
 		switch {
 		case s.stopped:
 			s.mu.Unlock()
@@ -237,6 +237,9 @@ func (s *Store) runAssemble(ctx context.Context, t *transfer, o AssembleOptions)
 	}
 	offs := RecipeOffsets(descs)
 
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
 	w, err := s.create(o.Size, true)
 	if err != nil {
 		return err
@@ -414,7 +417,7 @@ func (s *Store) FetchParallelWithCleanup(ctx context.Context, digest string, siz
 			return f, err
 		}
 		s.mu.Lock()
-		t := s.transfers[digest]
+		t := s.transferFor(digest, false)
 		switch {
 		case s.stopped:
 			s.mu.Unlock()
@@ -463,6 +466,9 @@ func (s *Store) beginParallel(t *transfer, run func(ctx context.Context, w *Writ
 }
 
 func (s *Store) runParallel(ctx context.Context, t *transfer, run func(ctx context.Context, w *Writer) error) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
 	w, err := s.create(t.size, true)
 	if err != nil {
 		return err

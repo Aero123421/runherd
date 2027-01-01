@@ -7,6 +7,7 @@ import (
 	"io"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -357,4 +358,113 @@ func TestFetchReplicaDedupAndCancel(t *testing.T) {
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("get called %d times, want 1", got)
 	}
+}
+
+func TestForegroundPreemptsConnectingReplica(t *testing.T) {
+	for _, mode := range []string{"fetch", "parallel", "assemble"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, _ := open(t, nil, ssd(t.TempDir(), 10*mib))
+				add(t, s, content(70, 8*mib))
+				data := content(71, mib)
+				d := digestOf(data)
+				started := make(chan struct{})
+				bg := make(chan error, 1)
+				go func() {
+					_, err := s.FetchReplica(t.Context(), d, mib, func(ctx context.Context) (io.ReadCloser, error) {
+						close(started)
+						<-ctx.Done()
+						return nil, context.Cause(ctx)
+					})
+					bg <- err
+				}()
+				<-started
+
+				var f *File
+				var err error
+				switch mode {
+				case "fetch":
+					f, err = s.Fetch(t.Context(), d, mib, func(context.Context) (io.ReadCloser, error) {
+						return io.NopCloser(bytes.NewReader(data)), nil
+					})
+				case "parallel":
+					f, err = s.FetchParallel(t.Context(), d, mib, func(_ context.Context, w *Writer) error {
+						_, err := w.WriteAt(data, 0)
+						return err
+					})
+				case "assemble":
+					_, descs, e := IndexCDC(bytes.NewReader(data))
+					check(t, e)
+					f, err = s.Assemble(t.Context(), AssembleOptions{
+						Digest: d, Size: mib,
+						FetchRecipe: func(context.Context) ([]byte, error) { return EncodeRecipe(mib, descs) },
+						FetchChunks: func(_ context.Context, missing []ChunkRange, put func(int, io.Reader) error) error {
+							for _, r := range missing {
+								if err := put(r.Index, bytes.NewReader(data[r.Offset:r.Offset+int64(r.Size)])); err != nil {
+									return err
+								}
+							}
+							return nil
+						},
+					})
+				}
+				check(t, err)
+				if !bytes.Equal(readAllClose(t, f), data) {
+					t.Fatal("foreground content mismatch")
+				}
+				if err := <-bg; err == nil {
+					t.Fatal("connecting replica was not preempted")
+				}
+			})
+		})
+	}
+}
+
+func TestReplicaDoesNotKeepForegroundAlive(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _ := open(t, nil, ssd(t.TempDir(), 10*mib))
+		hot := content(72, 10*mib)
+		add(t, s, hot)
+		data := content(73, mib)
+		d := digestOf(data)
+		started := make(chan struct{})
+		release := make(chan struct{})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		fg, bg := make(chan error, 1), make(chan error, 1)
+		go func() {
+			f, err := s.Fetch(ctx, d, mib, func(context.Context) (io.ReadCloser, error) {
+				close(started)
+				<-release // even if the source ignores cancellation
+				return io.NopCloser(bytes.NewReader(data)), nil
+			})
+			if f != nil {
+				f.Close()
+			}
+			fg <- err
+		}()
+		<-started
+		go func() {
+			f, err := s.FetchReplica(t.Context(), d, mib, func(context.Context) (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(data)), nil
+			})
+			if f != nil {
+				f.Close()
+			}
+			bg <- err
+		}()
+		synctest.Wait()
+		cancel()
+		if err := <-fg; !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		close(release)
+		if err := <-bg; !errors.Is(err, ErrFull) {
+			t.Fatalf("replica got %v, want ErrFull", err)
+		}
+		synctest.Wait()
+		if where(s)[digestOf(hot)] != "ssd" {
+			t.Fatal("replica evicted hot blob")
+		}
+	})
 }

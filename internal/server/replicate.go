@@ -147,7 +147,9 @@ func (p *cachePart) planReplicas(ctx context.Context, s *Server, now time.Time) 
 		if !ok {
 			break
 		}
-		limit := remaining
+		// Each narrower query starts at the newest row again. Seen rows
+		// may fill the remaining budget, hiding older candidates that fit.
+		limit := replicaQueryLimit
 		candidates, err := s.db.SharedOnlyBlobs(ctx, onlineSharedIDs, enrolledDedicatedIDs, queryMax, limit)
 		if err != nil {
 			if ctx.Err() == nil && !errors.Is(err, store.ErrNotLeader) {
@@ -162,6 +164,9 @@ func (p *cachePart) planReplicas(ctx context.Context, s *Server, now time.Time) 
 
 		newInPass := 0
 		for _, cand := range candidates {
+			if remaining == 0 {
+				break
+			}
 			if ctx.Err() != nil {
 				return
 			}
@@ -241,9 +246,6 @@ func (p *cachePart) planReplicas(ctx context.Context, s *Server, now time.Time) 
 			assigned[targetID]++
 			assignedBytes[targetID] += cand.Size
 			nextSticky[cand.Digest] = replicaAssignment{agentID: targetID, expires: targetExpires}
-			if remaining <= 0 {
-				break
-			}
 		}
 
 		if len(candidates) < limit || newInPass == 0 {

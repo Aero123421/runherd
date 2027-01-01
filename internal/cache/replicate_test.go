@@ -706,3 +706,39 @@ func waitUntil(t *testing.T, timeout time.Duration, what string, ok func() bool)
 	}
 	t.Fatalf("timed out waiting for %s", what)
 }
+
+func TestReplicaSelectionIncludesReservedSpace(t *testing.T) {
+	dst := newMachineWith(t, newServer(), newAgents(t)(), config.Tier{Kind: "ssd", Max: 10 << 20})
+	w, err := dst.blobs.Create(7 << 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Abort()
+	src := []api.BlobSource{{Agent: "shared"}}
+	small := digestOf([]byte("small"))
+	dst.SetReplicas([]api.ReplicaSpec{
+		{Digest: digestOf([]byte("large")), Size: 2 << 20, Sources: src},
+		{Digest: small, Size: 1 << 20, Sources: src},
+	})
+	if got, ok := dst.pickReplica(nil, nil, time.Now()); !ok || got.Digest != small {
+		t.Fatalf("got %+v, want smaller replica while writer holds 7 MiB", got)
+	}
+}
+
+func TestReplicaBringKeepsLocalHDDCopy(t *testing.T) {
+	dst := newMachineWith(t, newServer(), newAgents(t)(), config.Tier{Kind: "ssd", Max: 1 << 20}, config.Tier{Kind: "hdd", Max: 10 << 20})
+	// Pin the full SSD so that a small write goes to HDD, then unpin it.
+	hot := randomBytes(1 << 20)
+	writeBlob(t, dst.blobs, hot)
+	release := dst.blobs.Hold(digestOf(hot))
+	if release == nil {
+		t.Fatal("missing hot blob")
+	}
+	data := randomBytes(1 << 18)
+	writeBlob(t, dst.blobs, data)
+	release()
+	from, err := dst.bring(withBackgroundPriority(t.Context()), digestOf(data), int64(len(data)), nil)
+	if err != nil || from != "this machine's hard disk" {
+		t.Fatalf("background read from %q, err=%v", from, err)
+	}
+}

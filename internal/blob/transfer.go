@@ -70,6 +70,19 @@ func (s *Store) promote(p *place) *transfer {
 	return s.begin(t, func(context.Context) (io.ReadCloser, error) { return s.openPlace(p) })
 }
 
+// transferFor gives foreground readers priority while a replica is still
+// connecting. Once its writer has space, readers can share it normally.
+// A background caller must never keep a foreground transfer alive. mu is held.
+func (s *Store) transferFor(digest string, replica bool) *transfer {
+	t := s.transfers[digest]
+	if t != nil && t.replica && !replica && !t.started() {
+		delete(s.transfers, digest)
+		t.cancel(errors.New("replica superseded by foreground fetch"))
+		return nil
+	}
+	return t
+}
+
 // begin starts a transfer from what get returns. mu is held.
 func (s *Store) begin(t *transfer, get func(ctx context.Context) (io.ReadCloser, error)) *transfer {
 	ctx, cancel := context.WithCancelCause(s.ctx)
@@ -137,6 +150,9 @@ func (s *Store) carry(ctx context.Context, t *transfer, get func(ctx context.Con
 	defer shut()
 	defer context.AfterFunc(ctx, shut)()
 
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
 	var w *Writer
 	if t.replica {
 		w, err = s.createReplica(t.size)

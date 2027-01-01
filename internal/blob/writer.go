@@ -94,6 +94,20 @@ func (s *Store) replicaRoom(t *tier) (int64, error) {
 	return t.replicaHeadroom(), nil
 }
 
+// HasReplicaHeadroom checks current free space and outstanding reservations
+// before contacting a peer. The writer rechecks when reserving that space.
+func (s *Store) HasReplicaHeadroom(size int64) bool {
+	if size < 0 {
+		return false
+	}
+	for _, t := range s.replicaDisks() {
+		if room, err := s.replicaRoom(t); err == nil && room >= size {
+			return true
+		}
+	}
+	return false
+}
+
 // createReplica starts a background replica writer on the roomiest eligible
 // tier that retains at least 20% free capacity without evicting existing blobs
 // or falling through from SSD tiers to HDD tiers.

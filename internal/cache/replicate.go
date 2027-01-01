@@ -156,7 +156,7 @@ func (c *Cache) cancelReplicaIfRunning() {
 // any SSD tier exists it checks SSD headroom so hot SSD entries are never
 // evicted to make room for an opportunistic replica.
 func (c *Cache) hasReplicaHeadroom(size int64) bool {
-	return api.HasReplicaHeadroom(c.o.Blobs.Tiers(), size, 0)
+	return c.o.Blobs.HasReplicaHeadroom(size)
 }
 
 // runReplicas executes at most one opportunistic background replica pull at a

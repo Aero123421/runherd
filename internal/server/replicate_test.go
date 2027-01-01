@@ -707,3 +707,34 @@ func jsonHasKey(b []byte, key string) bool {
 	_, ok := m[key]
 	return ok
 }
+
+func TestReplicaPlanSkipsSeenOnNarrowerQuery(t *testing.T) {
+	cacheTest(t, func(t *testing.T, s *cacheServer) {
+		shared := s.cacheMachine("shared", "https://10.0.1.10:7444")
+		shared.setMode("shared", api.TierState{Kind: "ssd", Capacity: 10 << 30})
+		// The 16 newest entries fill eight nearby targets. The next two
+		// fill the large target. The remaining 14 don't fit small.
+		for i := range 8 {
+			m := s.cacheMachine(fmt.Sprintf("near-%d", i), fmt.Sprintf("https://10.0.1.%d:7444", 20+i))
+			m.setMode("dedicated", api.TierState{Kind: "ssd", Capacity: 250 << 20, Used: 150 << 20})
+		}
+		large := s.cacheMachine("large", "https://10.0.2.10:7444")
+		large.setMode("dedicated", api.TierState{Kind: "ssd", Capacity: 1000 << 20, Used: 600 << 20})
+		small := s.cacheMachine("small", "https://10.0.2.11:7444")
+		small.setMode("dedicated", api.TierState{Kind: "ssd", Capacity: 150 << 20, Used: 90 << 20})
+		now := time.Now()
+		for i := range 32 {
+			size := int64(25 << 20)
+			if i >= 16 {
+				size = 100 << 20
+			}
+			saveSizedEntryOn(t, s, shared, fmt.Sprintf("k-%d", i), fmt.Sprintf("sha256:%064x", i+1), size, now.Add(-time.Duration(i)*time.Second))
+		}
+		old := fmt.Sprintf("sha256:%064x", 33)
+		saveSizedEntryOn(t, s, shared, "older", old, 10<<20, now.Add(-time.Hour))
+		s.cache.planReplicas(t.Context(), s.Server, now)
+		if got := s.cache.replicasFor(small.id); len(got) != 1 || got[0].Digest != old {
+			t.Fatalf("small target got %+v, want the older blob", got)
+		}
+	})
+}

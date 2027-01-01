@@ -850,7 +850,7 @@ func (s *Store) fetch(ctx context.Context, digest string, size int64, replica bo
 			return f, err
 		}
 		s.mu.Lock()
-		t := s.transfers[digest]
+		t := s.transferFor(digest, replica)
 		switch {
 		case s.stopped:
 			s.mu.Unlock()
@@ -860,6 +860,12 @@ func (s *Store) fetch(ctx context.Context, digest string, size int64, replica bo
 			continue
 		case t == nil:
 			t = s.begin(&transfer{digest: digest, size: size, replica: replica}, get)
+		case replica && !t.replica:
+			// Wait for publication without becoming a follower. If the
+			// foreground caller leaves, retry under the replica policy.
+			s.mu.Unlock()
+			_ = t.wait(ctx, func() bool { return t.done })
+			continue
 		}
 		t.followers++
 		s.mu.Unlock()

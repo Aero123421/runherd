@@ -173,7 +173,16 @@ func sourceKey(src api.BlobSource) string {
 }
 
 func (c *Cache) openWithBlacklist(ctx context.Context, digest string, size int64, sources []api.BlobSource, streaming bool, recipeBad map[string]bool) (f *blob.File, from string, err error) {
-	if f, err := c.o.Blobs.OpenContext(ctx, digest); err == nil {
+	if err := context.Cause(ctx); err != nil {
+		return nil, "", err
+	}
+	background := isBackgroundPriority(ctx)
+	if background {
+		f, err = c.o.Blobs.OpenDirect(digest)
+	} else {
+		f, err = c.o.Blobs.OpenContext(ctx, digest)
+	}
+	if err == nil {
 		switch f.Kind() {
 		case "ssd":
 			from = "this machine's SSD"
@@ -195,7 +204,6 @@ func (c *Cache) openWithBlacklist(ctx context.Context, digest string, size int64
 	// existing sequential path (exact retry/error semantics, zero extra RTT).
 	// A background copy uses one low-priority stream even for a large
 	// object. Blob transfers run on a separate context from the caller.
-	background := isBackgroundPriority(ctx)
 	if size < parallelMinSize || background {
 		sources = slices.DeleteFunc(slices.Clone(sources), func(s api.BlobSource) bool { return s.Partial })
 		if len(sources) == 0 {
