@@ -113,16 +113,24 @@ func newWorldIdle(t *testing.T, edit ...func(*config.Server)) *world {
 	return w
 }
 
-// freeAddr finds an address that nobody listens on. No system gives ports as low as
-// these to other programs that just want any.
+var testAddresses sync.Map
+
+// Keep addresses outside the usual ephemeral range and reserve them across
+// parallel tests, even while a server is restarting or waiting to take over.
 func freeAddr(t *testing.T) string {
 	t.Helper()
 	for range 100 {
-		l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", 20000+rand.IntN(12000)))
+		addr := fmt.Sprintf("127.0.0.1:%d", 20000+rand.IntN(12000))
+		if _, taken := testAddresses.LoadOrStore(addr, struct{}{}); taken {
+			continue
+		}
+		l, err := net.Listen("tcp", addr)
 		if err == nil {
 			defer l.Close()
-			return l.Addr().String()
+			t.Cleanup(func() { testAddresses.Delete(addr) })
+			return addr
 		}
+		testAddresses.Delete(addr)
 	}
 	t.Fatal("no address is free")
 	return ""
