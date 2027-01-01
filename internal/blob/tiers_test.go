@@ -715,6 +715,7 @@ func TestPinNewBlob(t *testing.T) {
 			t.Errorf("pinned: %d bytes, %v", len(got), err)
 		}
 		// It has reached the disk, and the next one is given the final name.
+		synctest.Wait() // Let the manifest writer finish its temporary file.
 		if got := files(t, dir); !slices.Equal(got, []string{name(d, true), name(d, false)}) {
 			t.Errorf("pinned: %v", got)
 		}

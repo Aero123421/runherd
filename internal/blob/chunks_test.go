@@ -261,34 +261,16 @@ func TestDonorIndexRefTrackingAndTierDrop(t *testing.T) {
 func TestStoreRecipeConcurrentShutdown(t *testing.T) {
 	t.Parallel()
 
-	// Seed a directory with a flat 2 MiB blob and no manifest so reopening loads
-	// it without starting background indexBlobLater.
+	// Seed the settled name directly. Canceling a writer immediately after
+	// indexing can leave a .new file awaiting verification on the next Open.
 	seedDir := func(t *testing.T, seed uint64) (dir, digest string) {
 		t.Helper()
 		dir = t.TempDir()
-		ctx, cancel := context.WithCancel(t.Context())
-		s, err := Open(ctx, Options{
-			Tiers: []config.Tier{{Path: dir, Kind: "ssd", Max: config.Bytes(64 << 20)}},
-			Space: func(string) (hostinfo.Disk, error) {
-				return hostinfo.Disk{Total: 10 << 30, Free: 10 << 30}, nil
-			},
-		})
-		if err != nil {
-			cancel()
-			t.Fatal(err)
-		}
 		data := pseudoBytes(seed, 2<<20)
-		digest = writeBlob(t, s, data)
-		if _, err := s.Recipe(ctx, digest); err != nil {
-			cancel()
-			<-s.Done()
-			t.Fatalf("seed Recipe: %v", err)
-		}
-		cancel()
-		<-s.Done()
-		if err := os.Remove(filepath.Join(dir, filepath.FromSlash(manifestName(digest)))); err != nil {
-			t.Fatal(err)
-		}
+		digest = digestOf(data)
+		file := filepath.Join(dir, filepath.FromSlash(name(digest, true)))
+		check(t, os.MkdirAll(filepath.Dir(file), 0o700))
+		check(t, os.WriteFile(file, data, 0o600))
 		return dir, digest
 	}
 
