@@ -96,6 +96,10 @@ func (s *Store) loadManifests(t *tier) {
 // registerDonorsLocked records chunks of digest in the bounded in-memory donor
 // index. Store.mu must be held.
 func (s *Store) registerDonorsLocked(digest string, descs []ChunkDesc) {
+	b := s.blobs[digest]
+	if b == nil {
+		return
+	}
 	if s.donors == nil {
 		s.donors = map[[32]byte][]donorLoc{}
 	}
@@ -110,18 +114,47 @@ func (s *Store) registerDonorsLocked(digest string, descs []ChunkDesc) {
 		if slices.Contains(existing, loc) {
 			continue
 		}
+		hasDigest := slices.ContainsFunc(existing, func(old donorLoc) bool { return old.digest == digest })
 		if len(existing) < maxDonorLocs {
 			s.donors[c.Digest] = append(existing, loc)
+			if !hasDigest {
+				b.donors = append(b.donors, c.Digest)
+			}
 		} else {
 			// Replace oldest entry if it is no longer present.
 			for i, old := range existing {
 				if s.blobs[old.digest] == nil {
 					existing[i] = loc
+					if !hasDigest {
+						b.donors = append(b.donors, c.Digest)
+					}
 					break
 				}
 			}
 		}
 	}
+}
+
+// removeDonorsLocked drops all donor index entries belonging to b without
+// scanning s.donors. Store.mu must be held.
+func (s *Store) removeDonorsLocked(b *blob) {
+	if len(b.donors) == 0 || s.donors == nil {
+		b.donors = nil
+		return
+	}
+	for _, cd := range b.donors {
+		locs := s.donors[cd]
+		if len(locs) == 0 {
+			continue
+		}
+		locs = slices.DeleteFunc(locs, func(l donorLoc) bool { return l.digest == b.digest })
+		if len(locs) == 0 {
+			delete(s.donors, cd)
+		} else {
+			s.donors[cd] = locs
+		}
+	}
+	b.donors = nil
 }
 
 // removeManifest deletes a blob's sidecar manifest from t. t.mu must be held.
@@ -289,6 +322,10 @@ func (s *Store) Recipe(ctx context.Context, digest string) ([]byte, error) {
 	if !valid(digest) {
 		return nil, ErrNotFound
 	}
+	if !s.busy() {
+		return nil, ErrNotFound
+	}
+	defer s.work.Done()
 	s.mu.Lock()
 	if t := s.transfers[digest]; t != nil && t.asm != nil {
 		raw := t.asm.recipeBytes()
@@ -307,7 +344,6 @@ func (s *Store) Recipe(ctx context.Context, digest string) ([]byte, error) {
 		}
 	}
 	call := s.indexing[digest]
-	stopped := s.stopped
 	s.mu.Unlock()
 
 	if p == nil || wantSize < MinChunkedBlob {
@@ -332,10 +368,11 @@ func (s *Store) Recipe(ctx context.Context, digest string) ([]byte, error) {
 			return nil, context.Cause(ctx)
 		}
 	}
-	if stopped {
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
 		return nil, ErrNotFound
 	}
-	s.mu.Lock()
 	if s.indexing == nil {
 		s.indexing = map[string]*indexCall{}
 	}
@@ -343,7 +380,11 @@ func (s *Store) Recipe(ctx context.Context, digest string) ([]byte, error) {
 		call = &indexCall{done: make(chan struct{})}
 		s.indexing[digest] = call
 		s.mu.Unlock()
-		raw, err := s.computeRecipe(ctx, digest)
+		rctx, cancel := context.WithCancel(ctx)
+		stop := context.AfterFunc(s.ctx, cancel)
+		raw, err := s.computeRecipe(rctx, digest)
+		stop()
+		cancel()
 		s.mu.Lock()
 		call.recipe, call.err = raw, err
 		if s.indexing[digest] == call {
@@ -522,6 +563,11 @@ func (s *Store) dropDonorLoc(chunkDigest [32]byte, bad donorLoc) {
 		delete(s.donors, chunkDigest)
 	} else {
 		s.donors[chunkDigest] = locs
+	}
+	if !slices.ContainsFunc(locs, func(l donorLoc) bool { return l.digest == bad.digest }) {
+		if b := s.blobs[bad.digest]; b != nil {
+			b.donors = slices.DeleteFunc(b.donors, func(d [32]byte) bool { return d == chunkDigest })
+		}
 	}
 }
 

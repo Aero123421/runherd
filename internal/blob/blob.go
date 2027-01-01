@@ -92,7 +92,8 @@ type blob struct {
 	used     time.Time
 	saveGen  uint64
 	pins     int
-	doomed   bool // to be deleted as soon as nobody pins it
+	doomed   bool       // to be deleted as soon as nobody pins it
+	donors   [][32]byte // chunk digests registered in Store.donors for this blob
 	ssd, hdd *place
 }
 
@@ -350,6 +351,7 @@ func (s *Store) take(p *place) {
 	p.t.used -= p.size
 	p.t.blobs--
 	if b.best() == nil {
+		s.removeDonorsLocked(b)
 		delete(s.blobs, b.digest)
 		if t := s.transfers[b.digest]; t != nil && t.source != nil {
 			delete(s.transfers, b.digest) // only its present followers still get it
