@@ -172,6 +172,71 @@ type ReplicaSpec struct {
 	Sources []BlobSource `json:"sources,omitempty"`
 }
 
+// ReplicaTargetMaxSize returns the largest background replica size that can be
+// stored on tiers while leaving at least 20% free capacity on an eligible tier
+// after accounting for alreadyAssigned bytes. It matches the agent's final
+// acceptance rule: whenever any SSD tier is configured, only SSD tiers are
+// eligible so hot SSD entries are never evicted to fall through to HDD.
+//
+// It returns (0, false) when alreadyAssigned is negative, no eligible tier has
+// positive capacity, or no eligible tier retains at least 20% free after
+// alreadyAssigned bytes.
+func ReplicaTargetMaxSize(tiers []TierState, alreadyAssigned int64) (int64, bool) {
+	if len(tiers) == 0 || alreadyAssigned < 0 {
+		return 0, false
+	}
+	hasSSD := false
+	for _, t := range tiers {
+		if t.Kind == "ssd" {
+			hasSSD = true
+			break
+		}
+	}
+	var best int64
+	ok := false
+	for _, t := range tiers {
+		if hasSSD && t.Kind != "ssd" {
+			continue
+		}
+		room, fit := tierReplicaHeadroom(t, alreadyAssigned)
+		if !fit {
+			continue
+		}
+		if !ok || room > best {
+			best = room
+			ok = true
+		}
+	}
+	return best, ok
+}
+
+// HasReplicaHeadroom reports whether a background replica of size bytes can be
+// stored on tiers without evicting existing entries and while leaving at least
+// 20% free capacity on an eligible tier after alreadyAssigned bytes.
+func HasReplicaHeadroom(tiers []TierState, size, alreadyAssigned int64) bool {
+	if size < 0 {
+		return false
+	}
+	maxSize, ok := ReplicaTargetMaxSize(tiers, alreadyAssigned)
+	return ok && size <= maxSize
+}
+
+func tierReplicaHeadroom(t TierState, alreadyAssigned int64) (int64, bool) {
+	if t.Capacity <= 0 || t.Used < 0 || alreadyAssigned < 0 {
+		return 0, false
+	}
+	free := t.Capacity - t.Used
+	floor := t.Capacity / 5
+	if free < floor {
+		return 0, false
+	}
+	room := free - floor
+	if room < alreadyAssigned {
+		return 0, false
+	}
+	return room - alreadyAssigned, true
+}
+
 // Reach is where guests may go besides the internet, and where they may not although
 // it looks like the internet. What Allow names wins. Private networks, and those
 // that the machine itself is in, need not be in Block. Guests have no IPv6.

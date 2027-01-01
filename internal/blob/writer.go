@@ -1,6 +1,7 @@
 package blob
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -65,11 +66,80 @@ func (s *Store) create(size int64, hdds bool) (*Writer, error) {
 	return nil, fmt.Errorf("%w: %s are needed, but no disk of the cache can take more than %s", ErrFull, config.Bytes(size), config.Bytes(s.most()))
 }
 
+// replicaDisks returns the healthy tiers eligible for background replicas:
+// SSD tiers whenever any SSD tier is configured (even if currently failed),
+// otherwise HDD tiers. Matches api.ReplicaTargetMaxSize.
+func (s *Store) replicaDisks() []*tier {
+	hasSSD := false
+	for _, t := range s.tiers {
+		if !t.hdd {
+			hasSSD = true
+			break
+		}
+	}
+	return s.disks(!hasSSD)
+}
+
+func (s *Store) replicaRoom(t *tier) (int64, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if err := s.measure(t); err != nil {
+		return -1, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if t.failed.Load() {
+		return -1, ErrFull
+	}
+	return t.replicaHeadroom(), nil
+}
+
+// createReplica starts a background replica writer on the roomiest eligible
+// tier that retains at least 20% free capacity without evicting existing blobs
+// or falling through from SSD tiers to HDD tiers.
+func (s *Store) createReplica(size int64) (*Writer, error) {
+	disks := s.replicaDisks()
+	if len(disks) == 0 {
+		return nil, fmt.Errorf("%w: %s are needed for a background replica while keeping 20%% free", ErrFull, config.Bytes(size))
+	}
+	type candidate struct {
+		t    *tier
+		room int64
+	}
+	var cands []candidate
+	for _, t := range disks {
+		room, err := s.replicaRoom(t)
+		if err != nil {
+			if !errors.Is(err, ErrFull) && !isOneOf(err, diskBroken) {
+				return nil, err
+			}
+			continue
+		}
+		if room >= size {
+			cands = append(cands, candidate{t: t, room: room})
+		}
+	}
+	slices.SortStableFunc(cands, func(a, b candidate) int {
+		return cmp.Compare(b.room, a.room)
+	})
+	for _, c := range cands {
+		w, err := s.newWriterWith(c.t, size, false, true)
+		if err == nil || !errors.Is(err, ErrFull) && !isOneOf(err, diskBroken) {
+			return w, err
+		}
+	}
+	return nil, fmt.Errorf("%w: %s are needed for a background replica while keeping 20%% free", ErrFull, config.Bytes(size))
+}
+
 func (s *Store) newWriter(t *tier, size int64, evict bool) (*Writer, error) {
+	return s.newWriterWith(t, size, evict, false)
+}
+
+func (s *Store) newWriterWith(t *tier, size int64, evict, replica bool) (*Writer, error) {
 	if !s.busy() { // until release
 		return nil, context.Cause(s.ctx)
 	}
-	w := &Writer{s: s, t: t, file: fmt.Sprintf("tmp/blob-%016x", rand.Uint64()), sum: sha256.New(), hashing: make(chan struct{})}
+	w := &Writer{s: s, t: t, replica: replica, file: fmt.Sprintf("tmp/blob-%016x", rand.Uint64()), sum: sha256.New(), hashing: make(chan struct{})}
 	w.more = sync.NewCond(&w.mu)
 	f, err := t.root.OpenFile(w.file, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	w.f = f
@@ -98,6 +168,7 @@ type Writer struct {
 	f        *os.File
 	file     string    // the name of f below t
 	from     *transfer // that writes, or nil
+	replica  bool      // keep 20% free and never evict
 	end      int64     // of what Write appended
 	onPrefix func(int64)
 
@@ -238,16 +309,25 @@ func (w *Writer) grow(end int64) error {
 	}
 	// Each step doubles the room, so that there are few of them.
 	step := max(end-room, min(max(room, minStep), maxStep))
-	err := w.s.hold(w, step, false)
-	if errors.Is(err, ErrFull) {
-		err = w.s.hold(w, step, true)
-	}
-	if errors.Is(err, ErrFull) {
-		step = end - room
-		err = w.s.hold(w, step, true)
-	}
-	if err != nil {
-		return err
+	if err := w.s.hold(w, step, false); err != nil {
+		if !errors.Is(err, ErrFull) {
+			return err
+		}
+		if w.replica {
+			if end-room < step {
+				step = end - room
+				err = w.s.hold(w, step, false)
+			}
+		} else {
+			err = w.s.hold(w, step, true)
+			if errors.Is(err, ErrFull) {
+				step = end - room
+				err = w.s.hold(w, step, true)
+			}
+		}
+		if err != nil {
+			return err
+		}
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()

@@ -1,6 +1,8 @@
 package store_test
 
 import (
+	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -125,21 +127,27 @@ func TestSharedOnlyBlobs(t *testing.T) {
 		check(t, s.PutInventory(ctx, "shared-1", api.InventoryRequest{Blobs: []api.BlobState{{Digest: dRevived, Size: 500, Tier: "ssd"}}}))
 
 		// Empty inputs & limit <= 0 return empty without error.
-		got, err := s.SharedOnlyBlobs(ctx, nil, []string{"ded-online"}, 10)
+		got, err := s.SharedOnlyBlobs(ctx, nil, []string{"ded-online"}, math.MaxInt64, 10)
 		check(t, err)
 		if len(got) != 0 {
 			t.Fatalf("empty sharedAgents = %+v, want empty", got)
 		}
-		got, err = s.SharedOnlyBlobs(ctx, []string{"shared-1"}, []string{"ded-online"}, 0)
+		got, err = s.SharedOnlyBlobs(ctx, []string{"shared-1"}, []string{"ded-online"}, math.MaxInt64, 0)
 		check(t, err)
 		if len(got) != 0 {
 			t.Fatalf("limit 0 = %+v, want empty", got)
+		}
+		got, err = s.SharedOnlyBlobs(ctx, []string{"shared-1"}, []string{"ded-online"}, -1, 10)
+		check(t, err)
+		if len(got) != 0 {
+			t.Fatalf("maxSize -1 = %+v, want empty", got)
 		}
 
 		// With duplicate agent IDs and empty strings cleaned.
 		got, err = s.SharedOnlyBlobs(ctx,
 			[]string{"shared-1", "", "shared-2", "shared-1"},
 			[]string{"ded-online", "", "ded-offline", "ded-online"},
+			math.MaxInt64,
 			32,
 		)
 		check(t, err)
@@ -156,14 +164,14 @@ func TestSharedOnlyBlobs(t *testing.T) {
 		}
 
 		// Verify limit is respected and newest used_at comes first.
-		limited, err := s.SharedOnlyBlobs(ctx, []string{"shared-1", "shared-2"}, []string{"ded-online", "ded-offline"}, 2)
+		limited, err := s.SharedOnlyBlobs(ctx, []string{"shared-1", "shared-2"}, []string{"ded-online", "ded-offline"}, math.MaxInt64, 2)
 		check(t, err)
 		if len(limited) != 2 || limited[0].Digest != dMixed || limited[1].Digest != dNew {
 			t.Fatalf("limited SharedOnlyBlobs = %+v, want [%s, %s]", limited, dMixed, dNew)
 		}
 
 		// With no enrolled dedicated agents, dedicated-held live blobs are returned too.
-		noDed, err := s.SharedOnlyBlobs(ctx, []string{"shared-1"}, nil, 32)
+		noDed, err := s.SharedOnlyBlobs(ctx, []string{"shared-1"}, nil, math.MaxInt64, 32)
 		check(t, err)
 		if len(noDed) != 6 {
 			t.Fatalf("no dedicated agents count = %d, want 6 (%+v)", len(noDed), noDed)
@@ -186,10 +194,71 @@ func TestSharedOnlyBlobsExcludesLostEntries(t *testing.T) {
 		_, err := s.ExpireCache(ctx, time.Now().Add(-24*time.Hour), 1<<40, 1000)
 		check(t, err)
 
-		got, err := s.SharedOnlyBlobs(ctx, []string{"shared-1"}, []string{"ded-1"}, 32)
+		got, err := s.SharedOnlyBlobs(ctx, []string{"shared-1"}, []string{"ded-1"}, math.MaxInt64, 32)
 		check(t, err)
 		if len(got) != 1 || got[0].Digest != dLive {
 			t.Fatalf("got %+v, want only %s", got, dLive)
+		}
+	})
+}
+
+func TestSharedOnlyBlobsFiltersSizeBeforeLimit(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, s *store.Store) {
+		ctx := t.Context()
+		now := time.Now().UTC().Truncate(time.Millisecond)
+		clock := now
+		s.SetNow(func() time.Time { return clock })
+
+		const maxSize int64 = 100 << 10
+		dZero := testDigest("0")
+		dExact := testDigest("1")
+		dSmall := testDigest("2")
+		dMismatched := testDigest("3")
+
+		clock = now.Add(-60 * time.Minute)
+		saveTestCacheEntry(t, s, "shared-1", "i1", "r1", "k-zero", dZero, 0)
+		clock = now.Add(-50 * time.Minute)
+		saveTestCacheEntry(t, s, "shared-1", "i1", "r1", "k-small", dSmall, 50<<10)
+		clock = now.Add(-40 * time.Minute)
+		saveTestCacheEntry(t, s, "shared-1", "i1", "r1", "k-exact", dExact, maxSize)
+		// Duplicate digest with one small and one oversized entry: HAVING MAX(size) must exclude it.
+		clock = now.Add(-30 * time.Minute)
+		saveTestCacheEntry(t, s, "shared-1", "i1", "r1", "k-mm-a", dMismatched, 10<<10)
+		saveTestCacheEntry(t, s, "shared-1", "i1", "r1", "k-mm-b", dMismatched, maxSize+1)
+
+		blobs := []api.BlobState{
+			{Digest: dZero, Size: 0, Tier: "ssd"},
+			{Digest: dSmall, Size: 50 << 10, Tier: "ssd"},
+			{Digest: dExact, Size: maxSize, Tier: "ssd"},
+			{Digest: dMismatched, Size: maxSize + 1, Tier: "ssd"},
+		}
+
+		// Add 35 newer blobs strictly over maxSize (past LIMIT 32).
+		for i := range 35 {
+			clock = now.Add(time.Duration(i) * time.Second)
+			d := fmt.Sprintf("sha256:f%063x", i)
+			sz := maxSize + 1
+			saveTestCacheEntry(t, s, "shared-1", "i1", "r1", fmt.Sprintf("k-big-%02d", i), d, sz)
+			blobs = append(blobs, api.BlobState{Digest: d, Size: sz, Tier: "ssd"})
+		}
+		check(t, s.PutInventory(ctx, "shared-1", api.InventoryRequest{Full: true, Blobs: blobs}))
+
+		got, err := s.SharedOnlyBlobs(ctx, []string{"shared-1"}, []string{"ded-1"}, maxSize, 32)
+		check(t, err)
+		want := []string{dExact, dSmall, dZero}
+		gotDigests := make([]string, len(got))
+		for i, b := range got {
+			gotDigests[i] = b.Digest
+		}
+		if !slices.Equal(gotDigests, want) {
+			t.Fatalf("SharedOnlyBlobs(maxSize=%d) = %v, want %v", maxSize, gotDigests, want)
+		}
+
+		// maxSize == 0 returns only the 0-byte blob.
+		gotZero, err := s.SharedOnlyBlobs(ctx, []string{"shared-1"}, []string{"ded-1"}, 0, 32)
+		check(t, err)
+		if len(gotZero) != 1 || gotZero[0].Digest != dZero {
+			t.Fatalf("SharedOnlyBlobs(maxSize=0) = %+v, want [%s]", gotZero, dZero)
 		}
 	})
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"hash/fnv"
+	"math"
 	"reflect"
 	"slices"
 	"time"
@@ -19,6 +20,9 @@ const (
 	replicaPlanEvery = 15 * time.Second
 	// replicaQueryLimit bounds how many shared-only blobs each planning pass inspects.
 	replicaQueryLimit = 32
+	// maxReplicaQueryPasses bounds follow-up SharedOnlyBlobs queries when the
+	// largest remaining target fills or shrinks during a planning pass.
+	maxReplicaQueryPasses = 8
 	// replicaMaxLoadPct skips dedicated machines above this CPU load percentage.
 	replicaMaxLoadPct = 25
 	// maxReplicasPerAgent bounds concurrent desired replicas assigned to one machine.
@@ -104,8 +108,10 @@ func (p *cachePart) planReplicas(ctx context.Context, s *Server, now time.Time) 
 		if m.State.Mode == "dedicated" {
 			enrolledDedicatedIDs = append(enrolledDedicatedIDs, m.ID)
 			if m.Online && !m.Drained && m.State.Accepting && !machineBuilding(m) &&
-				machineLoadPct(m) <= replicaMaxLoadPct && machineTierCap(m) > 0 {
-				idleDedicated = append(idleDedicated, m)
+				machineLoadPct(m) <= replicaMaxLoadPct {
+				if _, ok := replicaTargetLimit(m, 0); ok {
+					idleDedicated = append(idleDedicated, m)
+				}
 			}
 			continue
 		}
@@ -115,18 +121,6 @@ func (p *cachePart) planReplicas(ctx context.Context, s *Server, now time.Time) 
 		}
 	}
 	if len(onlineSharedIDs) == 0 || len(idleDedicated) == 0 {
-		p.setReplicasView(s, nil, nil)
-		return
-	}
-
-	candidates, err := s.db.SharedOnlyBlobs(ctx, onlineSharedIDs, enrolledDedicatedIDs, replicaQueryLimit)
-	if err != nil {
-		if ctx.Err() == nil && !errors.Is(err, store.ErrNotLeader) {
-			s.log.Warn("could not query shared-only cache blobs for replication", "error", err)
-		}
-		return
-	}
-	if len(candidates) == 0 {
 		p.setReplicasView(s, nil, nil)
 		return
 	}
@@ -144,72 +138,125 @@ func (p *cachePart) planReplicas(ctx context.Context, s *Server, now time.Time) 
 	assignedBytes := map[string]int64{}
 	next := map[string][]api.ReplicaSpec{}
 	nextSticky := map[string]replicaAssignment{}
+	seen := map[string]struct{}{}
+	remaining := replicaQueryLimit
+	anyQueried := false
 
-	for _, cand := range candidates {
-		if ctx.Err() != nil {
-			return
+	for pass := 0; pass < maxReplicaQueryPasses && remaining > 0; pass++ {
+		queryMax, ok := maxReplicaTargetSize(idleDedicated, assigned, assignedBytes)
+		if !ok {
+			break
 		}
-		if cand.Size < 0 {
-			continue
-		}
-		holders, err := s.db.BlobHolders(ctx, cand.Digest)
+		limit := remaining
+		candidates, err := s.db.SharedOnlyBlobs(ctx, onlineSharedIDs, enrolledDedicatedIDs, queryMax, limit)
 		if err != nil {
 			if ctx.Err() == nil && !errors.Is(err, store.ErrNotLeader) {
-				s.log.Warn("could not look up blob holders for replication", "digest", cand.Digest, "error", err)
+				s.log.Warn("could not query shared-only cache blobs for replication", "error", err)
 			}
 			return
 		}
-		sources, _, err := cacheReachable(machines, holders, "", cand.Digest)
-		if errors.Is(err, store.ErrNotFound) || len(sources) == 0 {
-			continue
+		if len(candidates) == 0 {
+			break
 		}
-		if err != nil {
-			if ctx.Err() == nil && !errors.Is(err, store.ErrNotLeader) {
-				s.log.Warn("could not resolve replica sources", "digest", cand.Digest, "error", err)
-			}
-			return
-		}
-		var sharedHolders []string
-		for _, src := range sources {
-			if onlineSharedSet[src.Agent] {
-				sharedHolders = append(sharedHolders, src.Agent)
-			}
-		}
-		if len(sharedHolders) == 0 {
-			continue
-		}
-		// Keep durable replica plans independent of volatile CPU load.
-		for i := range sources {
-			sources[i].LoadPct = 0
-		}
-		sortReplicaSources(sources, onlineSharedSet)
+		anyQueried = true
 
-		var targetID string
-		var targetExpires time.Time
-		if prev, ok := prevSticky[cand.Digest]; ok && prev.expires.After(now) {
-			if m, eligible := idleByID[prev.agentID]; eligible &&
-				assigned[m.ID] < maxReplicasPerAgent &&
-				hasReplicaTargetHeadroom(m, cand.Size, assignedBytes[m.ID]) {
-				targetID, targetExpires = m.ID, prev.expires
+		newInPass := 0
+		for _, cand := range candidates {
+			if ctx.Err() != nil {
+				return
 			}
-		}
-		if targetID == "" {
-			hintPeers := s.fleet.CacheHintPeers(sharedHolders)
-			targetID = pickReplicaTarget(idleDedicated, cand.Digest, cand.Size, sources, hintPeers, assigned, assignedBytes)
-			if targetID == "" {
+			if _, dup := seen[cand.Digest]; dup {
 				continue
 			}
-			targetExpires = now.Add(replicaStickyFor)
+			if cand.Size < 0 {
+				seen[cand.Digest] = struct{}{}
+				continue
+			}
+			curMax, curOK := maxReplicaTargetSize(idleDedicated, assigned, assignedBytes)
+			if !curOK {
+				break
+			}
+			if cand.Size > curMax {
+				continue
+			}
+			seen[cand.Digest] = struct{}{}
+			newInPass++
+			remaining--
+
+			holders, err := s.db.BlobHolders(ctx, cand.Digest)
+			if err != nil {
+				if ctx.Err() == nil && !errors.Is(err, store.ErrNotLeader) {
+					s.log.Warn("could not look up blob holders for replication", "digest", cand.Digest, "error", err)
+				}
+				return
+			}
+			sources, _, err := cacheReachable(machines, holders, "", cand.Digest)
+			if errors.Is(err, store.ErrNotFound) || len(sources) == 0 {
+				continue
+			}
+			if err != nil {
+				if ctx.Err() == nil && !errors.Is(err, store.ErrNotLeader) {
+					s.log.Warn("could not resolve replica sources", "digest", cand.Digest, "error", err)
+				}
+				return
+			}
+			var sharedHolders []string
+			for _, src := range sources {
+				if onlineSharedSet[src.Agent] {
+					sharedHolders = append(sharedHolders, src.Agent)
+				}
+			}
+			if len(sharedHolders) == 0 {
+				continue
+			}
+			// Keep durable replica plans independent of volatile CPU load.
+			for i := range sources {
+				sources[i].LoadPct = 0
+			}
+			sortReplicaSources(sources, onlineSharedSet)
+
+			var targetID string
+			var targetExpires time.Time
+			if prev, ok := prevSticky[cand.Digest]; ok && prev.expires.After(now) {
+				if m, eligible := idleByID[prev.agentID]; eligible &&
+					assigned[m.ID] < maxReplicasPerAgent &&
+					hasReplicaTargetHeadroom(m, cand.Size, assignedBytes[m.ID]) {
+					targetID, targetExpires = m.ID, prev.expires
+				}
+			}
+			if targetID == "" {
+				hintPeers := s.fleet.CacheHintPeers(sharedHolders)
+				targetID = pickReplicaTarget(idleDedicated, cand.Digest, cand.Size, sources, hintPeers, assigned, assignedBytes)
+				if targetID == "" {
+					continue
+				}
+				targetExpires = now.Add(replicaStickyFor)
+			}
+
+			next[targetID] = append(next[targetID], api.ReplicaSpec{
+				Digest:  cand.Digest,
+				Size:    cand.Size,
+				Sources: sources,
+			})
+			assigned[targetID]++
+			assignedBytes[targetID] += cand.Size
+			nextSticky[cand.Digest] = replicaAssignment{agentID: targetID, expires: targetExpires}
+			if remaining <= 0 {
+				break
+			}
 		}
 
-		next[targetID] = append(next[targetID], api.ReplicaSpec{
-			Digest:  cand.Digest,
-			Size:    cand.Size,
-			Sources: sources,
-		})
-		assigned[targetID]++
-		assignedBytes[targetID] += cand.Size
-		nextSticky[cand.Digest] = replicaAssignment{agentID: targetID, expires: targetExpires}
+		if len(candidates) < limit || newInPass == 0 {
+			break
+		}
+		nextMax, nextOK := maxReplicaTargetSize(idleDedicated, assigned, assignedBytes)
+		if !nextOK || nextMax >= queryMax {
+			break
+		}
+	}
+	if !anyQueried {
+		p.setReplicasView(s, nil, nil)
+		return
 	}
 
 	if err := s.db.CheckLead(ctx); err != nil {
@@ -299,35 +346,53 @@ func machineBuilding(m api.Machine) bool {
 	return m.State.Building.CPU > 0 || m.State.Building.MemoryMiB > 0 || m.State.Building.DiskGiB > 0
 }
 
-func machineTierCap(m api.Machine) int64 {
-	var total int64
-	for _, t := range m.State.Tiers {
-		if t.Capacity > 0 {
-			total += t.Capacity
+func maxReplicaTargetSize(idle []api.Machine, assigned map[string]int, assignedBytes map[string]int64) (int64, bool) {
+	var best int64
+	ok := false
+	for _, m := range idle {
+		if assigned[m.ID] >= maxReplicasPerAgent {
+			continue
+		}
+		room, fit := replicaTargetLimit(m, assignedBytes[m.ID])
+		if !fit {
+			continue
+		}
+		if !ok || room > best {
+			best = room
+			ok = true
 		}
 	}
-	return total
+	return best, ok
+}
+
+// Apply both the agent's per-disk floor and the planner's existing machine
+// budget before LIMIT and again when assigning a candidate to a machine.
+func replicaTargetLimit(m api.Machine, alreadyAssigned int64) (int64, bool) {
+	room, ok := api.ReplicaTargetMaxSize(m.State.Tiers, alreadyAssigned)
+	if !ok {
+		return 0, false
+	}
+	var capacity, free int64
+	for _, t := range m.State.Tiers {
+		if t.Capacity <= 0 || t.Used < 0 {
+			continue
+		}
+		if t.Capacity > math.MaxInt64-capacity {
+			return 0, false
+		}
+		capacity += t.Capacity
+		free += max(t.Capacity-t.Used, 0)
+	}
+	free -= alreadyAssigned
+	if free < capacity/5 {
+		return 0, false
+	}
+	return min(room, free/2), true
 }
 
 func hasReplicaTargetHeadroom(m api.Machine, size, alreadyAssigned int64) bool {
-	if size < 0 || size > (1<<62)-1 {
-		return false
-	}
-	var totalCap, totalFree int64
-	for _, t := range m.State.Tiers {
-		if t.Capacity <= 0 {
-			continue
-		}
-		totalCap += t.Capacity
-		if free := t.Capacity - t.Used; free > 0 {
-			totalFree += free
-		}
-	}
-	if totalCap <= 0 {
-		return false
-	}
-	need := max(2*size, totalCap/5)
-	return totalFree-alreadyAssigned >= need
+	limit, ok := replicaTargetLimit(m, alreadyAssigned)
+	return ok && size >= 0 && size <= limit
 }
 
 func replicaRankHash(digest, agentID string) uint64 {

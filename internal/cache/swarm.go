@@ -203,7 +203,11 @@ func (c *Cache) openWithBlacklist(ctx context.Context, digest string, size int64
 		}
 		fctx, cancel := context.WithTimeout(ctx, startTimeout)
 		defer cancel()
-		f, err = c.o.Blobs.Fetch(fctx, digest, size, func(ctx context.Context) (io.ReadCloser, error) {
+		fetchFn := c.o.Blobs.Fetch
+		if background {
+			fetchFn = c.o.Blobs.FetchReplica
+		}
+		f, err = fetchFn(fctx, digest, size, func(ctx context.Context) (io.ReadCloser, error) {
 			if background {
 				ctx = withBackgroundPriority(ctx)
 			}

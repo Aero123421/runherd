@@ -16,10 +16,11 @@ const heldBack = 64 << 10
 
 // transfer brings a blob to a disk of this machine while others read it already.
 type transfer struct {
-	digest string
-	size   int64
-	source *place // on an HDD, or nil when the blob is fetched
-	cancel context.CancelCauseFunc
+	digest  string
+	size    int64
+	source  *place // on an HDD, or nil when the blob is fetched
+	replica bool
+	cancel  context.CancelCauseFunc
 
 	followers int        // guarded by Store.mu
 	asm       *assembler // guarded by Store.mu; set for Assemble transfers
@@ -136,7 +137,12 @@ func (s *Store) carry(ctx context.Context, t *transfer, get func(ctx context.Con
 	defer shut()
 	defer context.AfterFunc(ctx, shut)()
 
-	w, err := s.create(t.size, t.source == nil)
+	var w *Writer
+	if t.replica {
+		w, err = s.createReplica(t.size)
+	} else {
+		w, err = s.create(t.size, t.source == nil)
+	}
 	if err != nil {
 		return err
 	}

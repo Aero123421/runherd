@@ -1052,6 +1052,21 @@ func (s *Store) measure(t *tier) error {
 // the disks of VMs and whatever else is there, until yield has made room for them.
 func spare(total int64) int64 { return 2 * hostinfo.DiskReserve(total) }
 
+// replicaHeadroom returns the bytes available on t for a background replica
+// while keeping at least 20% of t.limit free, including held/in-flight bytes.
+// It returns a negative value when t cannot satisfy the floor. mu is held.
+func (t *tier) replicaHeadroom() int64 {
+	if t.limit <= 0 || t.used < 0 || t.held < 0 || t.held > math.MaxInt64-t.used {
+		return -1
+	}
+	used := t.used + t.held
+	floor := t.limit / 5
+	if t.limit-used < floor {
+		return -1
+	}
+	return t.limit - used - floor
+}
+
 // hold reserves room for n more bytes of w. With evict it drops the blobs that
 // were not used for the longest time, unless even that is not enough.
 func (s *Store) hold(w *Writer, n int64, evict bool) error {
@@ -1062,7 +1077,13 @@ func (s *Store) hold(w *Writer, n int64, evict bool) error {
 		return err
 	}
 	s.mu.Lock()
-	room := t.limit - t.used - t.held
+	var room int64
+	if w.replica {
+		evict = false
+		room = t.replicaHeadroom()
+	} else {
+		room = t.limit - t.used - t.held
+	}
 	var out []*place
 	if room < n && evict {
 		var size int64

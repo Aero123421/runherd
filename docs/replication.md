@@ -13,12 +13,18 @@ Replication uses pull-based desired state carried over the normal agent `Sync` l
 
 1. **Server planning (`15s` interval on the leader).**
    - Exits immediately without querying the database when `cache.disabled` is true, when no online peer-capable
-     `shared` workstation exists, or when no idle `dedicated` target exists.
-   - Queries `SharedOnlyBlobs` for up to `32` live cache entries (`lost_since = 0`) held by at least one online
+     `shared` workstation exists, or when no idle `dedicated` target has eligible per-tier headroom.
+   - Queries `SharedOnlyBlobs` for live cache entries (`lost_since = 0`) held by at least one online
      peer-capable `shared` machine and zero enrolled `dedicated` machines (including temporarily offline `dedicated`
-     machines, avoiding redundant re-replication during brief restarts), newest `used_at` first.
+     machines, avoiding redundant re-replication during brief restarts), filtering to `MAX(size)` within the largest
+     remaining target headroom before applying `LIMIT` (`<= 32`), newest `used_at` first.
    - Picks one online, undrained, accepting `dedicated` machine that is not building an image, has CPU load `<= 25%`
-     (preferring `Instances == 0`), and has combined tier headroom of at least `max(2 * blob.Size, totalCapacity / 5)`.
+     (preferring `Instances == 0`), and has room for the replica. After deducting existing assignments, the machine
+     must have at least twice the blob size and at least `20%` of its total cache capacity free. An individual disk
+     must also retain `20%` free capacity after the transfer. If the machine has SSDs, only those disks qualify.
+   - If assigning replicas reduces the largest remaining target headroom during a pass, performs bounded follow-up
+     queries (up to `8` passes and `32` inspected blobs total) so oversized candidates for fuller targets do not starve
+     smaller eligible targets.
    - Prefers targets that share an active scale-set cache hint (`fleet.cacheHints`) or `/24` IPv4 / `/64` IPv6 subnet
      with a `shared` holder, tie-breaking deterministically with FNV-64a and keeping each assignment sticky for `5m`
      so plans do not flap.
@@ -64,8 +70,9 @@ Replication uses pull-based desired state carried over the normal agent `Sync` l
 
 - Replication uses the existing whole-blob `Cache.Bring` transfer path (chunk deduplication and parallel swarm
   transfer are implemented separately).
-- Because `blob.Store.Fetch` selects SSD tiers before HDD tiers internally, on a mixed SSD+HDD dedicated machine where
-  no SSD tier retains `20%` free capacity after the replica, the agent defers background replication rather than
-  evicting existing SSD entries to fall through to HDD.
+- The planner conservatively subtracts bytes already assigned to a machine from each eligible disk's free space.
+  The agent prefers the disk with the most room above the `20%` floor and checks again when reserving space,
+  including bytes held by other transfers. If no disk qualifies, replication waits. Background copies never
+  evict existing blobs or spill onto HDDs on a mixed SSD and HDD machine.
 - `Settings.Replicate` is reconstructed in memory on the leader every `15s`; after a leader restart or failover,
   planning resumes automatically from `cache_entries`, `cache_blobs`, and live agent state.

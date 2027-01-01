@@ -903,11 +903,11 @@ func (s *Store) BlobHolders(ctx context.Context, digest string) ([]BlobHolder, e
 	return out, rows.Err()
 }
 
-// SharedOnlyBlobs returns up to limit live cache blobs (lost_since = 0) held by
-// at least one agent in sharedAgents and zero agents in dedicatedAgents, newest
-// used_at first.
-func (s *Store) SharedOnlyBlobs(ctx context.Context, sharedAgents, dedicatedAgents []string, limit int) ([]api.BlobState, error) {
-	if limit <= 0 {
+// SharedOnlyBlobs returns up to limit live cache blobs (lost_since = 0) with
+// MAX(size) in [0, maxSize] held by at least one agent in sharedAgents and zero
+// agents in dedicatedAgents, newest used_at first.
+func (s *Store) SharedOnlyBlobs(ctx context.Context, sharedAgents, dedicatedAgents []string, maxSize int64, limit int) ([]api.BlobState, error) {
+	if limit <= 0 || maxSize < 0 {
 		return nil, nil
 	}
 	shared := cleanAgentList(sharedAgents)
@@ -915,7 +915,7 @@ func (s *Store) SharedOnlyBlobs(ctx context.Context, sharedAgents, dedicatedAgen
 		return nil, nil
 	}
 	dedicated := cleanAgentList(dedicatedAgents)
-	args := make([]any, 0, len(shared)+len(dedicated)+1)
+	args := make([]any, 0, len(shared)+len(dedicated)+2)
 	var b strings.Builder
 	b.WriteString(`SELECT e.digest, MAX(e.size) AS size, MAX(e.used_at) AS last_used FROM cache_entries e WHERE e.lost_since = 0 AND EXISTS (SELECT 1 FROM cache_blobs sb WHERE sb.digest = e.digest AND sb.agent_id IN (`)
 	b.WriteString(marks(len(shared)))
@@ -931,8 +931,8 @@ func (s *Store) SharedOnlyBlobs(ctx context.Context, sharedAgents, dedicatedAgen
 			args = append(args, id)
 		}
 	}
-	b.WriteString(` GROUP BY e.digest ORDER BY last_used DESC, e.digest ASC LIMIT ?`)
-	args = append(args, limit)
+	b.WriteString(` GROUP BY e.digest HAVING MAX(e.size) >= 0 AND MAX(e.size) <= ? ORDER BY last_used DESC, e.digest ASC LIMIT ?`)
+	args = append(args, maxSize, limit)
 
 	rows, err := s.db.QueryContext(ctx, s.sql(b.String()), args...)
 	if err != nil {

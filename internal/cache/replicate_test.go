@@ -609,6 +609,65 @@ func TestReplicaNotCanceledOnSourceLoadPctChange(t *testing.T) {
 	<-done
 }
 
+func TestReplicaHeadroomTierFloorAndMixedTiers(t *testing.T) {
+	t.Parallel()
+	conf := newAgents(t)
+	s := newServer()
+
+	// Single 10 MiB SSD with 7 MiB used -> 3 MiB free, 2 MiB floor -> 1 MiB headroom.
+	dst := newMachineWith(t, s, conf(), config.Tier{Kind: "ssd", Max: config.Bytes(10 << 20)})
+	writeBlob(t, dst.blobs, randomBytes(7<<20))
+	if !dst.hasReplicaHeadroom(1 << 20) {
+		t.Fatal("expected exact 1 MiB SSD headroom to be accepted")
+	}
+	if dst.hasReplicaHeadroom((1 << 20) + 1) {
+		t.Fatal("expected 1 MiB + 1 byte to be rejected by 20% SSD floor")
+	}
+
+	// Mixed SSD (below floor) + huge empty HDD: must NOT fall back to HDD.
+	mixedFull := newMachineWith(t, s, conf(),
+		config.Tier{Kind: "ssd", Max: config.Bytes(10 << 20)},
+		config.Tier{Kind: "hdd", Max: config.Bytes(100 << 20)},
+	)
+	writeBlob(t, mixedFull.blobs, randomBytes(8<<20))
+	if mixedFull.hasReplicaHeadroom(1) {
+		t.Fatal("mixed SSD at 20% floor + empty HDD must reject non-zero replica")
+	}
+
+	// Mixed SSD (1 MiB headroom) + huge empty HDD: capped at SSD headroom.
+	mixedOK := newMachineWith(t, s, conf(),
+		config.Tier{Kind: "ssd", Max: config.Bytes(10 << 20)},
+		config.Tier{Kind: "hdd", Max: config.Bytes(100 << 20)},
+	)
+	writeBlob(t, mixedOK.blobs, randomBytes(7<<20))
+	if !mixedOK.hasReplicaHeadroom(1 << 20) {
+		t.Fatal("mixed SSD with 1 MiB headroom should accept 1 MiB")
+	}
+	if mixedOK.hasReplicaHeadroom((1 << 20) + 1) {
+		t.Fatal("mixed SSD with 1 MiB headroom must reject >1 MiB despite empty HDD")
+	}
+
+	// HDD-only machine: uses HDD tier headroom with 20% floor.
+	hddOnly := newMachineWith(t, s, conf(), config.Tier{Kind: "hdd", Max: config.Bytes(10 << 20)})
+	writeBlob(t, hddOnly.blobs, randomBytes(7<<20))
+	if !hddOnly.hasReplicaHeadroom(1 << 20) {
+		t.Fatal("HDD-only with 1 MiB headroom should accept 1 MiB")
+	}
+	if hddOnly.hasReplicaHeadroom((1 << 20) + 1) {
+		t.Fatal("HDD-only with 1 MiB headroom must reject >1 MiB")
+	}
+
+	// Foreground priority still suppresses pickReplica even when headroom is ample.
+	hddOnly.fgTransfers.Add(1)
+	defer hddOnly.fgTransfers.Add(-1)
+	hddOnly.SetReplicas([]api.ReplicaSpec{
+		{Digest: digestOf([]byte("fg-check")), Size: 16, Sources: []api.BlobSource{{Agent: "a", URL: "https://127.0.0.1:1/x", Tier: "ssd"}}},
+	})
+	if _, ok := hddOnly.pickReplica(map[string]replicaBackoff{}, map[string]time.Time{}, time.Now()); ok {
+		t.Fatal("pickReplica must defer while foreground transfer is active")
+	}
+}
+
 func waitForBlob(t *testing.T, s *blob.Store, digest string, want []byte) {
 	t.Helper()
 	waitUntil(t, 5*time.Second, "blob "+digest, func() bool {

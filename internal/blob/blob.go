@@ -820,11 +820,33 @@ func (s *Store) unpin(b *blob) {
 // the source sends nothing for half a minute. What get returns is closed then,
 // even if a Read is going on.
 func (s *Store) Fetch(ctx context.Context, digest string, size int64, get func(ctx context.Context) (io.ReadCloser, error)) (*File, error) {
+	return s.fetch(ctx, digest, size, false, get)
+}
+
+// FetchReplica is like Fetch for a background replica. It never evicts
+// existing blobs, never falls through from SSD tiers to HDD tiers, and
+// reserves space on the roomiest eligible tier that still keeps at least 20%
+// free capacity (counting held in-flight bytes).
+func (s *Store) FetchReplica(ctx context.Context, digest string, size int64, get func(ctx context.Context) (io.ReadCloser, error)) (*File, error) {
+	return s.fetch(ctx, digest, size, true, get)
+}
+
+func (s *Store) fetch(ctx context.Context, digest string, size int64, replica bool, get func(ctx context.Context) (io.ReadCloser, error)) (*File, error) {
 	if !valid(digest) || size < 0 {
 		return nil, errors.New("cannot fetch " + digest + ": not a blob's digest and size")
 	}
 	for {
-		if f, err := s.OpenContext(ctx, digest); !errors.Is(err, ErrNotFound) {
+		var f *File
+		var err error
+		if replica {
+			if err = context.Cause(ctx); err != nil {
+				return nil, err
+			}
+			f, err = s.OpenDirect(digest)
+		} else {
+			f, err = s.OpenContext(ctx, digest)
+		}
+		if !errors.Is(err, ErrNotFound) {
 			return f, err
 		}
 		s.mu.Lock()
@@ -837,7 +859,7 @@ func (s *Store) Fetch(ctx context.Context, digest string, size int64, get func(c
 			s.mu.Unlock()
 			continue
 		case t == nil:
-			t = s.begin(&transfer{digest: digest, size: size}, get)
+			t = s.begin(&transfer{digest: digest, size: size, replica: replica}, get)
 		}
 		t.followers++
 		s.mu.Unlock()
