@@ -112,37 +112,69 @@ func TestRefusals(t *testing.T) {
 
 // TestOldTimes takes over VMs from an agent that ran while the clock was wrong.
 func TestOldTimes(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		b := &slowBackend{vms: map[string]bool{"boots": true, "works": true}}
-		a := &Agent{
-			Options: Options{Backend: b, VMDir: t.TempDir(), Log: slog.New(slog.DiscardHandler)},
-			wake:    make(chan struct{}, 1), instances: map[string]*instance{},
-		}
-		old := time.Now().Add(-9 * time.Hour)
-		for _, r := range []record{
-			{Spec: api.InstanceSpec{ID: "boots", BootSeconds: 3600}, Status: api.InstanceStatus{Phase: api.PhaseBooting}, CreatedAt: old},
-			{Spec: api.InstanceSpec{ID: "works"}, Status: api.InstanceStatus{Phase: api.PhaseRunning}, CreatedAt: old, HandedAt: old, MaxSeconds: 3600},
-		} {
-			a.newInstance(r).store()
-		}
-		if err := a.adopt(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		ctx, stop := context.WithCancel(t.Context())
-		done := make(chan struct{})
-		go func() { a.watch(ctx); close(done) }()
-		defer func() { stop(); <-done }()
-		for _, over := range []bool{false, true} {
-			time.Sleep(50 * time.Minute)
-			a.mu.Lock()
-			for id, i := range a.instances {
-				if i.Status.Phase.Ended() != over {
-					t.Errorf("the VM that %s is %s: %s", id, i.Status.Phase, i.Status.Message)
+	for _, skew := range []time.Duration{-9 * time.Hour, 0, 9 * time.Hour} {
+		t.Run(skew.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := &slowBackend{vms: map[string]bool{}}
+				a := &Agent{
+					Options: Options{Backend: b, VMDir: t.TempDir(), Log: slog.New(slog.DiscardHandler)},
+					wake:    make(chan struct{}, 1), instances: map[string]*instance{},
 				}
-			}
-			a.mu.Unlock()
-		}
-	})
+				saved := time.Now().Add(skew)
+				records := []record{
+					{Spec: api.InstanceSpec{ID: "ins-boots", BootSeconds: 3600}, Status: api.InstanceStatus{Phase: api.PhaseBooting}, CreatedAt: saved},
+					{Spec: api.InstanceSpec{ID: "ins-works"}, Status: api.InstanceStatus{Phase: api.PhaseRunning}, CreatedAt: saved, HandedAt: saved, MaxSeconds: 3600},
+					{Spec: api.InstanceSpec{ID: "ins-unlimited"}, Status: api.InstanceStatus{Phase: api.PhaseRunning}, CreatedAt: saved, HandedAt: saved},
+				}
+				for _, r := range records {
+					b.vms[r.Spec.ID] = true
+					if err := a.newInstance(r).store(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				time.Sleep(59 * time.Minute)
+				if err := a.adopt(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				check := func(expired bool) {
+					t.Helper()
+					a.mu.Lock()
+					defer a.mu.Unlock()
+					if len(a.instances) != len(records) {
+						t.Fatalf("have %d records, want %d", len(a.instances), len(records))
+					}
+					for _, r := range records {
+						i := a.instances[r.Spec.ID]
+						if i == nil {
+							t.Fatalf("%s missing", r.Spec.ID)
+						}
+						want := r.Status.Phase
+						if expired && (r.Spec.BootSeconds > 0 || r.MaxSeconds > 0) {
+							want = api.PhaseFailed
+						}
+						if i.Status.Phase != want {
+							t.Errorf("%s is %s (%s), want %s", r.Spec.ID, i.Status.Phase, i.Status.Message, want)
+						}
+					}
+				}
+				check(false)
+				ctx, stop := context.WithCancel(t.Context())
+				done := make(chan struct{})
+				go func() { a.watch(ctx); close(done) }()
+				defer func() { stop(); <-done }()
+				time.Sleep(59 * time.Minute)
+				check(false)
+				time.Sleep(2 * time.Minute)
+				synctest.Wait()
+				check(true)
+				b.mu.Lock()
+				defer b.mu.Unlock()
+				if len(b.vms) != 1 || !b.vms["ins-unlimited"] {
+					t.Errorf("remaining VMs: %v", b.vms)
+				}
+			})
+		})
+	}
 }
 
 // TestStartWhileListing starts a VM while a list is made that does not have it yet.
