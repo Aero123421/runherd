@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"net/netip"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -1045,7 +1046,7 @@ func evaluateLinuxFacts(f linuxFacts, env preflightEnv) ([]preflightCheck, []api
 			Check:   "nftables",
 			Status:  statusWarn,
 			Problem: fmt.Sprintf("%s is installed, but not in PATH to inspect firewall rules", f.nftPath),
-			Hint:    fmt.Sprintf("Ensure %s is in PATH when inspecting firewall rules.", filepath.Dir(f.nftPath)),
+			Hint:    fmt.Sprintf("Ensure %s is in PATH when inspecting firewall rules.", path.Dir(f.nftPath)),
 		})
 	case !f.isRoot:
 		checks = append(checks, preflightCheck{
@@ -1517,13 +1518,13 @@ func filterNetisoNFTErrors(err error) error {
 	return errors.New(strings.Join(lines, "; "))
 }
 
-func checkFirmwareTraversal(path string) error {
+func checkFirmwareTraversal(path string, stat func(string) (os.FileInfo, error)) error {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return err
 	}
 	for dir := filepath.Dir(abs); ; dir = filepath.Dir(dir) {
-		st, err := os.Stat(dir)
+		st, err := stat(dir)
 		if err != nil {
 			return err
 		}

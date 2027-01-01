@@ -190,7 +190,7 @@ func checkPreflightVirt(ctx context.Context, cfg config.Agent, env preflightEnv)
 				continue
 			}
 			if isRoot {
-				if err := checkFirmwareTraversal(realPath); err != nil {
+				if err := checkFirmwareTraversal(realPath, os.Stat); err != nil {
 					f.firmwareErr = err
 					continue
 				}

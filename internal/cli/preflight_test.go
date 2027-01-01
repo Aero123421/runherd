@@ -256,17 +256,16 @@ func TestLookNFTAndFilterNetisoErrors(t *testing.T) {
 	})
 
 	t.Run("checkFirmwareTraversal catches non-traversable parent", func(t *testing.T) {
-		dir := t.TempDir()
-		sub := filepath.Join(dir, "restricted")
-		if err := os.Mkdir(sub, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		fw := filepath.Join(sub, "QEMU_EFI.fd")
-		if err := os.WriteFile(fw, []byte("fw"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		err := checkFirmwareTraversal(fw)
-		if err == nil || !strings.Contains(err.Error(), "not traversable") {
+		// Simulate Linux mode bits even on hosts that ignore chmod.
+		parent := filepath.Join(t.TempDir(), "restricted")
+		fw := filepath.Join(parent, "firmware", "QEMU_EFI.fd")
+		err := checkFirmwareTraversal(fw, func(dir string) (os.FileInfo, error) {
+			if dir == parent {
+				return fakeFileInfo{mode: os.ModeDir | 0o700}, nil
+			}
+			return fakeFileInfo{mode: os.ModeDir | 0o755}, nil
+		})
+		if err == nil || !strings.Contains(err.Error(), parent+" is not traversable") {
 			t.Fatalf("err = %v", err)
 		}
 	})
