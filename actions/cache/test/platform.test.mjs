@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import {execFileSync} from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -24,15 +25,21 @@ test('native tar round trip in a workspace with spaces', async t => {
   if (process.platform === 'darwin') {
     // Exercise the system bsdtar even when the runner has Homebrew gtar.
     process.env.PATH = '/usr/bin:/bin'
-    process.env.COPYFILE_DISABLE = '1'
+    delete process.env.COPYFILE_DISABLE
   }
   fs.mkdirSync(data, {recursive: true})
   fs.mkdirSync(archive)
   fs.writeFileSync(member, 'round trip')
+  if (process.platform === 'darwin') {
+    for (const file of [data, member]) {
+      execFileSync('/usr/bin/xattr', ['-w', 'com.runherd.test', 'metadata', file])
+    }
+  }
   await createTar(archive, ['data'], 'gzip')
   fs.rmSync(data, {recursive: true})
   await extractTar(path.join(archive, 'cache.tgz'), 'gzip', ['data'])
   assert.equal(fs.readFileSync(member, 'utf8'), 'round trip')
+  assert.deepEqual(fs.readdirSync(data), ['a file'])
 
   if (process.platform === 'win32') {
     const roots = buildAllowedRoots(['data'])

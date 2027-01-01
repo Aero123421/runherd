@@ -70257,9 +70257,11 @@ async function unpackAndValidateTarStream(stream2, stageDir, rootSet, opts = {})
 }
 function runProcess(command, args, opts = {}) {
   return new Promise((resolve2, reject) => {
+    const env = { ...process.env, MSYS: "winsymlinks:nativestrict" };
+    if (process.platform === "darwin") env.COPYFILE_DISABLE = "1";
     const child2 = spawn2(command, args, {
       cwd: opts.cwd,
-      env: { ...process.env, MSYS: "winsymlinks:nativestrict" },
+      env,
       stdio: opts.stdio || ["ignore", "pipe", "pipe"]
     });
     let stderr = "";

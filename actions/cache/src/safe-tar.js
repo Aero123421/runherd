@@ -1683,9 +1683,12 @@ async function unpackAndValidateTarStream(stream, stageDir, rootSet, opts = {}) 
 
 function runProcess(command, args, opts = {}) {
   return new Promise((resolve, reject) => {
+    const env = {...process.env, MSYS: 'winsymlinks:nativestrict'}
+    // Apple's tar otherwise adds AppleDouble siblings outside declared roots.
+    if (process.platform === 'darwin') env.COPYFILE_DISABLE = '1'
     const child = spawn(command, args, {
       cwd: opts.cwd,
-      env: {...process.env, MSYS: 'winsymlinks:nativestrict'},
+      env,
       stdio: opts.stdio || ['ignore', 'pipe', 'pipe'],
     })
     let stderr = ''
