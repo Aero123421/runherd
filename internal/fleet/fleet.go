@@ -53,6 +53,9 @@ const (
 	// delayed requests from earlier processes without unbounded memory.
 	maxOldSessions = 64
 
+	// maxRest bounds how long a machine rests after repeated pre-job failures.
+	maxRest = 15 * time.Minute
+
 	keyPaused = "paused"
 )
 
@@ -95,9 +98,21 @@ type Fleet struct {
 	demand     map[string][]time.Time                // adaptive warm pools: last demand time per concurrency level (1..max)
 	paused     *api.Pause
 	wakes      map[string]chan struct{} // closed at the next change, by Changed's key
-	tunnels    map[string]*tunnel
-	cacheHints cacheHints
-	uncertain  error // first store.ErrCommitUncertain; fails closed until restart/takeover
+	tunnels        map[string]*tunnel
+	cacheHints     cacheHints
+	imageDisks     imageDiskMap
+	imagesDirty    bool
+	unknownDigests map[[2]string]bool
+	uncertain      error // first store.ErrCommitUncertain; fails closed until restart/takeover
+}
+
+type imageDiskMap struct {
+	// byDigest maps image name -> digest -> virtual disk size in GiB.
+	byDigest map[string]map[string]int64
+	// maxUsable maps image name -> max known virtual disk size in GiB among
+	// builds agents may legitimately hold (active, retired rollback, or built;
+	// excludes unactivated manual imports).
+	maxUsable map[string]int64
 }
 
 type agent struct {
@@ -115,12 +130,14 @@ type agent struct {
 	heard       bool // received at least one accepted report in this process
 	incomplete  bool // last accepted report had an incomplete inventory
 
-	failures  int       // since a job started here
-	failedAt  time.Time // the last of them
-	failure   string    // and its reason
-	restUntil time.Time
-	noGitHub  time.Time         // since when runners here do not get through to GitHub
-	messages  map[string]string // last message per instance, for people
+	failures     int       // since a job started here
+	failedAt     time.Time // the last of them
+	failure      string    // and its reason
+	restUntil    time.Time
+	restRestored bool              // rest state restored from DB; cap against f.opened on clock jump
+	restDirty    bool              // in-memory rest clear has not been persisted yet
+	noGitHub     time.Time         // since when runners here do not get through to GitHub
+	messages     map[string]string // last message per instance, for people
 }
 
 func (a *agent) isStale(req api.SyncRequest) bool {
@@ -162,6 +179,58 @@ func (a *agent) online(now time.Time) bool {
 	return a.polls > 0 || now.Sub(a.seen) < offlineAfter
 }
 
+// lastSeen returns the last verified contact timestamp for display and
+// diagnostics: a.seen once this process has accepted a report, otherwise the
+// persisted row.LastSeen rather than the restart grace timestamp.
+func (a *agent) lastSeen() time.Time {
+	if a.heard {
+		return a.seen
+	}
+	return a.row.LastSeen
+}
+
+func restDuration(failures int) time.Duration {
+	if failures <= 0 {
+		return maxRest
+	}
+	return min(time.Minute<<min(failures-1, 4), maxRest)
+}
+
+// restUntilFor returns the machine's effective rest deadline. For state
+// restored from the database, it bounds the deadline to f.opened plus the
+// maximum backoff for the failure count so a backward clock jump cannot keep a
+// machine resting indefinitely.
+func (f *Fleet) restUntilFor(a *agent) time.Time {
+	if a.restUntil.IsZero() {
+		return time.Time{}
+	}
+	if a.restRestored {
+		if limit := f.opened.Add(restDuration(a.failures)); a.restUntil.After(limit) {
+			return limit
+		}
+	}
+	return a.restUntil
+}
+
+func (f *Fleet) restingSinceFor(a *agent) time.Time {
+	if a.restRestored && a.failedAt.After(f.opened) {
+		return f.opened
+	}
+	return a.failedAt
+}
+
+// countsAsNewFailure reports whether a pre-job failure on i happened after the
+// machine's last recorded failure. When a restored failure timestamp is ahead
+// of f.opened (backward clock jump), VMs placed in this process still count
+// while pre-restart siblings placed at or before a.failedAt do not double-count.
+func (f *Fleet) countsAsNewFailure(a *agent, i *store.Instance, now time.Time) bool {
+	if i.PlacedAt.After(a.failedAt) {
+		return true
+	}
+	return a.restRestored && a.failedAt.After(f.opened) &&
+		!i.PlacedAt.Before(f.opened) && !i.PlacedAt.After(now)
+}
+
 // free reports whether the machine takes jobs at the moment, room or not.
 func (a *agent) free(now time.Time) bool {
 	return !a.incomplete && !a.unsynced && a.online(now) && !a.row.Drained && a.row.State.Accepting
@@ -185,11 +254,21 @@ func Open(ctx context.Context, db *store.Store, box *secrets.Box, cfg Config, lo
 		a.unsynced = true
 		f.agents[r.ID] = a
 	}
+	if err := f.loadImageDisks(ctx); err != nil {
+		return nil, err
+	}
 	live, err := db.LiveInstances(ctx)
 	if err != nil {
 		return nil, err
 	}
 	for _, i := range live {
+		if a := f.agents[i.AgentID]; a != nil && i.HadJob() && !i.StartedAt.IsZero() && !a.failedAt.IsZero() &&
+			i.StartedAt.After(a.failedAt) && (a.failures != 0 || !a.restUntil.IsZero() || a.failure != "") {
+			// Recover a rest reset whose instance start committed just before a crash.
+			a.failures, a.restUntil, a.failure = 0, time.Time{}, ""
+			a.restRestored = false
+			a.restDirty = true
+		}
 		f.addLive(i)
 		if i.State == api.InstancePending {
 			// It has the image, size and labels of an earlier configuration.
@@ -215,7 +294,15 @@ func Open(ctx context.Context, db *store.Store, box *secrets.Box, cfg Config, lo
 func newAgent(row *store.Agent) *agent {
 	// Give agents time to come back after a server restart before their VMs are
 	// given up.
-	return &agent{row: row, seen: time.Now(), wake: make(chan struct{}), messages: map[string]string{}}
+	a := &agent{row: row, seen: time.Now(), wake: make(chan struct{}), messages: map[string]string{}}
+	if row.RestFailures > 0 || !row.RestFailedAt.IsZero() || !row.RestUntil.IsZero() || row.RestReason != "" {
+		a.failures = max(0, row.RestFailures)
+		a.failedAt = row.RestFailedAt
+		a.restUntil = row.RestUntil
+		a.failure = row.RestReason
+		a.restRestored = true
+	}
+	return a
 }
 
 // Since returns how long ago t was, counted from the start of this process at most:
@@ -278,6 +365,8 @@ func (f *Fleet) poke(agentID string) {
 func (f *Fleet) Refresh() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.imagesDirty = true
+	f.unknownDigests = nil
 	for _, a := range f.agents {
 		a.poke()
 	}
@@ -374,16 +463,31 @@ func (f *Fleet) save(ctx context.Context, i *store.Instance, change func(*store.
 	if err := f.noteWriteError(f.db.PutInstance(ctx, &c)); err != nil {
 		return err
 	}
-	f.applySaved(i, c)
+	if resetAgent := f.applySaved(i, c); resetAgent != nil {
+		if err := f.flushRest(ctx, resetAgent); err != nil {
+			if errors.Is(err, store.ErrCommitUncertain) {
+				return err
+			}
+			f.log.Warn("could not persist rest reset after job start; will retry", "machine", resetAgent.row.Name, "error", err)
+		}
+	}
 	return nil
 }
 
 // applySaved updates in-memory state, indexes, Saved observers, and waiters
-// after c has been persisted for i.
-func (f *Fleet) applySaved(i *store.Instance, c store.Instance) {
+// after c has been persisted for i. It returns the agent whose rest reset must
+// be persisted, or nil.
+func (f *Fleet) applySaved(i *store.Instance, c store.Instance) *agent {
+	var resetAgent *agent
 	a := f.agents[i.AgentID]
 	if a != nil && c.HadJob() && !i.HadJob() {
-		a.failures, a.restUntil = 0, time.Time{}
+		if a.failures != 0 || !a.restUntil.IsZero() || a.failure != "" ||
+			a.row.RestFailures != 0 || !a.row.RestUntil.IsZero() || a.row.RestReason != "" {
+			a.failures, a.restUntil, a.failure = 0, time.Time{}, ""
+			a.restRestored = false
+			a.restDirty = true
+			resetAgent = a
+		}
 	}
 	if a != nil && reached(&c) && !reached(i) {
 		a.noGitHub = time.Time{}
@@ -409,6 +513,27 @@ func (f *Fleet) applySaved(i *store.Instance, c store.Instance) {
 		saved(prev, c)
 	}
 	f.touched(i)
+	return resetAgent
+}
+
+func (f *Fleet) flushRest(ctx context.Context, a *agent) error {
+	if !a.restDirty {
+		return nil
+	}
+	row, err := f.db.UpdateAgent(ctx, a.row.ID, func(r *store.Agent) error {
+		r.RestFailures = a.failures
+		r.RestFailedAt = a.failedAt.UTC()
+		r.RestUntil = a.restUntil.UTC()
+		r.RestReason = a.failure
+		return nil
+	})
+	if err != nil {
+		return f.noteWriteError(err)
+	}
+	row.Facts, row.State = a.row.Facts, a.row.State
+	a.row = row
+	a.restDirty = false
+	return nil
 }
 
 // reached reports whether a VM's runner got through to GitHub.
@@ -444,6 +569,14 @@ func (f *Fleet) Launch(ctx context.Context, l Launch) (store.Instance, error) {
 	if f.uncertain != nil {
 		return store.Instance{}, f.uncertainErr()
 	}
+	if f.imagesDirty {
+		if err := f.loadImageDisks(ctx); err != nil {
+			if ctx.Err() != nil {
+				return store.Instance{}, err
+			}
+			f.log.Warn("could not refresh image disk sizes; keeping cached values", "error", err)
+		}
+	}
 	i := &store.Instance{
 		ID: id.New("ins"), Purpose: l.Purpose, Size: l.Size,
 		Platform: size.Platform(), Resources: f.sizeResources(size), Image: size.Image,
@@ -474,12 +607,11 @@ func (f *Fleet) Launch(ctx context.Context, l Launch) (store.Instance, error) {
 	return cloneInstance(*i), err
 }
 
-// sameSpec reports whether two instances ask for the same effective size
-// definition.
-func (f *Fleet) sameSpec(a, b *store.Instance) bool {
-	return a.Size == b.Size && a.Platform == b.Platform &&
-		f.floorResources(a.Resources, a.Image) == f.floorResources(b.Resources, b.Image) &&
-		a.Image == b.Image
+// sameSpecFor reports whether warm VM w matches pending request b on agent a.
+func (f *Fleet) sameSpecFor(w *store.Instance, a *agent, b *store.Instance) bool {
+	return w.Size == b.Size && w.Platform == b.Platform &&
+		f.floorResources(w.Resources, w.Image) == f.floorResourcesFor(a, b.Resources, b.Image) &&
+		w.Image == b.Image
 }
 
 // staleWarm reports whether an idle warm VM no longer matches the configured
@@ -495,7 +627,13 @@ func (f *Fleet) staleWarm(i *store.Instance) (string, bool) {
 	if !ok {
 		return "its size is no longer configured", true
 	}
-	if i.Platform != size.Platform() || i.Resources != f.sizeResources(size) || i.Image != size.Image {
+	expected := f.sizeResources(size)
+	if i.AgentID != "" {
+		if a := f.agents[i.AgentID]; a != nil {
+			expected = f.floorResourcesFor(a, size.Resources(), size.Image)
+		}
+	}
+	if i.Platform != size.Platform() || i.Resources != expected || i.Image != size.Image {
 		return "its size changed", true
 	}
 	if w, ok := f.cfg.Warm[i.Size]; ok {
@@ -521,17 +659,20 @@ func (f *Fleet) warmExcluding(pending *store.Instance, skip map[string]bool) *st
 	now := f.now()
 	var best *store.Instance
 	for _, i := range f.live {
-		if i.Purpose != api.PurposeWarm || i.HadJob() || i.Runner != "" || !f.sameSpec(i, pending) || (i.State != api.InstanceReady && i.State != api.InstanceBooting) {
+		if i.Purpose != api.PurposeWarm || i.HadJob() || i.Runner != "" || (i.State != api.InstanceReady && i.State != api.InstanceBooting) {
 			continue
 		}
 		if skip[i.AgentID] {
 			continue
 		}
-		if _, stale := f.staleWarm(i); stale {
+		a := f.agents[i.AgentID]
+		if a == nil || a.unsynced || !a.free(now) || now.Before(f.restUntilFor(a)) || !hasLabels(a.row.Labels, pending.Machines) || !hasLabels(a.row.Labels, i.Machines) {
 			continue
 		}
-		a := f.agents[i.AgentID]
-		if a == nil || a.unsynced || !a.free(now) || now.Before(a.restUntil) || !hasLabels(a.row.Labels, pending.Machines) || !hasLabels(a.row.Labels, i.Machines) {
+		if !f.sameSpecFor(i, a, pending) {
+			continue
+		}
+		if _, stale := f.staleWarm(i); stale {
 			continue
 		}
 		if best == nil ||
@@ -653,7 +794,8 @@ func (f *Fleet) warmContended(w *store.Instance, has share) bool {
 		if m == nil {
 			m = f.machineFor(now, a, false)
 		}
-		if m.Could(now, f.request(p)) {
+		r := f.request(p)
+		if f.adjustMachineFor(m, r).Could(now, r) {
 			return true
 		}
 	}
@@ -676,6 +818,83 @@ func hasLabels(have, want map[string]string) bool {
 	return true
 }
 
+func manifestDiskGiB(b *store.Image) int64 {
+	if b == nil || b.Manifest == "" {
+		return 0
+	}
+	var m api.ImageManifest
+	if err := json.Unmarshal([]byte(b.Manifest), &m); err != nil || m.DiskGiB <= 0 {
+		return 0
+	}
+	return m.DiskGiB
+}
+
+func buildImageDiskMap(rows []*store.Image) imageDiskMap {
+	out := imageDiskMap{
+		byDigest:  map[string]map[string]int64{},
+		maxUsable: map[string]int64{},
+	}
+	for _, b := range rows {
+		d := manifestDiskGiB(b)
+		if d <= 0 {
+			continue
+		}
+		if b.Digest != "" {
+			if out.byDigest[b.Name] == nil {
+				out.byDigest[b.Name] = map[string]int64{}
+			}
+			if d > out.byDigest[b.Name][b.Digest] {
+				out.byDigest[b.Name][b.Digest] = d
+			}
+		}
+		if (b.Active || !b.RetiredAt.IsZero() || b.Recipe != "") && d > out.maxUsable[b.Name] {
+			out.maxUsable[b.Name] = d
+		}
+	}
+	return out
+}
+
+func (f *Fleet) loadImageDisks(ctx context.Context) error {
+	rows, err := f.db.Images(ctx)
+	if err != nil {
+		return err
+	}
+	f.imageDisks = buildImageDiskMap(rows)
+	f.imagesDirty = false
+	return nil
+}
+
+func (f *Fleet) hasUnseenReadyDigest(images []api.ImageState) bool {
+	for _, img := range images {
+		if img.Phase != "ready" || img.Digest == "" {
+			continue
+		}
+		if f.imageDisks.byDigest[img.Name][img.Digest] > 0 {
+			continue
+		}
+		if !f.unknownDigests[[2]string{img.Name, img.Digest}] {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *Fleet) markUnknownReadyDigests(images []api.ImageState) {
+	const maxUnknownDigests = 1024
+	for _, img := range images {
+		if img.Phase != "ready" || img.Digest == "" {
+			continue
+		}
+		if f.imageDisks.byDigest[img.Name][img.Digest] > 0 {
+			continue
+		}
+		if f.unknownDigests == nil || len(f.unknownDigests) >= maxUnknownDigests {
+			f.unknownDigests = map[[2]string]bool{}
+		}
+		f.unknownDigests[[2]string{img.Name, img.Digest}] = true
+	}
+}
+
 func (f *Fleet) imageDiskGiB(name string) int64 {
 	if name == "" || f.cfg.ImageDiskGiB == nil {
 		return 0
@@ -683,8 +902,39 @@ func (f *Fleet) imageDiskGiB(name string) int64 {
 	return max(0, f.cfg.ImageDiskGiB(name))
 }
 
+// agentImageDiskGiB returns the conservative virtual disk floor (in GiB) for
+// starting image name on agent a: the max of the active build floor and the
+// virtual disk size of every ready digest a reports (or maxUsable when a ready
+// digest is absent or unknown).
+func (f *Fleet) agentImageDiskGiB(a *agent, name string) int64 {
+	best := f.imageDiskGiB(name)
+	if name == "" || a == nil {
+		return best
+	}
+	for _, img := range a.row.State.Images {
+		if img.Name != name || img.Phase != "ready" {
+			continue
+		}
+		if img.Digest != "" {
+			if d := f.imageDisks.byDigest[name][img.Digest]; d > 0 {
+				best = max(best, d)
+				continue
+			}
+		}
+		best = max(best, f.imageDisks.maxUsable[name])
+	}
+	return best
+}
+
 func (f *Fleet) floorResources(r api.Resources, image string) api.Resources {
 	if floor := f.imageDiskGiB(image); floor > r.DiskGiB {
+		r.DiskGiB = floor
+	}
+	return r
+}
+
+func (f *Fleet) floorResourcesFor(a *agent, r api.Resources, image string) api.Resources {
+	if floor := f.agentImageDiskGiB(a, image); floor > r.DiskGiB {
 		r.DiskGiB = floor
 	}
 	return r
@@ -711,10 +961,61 @@ func (f *Fleet) request(i *store.Instance) scheduler.Request {
 	}
 }
 
+func (f *Fleet) requestFor(a *agent, i *store.Instance) scheduler.Request {
+	return scheduler.Request{
+		Platform:  i.Platform,
+		Resources: f.floorResourcesFor(a, i.Resources, i.Image),
+		Image:     i.Image,
+		Labels:    i.Machines,
+	}
+}
+
+func (f *Fleet) extraImageDiskGiB(a *agent, r scheduler.Request) int64 {
+	need := f.agentImageDiskGiB(a, r.Image)
+	if need <= r.Resources.DiskGiB {
+		return 0
+	}
+	return need - r.Resources.DiskGiB
+}
+
+func (f *Fleet) adjustMachineFor(m *scheduler.Machine, r scheduler.Request) *scheduler.Machine {
+	a := f.agents[m.ID]
+	extra := f.extraImageDiskGiB(a, r)
+	if extra == 0 {
+		return m.Clone()
+	}
+	c := m.Clone()
+	// Subtract extra from Room.DiskGiB so Fits, Could, Pick, and Hold all
+	// enforce the machine's actual ready image floor without altering Used.
+	if c.Room.DiskGiB < extra {
+		c.Room.DiskGiB = -1
+	} else {
+		c.Room.DiskGiB -= extra
+	}
+	return c
+}
+
+func (f *Fleet) adjustMachinesFor(machines []*scheduler.Machine, r scheduler.Request) []*scheduler.Machine {
+	out := make([]*scheduler.Machine, len(machines))
+	for idx, m := range machines {
+		out[idx] = f.adjustMachineFor(m, r)
+	}
+	return out
+}
+
+func findMachine(machines []*scheduler.Machine, id string) *scheduler.Machine {
+	for _, m := range machines {
+		if m.ID == id {
+			return m
+		}
+	}
+	return nil
+}
+
 func (f *Fleet) machineFor(now time.Time, a *agent, withUsed bool) *scheduler.Machine {
 	m := &scheduler.Machine{
 		ID: a.row.ID, Name: a.row.Name, Labels: a.row.Labels,
-		Accepting: true, RestUntil: a.restUntil,
+		Accepting: true, RestUntil: f.restUntilFor(a),
 		Room: a.row.State.Room, CPURatio: a.row.State.CPURatio, MaxVMs: a.row.State.MaxVMs,
 	}
 	switch {
@@ -835,14 +1136,14 @@ func (f *Fleet) placeWith(ctx context.Context, requested *store.Instance, prefer
 		var avail []*scheduler.Machine
 		if len(helped) == 0 {
 			for _, m := range machines {
-				if m.Could(now, r) {
+				if f.adjustMachineFor(m, r).Could(now, r) {
 					wanted[m.ID], possible = true, true
 				}
 			}
 			avail = machines
 		} else {
 			for _, m := range machines {
-				if m.Could(now, r) {
+				if f.adjustMachineFor(m, r).Could(now, r) {
 					wanted[m.ID], possible = true, true
 					if !helped[m.ID] {
 						avail = append(avail, m)
@@ -967,8 +1268,8 @@ func (f *Fleet) placeWith(ctx context.Context, requested *store.Instance, prefer
 			if i.Purpose == api.PurposeWarm && len(wanted) > 0 {
 				from = slices.DeleteFunc(slices.Clone(machines), func(m *scheduler.Machine) bool { return wanted[m.ID] })
 			}
-			m, _ := scheduler.Pick(now, from, r, f.preferFor(now, i, requested, prefer)...)
-			if m == nil {
+			picked, _ := scheduler.Pick(now, f.adjustMachinesFor(from, r), r, f.preferFor(now, i, requested, prefer)...)
+			if picked == nil {
 				if i.Purpose != api.PurposeWarm && inFloorPass && !needFloorRoom(i) {
 					continue
 				}
@@ -989,10 +1290,12 @@ func (f *Fleet) placeWith(ctx context.Context, requested *store.Instance, prefer
 				nowhere = append(nowhere, v)
 				continue
 			}
-			m.Reserve(r)
+			m := findMachine(machines, picked.ID)
+			actual := f.requestFor(f.agents[m.ID], i)
+			m.Reserve(actual)
 			if err := f.save(ctx, i, func(i *store.Instance) {
 				i.AgentID, i.State, i.PlacedAt = m.ID, api.InstanceBooting, f.now()
-				i.Resources = r.Resources
+				i.Resources = actual.Resources
 			}); err != nil {
 				return claimed, err
 			}
@@ -1025,7 +1328,7 @@ func (f *Fleet) makeRoom(ctx context.Context, now time.Time, machines []*schedul
 		if len(ending[m.ID]) == 0 && len(idle[m.ID]) == 0 {
 			continue
 		}
-		plan := m.Clone()
+		plan := f.adjustMachineFor(m, r)
 		for _, v := range ending[m.ID] {
 			plan.Release(f.request(v))
 		}
@@ -1057,10 +1360,12 @@ func (f *Fleet) makeRoom(ctx context.Context, now time.Time, machines []*schedul
 		ending[v.AgentID] = append(ending[v.AgentID], v)
 	}
 	if hold == nil && now.Sub(i.CreatedAt) > holdAfter {
-		hold = scheduler.Hold(now, machines, r)
+		if h := scheduler.Hold(now, f.adjustMachinesFor(machines, r), r); h != nil {
+			hold = findMachine(machines, h.ID)
+		}
 	}
 	if hold != nil {
-		hold.Reserve(r) // or others would be faster
+		hold.Reserve(f.requestFor(f.agents[hold.ID], i)) // or others would be faster
 	}
 	return hold, nil
 }
@@ -1470,7 +1775,7 @@ func (f *Fleet) observe(ctx context.Context, agentID string, req api.SyncRequest
 	checkpoint := req.Generation != a.row.SyncGeneration || req.Generation != 0 &&
 		(incomplete != prevIncomplete || req.State.Accepting != prevState.Accepting ||
 			!incomplete && (a.unsynced || len(f.byAgent[agentID]) != 0))
-	savedAgent := checkpoint || f.now().Sub(a.saved) >= lastSeenEvery
+	savedAgent := checkpoint || a.restDirty || f.now().Sub(a.saved) >= lastSeenEvery
 	restore := func() {
 		a.seen, a.heard, a.incomplete = prevSeen, prevHeard, prevIncomplete
 		a.row.Facts, a.row.State = prevFacts, prevState
@@ -1479,6 +1784,16 @@ func (f *Fleet) observe(ctx context.Context, agentID string, req api.SyncRequest
 		if err := f.saveAgent(ctx, a, req); err != nil {
 			restore()
 			return err
+		}
+	}
+	if f.imagesDirty || f.hasUnseenReadyDigest(req.State.Images) {
+		if err := f.loadImageDisks(ctx); err != nil {
+			if ctx.Err() != nil {
+				return err
+			}
+			f.log.Warn("could not refresh image disk sizes; keeping cached values", "error", err)
+		} else {
+			f.markUnknownReadyDigests(req.State.Images)
 		}
 	}
 
@@ -1524,16 +1839,26 @@ func (f *Fleet) observe(ctx context.Context, agentID string, req api.SyncRequest
 }
 
 func (f *Fleet) saveAgent(ctx context.Context, a *agent, req api.SyncRequest) error {
+	dirty := a.restDirty
 	row, err := f.db.UpdateAgent(ctx, a.row.ID, func(r *store.Agent) error {
 		r.Facts, r.State, r.LastSeen = a.row.Facts, a.row.State, a.seen.UTC()
 		if req.Generation != 0 {
 			r.SyncGeneration, r.SyncSession, r.SyncSeq = req.Generation, req.Session, req.Seq
+		}
+		if dirty {
+			r.RestFailures = a.failures
+			r.RestFailedAt = a.failedAt.UTC()
+			r.RestUntil = a.restUntil.UTC()
+			r.RestReason = a.failure
 		}
 		return nil
 	})
 	if err == nil {
 		a.row = row
 		a.saved = a.seen
+		if dirty {
+			a.restDirty = false
+		}
 	}
 	return f.noteWriteError(err)
 }
@@ -1646,10 +1971,28 @@ func (f *Fleet) follow(ctx context.Context, a *agent, i *store.Instance, s *api.
 // failed for the same reason, so they do not count.
 func (f *Fleet) broken(ctx context.Context, a *agent, i *store.Instance, why string) error {
 	now, early := f.now(), !i.HadJob()
-	if early && i.PlacedAt.After(a.failedAt) {
-		a.failures++
+	if early && f.countsAsNewFailure(a, i, now) {
+		failures := a.failures + 1
+		restUntil := now.Add(restDuration(failures))
+		// Persist the new cooldown before marking the instance failed so a
+		// restart or write error cannot lose the cooldown or double-count it.
+		row, err := f.db.UpdateAgent(ctx, a.row.ID, func(r *store.Agent) error {
+			r.RestFailures = failures
+			r.RestFailedAt = now.UTC()
+			r.RestUntil = restUntil.UTC()
+			r.RestReason = why
+			return nil
+		})
+		if err != nil {
+			return f.noteWriteError(err)
+		}
+		row.Facts, row.State = a.row.Facts, a.row.State
+		a.row = row
+		a.failures = failures
 		a.failedAt, a.failure = now, why
-		a.restUntil = now.Add(min(time.Minute<<min(a.failures-1, 4), 15*time.Minute))
+		a.restUntil = restUntil
+		a.restRestored = false
+		a.restDirty = false
 	}
 	f.log.Warn("VM failed", "instance", i.ID, "machine", a.row.Name, "reason", why, "before_job", early)
 	if err := f.save(ctx, i, func(i *store.Instance) {
@@ -1683,6 +2026,24 @@ func (f *Fleet) Tick(ctx context.Context) error {
 	defer f.mu.Unlock()
 	if f.uncertain != nil {
 		return f.uncertainErr()
+	}
+	if f.imagesDirty {
+		if err := f.loadImageDisks(ctx); err != nil {
+			if ctx.Err() != nil {
+				return err
+			}
+			f.log.Warn("could not refresh image disk sizes; keeping cached values", "error", err)
+		}
+	}
+	for _, a := range f.agents {
+		if a.restDirty {
+			if err := f.flushRest(ctx, a); err != nil {
+				if errors.Is(err, store.ErrCommitUncertain) {
+					return err
+				}
+				f.log.Warn("could not persist rest reset; will retry", "machine", a.row.Name, "error", err)
+			}
+		}
 	}
 	now := f.now()
 	for _, i := range slices.Collect(maps.Values(f.live)) {
@@ -1747,10 +2108,17 @@ func (f *Fleet) adaptiveWarm(i *store.Instance, now time.Time) (config.Warm, boo
 		return config.Warm{}, false
 	}
 	size, ok := f.cfg.Sizes[i.Size]
-	if !ok || i.Platform != size.Platform() || i.Resources != f.sizeResources(size) || i.Image != size.Image {
+	if !ok {
 		return config.Warm{}, false
 	}
 	a := f.agents[i.AgentID]
+	expected := f.sizeResources(size)
+	if a != nil {
+		expected = f.floorResourcesFor(a, size.Resources(), size.Image)
+	}
+	if i.Platform != size.Platform() || i.Resources != expected || i.Image != size.Image {
+		return config.Warm{}, false
+	}
 	if a == nil || !hasLabels(a.row.Labels, w.Machines) {
 		return config.Warm{}, false
 	}

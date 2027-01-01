@@ -28,9 +28,13 @@ type Agent struct {
 	PrevSerial string
 	// Persist the generation on every agent restart and checkpoint its
 	// sequence with LastSeen so a new leader can reject earlier reports.
-	SyncGeneration uint64 `json:",omitempty"`
-	SyncSession    string `json:",omitempty"`
-	SyncSeq        uint64 `json:",omitempty"`
+	SyncGeneration uint64    `json:",omitempty"`
+	SyncSession    string    `json:",omitempty"`
+	SyncSeq        uint64    `json:",omitempty"`
+	RestFailures   int       `json:",omitempty"`
+	RestFailedAt   time.Time `json:",omitzero"`
+	RestUntil      time.Time `json:",omitzero"`
+	RestReason     string    `json:",omitempty"`
 	CreatedAt      time.Time
 	LastSeen       time.Time
 }

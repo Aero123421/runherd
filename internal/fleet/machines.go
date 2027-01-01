@@ -4,8 +4,10 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/Aero123421/runherd/internal/api"
@@ -170,11 +172,11 @@ func (f *Fleet) Machines() []api.Machine {
 	for _, a := range f.agents {
 		m := api.Machine{
 			ID: a.row.ID, Name: a.row.Name, Labels: maps.Clone(a.row.Labels),
-			Online: (!a.unsynced || a.heard) && a.online(now), LastSeen: a.seen, Drained: a.row.Drained, DrainReason: a.row.DrainReason,
+			Online: (!a.unsynced || a.heard) && a.online(now), LastSeen: a.lastSeen(), Drained: a.row.Drained, DrainReason: a.row.DrainReason,
 			Facts: cloneFacts(a.row.Facts), State: cloneAgentState(a.row.State), NoGitHubSince: a.noGitHub, Used: a.row.State.Building,
 		}
-		if now.Before(a.restUntil) {
-			m.RestingSince, m.RestingUntil, m.RestReason = a.failedAt, a.restUntil, a.failure
+		if until := f.restUntilFor(a); now.Before(until) {
+			m.RestingSince, m.RestingUntil, m.RestReason = f.restingSinceFor(a), until, a.failure
 		}
 		for _, i := range f.byAgent[a.row.ID] {
 			m.Used = m.Used.Add(f.floorResources(i.Resources, i.Image))
@@ -196,10 +198,22 @@ func (f *Fleet) Blocked(size string, labels map[string]string) (verdicts []sched
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	r := scheduler.Request{Platform: s.Platform(), Resources: f.sizeResources(s), Image: s.Image, Labels: labels}
-	never, _ = scheduler.Impossible(f.now(), f.machines(), r)
-	m, verdicts := scheduler.Pick(f.now(), f.machines(), r)
+	raw := f.machines()
+	adj := f.adjustMachinesFor(raw, r)
+	never, _ = scheduler.Impossible(f.now(), adj, r)
+	m, verdicts := scheduler.Pick(f.now(), adj, r)
 	if m != nil {
 		return nil, false
+	}
+	for idx := range verdicts {
+		if !strings.Contains(verdicts[idx].Reason, "disk for jobs") {
+			continue
+		}
+		if orig := raw[idx]; orig != nil {
+			if extra := f.extraImageDiskGiB(f.agents[orig.ID], r); extra > 0 {
+				verdicts[idx].Reason = fmt.Sprintf("has %d GiB of disk for jobs, %d needed", orig.Room.DiskGiB, r.Resources.DiskGiB+extra)
+			}
+		}
 	}
 	return verdicts, never
 }

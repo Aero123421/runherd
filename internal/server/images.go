@@ -64,8 +64,9 @@ type imagesPart struct {
 	// view is all that specs and digests read. They must not wait for mu: the
 	// fleet calls specs with its lock held, and mu is held while calling the
 	// fleet.
-	view atomic.Pointer[imagesView]
-	ca   string // the certificates in ca_file
+	opened time.Time // allow builders time to reconnect after takeover
+	view   atomic.Pointer[imagesView]
+	ca     string // the certificates in ca_file
 
 	mu       sync.Mutex
 	all      []*store.Image         // the table, by name and newest first
@@ -172,6 +173,7 @@ func (w *imagesWork) next() time.Time {
 }
 
 func (p *imagesPart) open(ctx context.Context, s *Server) error {
+	p.opened = time.Now()
 	p.work, p.lost, p.unserved = map[string]*imagesWork{}, map[string]time.Time{}, map[string]time.Time{}
 	if s.cfg.CAFile != "" {
 		pem, err := os.ReadFile(s.cfg.CAFile)
@@ -474,7 +476,7 @@ func (p *imagesPart) follow(ctx context.Context, s *Server, name string, able []
 	switch {
 	case m == nil:
 		problem = "the machine that built it was removed"
-	case !m.Online && now.Sub(m.LastSeen) > imagesAwayTime:
+	case !m.Online && now.Sub(m.LastSeen) > imagesAwayTime && now.Sub(p.opened) > imagesAwayTime:
 		problem = "the machine went offline during the build"
 	case built != nil && now.Sub(built.CreatedAt) > imagesShowTime:
 		problem = "the machine reported the build but does not have it"

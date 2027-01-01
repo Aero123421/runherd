@@ -521,10 +521,10 @@ func TestImagesGone(t *testing.T) {
 	one := s.imagesAgent("one", "qemu", imagesLinux)
 	one.spec("linux-x64")
 	silent := func(d time.Duration) string {
-		now := time.Now()
+		now := time.Now().Add(d)
 		s.images.mu.Lock()
 		defer s.images.mu.Unlock()
-		if err := s.images.follow(t.Context(), s.Server, "linux-x64", []api.Machine{{ID: one.id(), Name: "one", LastSeen: now.Add(-d)}}, now); err != nil {
+		if err := s.images.follow(t.Context(), s.Server, "linux-x64", []api.Machine{{ID: one.id(), Name: "one", LastSeen: now.Add(-d - time.Hour)}}, now); err != nil {
 			t.Fatal(err)
 		}
 		return s.images.task("linux-x64").Error
