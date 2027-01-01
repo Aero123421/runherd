@@ -468,6 +468,9 @@ func (a *Agent) sweep(ctx context.Context) {
 		if !i.initPending && !i.destroyed && i.save != nil && i.seq > i.savedSeq {
 			a.schedulePersist(i)
 		}
+		if i.gone && a.wanted[id] {
+			continue // awaiting acknowledgment of the terminal status
+		}
 		if !i.busy && (unwanted || i.Status.Phase.Ended() && !i.gone) {
 			if i.attaching {
 				i.destroyPending = true
@@ -552,7 +555,14 @@ func (a *Agent) destroy(ctx context.Context, i *instance) {
 		i.busy = false
 		wakeWait = i.attachWait
 		i.attachWait = nil
-		delete(a.instances, id)
+		// A sweep can finish while apply is configuring the backend without
+		// the lock. Keep the terminal status until the server drops this ID,
+		// or the same sync response can start the destroyed VM again.
+		if a.wanted[id] {
+			i.set(api.PhaseFailed, "the VM was already removed")
+		} else {
+			delete(a.instances, id)
+		}
 		a.poke()
 		a.mu.Unlock()
 		if wakeWait != nil {
