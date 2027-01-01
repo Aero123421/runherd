@@ -281,6 +281,9 @@ func newBackend(o Options, scan func() (map[int]*survivor, error), observe func(
 				// Keep g.number at 0 so Destroy cannot close the live VM's TAP.
 				g.unverified = true
 				g.recoverErr = fmt.Errorf("process %d for VM number %d uses directory %s instead of %s", s.ident.pid, r.Number, dirID, g.id)
+				if len(b.gpuSlots) > 0 {
+					b.gpuRecoveryBlocked = true
+				}
 				o.Log.Error("cannot match a running VM to its directory", "vm", g.id, "pid", s.ident.pid, "dir", dirID)
 			} else {
 				delete(running, r.Number)
@@ -299,6 +302,9 @@ func newBackend(o Options, scan func() (map[int]*survivor, error), observe func(
 			// Keep g.number at 0 so Destroy cannot close the live VM's TAP.
 			g.unverified = true
 			g.recoverErr = fmt.Errorf("process %d for VM number %d is already matched to directory %s instead of %s", owner.ident.pid, r.Number, owner.id, g.id)
+			if len(b.gpuSlots) > 0 {
+				b.gpuRecoveryBlocked = true
+			}
 			o.Log.Error("cannot match a running VM to its directory", "vm", g.id, "pid", owner.ident.pid, "dir", owner.id)
 		} else if r.Number <= network.Max() {
 			g.number = r.Number
@@ -353,6 +359,7 @@ func newBackend(o Options, scan func() (map[int]*survivor, error), observe func(
 	}
 
 	hasUnverifiedSurvivor := false
+	hasForeignSurvivor := len(running) > 0
 	for number, s := range running {
 		if s.hasUnknownFiles() {
 			hasUnverifiedSurvivor = true
@@ -360,7 +367,7 @@ func newBackend(o Options, scan func() (map[int]*survivor, error), observe func(
 		o.Log.Warn("there is a VM that does not belong to vm_dir; stop its process if vm_dir has changed", "pid", s.proc.Pid, "interface", netiso.LinkName(number))
 		s.release()
 	}
-	if hasUnverifiedSurvivor && len(b.gpuSlots) > 0 {
+	if (hasUnverifiedSurvivor || hasForeignSurvivor) && len(b.gpuSlots) > 0 {
 		b.gpuRecoveryBlocked = true
 	}
 
@@ -1007,24 +1014,7 @@ func (b *Backend) Destroy(_ context.Context, id string) error {
 	}
 	b.mu.Lock()
 	number := g.number
-	gpuSlots := slices.Clone(g.gpuSlots)
-	var verifySlot *gpuSlot
-	if len(gpuSlots) > 0 {
-		verifySlot = b.gpuSlotByIDLocked(gpuSlots[0])
-	}
 	b.mu.Unlock()
-	if len(gpuSlots) > 0 {
-		var qErr error
-		if verifySlot != nil && (!b.emulate || b.gpuFS.sysfsPCI != "") {
-			qErr = verifyGPUHealthy(b.gpuFSOrDefault(), verifySlot)
-			if qErr != nil {
-				b.log.Error("quarantining GPU slot after VM teardown", "vm", id, "slot", verifySlot.id, "error", qErr)
-			}
-		}
-		b.mu.Lock()
-		b.releaseGPUSlotsLocked(id, gpuSlots, qErr)
-		b.mu.Unlock()
-	}
 	if number > 0 && (b.net == nil || number <= b.net.Max()) {
 		if err := b.closeNetwork(number); err != nil {
 			return err
@@ -1050,7 +1040,26 @@ func (b *Backend) Destroy(_ context.Context, id string) error {
 		return err
 	}
 	b.mu.Lock()
+	gpuSlots := slices.Clone(g.gpuSlots)
+	var verifySlot *gpuSlot
+	if len(gpuSlots) > 0 {
+		if s := b.gpuSlotByIDLocked(gpuSlots[0]); s != nil && s.inUseBy == id {
+			verifySlot = s
+		}
+	}
+	b.mu.Unlock()
+	var qErr error
+	if verifySlot != nil && (!b.emulate || b.gpuFS.sysfsPCI != "") {
+		qErr = verifyGPUHealthy(b.gpuFSOrDefault(), verifySlot)
+		if qErr != nil {
+			b.log.Error("quarantining GPU slot after VM teardown", "vm", id, "slot", verifySlot.id, "error", qErr)
+		}
+	}
+	b.mu.Lock()
 	defer b.mu.Unlock()
+	if len(gpuSlots) > 0 {
+		b.releaseGPUSlotsLocked(id, gpuSlots, qErr)
+	}
 	delete(b.guests, id)
 	return nil
 }

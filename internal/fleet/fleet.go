@@ -1874,7 +1874,7 @@ func (f *Fleet) observe(ctx context.Context, agentID string, req api.SyncRequest
 		a.advanceSession(req.Session, req.Seq)
 	}
 	newReady := !a.unsynced && !a.incomplete && a.row.State.Accepting
-	if prevReady != newReady || prevState.Room != a.row.State.Room || !reflect.DeepEqual(prevFacts.Backends, a.row.Facts.Backends) {
+	if prevReady != newReady || prevState.Room != a.row.State.Room || !reflect.DeepEqual(prevFacts.Backends, a.row.Facts.Backends) || !maps.Equal(prevState.GPUs, a.row.State.GPUs) {
 		f.touch()
 	}
 	if err := f.place(ctx); err != nil {

@@ -107,6 +107,17 @@ func TestAgentGPUValidation(t *testing.T) {
 		t.Fatalf("default GPU ID = %q, want %q", ok.GPUs[0].ID, "0000-01-00.0")
 	}
 
+	eight := base(GPU{
+		Class: "rtx-4090",
+		Devices: []string{
+			"0000:01:00.0", "0000:01:00.1", "0000:01:00.2", "0000:01:00.3",
+			"0000:01:00.4", "0000:01:00.5", "0000:01:00.6", "0000:01:00.7",
+		},
+	})
+	if err := eight.Finish(); err != nil {
+		t.Fatalf("expected 8 PCI devices to be valid, got %v", err)
+	}
+
 	invalid := []struct {
 		name string
 		cfg  Agent
@@ -142,6 +153,18 @@ func TestAgentGPUValidation(t *testing.T) {
 			name: "empty devices",
 			cfg:  base(GPU{Class: "rtx-4090"}),
 			want: "list at least one PCI BDF",
+		},
+		{
+			name: "more than 8 devices",
+			cfg: base(GPU{
+				Class: "rtx-4090",
+				Devices: []string{
+					"0000:01:00.0", "0000:01:00.1", "0000:01:00.2", "0000:01:00.3",
+					"0000:01:00.4", "0000:01:00.5", "0000:01:00.6", "0000:01:00.7",
+					"0000:01:01.0",
+				},
+			}),
+			want: "at most 8 PCI functions",
 		},
 		{
 			name: "uppercase bdf",

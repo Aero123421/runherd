@@ -21,13 +21,21 @@ import (
 // gpuFS abstracts the Linux sysfs, /dev, and firmware paths inspected for VFIO
 // passthrough so validation and health checks can be exercised against fake
 // directories in tests without touching real hardware.
+type ovmfPair struct {
+	code string
+	vars string
+}
+
+// maxGPUDevices bounds a single GPU slot to the 8 functions of one PCIe device
+// slot (0x0.0 .. 0x0.7 on gpuport0).
+const maxGPUDevices = 8
+
 type gpuFS struct {
 	sysfsPCI      string
 	iommuGroups   string
 	iommuDev      string
 	vfioDevDir    string
-	ovmfCodePaths []string
-	ovmfVarsPaths []string
+	ovmfPairs     []ovmfPair
 	checkTraverse bool
 	requireChar   bool // enforce char-device mode for /dev/iommu and vfio cdevs
 }
@@ -38,31 +46,22 @@ func defaultGPUFS() gpuFS {
 		iommuGroups:   "/sys/kernel/iommu_groups",
 		iommuDev:      "/dev/iommu",
 		vfioDevDir:    "/dev/vfio/devices",
-		ovmfCodePaths: x86OVMFCodePaths,
-		ovmfVarsPaths: x86OVMFVarsPaths,
+		ovmfPairs:     x86OVMFPairs,
 		checkTraverse: os.Geteuid() == 0,
 		requireChar:   true,
 	}
 }
 
-// Common x86_64 UEFI firmware locations on Debian/Ubuntu, Fedora/RHEL, and Arch.
-var (
-	x86OVMFCodePaths = []string{
-		"/usr/share/OVMF/OVMF_CODE_4M.fd",
-		"/usr/share/OVMF/OVMF_CODE.fd",
-		"/usr/share/edk2/ovmf/OVMF_CODE.fd",
-		"/usr/share/edk2/x64/OVMF_CODE.4m.fd",
-		"/usr/share/edk2/x64/OVMF_CODE.fd",
-		"/usr/share/qemu/OVMF.fd",
-	}
-	x86OVMFVarsPaths = []string{
-		"/usr/share/OVMF/OVMF_VARS_4M.fd",
-		"/usr/share/OVMF/OVMF_VARS.fd",
-		"/usr/share/edk2/ovmf/OVMF_VARS.fd",
-		"/usr/share/edk2/x64/OVMF_VARS.4m.fd",
-		"/usr/share/edk2/x64/OVMF_VARS.fd",
-	}
-)
+// Common x86_64 split CODE/VARS UEFI firmware pairs on Debian/Ubuntu,
+// Fedora/RHEL, and Arch. Standalone combined OVMF.fd images are excluded
+// because QEMU requires matching pflash0/pflash1 firmware builds.
+var x86OVMFPairs = []ovmfPair{
+	{"/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd"},
+	{"/usr/share/OVMF/OVMF_CODE.fd", "/usr/share/OVMF/OVMF_VARS.fd"},
+	{"/usr/share/edk2/ovmf/OVMF_CODE.fd", "/usr/share/edk2/ovmf/OVMF_VARS.fd"},
+	{"/usr/share/edk2/x64/OVMF_CODE.4m.fd", "/usr/share/edk2/x64/OVMF_VARS.4m.fd"},
+	{"/usr/share/edk2/x64/OVMF_CODE.fd", "/usr/share/edk2/x64/OVMF_VARS.fd"},
+}
 
 // gpuSlot tracks one configured dedicated VFIO IOMMU group on the host.
 // All fields except cfg/id/class/devices are guarded by Backend.mu.
@@ -215,6 +214,9 @@ func validateSingleGPUSlot(fs gpuFS, cfg config.GPU) (*gpuSlot, error) {
 	}
 	if len(cfg.Devices) == 0 {
 		return nil, fmt.Errorf("gpu %s: no PCI devices configured", id)
+	}
+	if len(cfg.Devices) > maxGPUDevices {
+		return nil, fmt.Errorf("gpu %s: at most %d PCI functions are supported per GPU slot, got %d", id, maxGPUDevices, len(cfg.Devices))
 	}
 	var group string
 	cdevs := make([]string, 0, len(cfg.Devices))
@@ -378,77 +380,76 @@ func readVFIOCharDev(fs gpuFS, devDir string) (string, error) {
 }
 
 func findOVMF(fs gpuFS) (codePath, varsPath string, err error) {
-	codePath, err = findRegularReadable(fs.ovmfCodePaths, fs.checkTraverse)
-	if err != nil {
-		return "", "", fmt.Errorf("OVMF UEFI code firmware for GPU VMs is missing, install ovmf (Debian, Ubuntu) or edk2-ovmf (Fedora, Red Hat, Arch): %w", err)
+	var problems []error
+	for _, pair := range fs.ovmfPairs {
+		code, err := openRegularReadable(pair.code, fs.checkTraverse)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				problems = append(problems, err)
+			}
+			continue
+		}
+		vars, err := openRegularReadable(pair.vars, false)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				problems = append(problems, fmt.Errorf("%s has no matching vars template %s", pair.code, pair.vars))
+			} else {
+				problems = append(problems, err)
+			}
+			continue
+		}
+		return code, vars, nil
 	}
-	varsPath, err = findRegularReadable(fs.ovmfVarsPaths, false)
-	if err != nil {
-		return "", "", fmt.Errorf("OVMF UEFI vars firmware template for GPU VMs is missing, install ovmf (Debian, Ubuntu) or edk2-ovmf (Fedora, Red Hat, Arch): %w", err)
+	var detail error = os.ErrNotExist
+	if len(problems) > 0 {
+		detail = errors.Join(problems...)
 	}
-	return codePath, varsPath, nil
+	return "", "", fmt.Errorf("OVMF UEFI code firmware and matching vars template for GPU VMs are missing, install ovmf (Debian, Ubuntu) or edk2-ovmf (Fedora, Red Hat, Arch): %w", detail)
 }
 
-func findRegularReadable(paths []string, checkTraverse bool) (string, error) {
-	var problems []error
-	for _, path := range paths {
-		realPath, err := filepath.EvalSymlinks(path)
-		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				problems = append(problems, fmt.Errorf("%s: %w", path, err))
-			}
-			continue
+func openRegularReadable(path string, checkTraverse bool) (string, error) {
+	realPath, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", os.ErrNotExist
 		}
-		realPath, err = filepath.Abs(realPath)
-		if err != nil {
-			problems = append(problems, fmt.Errorf("%s: %w", path, err))
-			continue
-		}
-		f, err := os.Open(realPath)
-		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				problems = append(problems, fmt.Errorf("%s: %w", path, err))
-			}
-			continue
-		}
-		st, err := f.Stat()
-		if err != nil {
-			_ = f.Close()
-			problems = append(problems, fmt.Errorf("%s: %w", path, err))
-			continue
-		}
-		if !st.Mode().IsRegular() || st.Size() == 0 {
-			_ = f.Close()
-			problems = append(problems, fmt.Errorf("%s is empty or not a regular file", path))
-			continue
-		}
-		if checkTraverse && st.Mode().Perm()&0o004 == 0 {
-			_ = f.Close()
-			problems = append(problems, fmt.Errorf("%s is not readable (mode %04o)", path, st.Mode().Perm()))
-			continue
-		}
-		var buf [1]byte
-		if n, err := f.Read(buf[:]); err != nil || n == 0 {
-			_ = f.Close()
-			if err == nil {
-				err = io.EOF
-			}
-			problems = append(problems, fmt.Errorf("%s is not readable: %w", path, err))
-			continue
-		}
-		_ = f.Close()
-		if checkTraverse {
-			if err := checkFirmwareTraverse(realPath); err != nil {
-				problems = append(problems, fmt.Errorf("%s: %w", realPath, err))
-				continue
-			}
-		}
-		return realPath, nil
+		return "", fmt.Errorf("%s: %w", path, err)
 	}
-	if len(problems) > 0 {
-		return "", errors.Join(problems...)
+	realPath, err = filepath.Abs(realPath)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", path, err)
 	}
-	return "", os.ErrNotExist
+	f, err := os.Open(realPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", os.ErrNotExist
+		}
+		return "", fmt.Errorf("%s: %w", path, err)
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", path, err)
+	}
+	if !st.Mode().IsRegular() || st.Size() == 0 {
+		return "", fmt.Errorf("%s is empty or not a regular file", path)
+	}
+	if checkTraverse && st.Mode().Perm()&0o004 == 0 {
+		return "", fmt.Errorf("%s is not readable (mode %04o)", path, st.Mode().Perm())
+	}
+	var buf [1]byte
+	if n, err := f.Read(buf[:]); err != nil || n == 0 {
+		if err == nil {
+			err = io.EOF
+		}
+		return "", fmt.Errorf("%s is not readable: %w", path, err)
+	}
+	if checkTraverse {
+		if err := checkFirmwareTraverse(realPath); err != nil {
+			return "", fmt.Errorf("%s: %w", realPath, err)
+		}
+	}
+	return realPath, nil
 }
 
 // verifyGPUHealthy re-validates a GPU slot after a VM stops, guarding against
@@ -654,12 +655,10 @@ func (b *Backend) reserveGPUSlotLocked(vmID string, req api.GPURequest) (*gpuSlo
 func (b *Backend) releaseGPUSlotsLocked(vmID string, slotIDs []string, quarantineErr error) {
 	for _, slotID := range slotIDs {
 		for _, s := range b.gpuSlots {
-			if s.id != slotID {
+			if s.id != slotID || s.inUseBy != vmID {
 				continue
 			}
-			if s.inUseBy == vmID {
-				s.inUseBy = ""
-			}
+			s.inUseBy = ""
 			if quarantineErr != nil && !s.quarantined {
 				s.quarantined = true
 				s.quarantineReason = quarantineErr.Error()

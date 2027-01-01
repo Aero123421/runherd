@@ -4,6 +4,7 @@ package qemu
 
 import (
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -51,8 +52,7 @@ func newFakeGPU(t *testing.T) *fakeGPU {
 			iommuGroups:   iommuGroups,
 			iommuDev:      iommuDev,
 			vfioDevDir:    vfioDevDir,
-			ovmfCodePaths: []string{codePath},
-			ovmfVarsPaths: []string{varsPath},
+			ovmfPairs:     []ovmfPair{{code: codePath, vars: varsPath}},
 			checkTraverse: false,
 			requireChar:   false,
 		},
@@ -146,7 +146,14 @@ func TestValidateGPUSlotsFakeSysfs(t *testing.T) {
 		}, "unlisted non-bridge device 0000:01:00.2"},
 		{"missing reset", func(f *fakeGPU) { _ = os.Remove(filepath.Join(f.fs.sysfsPCI, "0000:01:00.0", "reset")) }, "reset file"},
 		{"missing vfio cdev", func(f *fakeGPU) { _ = os.RemoveAll(filepath.Join(f.fs.sysfsPCI, "0000:01:00.0", "vfio-dev")) }, "CONFIG_VFIO_DEVICE_CDEV"},
-		{"missing ovmf", func(f *fakeGPU) { _ = os.Remove(f.fs.ovmfCodePaths[0]) }, "OVMF UEFI code firmware"},
+		{"missing ovmf", func(f *fakeGPU) { _ = os.Remove(f.fs.ovmfPairs[0].code) }, "OVMF UEFI code firmware"},
+		{"too many devices", func(f *fakeGPU) {
+			f.cfg.Devices = []string{
+				"0000:01:00.0", "0000:01:00.1", "0000:01:00.2", "0000:01:00.3",
+				"0000:01:00.4", "0000:01:00.5", "0000:01:00.6", "0000:01:00.7",
+				"0000:01:01.0",
+			}
+		}, "at most 8 PCI functions"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -340,4 +347,163 @@ func TestGPUBackendReserveQuarantineAndRecovery(t *testing.T) {
 	if _, err := bAdopt.add("i-second", api.Resources{}, api.GPURequest{Class: "rtx-4090", Count: 1}); err == nil || !strings.Contains(err.Error(), "already in use by VM i-saved") {
 		t.Fatalf("expected adopted GPU slot to stay reserved, got %v", err)
 	}
+}
+
+func TestGPUDestroyRetainsSlotUntilCleanupSucceeds(t *testing.T) {
+	f := newFakeGPU(t)
+	vmDir := t.TempDir()
+	log := slog.New(slog.DiscardHandler)
+	netCfg := config.AgentNetwork{Subnet: "10.213.0.0/16"}
+
+	b, err := newBackend(Options{Dir: vmDir, Network: netCfg, GPUs: []config.GPU{f.cfg}, Log: log}, func() (map[int]*survivor, error) {
+		return map[int]*survivor{}, nil
+	}, nil)
+	must(t, err)
+	b.gpuFS = f.fs
+	b.emulate = true
+
+	failClose := true
+	b.closeNet = func(int) error {
+		if failClose {
+			return errors.New("tap busy")
+		}
+		return nil
+	}
+
+	g, err := b.add("i-1", api.Resources{}, api.GPURequest{Class: "rtx-4090", Count: 1})
+	must(t, err)
+
+	// Temporarily make sysfs unhealthy to prove verifyGPUHealthy does NOT run
+	// until network and directory cleanup succeed.
+	vendorPath := filepath.Join(f.fs.sysfsPCI, "0000:01:00.0", "vendor")
+	must(t, os.WriteFile(vendorPath, []byte("0xffff\n"), 0o644))
+
+	if err := b.Destroy(t.Context(), "i-1"); err == nil || !strings.Contains(err.Error(), "tap busy") {
+		t.Fatalf("expected closeNet failure, got %v", err)
+	}
+	if _, err := os.Stat(g.file("vm.json")); err != nil {
+		t.Fatalf("vm.json removed before closeNet succeeded: %v", err)
+	}
+	if prob := b.GPUProblem(); prob != "" {
+		t.Fatalf("GPU should not be verified or quarantined before cleanup finishes: %q", prob)
+	}
+	if _, err := b.add("i-2", api.Resources{}, api.GPURequest{Class: "rtx-4090", Count: 1}); err == nil || !strings.Contains(err.Error(), "already in use by VM i-1") {
+		t.Fatalf("GPU slot must stay reserved while Destroy retry is pending, got %v", err)
+	}
+
+	// Once the GPU is healthy and cleanup succeeds on retry, the slot is
+	// released cleanly and can be allocated by i-2 without quarantine.
+	must(t, os.WriteFile(vendorPath, []byte("0x10de\n"), 0o644))
+	failClose = false
+	must(t, b.Destroy(t.Context(), "i-1"))
+	if prob := b.GPUProblem(); prob != "" {
+		t.Fatalf("unexpected GPU quarantine after successful retry: %q", prob)
+	}
+	if got := b.GPUs(); got["rtx-4090"] != 1 {
+		t.Fatalf("GPUs() = %v, want {rtx-4090:1}", got)
+	}
+	if _, err := b.add("i-2", api.Resources{}, api.GPURequest{Class: "rtx-4090", Count: 1}); err != nil {
+		t.Fatalf("expected i-2 to acquire released GPU slot, got %v", err)
+	}
+}
+
+func TestFindOVMFMatchedPairs(t *testing.T) {
+	for _, p := range x86OVMFPairs {
+		if strings.HasSuffix(p.code, "/OVMF.fd") {
+			t.Fatalf("x86OVMFPairs must exclude combined firmware image %s", p.code)
+		}
+	}
+
+	dir := t.TempDir()
+	code4m := filepath.Join(dir, "OVMF_CODE_4M.fd")
+	vars4m := filepath.Join(dir, "OVMF_VARS_4M.fd")
+	code2m := filepath.Join(dir, "OVMF_CODE.fd")
+	vars2m := filepath.Join(dir, "OVMF_VARS.fd")
+	must(t, os.WriteFile(code4m, []byte("4m-code"), 0o644))
+	must(t, os.WriteFile(vars2m, []byte("2m-vars"), 0o644))
+
+	pairs := []ovmfPair{
+		{code: code4m, vars: vars4m},
+		{code: code2m, vars: vars2m},
+	}
+
+	// Mismatched 4M code + 2M vars must NOT be paired.
+	if c, v, err := findOVMF(gpuFS{ovmfPairs: pairs}); err == nil {
+		t.Fatalf("expected mismatched OVMF pair to be rejected, got code=%s vars=%s", c, v)
+	} else if !strings.Contains(err.Error(), "no matching vars template") {
+		t.Fatalf("unexpected error for mismatched pair: %v", err)
+	}
+
+	// Adding matching 2M code selects the coherent 2M pair.
+	must(t, os.WriteFile(code2m, []byte("2m-code"), 0o644))
+	c, v, err := findOVMF(gpuFS{ovmfPairs: pairs})
+	must(t, err)
+	if c != code2m || v != vars2m {
+		t.Fatalf("got pair (%s, %s), want (%s, %s)", c, v, code2m, vars2m)
+	}
+}
+
+func TestGPURecoveryBlockedOnUnverifiedAndForeignSurvivors(t *testing.T) {
+	f := newFakeGPU(t)
+	log := slog.New(slog.DiscardHandler)
+	netCfg := config.AgentNetwork{Subnet: "10.213.0.0/16"}
+
+	t.Run("survivor dirID mismatch", func(t *testing.T) {
+		dir := t.TempDir()
+		must(t, os.MkdirAll(filepath.Join(dir, "i-1"), 0o700))
+		rec, _ := json.Marshal(record{Number: 1, Address: "10.213.0.2"})
+		must(t, os.WriteFile(filepath.Join(dir, "i-1", "vm.json"), rec, 0o600))
+		b, err := newBackend(Options{Dir: dir, Network: netCfg, GPUs: []config.GPU{f.cfg}, Log: log}, func() (map[int]*survivor, error) {
+			return map[int]*survivor{
+				1: {
+					ident: procIdent{pid: 1234},
+					proc:  &os.Process{Pid: 1234},
+					files: []string{filepath.Join(dir, "i-other", "disk.img")},
+				},
+			}, nil
+		}, nil)
+		must(t, err)
+		if !b.gpuRecoveryBlocked || len(b.GPUs()) != 0 {
+			t.Fatalf("expected gpuRecoveryBlocked on dirID mismatch, blocked=%v gpus=%v", b.gpuRecoveryBlocked, b.GPUs())
+		}
+	})
+
+	t.Run("duplicate claimed vm number", func(t *testing.T) {
+		dir := t.TempDir()
+		for _, id := range []string{"i-1", "i-2"} {
+			must(t, os.MkdirAll(filepath.Join(dir, id), 0o700))
+			rec, _ := json.Marshal(record{Number: 1, Address: "10.213.0.2"})
+			must(t, os.WriteFile(filepath.Join(dir, id, "vm.json"), rec, 0o600))
+		}
+		b, err := newBackend(Options{Dir: dir, Network: netCfg, GPUs: []config.GPU{f.cfg}, Log: log}, func() (map[int]*survivor, error) {
+			return map[int]*survivor{
+				1: {
+					ident: procIdent{pid: 2345},
+					proc:  &os.Process{Pid: 2345},
+					files: []string{filepath.Join(dir, "i-1", "disk.img")},
+				},
+			}, nil
+		}, nil)
+		must(t, err)
+		if !b.gpuRecoveryBlocked || len(b.GPUs()) != 0 {
+			t.Fatalf("expected gpuRecoveryBlocked on duplicate claimed number, blocked=%v gpus=%v", b.gpuRecoveryBlocked, b.GPUs())
+		}
+	})
+
+	t.Run("foreign survivor with known files", func(t *testing.T) {
+		dir := t.TempDir()
+		b, err := newBackend(Options{Dir: dir, Network: netCfg, GPUs: []config.GPU{f.cfg}, Log: log}, func() (map[int]*survivor, error) {
+			return map[int]*survivor{
+				7: {
+					ident: procIdent{pid: 3456},
+					proc:  &os.Process{Pid: 3456},
+					files: []string{"/var/lib/other-vm/disk.img"},
+				},
+			}, nil
+		}, nil)
+		must(t, err)
+		if !b.gpuRecoveryBlocked || len(b.GPUs()) != 0 {
+			t.Fatalf("expected gpuRecoveryBlocked on foreign survivor, blocked=%v gpus=%v", b.gpuRecoveryBlocked, b.GPUs())
+		}
+	})
 }

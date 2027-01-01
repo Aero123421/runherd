@@ -296,6 +296,8 @@ func (c *Agent) validate() error {
 			}
 			if len(g.Devices) == 0 {
 				bad("%s.devices: list at least one PCI BDF such as 0000:01:00.0", where)
+			} else if len(g.Devices) > 8 {
+				bad("%s.devices: at most 8 PCI functions are supported per GPU slot, got %d", where, len(g.Devices))
 			}
 			for j, bdf := range g.Devices {
 				if !pciBDFPattern.MatchString(bdf) {

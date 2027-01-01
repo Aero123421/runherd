@@ -147,3 +147,67 @@ func TestGPUWarmRefusedAndStale(t *testing.T) {
 		t.Fatal("GPU job claimed a CPU-only warm VM")
 	}
 }
+
+func TestGPUStateChangeTouchesFleetMachines(t *testing.T) {
+	p := newPool(t, Config{})
+	p.add("gpu-host", 16, 64)
+	qemu := []api.BackendFacts{{Name: "qemu", Guests: []api.Platform{{OS: api.Linux, Arch: api.X64}}}}
+	baseState := api.AgentState{
+		Accepting: true,
+		Room:      api.Resources{CPU: 16, MemoryMiB: 64 << 10, DiskGiB: 200},
+		GPUs:      map[string]int{"rtx-4090": 1},
+	}
+	if _, err := p.Sync(t.Context(), "gpu-host", api.SyncRequest{
+		Generation: 1, Session: "s1", Seq: 1,
+		Facts: api.Facts{Backends: qemu}, State: baseState,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fired := func(ch <-chan struct{}) bool {
+		select {
+		case <-ch:
+			return true
+		default:
+			return false
+		}
+	}
+
+	// Steady-state poll with identical GPUs must not fire.
+	ch := p.Changed(Machines)
+	same := baseState
+	same.GPUs = map[string]int{"rtx-4090": 1}
+	if _, err := p.Sync(t.Context(), "gpu-host", api.SyncRequest{
+		Generation: 1, Session: "s1", Seq: 2,
+		Facts: api.Facts{Backends: qemu}, State: same,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if fired(ch) {
+		t.Fatal("steady-state GPU poll fired Changed(Machines)")
+	}
+
+	// Quarantine (GPUs -> nil) while Accepting stays true must fire.
+	quarantined := baseState
+	quarantined.GPUs = nil
+	if _, err := p.Sync(t.Context(), "gpu-host", api.SyncRequest{
+		Generation: 1, Session: "s1", Seq: 3,
+		Facts: api.Facts{Backends: qemu}, State: quarantined,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !fired(ch) {
+		t.Fatal("State.GPUs change from {rtx-4090:1} to nil did not fire Changed(Machines)")
+	}
+
+	// Adding/restoring GPUs while Accepting stays true must fire.
+	ch = p.Changed(Machines)
+	if _, err := p.Sync(t.Context(), "gpu-host", api.SyncRequest{
+		Generation: 1, Session: "s1", Seq: 4,
+		Facts: api.Facts{Backends: qemu}, State: baseState,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !fired(ch) {
+		t.Fatal("State.GPUs change from nil to {rtx-4090:1} did not fire Changed(Machines)")
+	}
+}
