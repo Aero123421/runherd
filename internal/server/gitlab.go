@@ -58,6 +58,8 @@ type gitlabPart struct {
 	launchMu   sync.Mutex // serializes launch/takeover conflict checks without holding mu over I/O
 	mu         sync.Mutex
 	heard      map[string]time.Time // when a group's plugin last gave a sign of life
+	heardGen   map[string]uint64    // monotonic generation of each group's last heartbeat
+	heardSeq   uint64               // monotonic counter for heardGen
 	readySeen  map[string]time.Time // when an unassigned ready VM was first seen by this server
 	conns      map[string]int       // open SSH connections by VM
 	groupConns map[string]int       // open or dialing SSH connections by group
@@ -65,7 +67,8 @@ type gitlabPart struct {
 
 func (p *gitlabPart) open(ctx context.Context, s *Server) error {
 	p.s, p.started = s, time.Now()
-	p.heard, p.readySeen = map[string]time.Time{}, map[string]time.Time{}
+	p.heard, p.heardGen = map[string]time.Time{}, map[string]uint64{}
+	p.readySeen = map[string]time.Time{}
 	p.conns, p.groupConns = map[string]int{}, map[string]int{}
 	return nil
 }
@@ -131,13 +134,19 @@ func (p *gitlabPart) planUpkeep(vms []store.Instance, paused bool, now, snapshot
 	for _, i := range vms {
 		groups[i.Group] = true
 		if p.conns[i.ID] > 0 {
-			p.heard[i.Group] = now
+			p.touchHeardLocked(i.Group, now)
 		}
 		if !i.Listening && (i.State == api.InstanceReady || i.State == api.InstanceAssigned && i.AssignedAt.IsZero()) {
 			waitingReady[i.ID] = true
 		}
 	}
-	maps.DeleteFunc(p.heard, func(group string, t time.Time) bool { return !groups[group] && t.Before(snapshotAt) })
+	maps.DeleteFunc(p.heard, func(group string, t time.Time) bool {
+		drop := !groups[group] && t.Before(snapshotAt)
+		if drop {
+			delete(p.heardGen, group)
+		}
+		return drop
+	})
 	maps.DeleteFunc(p.readySeen, func(id string, t time.Time) bool { return !waitingReady[id] && t.Before(snapshotAt) })
 	var actions []upkeepAction
 	for _, i := range vms {
@@ -161,17 +170,37 @@ func (p *gitlabPart) planUpkeep(vms []store.Instance, paused bool, now, snapshot
 }
 
 func (p *gitlabPart) applyUpkeep(ctx context.Context, actions []upkeepAction, now time.Time) error {
+	return p.applyUpkeepWith(ctx, actions, now, nil)
+}
+
+// beforeEnd lets tests deterministically resume a runner between a tentative
+// decision and the recheck under the fleet lock.
+func (p *gitlabPart) applyUpkeepWith(ctx context.Context, actions []upkeepAction, now time.Time, beforeEnd func()) error {
 	var errs []error
 	for _, a := range actions {
 		i := a.inst
 		var err error
 		switch a.kind {
 		case actSilence:
-			if !p.isSilent(i.ID, i.Group, now) {
+			silent, gen := p.silenceState(i.ID, i.Group, now)
+			if !silent {
 				continue
 			}
+			if beforeEnd != nil {
+				beforeEnd()
+			}
+			// EndIf's predicate must not block, so use TryLock to recheck silence
+			// and heartbeat generation under the fleet lock without risking lock
+			// inversion. Contention defers the end to the next upkeep pass.
 			err = p.s.fleet.EndIf(ctx, i.ID, "its gitlab-runner has not been heard of for "+gitlabSilence.String(), func(live *store.Instance) bool {
-				return live.Purpose == api.PurposeGitLab && live.Group == i.Group && live.State != api.InstanceEnding
+				if live.Purpose != api.PurposeGitLab || live.Group != i.Group || live.State == api.InstanceEnding {
+					return false
+				}
+				if !p.mu.TryLock() {
+					return false
+				}
+				defer p.mu.Unlock()
+				return p.heardGen[live.Group] == gen && p.isSilentLocked(live.ID, live.Group, now)
 			})
 		case actNotListening:
 			err = p.s.fleet.EndIf(ctx, i.ID, "the SSH server of the VM did not become ready within "+gitlabReadyTimeout.String(), func(live *store.Instance) bool {
@@ -186,9 +215,19 @@ func (p *gitlabPart) applyUpkeep(ctx context.Context, actions []upkeepAction, no
 			if p.hasConn(i.ID) {
 				continue
 			}
+			if beforeEnd != nil {
+				beforeEnd()
+			}
 			err = p.s.fleet.EndIfPaused(ctx, i.ID, "new work is paused", func(live *store.Instance) bool {
-				return live.Purpose == api.PurposeGitLab && live.Group == i.Group &&
-					live.State != api.InstanceEnding && live.StartedAt.IsZero()
+				if live.Purpose != api.PurposeGitLab || live.Group != i.Group ||
+					live.State == api.InstanceEnding || !live.StartedAt.IsZero() {
+					return false
+				}
+				if !p.mu.TryLock() {
+					return false
+				}
+				defer p.mu.Unlock()
+				return p.conns[live.ID] == 0
 			})
 		case actAssign:
 			err = p.s.fleet.Assign(ctx, i.ID, api.Assignment{GitLab: &api.GitLabAssignment{AuthorizedKey: i.SSHKey}})
@@ -200,9 +239,28 @@ func (p *gitlabPart) applyUpkeep(ctx context.Context, actions []upkeepAction, no
 	return errors.Join(errs...)
 }
 
-func (p *gitlabPart) isSilent(id, group string, now time.Time) bool {
+func (p *gitlabPart) touchHeardLocked(group string, at time.Time) {
+	if p.heard == nil {
+		p.heard = map[string]time.Time{}
+	}
+	if p.heardGen == nil {
+		p.heardGen = map[string]uint64{}
+	}
+	p.heard[group] = at
+	p.heardSeq++
+	p.heardGen[group] = p.heardSeq
+}
+
+func (p *gitlabPart) silenceState(id, group string, now time.Time) (bool, uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if !p.isSilentLocked(id, group, now) {
+		return false, 0
+	}
+	return true, p.heardGen[group]
+}
+
+func (p *gitlabPart) isSilentLocked(id, group string, now time.Time) bool {
 	if p.conns[id] > 0 || p.groupConns[group] > 0 {
 		return false
 	}
@@ -281,7 +339,7 @@ func (p *gitlabPart) list(r *http.Request, who auth.Identity) (any, error) {
 	if len(out) > 0 {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		p.heard[group] = time.Now()
+		p.touchHeardLocked(group, time.Now())
 	}
 	return out, nil
 }
@@ -348,7 +406,7 @@ func (p *gitlabPart) launch(r *http.Request, who auth.Identity) (any, error) {
 		}
 	}
 	if in.Count > 0 {
-		p.heard[in.Group] = time.Now()
+		p.touchHeardLocked(in.Group, time.Now())
 	}
 	p.mu.Unlock()
 	if in.Count == 0 {
@@ -489,7 +547,7 @@ func (p *gitlabPart) dial(r *http.Request) (store.Instance, io.ReadWriteCloser, 
 		return none, nil, httpjson.Errorf(api.CodeUnavailable, "the VM cannot be reached: %v", err)
 	}
 	p.mu.Lock()
-	p.heard[i.Group] = time.Now()
+	p.touchHeardLocked(i.Group, time.Now())
 	p.mu.Unlock()
 	return i, guest, nil
 }

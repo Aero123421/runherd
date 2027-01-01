@@ -105,10 +105,10 @@ type recoveryVM struct {
 
 type recoveryObserved struct {
 	serial          string
-	lastSig         string
-	lastIncomplete  bool
-	hasIncomplete   bool
-	warnedComplete  bool
+	lastSig         string // signature of last logged update (routine dedupe)
+	lastIncomplete  bool   // completeness of last observed sync, logged or not
+	hasIncomplete   bool   // whether any sync has been observed for this serial
+	warnedComplete  bool   // true after a post-limit incomplete->complete transition was logged
 	seenAdvanced    map[string]struct{}
 	logUpdates      int
 	criticalUpdates int
@@ -378,9 +378,15 @@ func (rs *recoveryState) observeSync(agentID string, known *recoveryKnown, certS
 
 	rs.mu.Lock()
 	obs, _, warnLimit := rs.slotLocked(agentID, known, serial)
-	var logNow, logNewer, logSuppress, logCritLimit bool
+	var logNow, logNewer, logSuppress, logCritLimit, logCompleteTransition bool
 	var newAdvIDs []string
 	if obs != nil && obs.serial == serial {
+		// Track observed inventory completeness independently of log emission
+		// so exhausting the routine log budget with complete reports never
+		// hides a subsequent incomplete -> complete transition.
+		prevHasIncomplete, prevIncomplete := obs.hasIncomplete, obs.lastIncomplete
+		obs.hasIncomplete = true
+		obs.lastIncomplete = incomplete
 		markAdvanced := func() {
 			if len(advanced) == 0 {
 				return
@@ -399,24 +405,23 @@ func (rs *recoveryState) observeSync(agentID string, known *recoveryKnown, certS
 				}
 			}
 		}
+		recoveredComplete := prevHasIncomplete && prevIncomplete && !incomplete
 		if obs.logUpdates < recoveryMaxLogUpdates {
 			if obs.lastSig != sig || len(newAdvIDs) > 0 {
 				obs.lastSig = sig
-				obs.lastIncomplete = incomplete
-				obs.hasIncomplete = true
 				obs.logUpdates++
 				markAdvanced()
 				logNow = true
+				logCompleteTransition = recoveredComplete
 			}
 		} else {
-			completeTransition := obs.hasIncomplete && obs.lastIncomplete && !incomplete && !obs.warnedComplete
+			completeTransition := recoveredComplete && !obs.warnedComplete
 			if completeTransition || len(newAdvIDs) > 0 {
 				if obs.criticalUpdates < recoveryMaxCriticalUpdates {
 					obs.lastSig = sig
-					obs.lastIncomplete = incomplete
-					obs.hasIncomplete = true
 					if completeTransition {
 						obs.warnedComplete = true
+						logCompleteTransition = true
 					}
 					obs.criticalUpdates++
 					markAdvanced()
@@ -504,14 +509,18 @@ func (rs *recoveryState) observeSync(agentID string, known *recoveryKnown, certS
 		return
 	}
 	if known == nil {
-		rs.log.Warn("recovery observed unknown agent without granting access",
+		attrs := []any{
 			"agent_id", recoveryClean(agentID, recoveryMaxTextLen),
 			"hostname", hostname,
 			"platform", platform,
 			"observed_vms", observedCount,
 			"untracked_vm_ids", uSample,
 			"vms_truncated", truncated,
-		)
+		}
+		if logCompleteTransition {
+			attrs = append(attrs, "inventory_transition", "incomplete_to_complete")
+		}
+		rs.log.Warn("recovery observed unknown agent without granting access", attrs...)
 		return
 	}
 	attrs := []any{
@@ -530,6 +539,9 @@ func (rs *recoveryState) observeSync(agentID string, known *recoveryKnown, certS
 		"ending_vm_ids", eSample,
 		"missing_vm_ids", mSample,
 		"vms_truncated", truncated,
+	}
+	if logCompleteTransition {
+		attrs = append(attrs, "inventory_transition", "incomplete_to_complete")
 	}
 	if len(newAdvSample) > 0 {
 		attrs = append(attrs, "new_advanced_vm_ids", newAdvSample)
