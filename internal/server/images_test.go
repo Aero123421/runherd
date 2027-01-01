@@ -19,6 +19,7 @@ import (
 	"github.com/Aero123421/runherd/internal/blob"
 	"github.com/Aero123421/runherd/internal/cache"
 	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/fleet"
 	"github.com/Aero123421/runherd/internal/hostinfo"
 	"github.com/Aero123421/runherd/internal/httpjson"
 	"github.com/Aero123421/runherd/internal/image"
@@ -946,5 +947,73 @@ func TestImagesMacCA(t *testing.T) {
 	s.step()
 	if got := mac.spec("macos-arm64").Build; got == nil || got.CA != testCA {
 		t.Fatalf("macOS agent received Build=%+v, want CA=%q", got, testCA)
+	}
+}
+
+func TestImagesPlanStableAcrossLoadChanges(t *testing.T) {
+	s := startServer(t)
+	room := api.Resources{CPU: 8, MemoryMiB: 16 << 10, DiskGiB: 100}
+	holdA := s.imagesAgent("hold-a", "qemu", imagesLinux)
+	holdB := s.imagesAgent("hold-b", "qemu", imagesLinux)
+	lackA := s.imagesAgent("lack-a", "qemu", imagesLinux)
+	lackB := s.imagesAgent("lack-b", "qemu", imagesLinux)
+	for _, m := range []*imagesAgent{holdA, holdB, lackA, lackB} {
+		m.state.Room = room
+		m.state.Mode = "dedicated"
+		m.sync()
+	}
+
+	b, _ := imagesBuilder(t, holdA, holdB, lackA, lackB)
+	order := b.spec("linux-x64").Build
+	man := imagesManifest("linux-x64", imagesLinux, "a")
+	man.Size = 2 << 20 // >= minSwarmBlobSize so plan.lacking and ring neighbors are included
+	if _, err := b.report(api.ImageBuiltRequest{Build: order.ID, Manifest: man}); err != nil {
+		t.Fatal(err)
+	}
+	b.has("linux-x64", man.Digest)
+	for _, m := range []*imagesAgent{holdA, holdB} {
+		m.has("linux-x64", man.Digest)
+	}
+	s.step()
+
+	beforeView := s.images.view.Load()
+	beforePlan := beforeView.plans["linux-x64"]
+	if len(beforePlan.sources) != 2 || len(beforePlan.lacking) != 2 {
+		t.Fatalf("unexpected initial plan: sources=%+v lacking=%+v", beforePlan.sources, beforePlan.lacking)
+	}
+	for _, src := range slices.Concat(beforePlan.sources, beforePlan.lacking) {
+		if src.LoadPct != 0 {
+			t.Fatalf("expected LoadPct=0 in imagesView plan, got %+v", src)
+		}
+	}
+	beforeSpec := lackA.spec("linux-x64")
+	for _, src := range beforeSpec.Sources {
+		if src.LoadPct != 0 {
+			t.Fatalf("expected LoadPct=0 in ImageSpec.Sources, got %+v", beforeSpec.Sources)
+		}
+	}
+
+	// Change CPU load and Building state on a holder and a lacking peer.
+	if _, err := s.fleet.Launch(t.Context(), fleet.Launch{
+		Purpose:    api.PurposeGitHub,
+		Size:       "runherd-linux",
+		ScaleSetID: "ss-1",
+		Prefer:     []string{holdA.id()},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	holdA.state.Building = api.Resources{CPU: 2}
+	lackA.state.Building = api.Resources{CPU: 2}
+	holdA.sync()
+	lackA.sync()
+	s.step()
+
+	afterView := s.images.view.Load()
+	if afterView != beforeView {
+		t.Fatalf("imagesView churned on CPU load change:\nbefore=%+v\nafter=%+v", beforeView.plans["linux-x64"], afterView.plans["linux-x64"])
+	}
+	afterSpec := lackA.spec("linux-x64")
+	if !slices.Equal(afterSpec.Sources, beforeSpec.Sources) {
+		t.Fatalf("ImageSpec.Sources changed on CPU load change:\nbefore=%+v\nafter=%+v", beforeSpec.Sources, afterSpec.Sources)
 	}
 }

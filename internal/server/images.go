@@ -426,7 +426,7 @@ func (p *imagesPart) update(ctx context.Context, s *Server) error {
 				if u == "" {
 					continue
 				}
-				src := api.BlobSource{Agent: m.ID, URL: u, Mode: m.State.Mode, LoadPct: machineLoadPct(m), Partial: true}
+				src := api.BlobSource{Agent: m.ID, URL: u, Mode: m.State.Mode, Partial: true}
 				plan.lacking = append(plan.lacking, src)
 			}
 			slices.SortFunc(plan.lacking, func(a, b api.BlobSource) int { return cmp.Compare(a.Agent, b.Agent) })
@@ -600,11 +600,10 @@ func (p *imagesPart) holders(ctx context.Context, s *Server, digest, name string
 		if m.Online && tiers[m.ID] != "" {
 			url := peerBlobURL(m.Facts.PeerURL, digest)
 			out = append(out, api.BlobSource{
-				Agent:   m.ID,
-				URL:     url,
-				Tier:    tiers[m.ID],
-				Mode:    m.State.Mode,
-				LoadPct: machineLoadPct(m),
+				Agent: m.ID,
+				URL:   url,
+				Tier:  tiers[m.ID],
+				Mode:  m.State.Mode,
 			})
 		}
 	}

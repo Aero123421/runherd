@@ -469,6 +469,120 @@ func TestReplicaLegacyPeerIgnoresPriorityHeader(t *testing.T) {
 	<-done
 }
 
+func TestReplicaNotCanceledOnSourceLoadPctChange(t *testing.T) {
+	t.Parallel()
+	conf := newAgents(t)
+	s := newServer()
+	peerAConf := conf()
+	peerBConf := conf()
+	peerAID, _ := peerCertInfo(t, peerAConf)
+	peerBID, _ := peerCertInfo(t, peerBConf)
+	dst := newMachine(t, s, conf())
+
+	data := randomBytes(128 << 10)
+	digest := digestOf(data)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var attempts atomic.Int32
+	var canceled atomic.Bool
+	var once sync.Once
+	serve := func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		if n == 1 {
+			once.Do(func() { close(started) })
+			w.Header().Set("Content-Length", fmt.Sprint(len(data)))
+			_, _ = w.Write(data[:1024])
+			_ = http.NewResponseController(w).Flush()
+			select {
+			case <-release:
+				_, _ = w.Write(data[1024:])
+			case <-r.Context().Done():
+				canceled.Store(true)
+			}
+			return
+		}
+		w.Header().Set("Content-Length", fmt.Sprint(len(data)))
+		_, _ = w.Write(data)
+	}
+	urlA := badPeer(t, peerAConf, serve)
+	urlB := badPeer(t, peerBConf, serve)
+
+	dst.replicaPoll = 20 * time.Millisecond
+	dst.replicaLocalWait = 5 * time.Second
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		dst.runReplicas(ctx)
+	}()
+
+	srcA := api.BlobSource{Agent: peerAID, URL: urlA + digest, Tier: "ssd", Mode: "shared", LoadPct: 0}
+	srcB := api.BlobSource{Agent: peerBID, URL: urlB + digest, Tier: "ssd", Mode: "shared", LoadPct: 10}
+	dst.SetReplicas([]api.ReplicaSpec{
+		{Digest: digest, Size: int64(len(data)), Sources: []api.BlobSource{srcA, srcB}},
+	})
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("replica pull did not start")
+	}
+
+	// Update only LoadPct and source ordering; the healthy in-flight pull must continue.
+	srcAChanged := srcA
+	srcAChanged.LoadPct = 25
+	srcBChanged := srcB
+	srcBChanged.LoadPct = 90
+	dst.SetReplicas([]api.ReplicaSpec{
+		{Digest: digest, Size: int64(len(data)), Sources: []api.BlobSource{srcBChanged, srcAChanged}},
+	})
+	time.Sleep(80 * time.Millisecond)
+	if canceled.Load() {
+		t.Fatal("in-flight replica was canceled when only LoadPct and source order changed")
+	}
+	close(release)
+	waitForBlob(t, dst.blobs, digest, data)
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("replica attempts = %d, want 1", got)
+	}
+
+	// Real source changes (e.g. Tier) must still cancel an in-flight pull.
+	data2 := randomBytes((128 << 10) + 1)
+	digest2 := digestOf(data2)
+	started2 := make(chan struct{})
+	aborted2 := make(chan struct{})
+	slowURL := badPeer(t, peerAConf, func(w http.ResponseWriter, r *http.Request) {
+		close(started2)
+		w.Header().Set("Content-Length", fmt.Sprint(len(data2)))
+		_, _ = w.Write(data2[:1024])
+		_ = http.NewResponseController(w).Flush()
+		select {
+		case <-r.Context().Done():
+			close(aborted2)
+		case <-time.After(5 * time.Second):
+		}
+	})
+	dst.SetReplicas([]api.ReplicaSpec{
+		{Digest: digest2, Size: int64(len(data2)), Sources: []api.BlobSource{{Agent: peerAID, URL: slowURL + digest2, Tier: "hdd"}}},
+	})
+	select {
+	case <-started2:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second replica pull did not start")
+	}
+	dst.SetReplicas([]api.ReplicaSpec{
+		{Digest: digest2, Size: int64(len(data2)), Sources: []api.BlobSource{{Agent: peerAID, URL: slowURL + digest2, Tier: "ssd"}}},
+	})
+	select {
+	case <-aborted2:
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight replica was not canceled on real Tier change")
+	}
+	cancel()
+	<-done
+}
+
 func waitForBlob(t *testing.T, s *blob.Store, digest string, want []byte) {
 	t.Helper()
 	waitUntil(t, 5*time.Second, "blob "+digest, func() bool {

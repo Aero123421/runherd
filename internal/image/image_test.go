@@ -3067,3 +3067,73 @@ func TestImportStartupOrderRecovery(t *testing.T) {
 		}
 	})
 }
+
+func TestWantIgnoresSourceLoadPctAndOrder(t *testing.T) {
+	t.Parallel()
+	x := newMachine(t)
+	x.initManager()
+
+	srcA := api.BlobSource{Agent: "a", URL: "https://10.0.1.1:7444/peer/v1/blobs/d", Tier: "ssd", Mode: "dedicated", SameSubnet: true, LoadPct: 5}
+	srcB := api.BlobSource{Agent: "b", URL: "https://10.0.1.2:7444/peer/v1/blobs/d", Tier: "ssd", Mode: "dedicated", SameSubnet: true, LoadPct: 10}
+	spec := api.ImageSpec{
+		Name:     "linux",
+		Platform: linuxX64,
+		Digest:   "sha256:" + strings.Repeat("a", 64),
+		Size:     100,
+		Sources:  []api.BlobSource{srcA, srcB},
+	}
+	x.Manager.Want(api.AgentSettings{SigningKey: "k1", Images: []api.ImageSpec{spec}})
+
+	// Seed active retry backoff and drain changed notification.
+	retryAt := time.Now().Add(5 * time.Minute)
+	x.Manager.mu.Lock()
+	img := x.Manager.state("linux")
+	img.fails = 3
+	img.retry = retryAt
+	img.phase = "failed"
+	img.message = "temporary failure"
+	x.Manager.mu.Unlock()
+	select {
+	case <-x.Manager.Changed():
+	default:
+	}
+
+	// Same sources with changed LoadPct and reversed order must not churn or reset backoff.
+	srcAChanged, srcBChanged := srcA, srcB
+	srcAChanged.LoadPct = 85
+	srcBChanged.LoadPct = 2
+	reordered := spec
+	reordered.Sources = []api.BlobSource{srcBChanged, srcAChanged}
+	x.Manager.Want(api.AgentSettings{SigningKey: "k1", Images: []api.ImageSpec{reordered}})
+
+	x.Manager.mu.Lock()
+	gotFails, gotRetry, gotPhase := img.fails, img.retry, img.phase
+	x.Manager.mu.Unlock()
+	if gotFails != 3 || !gotRetry.Equal(retryAt) || gotPhase != "failed" {
+		t.Fatalf("backoff reset on LoadPct/order change: fails=%d retry=%v phase=%q", gotFails, gotRetry, gotPhase)
+	}
+	select {
+	case <-x.Manager.Changed():
+		t.Fatal("Changed signaled on LoadPct/order-only source update")
+	default:
+	}
+
+	// Real source change must still reset backoff and signal Changed.
+	changed := spec
+	srcBReal := srcB
+	srcBReal.Tier = "hdd"
+	changed.Sources = []api.BlobSource{srcA, srcBReal}
+	x.Manager.Want(api.AgentSettings{SigningKey: "k1", Images: []api.ImageSpec{changed}})
+
+	x.Manager.mu.Lock()
+	gotFails, gotRetry, gotPhase = img.fails, img.retry, img.phase
+	x.Manager.mu.Unlock()
+	if gotFails != 0 || !gotRetry.IsZero() || gotPhase != "" {
+		t.Fatalf("expected backoff reset on real source change: fails=%d retry=%v phase=%q", gotFails, gotRetry, gotPhase)
+	}
+	select {
+	case <-x.Manager.Changed():
+	default:
+		t.Fatal("Changed not signaled on real source change")
+	}
+}

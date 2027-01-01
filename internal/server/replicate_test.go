@@ -358,6 +358,83 @@ func TestReplicaAffinityPrefersCacheHints(t *testing.T) {
 	})
 }
 
+func TestReplicaPlanStableAcrossSourceLoadChanges(t *testing.T) {
+	cacheTest(t, func(t *testing.T, s *cacheServer) {
+		tier := api.TierState{Kind: "ssd", Path: "/cache", Capacity: 100 << 20, Used: 10 << 20}
+		room := api.Resources{CPU: 8, MemoryMiB: 16 << 10, DiskGiB: 100}
+
+		sharedA := s.cacheMachine("shared-a", "https://10.0.1.10:7444")
+		sharedA.state.State.Room = room
+		sharedA.setMode("shared", tier)
+
+		sharedB := s.cacheMachine("shared-b", "https://10.0.1.11:7444")
+		sharedB.state.State.Room = room
+		sharedB.setMode("shared", tier)
+
+		ded := s.cacheMachine("ded", "https://10.0.1.20:7444")
+		ded.state.State.Room = room
+		ded.setMode("dedicated", tier)
+
+		payload := []byte("load-stable-replica-payload")
+		digest := saveEntryOn(t, s, sharedA, "k-load", payload)
+		if err := s.db.PutInventory(t.Context(), sharedB.id, api.InventoryRequest{
+			Blobs: []api.BlobState{{Digest: digest, Size: int64(len(payload)), Tier: "ssd"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		now := time.Now()
+		s.cache.planReplicas(t.Context(), s.Server, now)
+		beforePtr := s.cache.replicas.Load()
+		beforeSpecs := s.cache.replicasFor(ded.id)
+		if len(beforeSpecs) != 1 || len(beforeSpecs[0].Sources) != 2 {
+			t.Fatalf("unexpected initial replica plan: %+v", beforeSpecs)
+		}
+		for _, src := range beforeSpecs[0].Sources {
+			if src.LoadPct != 0 {
+				t.Fatalf("expected LoadPct=0 in durable ReplicaSpec, got %+v", beforeSpecs[0].Sources)
+			}
+		}
+
+		// Increase CPU load on sharedA (both running instance and Building).
+		if _, err := s.fleet.Launch(t.Context(), fleet.Launch{
+			Purpose:    api.PurposeGitHub,
+			Size:       "runherd-linux",
+			ScaleSetID: "ss-1",
+			Prefer:     []string{sharedA.id},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		sharedA.state.State.Building = api.Resources{CPU: 2}
+		sharedA.sync()
+
+		// Lookup path (cacheReachable) must still rank dynamically by LoadPct.
+		lookupSources, local, err := s.cacheSources(t.Context(), s.fleet.Machines(), s.fleet.Agent(ded.id), digest)
+		if err != nil || local || len(lookupSources) != 2 {
+			t.Fatalf("cacheSources: local=%v sources=%+v err=%v", local, lookupSources, err)
+		}
+		if lookupSources[0].Agent != sharedB.id || lookupSources[1].Agent != sharedA.id || lookupSources[1].LoadPct <= lookupSources[0].LoadPct {
+			t.Fatalf("expected dynamic lookup ranking shared-b ahead of busy shared-a, got %+v", lookupSources)
+		}
+
+		// Re-plan replicas: view pointer, ordering, and LoadPct must remain unchanged.
+		s.cache.planReplicas(t.Context(), s.Server, now.Add(15*time.Second))
+		afterPtr := s.cache.replicas.Load()
+		if afterPtr != beforePtr {
+			t.Fatalf("replica plan pointer churned on holder CPU load change: before=%+v after=%+v", beforeSpecs, s.cache.replicasFor(ded.id))
+		}
+		afterSpecs := s.cache.replicasFor(ded.id)
+		if afterSpecs[0].Sources[0].Agent != beforeSpecs[0].Sources[0].Agent || afterSpecs[0].Sources[1].Agent != beforeSpecs[0].Sources[1].Agent {
+			t.Fatalf("replica source order changed on load change: before=%+v after=%+v", beforeSpecs[0].Sources, afterSpecs[0].Sources)
+		}
+		for _, src := range afterSpecs[0].Sources {
+			if src.LoadPct != 0 {
+				t.Fatalf("expected LoadPct=0 after load change, got %+v", afterSpecs[0].Sources)
+			}
+		}
+	})
+}
+
 func jsonHasKey(b []byte, key string) bool {
 	var m map[string]any
 	if err := json.Unmarshal(b, &m); err != nil {

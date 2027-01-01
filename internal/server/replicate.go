@@ -178,6 +178,10 @@ func (p *cachePart) planReplicas(ctx context.Context, s *Server, now time.Time) 
 		if len(sharedHolders) == 0 {
 			continue
 		}
+		// Keep durable replica plans independent of volatile CPU load.
+		for i := range sources {
+			sources[i].LoadPct = 0
+		}
 		sortReplicaSources(sources, onlineSharedSet)
 
 		var targetID string
