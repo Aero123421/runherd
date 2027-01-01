@@ -327,7 +327,15 @@ func TestGuestConnsCloseOnVMEnd(t *testing.T) {
 		_ = a.serveGuests(ctx, l)
 		close(done)
 	}()
-	defer func() { cancel(); <-done }()
+	defer func() {
+		cancel()
+		<-done
+		// /exited queues a background save that can outlive the HTTP server.
+		// Flush it before TempDir removes the VM records.
+		if err := a.persist(vmB, false); err != nil {
+			t.Errorf("save VM B exit: %v", err)
+		}
+	}()
 
 	// Open a long-poll request for VM A.
 	pollErr := make(chan error, 1)
