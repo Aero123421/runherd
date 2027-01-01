@@ -17,20 +17,22 @@ rm_bin=/bin/rm
 recovery_dir=
 recovery_backup=
 pending_file=
-prev_server=no
-prev_agent=no
 need_server=no
 need_agent=no
 pending_server=no
 pending_agent=no
 
+as_target() {
+	if [ -n "$sudo" ]; then
+		"$sudo" "$@"
+	else
+		"$@"
+	fi
+}
+
 cleanup() {
 	if [ -n "$staged_dir" ]; then
-		if [ -n "$sudo" ]; then
-			"$sudo" "$rm_bin" -rf -- "$staged_dir" 2>/dev/null || true
-		else
-			"$rm_bin" -rf -- "$staged_dir" 2>/dev/null || true
-		fi
+		as_target "$rm_bin" -rf -- "$staged_dir" 2>/dev/null || true
 		staged_dir=
 	fi
 	if [ -n "$tmp" ]; then
@@ -100,163 +102,174 @@ is_sha256() {
 }
 
 sha256_file() {
-	if [ -n "$1" ]; then
+	if [ "$1" = target ]; then
 		if [ -n "$sha256sum_bin" ]; then
-			"$1" "$sha256sum_bin" -- "$2"
+			as_target "$sha256sum_bin" -- "$2"
 		else
-			"$1" "$shasum_bin" -a 256 -- "$2"
+			as_target "$shasum_bin" -a 256 -- "$2"
 		fi
+	elif [ -n "$sha256sum_bin" ]; then
+		"$sha256sum_bin" -- "$2"
 	else
-		if [ -n "$sha256sum_bin" ]; then
-			"$sha256sum_bin" -- "$2"
-		else
-			"$shasum_bin" -a 256 -- "$2"
-		fi
+		"$shasum_bin" -a 256 -- "$2"
 	fi
 }
 
-check_recovery_dir() {
-	if [ -n "$sudo" ]; then
-		"$sudo" /bin/sh -c '
-			[ ! -e "$1" ] && [ ! -L "$1" ] && exit 0
-			[ -d "$1" ] && [ ! -L "$1" ]
-		' _ "$recovery_dir"
-	else
-		{ [ ! -e "$recovery_dir" ] && [ ! -L "$recovery_dir" ]; } ||
-			{ [ -d "$recovery_dir" ] && [ ! -L "$recovery_dir" ]; }
-	fi
+# Validates recovery_dir, runherd.old, and pending early without globbing.
+# Prints zero or more of: server, agent, stale.
+read_and_validate_recovery() {
+	as_target /bin/sh -c '
+		d=$1; b=$2; p=$3
+		if [ -L "$d" ] || { [ -e "$d" ] && [ ! -d "$d" ]; }; then
+			echo "$d exists and is not a regular directory." >&2
+			exit 1
+		fi
+		if [ -d "$d" ] && { [ ! -r "$d" ] || [ ! -w "$d" ] || [ ! -x "$d" ]; }; then
+			echo "$d is not accessible." >&2
+			exit 1
+		fi
+		if [ -L "$b" ] || { [ -e "$b" ] && [ ! -f "$b" ]; }; then
+			echo "$b exists and is not a regular file." >&2
+			exit 1
+		fi
+		if [ -f "$b" ] && [ ! -r "$b" ]; then
+			echo "$b is not readable." >&2
+			exit 1
+		fi
+		if [ -L "$p" ] || { [ -e "$p" ] && [ ! -f "$p" ]; }; then
+			echo "$p exists and is not a regular file." >&2
+			exit 1
+		fi
+		sv=no
+		ag=no
+		if [ -f "$p" ]; then
+			if [ ! -r "$p" ]; then
+				echo "$p is not readable." >&2
+				exit 1
+			fi
+			while IFS= read -r line || [ -n "$line" ]; do
+				case $line in
+				server) sv=yes ;;
+				agent) ag=yes ;;
+				"") ;;
+				*)
+					echo "Invalid service entry in $p; inspect $d before retrying." >&2
+					exit 1
+					;;
+				esac
+			done <"$p"
+		fi
+		if [ "$sv" = yes ] || [ "$ag" = yes ]; then
+			[ "$sv" = no ] || printf "server\n"
+			[ "$ag" = no ] || printf "agent\n"
+		elif [ -f "$b" ] || [ -f "$p" ]; then
+			printf "stale\n"
+		fi
+	' _ "$recovery_dir" "$recovery_backup" "$pending_file"
 }
 
 ensure_recovery_dir() {
-	if [ -n "$sudo" ]; then
-		"$sudo" /bin/sh -c '
-			umask 077
-			mkdir_b=$1; chmod_b=$2; d=$3
-			if [ -L "$d" ] || { [ -e "$d" ] && [ ! -d "$d" ]; }; then
-				exit 1
-			fi
-			[ -d "$d" ] || "$mkdir_b" -- "$d" || exit 1
-			"$chmod_b" 0700 -- "$d"
-		' _ "$mkdir_bin" "$chmod_bin" "$recovery_dir"
-	else
-		if [ -L "$recovery_dir" ] || { [ -e "$recovery_dir" ] && [ ! -d "$recovery_dir" ]; }; then
-			return 1
+	as_target /bin/sh -c '
+		umask 077
+		mkdir_b=$1; chmod_b=$2; d=$3
+		if [ -L "$d" ] || { [ -e "$d" ] && [ ! -d "$d" ]; }; then
+			exit 1
 		fi
-		if [ ! -d "$recovery_dir" ]; then
-			(umask 077 && "$mkdir_bin" -- "$recovery_dir") || return 1
+		if [ ! -d "$d" ]; then
+			"$mkdir_b" -- "$d" || exit 1
+			"$chmod_b" 0700 -- "$d" || exit 1
+		elif [ ! -r "$d" ] || [ ! -w "$d" ] || [ ! -x "$d" ]; then
+			exit 1
 		fi
-		"$chmod_bin" 0700 -- "$recovery_dir"
-	fi
+	' _ "$mkdir_bin" "$chmod_bin" "$recovery_dir"
 }
 
 has_recovery_backup() {
-	if [ -n "$sudo" ]; then
-		"$sudo" /bin/sh -c '[ -f "$1" ] && [ ! -L "$1" ]' _ "$recovery_backup"
-	else
-		[ -f "$recovery_backup" ] && [ ! -L "$recovery_backup" ]
-	fi
+	as_target /bin/sh -c '[ -f "$1" ] && [ ! -L "$1" ]' _ "$recovery_backup"
 }
 
+# Stages runherd.old atomically via a private mktemp file. Preserves an
+# existing backup only when valid pending restart state existed before this run.
 save_recovery_backup() {
-	src=$1
-	if [ -n "$sudo" ]; then
-		"$sudo" /bin/sh -c '
-			mv_b=$1; s=$2; dst=$3
-			if [ -f "$dst" ] && [ ! -L "$dst" ]; then
-				exit 0
-			fi
-			if [ -L "$dst" ] || [ -e "$dst" ]; then
-				exit 1
-			fi
-			"$mv_b" -f -- "$s" "$dst"
-		' _ "$mv_bin" "$src" "$recovery_backup"
-	else
-		if [ -f "$recovery_backup" ] && [ ! -L "$recovery_backup" ]; then
-			return 0
+	as_target /bin/sh -c '
+		umask 077
+		ln_b=$1; cp_b=$2; mv_b=$3; rm_b=$4; mktemp_b=$5
+		d=$6; s=$7; dst=$8; keep=$9
+		if [ -L "$d" ] || [ ! -d "$d" ]; then
+			exit 1
 		fi
-		if [ -L "$recovery_backup" ] || [ -e "$recovery_backup" ]; then
-			return 1
+		if [ -L "$dst" ] || { [ -e "$dst" ] && [ ! -f "$dst" ]; }; then
+			exit 1
 		fi
-		"$mv_bin" -f -- "$src" "$recovery_backup"
-	fi
-}
-
-read_pending() {
-	if [ -n "$sudo" ]; then
-		"$sudo" /bin/sh -c '
-			p=$1
-			if [ -L "$p" ] || { [ -e "$p" ] && [ ! -f "$p" ]; }; then
-				exit 1
-			fi
-			[ -f "$p" ] || exit 0
-			while IFS= read -r line || [ -n "$line" ]; do
-				printf "%s\n" "$line"
-			done < "$p"
-		' _ "$pending_file"
-	else
-		if [ -L "$pending_file" ] || { [ -e "$pending_file" ] && [ ! -f "$pending_file" ]; }; then
-			return 1
+		if [ "$keep" = yes ] && [ -f "$dst" ] && [ ! -L "$dst" ]; then
+			exit 0
 		fi
-		[ -f "$pending_file" ] || return 0
-		while IFS= read -r line || [ -n "$line" ]; do
-			printf '%s\n' "$line"
-		done < "$pending_file"
-	fi
+		tmpf=$("$mktemp_b" "$d/.runherd-old.XXXXXXXXXX") || exit 1
+		trap '\''"$rm_b" -f -- "$tmpf" 2>/dev/null || true'\'' EXIT
+		trap '\''"$rm_b" -f -- "$tmpf" 2>/dev/null || true; trap - EXIT; exit 1'\'' INT TERM HUP
+		if ! "$ln_b" -f -- "$s" "$tmpf" 2>/dev/null; then
+			"$cp_b" -p -- "$s" "$tmpf" || exit 1
+		fi
+		"$mv_b" -f -- "$tmpf" "$dst" || exit 1
+		trap - EXIT INT TERM HUP
+	' _ "$ln_bin" "$cp_bin" "$mv_bin" "$rm_bin" "$mktemp_bin" "$recovery_dir" "$1" "$recovery_backup" "$2"
 }
 
 write_pending() {
-	if [ -n "$sudo" ]; then
-		"$sudo" /bin/sh -c '
-			umask 077
-			mv_b=$1; p=$2; shift 2
-			if [ -L "$p" ] || { [ -e "$p" ] && [ ! -f "$p" ]; }; then
-				exit 1
-			fi
-			tmpf=$p.tmp.$$
-			: > "$tmpf" || exit 1
-			if [ "$#" -gt 0 ]; then
-				for item in "$@"; do
-					printf "%s\n" "$item" >> "$tmpf" || exit 1
-				done
-			fi
-			"$mv_b" -f -- "$tmpf" "$p"
-		' _ "$mv_bin" "$pending_file" "$@"
-	else
-		if [ -L "$pending_file" ] || { [ -e "$pending_file" ] && [ ! -f "$pending_file" ]; }; then
-			return 1
+	as_target /bin/sh -c '
+		umask 077
+		mv_b=$1; rm_b=$2; mktemp_b=$3; d=$4; p=$5
+		shift 5
+		if [ -L "$d" ] || [ ! -d "$d" ]; then
+			exit 1
 		fi
-		(
-			umask 077
-			tmpf=$pending_file.tmp.$$
-			: > "$tmpf" || exit 1
-			if [ "$#" -gt 0 ]; then
-				for item in "$@"; do
-					printf '%s\n' "$item" >> "$tmpf" || exit 1
-				done
-			fi
-			"$mv_bin" -f -- "$tmpf" "$pending_file"
-		)
-	fi
+		if [ -L "$p" ] || { [ -e "$p" ] && [ ! -f "$p" ]; }; then
+			exit 1
+		fi
+		tmpf=$("$mktemp_b" "$d/.runherd-pending.XXXXXXXXXX") || exit 1
+		trap '\''"$rm_b" -f -- "$tmpf" 2>/dev/null || true'\'' EXIT
+		trap '\''"$rm_b" -f -- "$tmpf" 2>/dev/null || true; trap - EXIT; exit 1'\'' INT TERM HUP
+		for item in "$@"; do
+			printf "%s\n" "$item" >>"$tmpf" || exit 1
+		done
+		"$mv_b" -f -- "$tmpf" "$p" || exit 1
+		trap - EXIT INT TERM HUP
+	' _ "$mv_bin" "$rm_bin" "$mktemp_bin" "$recovery_dir" "$pending_file" "$@"
 }
 
 persist_pending() {
-	if [ "$pending_server" = yes ] && [ "$pending_agent" = yes ]; then
-		write_pending server agent
-	elif [ "$pending_server" = yes ]; then
-		write_pending server
-	elif [ "$pending_agent" = yes ]; then
-		write_pending agent
-	else
-		write_pending
-	fi
+	set --
+	[ "$pending_server" = no ] || set -- "$@" server
+	[ "$pending_agent" = no ] || set -- "$@" agent
+	write_pending "$@"
 }
 
-remove_recovery_dir() {
-	if [ -n "$sudo" ]; then
-		"$sudo" "$rm_bin" -rf -- "$recovery_dir"
-	else
-		"$rm_bin" -rf -- "$recovery_dir"
-	fi
+# Removes only installer-owned regular files and rmdirs recovery_dir if empty,
+# never deleting unrelated entries recursively.
+remove_recovery_artifacts() {
+	as_target /bin/sh -c '
+		rm_b=$1; rmdir_b=$2; d=$3; b=$4; p=$5
+		if [ ! -e "$d" ] && [ ! -L "$d" ]; then
+			exit 0
+		fi
+		if [ -L "$d" ] || [ ! -d "$d" ]; then
+			exit 1
+		fi
+		rc=0
+		for f in "$b" "$p"; do
+			if [ -L "$f" ] || { [ -e "$f" ] && [ ! -f "$f" ]; }; then
+				rc=1
+			elif [ -f "$f" ]; then
+				"$rm_b" -f -- "$f" || rc=1
+			fi
+		done
+		if [ "$rc" -eq 0 ]; then
+			if ! "$rmdir_b" -- "$d" 2>/dev/null && [ -e "$d" ]; then
+				echo "Note: kept non-empty $d (unrelated files preserved)." >&2
+			fi
+		fi
+		exit "$rc"
+	' _ "$rm_bin" "$rmdir_bin" "$recovery_dir" "$recovery_backup" "$pending_file"
 }
 
 service_label() {
@@ -267,32 +280,39 @@ service_label() {
 	fi
 }
 
+append_list() {
+	if [ -n "$1" ]; then
+		printf '%s, %s\n' "$1" "$2"
+	else
+		printf '%s\n' "$2"
+	fi
+}
+
 report_recovery_state() {
 	failed_part=$1
-	reason=$2
-	echo "$reason" >&2
+	echo "$2" >&2
 	unrecovered=
+	deferred=
 	for p in server agent; do
 		is_pend=no
+		is_need=no
 		case $p in
-		server) is_pend=$pending_server ;;
-		agent) is_pend=$pending_agent ;;
+		server) is_pend=$pending_server; is_need=$need_server ;;
+		agent) is_pend=$pending_agent; is_need=$need_agent ;;
 		esac
-		[ "$is_pend" = yes ] || continue
 		lbl=$(service_label "$p")
 		if [ "$p" = "$failed_part" ]; then
-			note="$lbl (restart failed)"
-		else
-			note="$lbl (not restarted yet)"
-		fi
-		if [ -n "$unrecovered" ]; then
-			unrecovered="$unrecovered, $note"
-		else
-			unrecovered=$note
+			unrecovered=$(append_list "$unrecovered" "$lbl (restart failed)")
+		elif [ "$is_pend" = yes ]; then
+			unrecovered=$(append_list "$unrecovered" "$lbl (not restarted yet)")
+		elif [ "$is_need" = yes ]; then
+			unrecovered=$(append_list "$unrecovered" "$lbl (not restarted yet)")
+			deferred=$(append_list "$deferred" "$lbl")
 		fi
 	done
-	if [ -n "$unrecovered" ]; then
-		echo "Unrecovered service(s): $unrecovered." >&2
+	[ -z "$unrecovered" ] || echo "Unrecovered service(s): $unrecovered." >&2
+	if [ -n "$deferred" ]; then
+		echo "Deferred service(s) were not marked pending: $deferred. Stopping them intentionally before retrying leaves them stopped." >&2
 	fi
 	if has_recovery_backup; then
 		echo "The previous binary recovery copy was kept at $recovery_backup." >&2
@@ -328,6 +348,7 @@ main() {
 	umask 022 # what this makes is for everybody
 
 	rm_bin=$(find_bin /bin/rm /usr/bin/rm) || fail "rm is not installed."
+	rmdir_bin=$(find_bin /bin/rmdir /usr/bin/rmdir) || fail "rmdir is not installed."
 	uname_bin=$(find_bin /usr/bin/uname /bin/uname) || fail "uname is not installed."
 	id_bin=$(find_bin /usr/bin/id /bin/id) || fail "id is not installed."
 	dirname_bin=$(find_bin /usr/bin/dirname /bin/dirname) || fail "dirname is not installed."
@@ -406,7 +427,7 @@ main() {
 	if [ ! -f "$tmp/$file" ] || [ -L "$tmp/$file" ] || [ ! -s "$tmp/$file" ]; then
 		fail "The download did not produce a regular non-empty file."
 	fi
-	have=$(sha256_file "" "$tmp/$file")
+	have=$(sha256_file user "$tmp/$file")
 	[ "${have%% *}" = "$want" ] || fail "The download is damaged: it does not have the expected checksum."
 
 	if [ -d "$dir/runherd" ]; then
@@ -416,115 +437,39 @@ main() {
 	recovery_dir=$dir/.runherd-recovery
 	recovery_backup=$recovery_dir/runherd.old
 	pending_file=$recovery_dir/pending
-	check_recovery_dir || fail "$recovery_dir exists and is not a regular directory."
 
-	# Validate any pending restart state from an earlier failed update before
-	# modifying the installed binary.
+	# Validate existing recovery directory, backup, and pending state early
+	# before staging or replacing the installed binary.
+	recovery_state=$(read_and_validate_recovery) || exit 1
 	prev_server=no
 	prev_agent=no
-	pending_text=$(read_pending) || fail "Could not read pending restart state at $pending_file."
-	if [ -n "$pending_text" ]; then
-		old_ifs=$IFS
-		IFS='
-'
-		for line in $pending_text; do
-			case $line in
-			server) prev_server=yes ;;
-			agent) prev_agent=yes ;;
-			"") ;;
-			*) fail "Invalid service entry in $pending_file; inspect $recovery_dir before retrying." ;;
-			esac
-		done
-		IFS=$old_ifs
+	has_stale_recovery=no
+	while IFS= read -r line; do
+		case $line in
+		server) prev_server=yes ;;
+		agent) prev_agent=yes ;;
+		stale) has_stale_recovery=yes ;;
+		"") ;;
+		esac
+	done <<EOF
+$recovery_state
+EOF
+	has_prev_pending=no
+	if [ "$prev_server" = yes ] || [ "$prev_agent" = yes ]; then
+		has_prev_pending=yes
 	fi
 
-	if [ -n "$sudo" ]; then
-		"$sudo" "$mkdir_bin" -p -- "$dir"
-		staged_dir=$("$sudo" "$mktemp_bin" -d "$dir/.runherd-stage.XXXXXXXXXX") || fail "Could not create a staging directory in $dir."
-		"$sudo" "$chmod_bin" 0700 -- "$staged_dir"
-	else
-		"$mkdir_bin" -p -- "$dir"
-		staged_dir=$("$mktemp_bin" -d "$dir/.runherd-stage.XXXXXXXXXX") || fail "Could not create a staging directory in $dir."
-		"$chmod_bin" 0700 -- "$staged_dir"
-	fi
-	staged=$staged_dir/runherd
-
-	if [ "$uid" = 0 ] || [ -n "$sudo" ]; then
-		if [ "$os" = Darwin ]; then
-			owner=0
-			group=0
-		else
-			owner=root
-			group=root
-		fi
-		if [ -n "$sudo" ]; then
-			"$sudo" "$install_bin" -o "$owner" -g "$group" -m 0755 -- "$tmp/$file" "$staged"
-			have_staged=$(sha256_file "$sudo" "$staged")
-		else
-			"$install_bin" -o "$owner" -g "$group" -m 0755 -- "$tmp/$file" "$staged"
-			have_staged=$(sha256_file "" "$staged")
-		fi
-	else
-		"$install_bin" -m 0755 -- "$tmp/$file" "$staged"
-		have_staged=$(sha256_file "" "$staged")
-	fi
-	[ "${have_staged%% *}" = "$want" ] || fail "The staged binary does not have the expected checksum."
-
-	updated=
-	backup=
-	[ ! -e "$dir/runherd" ] || updated=yes # who has it knows the first steps
-	if [ -f "$dir/runherd" ] && [ ! -L "$dir/runherd" ]; then
-		backup=$staged_dir/runherd.old
-		if [ -n "$sudo" ]; then
-			"$sudo" "$ln_bin" -- "$dir/runherd" "$backup" 2>/dev/null || "$sudo" "$cp_bin" -p -- "$dir/runherd" "$backup"
-		else
-			"$ln_bin" -- "$dir/runherd" "$backup" 2>/dev/null || "$cp_bin" -p -- "$dir/runherd" "$backup"
-		fi
-	fi
-	if [ -n "$sudo" ]; then
-		"$sudo" "$mv_bin" -f -- "$staged" "$dir/runherd"
-	else
-		"$mv_bin" -f -- "$staged" "$dir/runherd"
-	fi
-
-	if ! "$dir/runherd" version; then
-		if [ -n "$backup" ]; then
-			if [ -n "$sudo" ]; then
-				"$sudo" "$mv_bin" -f -- "$backup" "$dir/runherd" || fail "The downloaded binary failed to run and restoring the previous version failed."
-			else
-				"$mv_bin" -f -- "$backup" "$dir/runherd" || fail "The downloaded binary failed to run and restoring the previous version failed."
-			fi
-			fail "The downloaded binary failed to run; the previous version was kept."
-		fi
-		if [ -n "$sudo" ]; then
-			"$sudo" "$rm_bin" -f -- "$dir/runherd" || true
-		else
-			"$rm_bin" -f -- "$dir/runherd" || true
-		fi
-		fail "The downloaded binary failed to run; it was removed."
-	fi
-
-	# Red Hat's sudo does not look into /usr/local/bin.
-	if [ "$os" = Linux ] && [ "$dir" = /usr/local/bin ]; then
-		sudo_bin=$(find_bin /usr/bin/sudo /bin/sudo || true)
-		if [ -n "$sudo_bin" ] && ! "$sudo_bin" /bin/sh -c 'command -v runherd' >/dev/null; then
-			if [ "$uid" = 0 ]; then
-				"$ln_bin" -sf -- "$dir/runherd" /usr/bin/runherd || echo "With sudo, write $dir/runherd instead of runherd."
-			else
-				"$sudo_bin" "$ln_bin" -sf -- "$dir/runherd" /usr/bin/runherd || echo "With sudo, write $dir/runherd instead of runherd."
-			fi
-		fi
-	fi
-
+	# Determine active/pending services before replacing the binary so recovery
+	# backup and writable pending bookkeeping are in place first.
 	need_server=$prev_server
 	need_agent=$prev_agent
+	pending_server=$prev_server
+	pending_agent=$prev_agent
 	systemctl_bin=
 	launchctl_bin=
 	target_uid=$uid
 	mgr_missing=no
 
-	# Parts that run already go on with the new version. Running jobs do not notice.
-	# Restart via the system's service manager instead of executing $dir/runherd as root.
 	if [ "$os" = Linux ]; then
 		systemctl_bin=$(find_bin /usr/bin/systemctl /bin/systemctl || true)
 		if [ -n "$systemctl_bin" ]; then
@@ -536,7 +481,7 @@ main() {
 					esac
 				fi
 			done
-		elif [ "$prev_server" = yes ] || [ "$prev_agent" = yes ]; then
+		elif [ "$has_prev_pending" = yes ]; then
 			mgr_missing=yes
 		fi
 	else
@@ -556,26 +501,84 @@ main() {
 					esac
 				fi
 			done
-		elif [ "$prev_server" = yes ] || [ "$prev_agent" = yes ]; then
+		elif [ "$has_prev_pending" = yes ]; then
 			mgr_missing=yes
 		fi
 	fi
 
+	as_target "$mkdir_bin" -p -- "$dir"
+	staged_dir=$(as_target "$mktemp_bin" -d "$dir/.runherd-stage.XXXXXXXXXX") || fail "Could not create a staging directory in $dir."
+	as_target "$chmod_bin" 0700 -- "$staged_dir"
+	staged=$staged_dir/runherd
+
+	if [ "$uid" = 0 ] || [ -n "$sudo" ]; then
+		if [ "$os" = Darwin ]; then
+			owner=0
+			group=0
+		else
+			owner=root
+			group=root
+		fi
+		as_target "$install_bin" -o "$owner" -g "$group" -m 0755 -- "$tmp/$file" "$staged"
+		have_staged=$(sha256_file target "$staged")
+	else
+		"$install_bin" -m 0755 -- "$tmp/$file" "$staged"
+		have_staged=$(sha256_file user "$staged")
+	fi
+	[ "${have_staged%% *}" = "$want" ] || fail "The staged binary does not have the expected checksum."
+
+	updated=
+	backup=
+	[ ! -e "$dir/runherd" ] || updated=yes # who has it knows the first steps
+	if [ -f "$dir/runherd" ] && [ ! -L "$dir/runherd" ]; then
+		backup=$staged_dir/runherd.old
+		as_target "$ln_bin" -- "$dir/runherd" "$backup" 2>/dev/null || as_target "$cp_bin" -p -- "$dir/runherd" "$backup"
+	fi
+
+	# Ensure recovery backup staging and writable bookkeeping succeed BEFORE
+	# replacing the installed binary.
+	prepared_recovery=no
 	if [ "$need_server" = yes ] || [ "$need_agent" = yes ]; then
-		pending_server=$need_server
-		pending_agent=$need_agent
 		ensure_recovery_dir || fail "Could not prepare recovery directory $recovery_dir."
 		if [ -n "$backup" ]; then
-			save_recovery_backup "$backup" || fail "Could not preserve previous binary at $recovery_backup."
+			save_recovery_backup "$dir/runherd" "$has_prev_pending" || fail "Could not preserve previous binary at $recovery_backup."
 		fi
 		persist_pending || fail "Could not record pending service restarts at $pending_file."
+		prepared_recovery=yes
+	fi
 
-		# The recovery copy now lives in $recovery_dir, outside $staged_dir.
-		if [ -n "$sudo" ]; then
-			"$sudo" "$rm_bin" -rf -- "$staged_dir"
-		else
-			"$rm_bin" -rf -- "$staged_dir"
+	as_target "$mv_bin" -f -- "$staged" "$dir/runherd"
+
+	if ! "$dir/runherd" version; then
+		if [ -n "$backup" ]; then
+			as_target "$mv_bin" -f -- "$backup" "$dir/runherd" || fail "The downloaded binary failed to run and restoring the previous version failed."
+			if [ "$prepared_recovery" = yes ] && [ "$has_prev_pending" = no ]; then
+				remove_recovery_artifacts >/dev/null 2>&1 || true
+			fi
+			fail "The downloaded binary failed to run; the previous version was kept."
 		fi
+		as_target "$rm_bin" -f -- "$dir/runherd" || true
+		if [ "$prepared_recovery" = yes ] && [ "$has_prev_pending" = no ]; then
+			remove_recovery_artifacts >/dev/null 2>&1 || true
+		fi
+		fail "The downloaded binary failed to run; it was removed."
+	fi
+
+	# Red Hat's sudo does not look into /usr/local/bin.
+	if [ "$os" = Linux ] && [ "$dir" = /usr/local/bin ]; then
+		sudo_bin=$(find_bin /usr/bin/sudo /bin/sudo || true)
+		if [ -n "$sudo_bin" ] && ! "$sudo_bin" /bin/sh -c 'command -v runherd' >/dev/null; then
+			if [ "$uid" = 0 ]; then
+				"$ln_bin" -sf -- "$dir/runherd" /usr/bin/runherd || echo "With sudo, write $dir/runherd instead of runherd."
+			else
+				"$sudo_bin" "$ln_bin" -sf -- "$dir/runherd" /usr/bin/runherd || echo "With sudo, write $dir/runherd instead of runherd."
+			fi
+		fi
+	fi
+
+	if [ "$need_server" = yes ] || [ "$need_agent" = yes ]; then
+		# The recovery copy now lives in $recovery_dir; drop $staged_dir before restarting.
+		as_target "$rm_bin" -rf -- "$staged_dir"
 		staged_dir=
 
 		if [ "$mgr_missing" = yes ]; then
@@ -583,6 +586,8 @@ main() {
 			exit 1
 		fi
 
+		# Parts that run already go on with the new version. Running jobs do not notice.
+		# Restart via the system's service manager instead of executing $dir/runherd as root.
 		for part in server agent; do
 			is_need=no
 			case $part in
@@ -591,11 +596,27 @@ main() {
 			esac
 			[ "$is_need" = yes ] || continue
 
+			case $part in
+			server) pending_server=yes ;;
+			agent) pending_agent=yes ;;
+			esac
+			persist_pending || {
+				lbl=$(service_label "$part")
+				report_recovery_state "" "Could not record pending restart for $lbl at $pending_file."
+				exit 1
+			}
+
 			rc=0
 			if restart_service "$part"; then
 				case $part in
-				server) pending_server=no ;;
-				agent) pending_agent=no ;;
+				server)
+					pending_server=no
+					need_server=no
+					;;
+				agent)
+					pending_agent=no
+					need_agent=no
+					;;
 				esac
 				persist_pending || fail "Could not update pending restart state at $pending_file."
 				updated=yes
@@ -608,14 +629,9 @@ main() {
 			fi
 		done
 
-		remove_recovery_dir || echo "Warning: services restarted, but could not remove $recovery_dir." >&2
-	else
-		if [ -n "$sudo" ]; then
-			"$sudo" "$rm_bin" -rf -- "$staged_dir"
-		else
-			"$rm_bin" -rf -- "$staged_dir"
-		fi
-		staged_dir=
+		remove_recovery_artifacts || echo "Warning: services restarted, but could not clean up $recovery_dir." >&2
+	elif [ "$has_stale_recovery" = yes ]; then
+		remove_recovery_artifacts || echo "Warning: could not clean up stale recovery files in $recovery_dir." >&2
 	fi
 	[ -z "$updated" ] || return 0
 

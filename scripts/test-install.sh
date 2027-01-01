@@ -413,7 +413,7 @@ run_inst "$case_dir" || fail_test "partial retry failed"
 [ ! -e "$case_dir/install/.runherd-recovery" ] || fail_test "recovery dir left after partial retry"
 ok "linux server succeeds then agent fails keeps recovery copy and retries agent"
 
-# 10. Linux both active: server fails -> stops before restarting agent, both pending, retry restarts in order
+# 10. Linux both active: server fails -> stops before restarting agent, pending=server only, retry restarts in order
 make_fixture linux_both_server_fail Linux x86_64 0
 seed_installed "$case_dir" v1.0.0
 stage_release "$case_dir" runherd-linux-x64 v2.0.0
@@ -424,12 +424,13 @@ if run_inst "$case_dir"; then fail_test "server fail expected"; fi
 assert_file_not_contains "$case_dir/state/svc.log" "restart runherd-agent" "agent not restarted after server failure"
 assert_file_contains "$case_dir/state/stderr" "runherd-server (restart failed)" "stderr names failed server"
 assert_file_contains "$case_dir/state/stderr" "runherd-agent (not restarted yet)" "stderr names deferred agent"
-assert_eq "$(tr '\n' ' ' <"$case_dir/install/.runherd-recovery/pending")" "server agent " "both remain pending"
+assert_file_contains "$case_dir/state/stderr" "not marked pending: runherd-agent" "stderr explains deferred agent is not forced"
+assert_eq "$(cat "$case_dir/install/.runherd-recovery/pending")" "server" "only attempted server is recorded as pending"
 rm -f -- "$case_dir/state/runherd-server.fail_rc" "$case_dir/state/svc.log"
-run_inst "$case_dir" || fail_test "retry after both pending failed"
+run_inst "$case_dir" || fail_test "retry after server fail failed"
 assert_eq "$(grep 'restart ' "$case_dir/state/svc.log" | tr '\n' '|')" "systemctl restart runherd-server|systemctl restart runherd-agent|" "retry order server then agent"
 [ ! -e "$case_dir/install/.runherd-recovery" ] || fail_test "recovery dir left"
-ok "linux server failure defers agent and retry restarts server then agent"
+ok "linux server failure defers agent, marks only server pending, and retries in order"
 
 # 11. Signal TERM during restart keeps recovery copy and pending state
 make_fixture linux_term Linux x86_64 0
@@ -490,5 +491,211 @@ run_inst "$case_dir" || fail_test "darwin retry failed"
 [ ! -f "$case_dir/state/launchd.agent.loaded" ] || fail_test "darwin retry started unloaded agent"
 [ ! -e "$case_dir/install/.runherd-recovery" ] || fail_test "darwin retry left recovery dir"
 ok "macOS restart failure preserves recovery copy and retry cleans up"
+
+# 15. Both active, server fails before trying agent; operator stops agent intentionally -> retry leaves agent stopped
+make_fixture linux_operator_stops_agent Linux x86_64 0
+seed_installed "$case_dir" v1.0.0
+stage_release "$case_dir" runherd-linux-x64 v2.0.0
+: >"$case_dir/state/runherd-server.active"
+: >"$case_dir/state/runherd-agent.active"
+printf '35\n' >"$case_dir/state/runherd-server.fail_rc"
+if run_inst "$case_dir"; then fail_test "operator_stops_agent first run should fail"; fi
+assert_eq "$(cat "$case_dir/install/.runherd-recovery/pending")" "server" "only server pending before agent tried"
+assert_file_contains "$case_dir/state/stderr" "runherd-agent (not restarted yet)" "stderr warns on deferred agent"
+rm -f -- "$case_dir/state/runherd-agent.active" "$case_dir/state/runherd-server.fail_rc" "$case_dir/state/svc.log"
+run_inst "$case_dir" || fail_test "operator_stops_agent retry failed"
+assert_eq "$(grep 'restart ' "$case_dir/state/svc.log" | tr '\n' '|')" "systemctl restart runherd-server|" "retry restarted only server"
+[ -f "$case_dir/state/runherd-server.active" ] || fail_test "server not active after retry"
+[ ! -f "$case_dir/state/runherd-agent.active" ] || fail_test "intentionally stopped agent was restarted"
+[ ! -e "$case_dir/install/.runherd-recovery" ] || fail_test "recovery dir left after retry"
+ok "linux operator stopping deferred agent is respected on retry"
+
+# 16. Already pending server+agent are both preserved across retry failures and SIGTERM
+make_fixture linux_both_already_pending Linux x86_64 0
+seed_installed "$case_dir" v2.0.0
+stage_release "$case_dir" runherd-linux-x64 v2.0.0
+mkdir -p "$case_dir/install/.runherd-recovery"
+cat >"$case_dir/install/.runherd-recovery/runherd.old" <<'EOF'
+#!/bin/sh
+echo "runherd v1.0.0"
+exit 0
+EOF
+chmod 0755 "$case_dir/install/.runherd-recovery/runherd.old"
+printf 'server\nagent\n' >"$case_dir/install/.runherd-recovery/pending"
+printf '35\n' >"$case_dir/state/runherd-server.fail_rc"
+if run_inst "$case_dir"; then fail_test "already_pending server fail expected"; fi
+assert_eq "$(tr '\n' ' ' <"$case_dir/install/.runherd-recovery/pending")" "server agent " "both genuinely pending services preserved on fail"
+assert_file_not_contains "$case_dir/state/stderr" "not marked pending" "genuinely pending agent is not described as unrecorded"
+assert_eq "$("$case_dir/install/.runherd-recovery/runherd.old" version)" "runherd v1.0.0" "v1 recovery copy preserved"
+rm -f -- "$case_dir/state/runherd-server.fail_rc"
+: >"$case_dir/state/runherd-server.signal_term"
+if run_inst "$case_dir"; then fail_test "already_pending TERM expected"; fi
+assert_eq "$(tr '\n' ' ' <"$case_dir/install/.runherd-recovery/pending")" "server agent " "both genuinely pending services preserved on TERM"
+printf '35\n' >"$case_dir/state/runherd-agent.fail_rc"
+if run_inst "$case_dir"; then fail_test "already_pending agent fail expected"; fi
+assert_eq "$(cat "$case_dir/install/.runherd-recovery/pending")" "agent" "server cleared while agent remains pending"
+rm -f -- "$case_dir/state/runherd-agent.fail_rc"
+run_inst "$case_dir" || fail_test "already_pending final retry failed"
+[ -f "$case_dir/state/runherd-server.active" ] || fail_test "server not active"
+[ -f "$case_dir/state/runherd-agent.active" ] || fail_test "agent not active"
+[ ! -e "$case_dir/install/.runherd-recovery" ] || fail_test "recovery dir left"
+ok "linux genuinely pending server and agent preserved across failure and SIGTERM"
+
+# 17. Extra unrelated files and subdirectories in .runherd-recovery are preserved
+make_fixture linux_extra_file Linux x86_64 0
+seed_installed "$case_dir" v1.0.0
+stage_release "$case_dir" runherd-linux-x64 v2.0.0
+mkdir -p "$case_dir/install/.runherd-recovery/sub"
+printf 'keep me\n' >"$case_dir/install/.runherd-recovery/keep.txt"
+printf 'nested\n' >"$case_dir/install/.runherd-recovery/sub/nested.txt"
+: >"$case_dir/state/runherd-server.active"
+run_inst "$case_dir" || fail_test "linux_extra_file failed"
+assert_eq "$("$case_dir/install/runherd" version)" "runherd v2.0.0" "linux_extra_file version"
+assert_eq "$(cat "$case_dir/state/runherd-server.had_recovery")" "YES" "server restart saw recovery copy"
+[ ! -e "$case_dir/install/.runherd-recovery/runherd.old" ] || fail_test "runherd.old not removed"
+[ ! -e "$case_dir/install/.runherd-recovery/pending" ] || fail_test "pending not removed"
+assert_eq "$(cat "$case_dir/install/.runherd-recovery/keep.txt")" "keep me" "extra file preserved"
+assert_eq "$(cat "$case_dir/install/.runherd-recovery/sub/nested.txt")" "nested" "extra subdir file preserved"
+assert_file_contains "$case_dir/state/stderr" "unrelated files preserved" "stderr notes kept dir"
+ok "linux cleanup removes only installer files and preserves unrelated entries"
+
+# 18. Stale runherd.old with no valid pending state is replaced with freshly replaced version
+for mode in no_pending empty_pending; do
+	make_fixture "linux_stale_$mode" Linux x86_64 0
+	seed_installed "$case_dir" v1.0.0
+	stage_release "$case_dir" runherd-linux-x64 v2.0.0
+	mkdir -p "$case_dir/install/.runherd-recovery"
+	cat >"$case_dir/install/.runherd-recovery/runherd.old" <<'EOF'
+#!/bin/sh
+echo "runherd v0.9.0"
+exit 0
+EOF
+	chmod 0755 "$case_dir/install/.runherd-recovery/runherd.old"
+	[ "$mode" = no_pending ] || : >"$case_dir/install/.runherd-recovery/pending"
+	: >"$case_dir/state/runherd-server.active"
+	printf '35\n' >"$case_dir/state/runherd-server.fail_rc"
+	if run_inst "$case_dir"; then fail_test "stale_$mode restart fail expected"; fi
+	assert_eq "$("$case_dir/install/runherd" version)" "runherd v2.0.0" "stale_$mode no auto-downgrade"
+	assert_eq "$("$case_dir/install/.runherd-recovery/runherd.old" version)" "runherd v1.0.0" "stale_$mode replaced stale v0.9.0 with v1.0.0"
+	assert_eq "$(cat "$case_dir/install/.runherd-recovery/pending")" "server" "stale_$mode recorded pending server"
+	rm -f -- "$case_dir/state/runherd-server.fail_rc"
+	run_inst "$case_dir" || fail_test "stale_$mode retry failed"
+	[ ! -e "$case_dir/install/.runherd-recovery" ] || fail_test "stale_$mode recovery dir left"
+done
+ok "linux stale runherd.old without valid pending is replaced by current version"
+
+# 19. Stale runherd.old with stopped services is cleaned up without touching extra files
+make_fixture linux_stale_stopped Linux x86_64 0
+seed_installed "$case_dir" v1.0.0
+stage_release "$case_dir" runherd-linux-x64 v2.0.0
+mkdir -p "$case_dir/install/.runherd-recovery"
+cp "$case_dir/install/runherd" "$case_dir/install/.runherd-recovery/runherd.old"
+printf 'stay\n' >"$case_dir/install/.runherd-recovery/notes.txt"
+run_inst "$case_dir" || fail_test "linux_stale_stopped failed"
+assert_eq "$("$case_dir/install/runherd" version)" "runherd v2.0.0" "linux_stale_stopped version"
+[ ! -e "$case_dir/install/.runherd-recovery/runherd.old" ] || fail_test "stale runherd.old left"
+assert_eq "$(cat "$case_dir/install/.runherd-recovery/notes.txt")" "stay" "unrelated file preserved on stale cleanup"
+ok "linux stale runherd.old cleaned up when services stopped"
+
+# 20. Symlink (valid target or dangling) at runherd.old is refused before replacing binary
+for kind in target dangling; do
+	make_fixture "linux_symlink_backup_$kind" Linux x86_64 0
+	seed_installed "$case_dir" v1.0.0
+	stage_release "$case_dir" runherd-linux-x64 v2.0.0
+	mkdir -p "$case_dir/install/.runherd-recovery" "$case_dir/outside"
+	if [ "$kind" = target ]; then
+		printf 'outside\n' >"$case_dir/outside/orig"
+		ln -s "$case_dir/outside/orig" "$case_dir/install/.runherd-recovery/runherd.old"
+	else
+		ln -s "$case_dir/outside/missing" "$case_dir/install/.runherd-recovery/runherd.old"
+	fi
+	: >"$case_dir/state/runherd-server.active"
+	if run_inst "$case_dir"; then fail_test "symlink_backup_$kind should fail"; fi
+	assert_eq "$("$case_dir/install/runherd" version)" "runherd v1.0.0" "symlink_backup_$kind kept v1 intact"
+	[ ! -f "$case_dir/state/svc.log" ] || assert_file_not_contains "$case_dir/state/svc.log" "restart" "symlink_backup_$kind did not restart"
+	[ "$kind" != target ] || assert_eq "$(cat "$case_dir/outside/orig")" "outside" "symlink target untouched"
+done
+ok "linux refuses symlink recovery backup (target and dangling)"
+
+# 21. Symlink (valid target or dangling) at pending is refused before replacing binary
+for kind in target dangling; do
+	make_fixture "linux_symlink_pending_$kind" Linux x86_64 0
+	seed_installed "$case_dir" v1.0.0
+	stage_release "$case_dir" runherd-linux-x64 v2.0.0
+	mkdir -p "$case_dir/install/.runherd-recovery" "$case_dir/outside"
+	if [ "$kind" = target ]; then
+		printf 'server\n' >"$case_dir/outside/pending"
+		ln -s "$case_dir/outside/pending" "$case_dir/install/.runherd-recovery/pending"
+	else
+		ln -s "$case_dir/outside/missing" "$case_dir/install/.runherd-recovery/pending"
+	fi
+	if run_inst "$case_dir"; then fail_test "symlink_pending_$kind should fail"; fi
+	assert_eq "$("$case_dir/install/runherd" version)" "runherd v1.0.0" "symlink_pending_$kind kept v1 intact"
+done
+ok "linux refuses symlink pending file (target and dangling)"
+
+# 22. Glob patterns in pending are rejected literally without pathname expansion
+for pat in '*' 'server*'; do
+	make_fixture linux_glob_pending Linux x86_64 0
+	seed_installed "$case_dir" v1.0.0
+	stage_release "$case_dir" runherd-linux-x64 v2.0.0
+	mkdir -p "$case_dir/install/.runherd-recovery" "$case_dir/cwd"
+	: >"$case_dir/cwd/server"
+	printf '%s\n' "$pat" >"$case_dir/install/.runherd-recovery/pending"
+	rc=0
+	(cd "$case_dir/cwd" && TMPDIR="$case_dir/tmp" RUNHERD_DIR="$case_dir/install" sh "$case_dir/install.sh") >"$case_dir/state/stdout" 2>"$case_dir/state/stderr" || rc=$?
+	[ "$rc" -ne 0 ] || fail_test "glob pending '$pat' should fail"
+	assert_eq "$("$case_dir/install/runherd" version)" "runherd v1.0.0" "glob pending kept v1 intact"
+	assert_file_contains "$case_dir/state/stderr" "Invalid service entry" "glob pending reported invalid entry"
+done
+ok "linux rejects glob patterns in pending without pathname expansion"
+
+# 23. Invalid or inaccessible recovery directory/backup fails before replacing binary
+make_fixture linux_dir_at_backup Linux x86_64 0
+seed_installed "$case_dir" v1.0.0
+stage_release "$case_dir" runherd-linux-x64 v2.0.0
+mkdir -p "$case_dir/install/.runherd-recovery/runherd.old"
+: >"$case_dir/state/runherd-server.active"
+if run_inst "$case_dir"; then fail_test "dir at runherd.old should fail"; fi
+assert_eq "$("$case_dir/install/runherd" version)" "runherd v1.0.0" "dir at runherd.old kept v1 intact"
+
+if [ "$(id -u)" -ne 0 ]; then
+	make_fixture linux_unwritable_recovery Linux x86_64 1000
+	seed_installed "$case_dir" v1.0.0
+	stage_release "$case_dir" runherd-linux-x64 v2.0.0
+	mkdir -p "$case_dir/install/.runherd-recovery"
+	chmod 0555 "$case_dir/install/.runherd-recovery"
+	: >"$case_dir/state/runherd-server.active"
+	rc=0
+	run_inst "$case_dir" || rc=$?
+	chmod 0700 "$case_dir/install/.runherd-recovery"
+	[ "$rc" -ne 0 ] || fail_test "unwritable recovery dir should fail"
+	assert_eq "$("$case_dir/install/runherd" version)" "runherd v1.0.0" "unwritable recovery dir kept v1 intact"
+
+	make_fixture linux_unreadable_backup Linux x86_64 1000
+	seed_installed "$case_dir" v1.0.0
+	stage_release "$case_dir" runherd-linux-x64 v2.0.0
+	mkdir -p "$case_dir/install/.runherd-recovery"
+	: >"$case_dir/install/.runherd-recovery/runherd.old"
+	chmod 0000 "$case_dir/install/.runherd-recovery/runherd.old"
+	rc=0
+	run_inst "$case_dir" || rc=$?
+	chmod 0600 "$case_dir/install/.runherd-recovery/runherd.old"
+	[ "$rc" -ne 0 ] || fail_test "unreadable backup should fail"
+	assert_eq "$("$case_dir/install/runherd" version)" "runherd v1.0.0" "unreadable backup kept v1 intact"
+fi
+ok "linux refuses invalid or inaccessible recovery dir and backup before replacing binary"
+
+# 24. SIGTERM during server restart when both active records only server pending
+make_fixture linux_term_both Linux x86_64 0
+seed_installed "$case_dir" v1.0.0
+stage_release "$case_dir" runherd-linux-x64 v2.0.0
+: >"$case_dir/state/runherd-server.active"
+: >"$case_dir/state/runherd-agent.active"
+: >"$case_dir/state/runherd-server.signal_term"
+if run_inst "$case_dir"; then fail_test "term_both should fail"; fi
+assert_eq "$("$case_dir/install/.runherd-recovery/runherd.old" version)" "runherd v1.0.0" "term_both preserved recovery copy"
+assert_eq "$(cat "$case_dir/install/.runherd-recovery/pending")" "server" "term_both recorded only attempted server"
+ok "linux SIGTERM during server restart with both active keeps only server pending"
 
 echo "PASS: $pass installer regression tests passed"
