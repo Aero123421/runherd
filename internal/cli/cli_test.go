@@ -220,7 +220,7 @@ func TestSizesOfSmallComputers(t *testing.T) {
 		"laptop": {15800, []api.Platform{linux}, "runherd-linux runherd-linux-small", "runherd-linux-large runherd-linux-medium"},
 	} {
 		most := hostinfo.Room(hostinfo.Info{CPUs: 8, MemoryMiB: tt.memory}, config.Limits{}, hostinfo.Disk{Total: 250 << 30, Free: 150 << 30})
-		fit, others := split(api.Facts{Backends: []api.BackendFacts{{Guests: tt.guests}}}, most, sizes)
+		fit, others := split(api.Facts{Backends: []api.BackendFacts{{Guests: tt.guests}}}, most, sizes, nil)
 		names := func(sizes []api.Size) string {
 			var out []string
 			for _, s := range sizes {
@@ -233,8 +233,33 @@ func TestSizesOfSmallComputers(t *testing.T) {
 		}
 	}
 	riscV := api.Facts{Backends: []api.BackendFacts{{Guests: []api.Platform{{OS: api.Linux, Arch: "riscv64"}}}}}
-	if fit, others := split(riscV, api.Resources{}, sizes); len(fit) > 0 || len(others) != len(sizes) {
+	if fit, others := split(riscV, api.Resources{}, sizes, nil); len(fit) > 0 || len(others) != len(sizes) {
 		t.Errorf("a machine that suits none of the sizes hears of %d, %d", len(fit), len(others))
+	}
+}
+
+func TestSplitGPUSizes(t *testing.T) {
+	linux := api.Platform{OS: api.Linux, Arch: "amd64"}
+	facts := api.Facts{Backends: []api.BackendFacts{{Guests: []api.Platform{linux}}}}
+	room := api.Resources{CPU: 4, MemoryMiB: 8192, DiskGiB: 1}
+	sizes := []api.Size{
+		{Name: "cpu", Platform: linux},
+		{Name: "any", Platform: linux, GPU: api.GPURequest{Count: 1}},
+		{Name: "rtx", Platform: linux, GPU: api.GPURequest{Class: "rtx", Count: 1}, Resources: api.Resources{DiskGiB: 32}},
+	}
+	for _, tc := range []struct {
+		gpus map[string]int
+		want int
+	}{{nil, 1}, {map[string]int{"other": 1}, 2}, {map[string]int{"rtx": 1}, 3}} {
+		fit, others := split(facts, room, sizes, tc.gpus)
+		if len(fit) != tc.want || len(others) != len(sizes)-tc.want {
+			t.Fatalf("GPUs %v: got fit %+v, others %+v", tc.gpus, fit, others)
+		}
+		for _, s := range others {
+			if !strings.Contains(s.Problem, "GPU") {
+				t.Errorf("missing GPU diagnostic for %+v", s)
+			}
+		}
 	}
 }
 

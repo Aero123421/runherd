@@ -480,7 +480,7 @@ func (c *cli) runPreflight(ctx context.Context, mode string, checkServer, checkA
 				most.DiskGiB = 1024 // avoid hiding RAM/CPU fit when disk couldn't be read
 			}
 			facts := api.Facts{Backends: []api.BackendFacts{{Guests: guests}}}
-			fit, others := split(facts, most, deps.defaultSizes())
+			fit, others := split(facts, most, deps.defaultSizes(), nil)
 			rep.Fit = fit
 			rep.Others = others
 			if len(fit) > 0 {

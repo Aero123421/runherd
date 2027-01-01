@@ -224,11 +224,11 @@ func TestAccess(t *testing.T) {
 	// A machine's certificate opens the machines' door only, a token only the
 	// people's one.
 	room := api.Resources{CPU: 8, MemoryMiB: 12 << 10, DiskGiB: 96}
-	if _, err := m.Do(t.Context(), http.MethodPost, "/agent/v1/sync", api.SyncRequest{Session: "a", Seq: 1, State: api.AgentState{Room: room}}, nil); err != nil {
+	if _, err := m.Do(t.Context(), http.MethodPost, "/agent/v1/sync", api.SyncRequest{Session: "a", Seq: 1, State: api.AgentState{Room: room, GPUs: map[string]int{"rtx": 1}}}, nil); err != nil {
 		t.Errorf("sync: %v", err)
 	}
 	var who api.WhoAmI
-	if _, err := m.Do(t.Context(), http.MethodGet, "/agent/v1/whoami", nil, &who); err != nil || who.Name != "one" || who.Room != room || len(who.Sizes) != len(s.cfg.Sizes) {
+	if _, err := m.Do(t.Context(), http.MethodGet, "/agent/v1/whoami", nil, &who); err != nil || who.Name != "one" || who.Room != room || who.GPUs["rtx"] != 1 || len(who.Sizes) != len(s.cfg.Sizes) {
 		t.Errorf("whoami = %+v, %v", who, err)
 	}
 	if _, err := s.person(api.RoleAdmin).Do(t.Context(), http.MethodPost, "/agent/v1/sync", api.SyncRequest{}, nil); !httpjson.IsCode(err, api.CodeUnauthorized) {

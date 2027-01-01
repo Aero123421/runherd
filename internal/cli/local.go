@@ -1133,13 +1133,13 @@ func fitting(ctx context.Context, l *agent.Link, facts api.Facts, most api.Resou
 		return nil, nil, err
 	}
 	most.DiskGiB = max(most.DiskGiB, who.Room.DiskGiB) // only the agent knows what its cache would give back
-	fit, others = split(facts, most, who.Sizes)
+	fit, others = split(facts, most, who.Sizes, who.GPUs)
 	return fit, others, nil
 }
 
 // split leaves out sizes for other systems, unless there are only such.
-func split(facts api.Facts, most api.Resources, sizes []api.Size) (fit, others []api.Size) {
-	m := &scheduler.Machine{Room: most}
+func split(facts api.Facts, most api.Resources, sizes []api.Size, gpus map[string]int) (fit, others []api.Size) {
+	m := &scheduler.Machine{Room: most, GPUs: gpus}
 	for _, b := range facts.Backends {
 		for _, p := range b.Guests {
 			m.Guests = append(m.Guests, scheduler.Guest{Platform: p})
@@ -1147,7 +1147,7 @@ func split(facts api.Facts, most api.Resources, sizes []api.Size) (fit, others [
 	}
 	var foreign []api.Size
 	for _, s := range sizes {
-		never, why := scheduler.Impossible(time.Now(), []*scheduler.Machine{m}, scheduler.Request{Platform: s.Platform, Resources: s.Resources})
+		never, why := scheduler.Impossible(time.Now(), []*scheduler.Machine{m}, scheduler.Request{Platform: s.Platform, Resources: s.Resources, GPU: s.GPU})
 		if !never {
 			fit = append(fit, s)
 			continue

@@ -31,7 +31,7 @@ func (s *Server) agentRoutes(mux *http.ServeMux) {
 		if err := s.db.CheckLead(r.Context()); err != nil {
 			return nil, err
 		}
-		return api.WhoAmI{Name: a.Name, Sizes: s.sizes(), Room: a.State.Room}, nil
+		return api.WhoAmI{Name: a.Name, Sizes: s.sizes(), Room: a.State.Room, GPUs: a.State.GPUs}, nil
 	}))
 	mux.Handle("POST /agent/v1/renew", s.forLeadAgents(s.renew))
 	mux.Handle("POST /agent/v1/sync", s.forLeadAgents(s.sync))

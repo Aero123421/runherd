@@ -286,8 +286,9 @@ type WhoAmI struct {
 
 	// Only for machines: what jobs may ask for, and what the machine has last said
 	// about its room for them.
-	Sizes []Size    `json:"sizes,omitempty"`
-	Room  Resources `json:"room,omitzero"`
+	Sizes []Size         `json:"sizes,omitempty"`
+	Room  Resources      `json:"room,omitzero"`
+	GPUs  map[string]int `json:"gpus,omitempty"`
 }
 
 // LeaderInfo describes the server that last claimed leadership on a shared
