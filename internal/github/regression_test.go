@@ -1736,6 +1736,160 @@ func TestArrangeDefersZeroRemoteDeleteForUnresolvedInstallation(t *testing.T) {
 	}
 }
 
+// While an installation is unresolved, arrange must not start
+// a leave worker (RemoteID > 0) or a rotated-source worker alongside a retained
+// worker for the same target and label; new targets without a retained worker
+// may still start.
+func TestArrangeDefersLeaveAndRotatedWorkerForUnresolvedInstallation(t *testing.T) {
+	t.Parallel()
+	const appURL = "https://github.example"
+	const instID = int64(10)
+
+	newFixture := func(t *testing.T, labels []string) (*Controller, *store.Store, *store.Target, *source) {
+		t.Helper()
+		db := storetest.Open(t)
+		ctx := t.Context()
+		log := slog.New(slog.NewTextHandler(io.Discard, nil))
+		box, err := secrets.Open(ctx, config.KeySource{File: filepath.Join(t.TempDir(), "master.key")}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := fleet.Open(ctx, db, box, fleet.Config{Sizes: sizes, Jobs: config.Jobs{MaxDuration: config.Duration(time.Hour), BootTimeout: config.Duration(5 * time.Minute)}}, log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tgtA, _, err := db.ResolveGitHubTarget(ctx, store.GitHubTargetInput{
+			Key: targetKey(appURL, true, 100), App: "app", Name: "ann/a", URL: appURL + "/ann/a", InstallationID: instID, NewID: "tgt_a",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Non-github target blocks resolving ann/block in the same installation.
+		if err := db.PutTarget(ctx, &store.Target{ID: "tgt_gl", Kind: "gitlab", Name: "block", URL: appURL + "/ann/block"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.PutScaleSet(ctx, &store.ScaleSet{ID: "set_a", TargetID: tgtA.ID, Label: "linux", RemoteID: 456}); err != nil {
+			t.Fatal(err)
+		}
+		s := &source{
+			app:     App{Name: "app", URL: appURL, ClientID: "Iv1.test", Signer: scaleset.JWTProviderFunc(func(context.Context) (string, error) { return "tok", nil })},
+			policy:  config.Policy{Labels: labels},
+			known:   true,
+			connect: make(chan struct{}, 1),
+			places: map[int64]*place{
+				instID: {
+					targetType: "User",
+					known:      true,
+					usable:     map[string]bool{"ann/a": true, "ann/block": true},
+					wanted:     []found{{100, "ann/a"}, {200, "ann/block"}},
+				},
+			},
+		}
+		c := &Controller{
+			DB: db, Box: box, Fleet: f, Sizes: sizes, Log: log,
+			HTTP: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return nil, context.Canceled
+			})},
+		}
+		c.init()
+		c.sources = []*source{s}
+		t.Cleanup(func() { c.stop(func(duty) bool { return true }) })
+		return c, db, tgtA, s
+	}
+
+	t.Run("RemoteID>0 leave worker deferred while old worker retained", func(t *testing.T) {
+		ctx := t.Context()
+		c, _, tgtA, s := newFixture(t, []string{"other"})
+		wCtx, wStop := context.WithCancel(ctx)
+		wDone := make(chan struct{})
+		oldDuty := duty{source: s, target: tgtA.ID, name: tgtA.Name, installation: instID, label: "linux"}
+		c.running[oldDuty] = &running{stop: wStop, done: wDone}
+		go func() {
+			defer close(wDone)
+			<-wCtx.Done()
+		}()
+
+		if err := c.arrange(ctx, []*store.Target{tgtA}); err == nil {
+			t.Fatal("expected unresolved target resolution error")
+		}
+		if c.running[oldDuty] == nil {
+			t.Fatal("retained worker was stopped despite unresolved installation")
+		}
+		leaveDuty := duty{source: s, target: tgtA.ID, name: tgtA.Name, installation: instID, label: "linux", leave: true}
+		if c.running[leaveDuty] != nil {
+			t.Fatal("leave worker started alongside retained worker during unresolved installation")
+		}
+
+		// Once resolved, old worker stops and leave worker starts.
+		s.places[instID].wanted = []found{{100, "ann/a"}}
+		if err := c.arrange(ctx, []*store.Target{tgtA}); err != nil {
+			t.Fatal(err)
+		}
+		if c.running[oldDuty] != nil {
+			t.Fatal("old worker was not stopped after installation resolved")
+		}
+		if c.running[leaveDuty] == nil {
+			t.Fatal("leave worker did not start after installation resolved")
+		}
+	})
+
+	t.Run("rotated source worker deferred while old source worker retained", func(t *testing.T) {
+		ctx := t.Context()
+		c, _, tgtA, s1 := newFixture(t, []string{"linux"})
+		s2 := &source{
+			app:     s1.app,
+			policy:  s1.policy,
+			known:   true,
+			connect: make(chan struct{}, 1),
+			places:  s1.places,
+		}
+		c.sources = []*source{s2}
+
+		wCtx, wStop := context.WithCancel(ctx)
+		wDone := make(chan struct{})
+		oldDuty := duty{source: s1, target: tgtA.ID, name: tgtA.Name, installation: instID, label: "linux"}
+		c.running[oldDuty] = &running{stop: wStop, done: wDone}
+		go func() {
+			defer close(wDone)
+			<-wCtx.Done()
+		}()
+
+		if err := c.arrange(ctx, []*store.Target{tgtA}); err == nil {
+			t.Fatal("expected unresolved target resolution error")
+		}
+		if c.running[oldDuty] == nil {
+			t.Fatal("retained old-source worker was stopped despite unresolved installation")
+		}
+		newDuty := duty{source: s2, target: tgtA.ID, name: tgtA.Name, installation: instID, label: "linux"}
+		if c.running[newDuty] != nil {
+			t.Fatal("new-source worker started alongside retained old-source worker during unresolved installation")
+		}
+
+		s2.places[instID].wanted = []found{{100, "ann/a"}}
+		if err := c.arrange(ctx, []*store.Target{tgtA}); err != nil {
+			t.Fatal(err)
+		}
+		if c.running[oldDuty] != nil {
+			t.Fatal("old-source worker was not stopped after resolution")
+		}
+		if c.running[newDuty] == nil {
+			t.Fatal("new-source worker did not start after resolution")
+		}
+	})
+
+	t.Run("non-leave target without retained worker still starts", func(t *testing.T) {
+		ctx := t.Context()
+		c, _, tgtA, s := newFixture(t, []string{"linux"})
+		if err := c.arrange(ctx, []*store.Target{tgtA}); err == nil {
+			t.Fatal("expected unresolved target resolution error")
+		}
+		wantDuty := duty{source: s, target: tgtA.ID, name: tgtA.Name, installation: instID, label: "linux"}
+		if c.running[wantDuty] == nil {
+			t.Fatal("expected non-leave worker without a retained sibling to start")
+		}
+	})
+}
+
 // Regression: zero-FinishTime stale completions for a pruned previous named
 // runner must not clobber a running attempt with a different known instance or
 // overwrite already completed jobs; same-message retry of Fleet.Finished still runs.

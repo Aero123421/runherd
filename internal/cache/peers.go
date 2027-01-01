@@ -34,6 +34,9 @@ const (
 	stallTimeout = 3 * time.Second
 	// maxTries is how often one transfer may begin or go on.
 	maxTries = 30
+	// maxSlowFails is how many consecutive slow windows a source may trigger
+	// before a transfer drops it.
+	maxSlowFails = 2
 
 	// maxPeerStreams keeps some of this machine's disks and network for itself.
 	maxPeerStreams = 32
@@ -55,6 +58,49 @@ const (
 	// before being pruned and having its idle connections closed.
 	peerTransportTTL = 2 * time.Minute
 )
+
+var (
+	// slowWindow is how much active Read time a peer stream may spend before
+	// checking that it delivered at least slowMinRate bytes/s. Counting only
+	// time spent inside Read avoids treating a paused consumer as a stalled peer.
+	slowWindow = 5 * time.Second
+	// slowMinRate is the minimum average delivery rate during active Read calls.
+	slowMinRate = int64(64 << 10)
+)
+
+type slowGuard struct {
+	readTime  time.Duration
+	readBytes int64
+}
+
+func (g *slowGuard) reset() {
+	g.readTime = 0
+	g.readBytes = 0
+}
+
+// record adds one active Read duration and byte count. When done is true, the
+// transfer has received all expected bytes so slowness is ignored. healthy is
+// true when a full window met slowMinRate and reset cleanly.
+func (g *slowGuard) record(elapsed time.Duration, n int, done bool) (healthy bool, err error) {
+	if done || slowWindow <= 0 || slowMinRate <= 0 {
+		return false, nil
+	}
+	if elapsed > 0 {
+		g.readTime += elapsed
+	}
+	g.readBytes += int64(n)
+	if g.readTime < slowWindow {
+		return false, nil
+	}
+	need := int64(float64(slowMinRate) * g.readTime.Seconds())
+	if g.readBytes >= need {
+		g.reset()
+		return true, nil
+	}
+	err = fmt.Errorf("too slow (%d bytes in %v)", g.readBytes, g.readTime.Round(time.Millisecond))
+	g.reset()
+	return false, err
+}
 
 type peerEntry struct {
 	tr       *peerTransport
@@ -194,7 +240,11 @@ type transfer struct {
 	bg      bool
 	fgDone  func()
 
-	agent string // who sends
+	agent     string // who sends
+	activeKey string // sourceKey of the active source
+	slow      slowGuard
+	slowFails map[string]int
+	lastErr   error
 
 	mu     sync.Mutex
 	closed bool
@@ -266,6 +316,8 @@ func (t *transfer) open() error {
 			err := t.ask(source)
 			if err == nil {
 				t.agent = source.Agent
+				t.activeKey = sourceKey(source)
+				t.slow.reset()
 				t.sources = append(append(next, t.sources...), source)
 				return nil
 			}
@@ -411,26 +463,49 @@ func (t *transfer) Read(p []byte) (int, error) {
 		}
 		if body == nil {
 			if again := t.open(); again != nil {
+				if t.lastErr != nil {
+					return 0, fmt.Errorf("%s stopped after %d of %d bytes: %w\n%w", t.agent, t.off, t.size, t.lastErr, again)
+				}
 				return 0, fmt.Errorf("%s stopped after %d of %d bytes: %w", t.agent, t.off, t.size, again)
 			}
 			continue
 		}
+		readStart := time.Now()
 		var stalled *time.Timer
 		if cancel != nil {
 			stalled = time.AfterFunc(stallTimeout, cancel)
 		}
 		n, err := body.Read(p)
+		readElapsed := time.Since(readStart)
 		if stalled != nil && !stalled.Stop() {
 			err = fmt.Errorf("nothing came for %v", stallTimeout)
 		}
 		t.off += int64(n)
-		if n > 0 {
-			return n, nil
+		var slowErr error
+		if t.ctx.Err() == nil && err == nil {
+			var healthy bool
+			healthy, slowErr = t.slow.record(readElapsed, n, t.off >= t.size)
+			if healthy && t.activeKey != "" {
+				delete(t.slowFails, t.activeKey)
+				t.lastErr = nil
+			}
 		}
-		if err == nil {
+		if slowErr != nil {
+			t.failSlow(slowErr)
+			_ = t.closeStream()
+			if n > 0 {
+				return n, nil
+			}
+			err = slowErr
+		} else if n > 0 {
+			return n, nil
+		} else if err == nil {
 			continue
 		}
-		_ = t.closeStream()
+		if slowErr == nil {
+			t.lastErr = err
+			_ = t.closeStream()
+		}
 		t.mu.Lock()
 		closed = t.closed
 		t.mu.Unlock()
@@ -450,7 +525,25 @@ func (t *transfer) Read(p []byte) (int, error) {
 	return 0, io.EOF
 }
 
+func (t *transfer) failSlow(err error) {
+	t.lastErr = err
+	if t.activeKey == "" {
+		return
+	}
+	if t.slowFails == nil {
+		t.slowFails = map[string]int{}
+	}
+	t.slowFails[t.activeKey]++
+	if t.slowFails[t.activeKey] >= maxSlowFails {
+		t.sources = slices.DeleteFunc(t.sources, func(s api.BlobSource) bool {
+			return sourceKey(s) == t.activeKey
+		})
+	}
+}
+
 func (t *transfer) closeStream() error {
+	t.slow.reset()
+	t.activeKey = ""
 	t.mu.Lock()
 	body, cancel := t.body, t.cancel
 	t.body, t.cancel = nil, nil

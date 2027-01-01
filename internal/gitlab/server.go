@@ -82,8 +82,11 @@ func (s *server) find(ctx context.Context, fn func(ctx context.Context, base str
 		attemptCtx, cancel := s.attemptContext(ctx, len(s.access.Servers)-n)
 		err := fn(attemptCtx, base)
 		cancel()
-		if e, ok := errors.AsType[*api.Error](err); err == nil || ok && e.Code != api.CodeNotLeader && e.Code != api.CodeUnavailable {
+		if err == nil {
 			s.best.Store(int32(at))
+			return nil
+		}
+		if e, ok := errors.AsType[*api.Error](err); ok && e.Code != api.CodeNotLeader && e.Code != api.CodeUnavailable && e.Code != api.CodeInternal {
 			return err
 		}
 		if ctx.Err() != nil {

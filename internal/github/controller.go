@@ -519,6 +519,12 @@ func (c *Controller) arrange(ctx context.Context, targets []*store.Target) error
 	}
 	for d, t := range duties {
 		if c.running[d] == nil {
+			// Mirror the toDelete defer for unresolved installations: never start
+			// a leave worker or a second worker (e.g. after source rotation) while
+			// an existing worker for the same target and label is retained.
+			if unresolved[instKey{d.source.app.Name, d.installation}] && (d.leave || c.hasWorker(d.target, d.label)) {
+				continue
+			}
 			errs = append(errs, c.start(ctx, d, t))
 		}
 	}
@@ -709,6 +715,15 @@ func (c *Controller) start(ctx context.Context, d duty, t store.Target) error {
 		w.run(ctx)
 	}()
 	return nil
+}
+
+func (c *Controller) hasWorker(target, label string) bool {
+	for d := range c.running {
+		if d.target == target && d.label == label {
+			return true
+		}
+	}
+	return false
 }
 
 // stop ends the workers that match and waits for them.

@@ -168,6 +168,118 @@ func TestFailoverNoDuplicateUnderConcurrentBestChange(t *testing.T) {
 	}
 }
 
+func TestFailoverRetriesCodeInternalAndKeepsBest(t *testing.T) {
+	t.Parallel()
+
+	t.Run("retries CodeInternal and updates best only on success", func(t *testing.T) {
+		s := newServer(pki.Access{Servers: []string{"https://s0", "https://s1"}})
+		var visited []string
+		err := s.find(t.Context(), func(_ context.Context, base string) error {
+			visited = append(visited, base)
+			if base == "https://s0" {
+				return httpjson.Errorf(api.CodeInternal, "boom")
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("find failed to fail over past CodeInternal: %v", err)
+		}
+		if want := []string{"https://s0", "https://s1"}; !slices.Equal(visited, want) {
+			t.Fatalf("visited %v, want %v", visited, want)
+		}
+		if got := s.best.Load(); got != 1 {
+			t.Fatalf("best = %d, want 1", got)
+		}
+
+		// Subsequent call starts at healthy server 1.
+		visited = nil
+		err = s.find(t.Context(), func(_ context.Context, base string) error {
+			visited = append(visited, base)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := []string{"https://s1"}; !slices.Equal(visited, want) {
+			t.Fatalf("visited %v, want %v", visited, want)
+		}
+
+		// Authoritative error stops failover without pinning best to the failing server.
+		s.best.Store(0)
+		visited = nil
+		err = s.find(t.Context(), func(_ context.Context, base string) error {
+			visited = append(visited, base)
+			if base == "https://s0" {
+				return httpjson.Errorf(api.CodeNotLeader, "standby")
+			}
+			return httpjson.Errorf(api.CodeNotFound, "missing")
+		})
+		if !httpjson.IsCode(err, api.CodeNotFound) {
+			t.Fatalf("err = %v, want CodeNotFound", err)
+		}
+		if got := s.best.Load(); got != 0 {
+			t.Fatalf("best = %d after authoritative error, want 0", got)
+		}
+
+		// All servers returning CodeInternal leaves best unchanged and preserves code.
+		s.best.Store(1)
+		visited = nil
+		err = s.find(t.Context(), func(_ context.Context, base string) error {
+			visited = append(visited, base)
+			return httpjson.Errorf(api.CodeInternal, "boom %s", base)
+		})
+		if !httpjson.IsCode(err, api.CodeInternal) {
+			t.Fatalf("err = %v, want CodeInternal", err)
+		}
+		if want := []string{"https://s1", "https://s0"}; !slices.Equal(visited, want) {
+			t.Fatalf("visited %v, want %v", visited, want)
+		}
+		if got := s.best.Load(); got != 1 {
+			t.Fatalf("best = %d after all-internal errors, want 1", got)
+		}
+	})
+
+	t.Run("dial fails over past unexpected 200 OK", func(t *testing.T) {
+		baseFake := newFake(t, 1)
+		baseTLS := baseFake.servers[0].TLS
+		bad := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		bad.TLS = baseTLS.Clone()
+		bad.Config.ErrorLog = hclog.NewNullLogger().StandardLogger(nil)
+		bad.StartTLS()
+		t.Cleanup(bad.Close)
+
+		baseFake.change(func() {
+			baseFake.vms["vm1"] = &api.GitLabInstance{ID: "vm1", State: api.InstanceRunning, Usable: true}
+		})
+		s := newServer(pki.Access{
+			Servers:     []string{bad.URL, baseFake.servers[0].URL},
+			Fingerprint: baseFake.access.Fingerprint,
+			Token:       baseFake.access.Token,
+		})
+		c, err := s.dial(t.Context(), "vm1")
+		if err != nil {
+			t.Fatalf("dial failed to fail over past unexpected 200 OK: %v", err)
+		}
+		defer c.Close()
+		if got := s.best.Load(); got != 1 {
+			t.Fatalf("best = %d, want 1", got)
+		}
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := io.WriteString(c, "ok"); err != nil {
+			t.Fatal(err)
+		}
+		got := make([]byte, len("vm1\nok"))
+		if _, err := io.ReadFull(c, got); err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != "vm1\nok" {
+			t.Fatalf("got %q, want %q", got, "vm1\nok")
+		}
+	})
+}
+
 func TestSSHDialFailoverFairDeadline(t *testing.T) {
 	t.Parallel()
 	// Reuse newFake's CA by spinning up one fake server to borrow its TLS config.

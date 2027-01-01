@@ -1186,15 +1186,32 @@ func (co *chunkCoord) penalizeBatch(sk string, batch []blob.ChunkRange) {
 }
 
 type stallReader struct {
-	r      io.Reader
-	cancel context.CancelFunc
+	r       io.Reader
+	cancel  context.CancelFunc
+	slow    slowGuard
+	slowErr error
 }
 
 func (sr *stallReader) Read(p []byte) (int, error) {
+	if sr.slowErr != nil {
+		return 0, sr.slowErr
+	}
+	start := time.Now()
 	t := time.AfterFunc(stallTimeout, sr.cancel)
 	n, err := sr.r.Read(p)
+	elapsed := time.Since(start)
 	if !t.Stop() && err == nil {
 		err = fmt.Errorf("nothing came for %v", stallTimeout)
+	}
+	if err == nil {
+		if _, slowErr := sr.slow.record(elapsed, n, false); slowErr != nil {
+			sr.cancel()
+			if n == 0 {
+				err = slowErr
+			} else {
+				sr.slowErr = slowErr
+			}
+		}
 	}
 	return n, err
 }
