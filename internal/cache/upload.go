@@ -55,6 +55,8 @@ type upload struct {
 	order       []*block          // what the client says the entry consists of
 	room        int64             // that it takes on the disk
 	busy        int               // blocks that are arriving
+	retried     bool              // a block was sent more than once
+	idle        chan struct{}     // finalizers waiting for outstanding block requests
 	closed      bool              // no more blocks, please
 	end         int64             // of everything that has a place
 	lost        bool              // it will not be saved
@@ -409,7 +411,8 @@ func (u *upload) put(ctx context.Context, blobs *blob.Store, id string, off, siz
 	defer func() {
 		u.mu.Lock()
 		defer u.mu.Unlock()
-		if u.busy--; u.closed {
+		u.blockDone()
+		if u.closed {
 			u.close()
 		}
 	}()
@@ -430,7 +433,8 @@ func (u *upload) putDuplicate(ctx context.Context, blobs *blob.Store, id string,
 	if err != nil {
 		u.mu.Lock()
 		u.releaseExtra(size)
-		if u.busy--; u.closed {
+		u.blockDone()
+		if u.closed {
 			u.close()
 		}
 		u.mu.Unlock()
@@ -467,7 +471,7 @@ func (u *upload) putDuplicate(ctx context.Context, blobs *blob.Store, id string,
 	var oldRel func()
 	u.mu.Lock()
 	u.releaseExtra(size)
-	u.busy--
+	u.blockDone()
 	switch {
 	case err2 != nil:
 		if u.closed {
@@ -489,6 +493,15 @@ func (u *upload) putDuplicate(ctx context.Context, blobs *blob.Store, id string,
 		oldRel()
 	}
 	return err2
+}
+
+// blockDone is called with u.mu held after a block request finishes.
+func (u *upload) blockDone() {
+	u.busy--
+	if u.busy == 0 && u.idle != nil {
+		close(u.idle)
+		u.idle = nil
+	}
 }
 
 // place says where in the file a block goes. Blocks arrive in parallel, but nearly
@@ -515,6 +528,7 @@ func (u *upload) place(ctx context.Context, blobs *blob.Store, id string, off, s
 		if err := u.occupyExtra(blobs, size); err != nil {
 			return nil, false, err
 		}
+		u.retried = true
 		u.busy++
 		return b, true, nil
 	}
@@ -692,6 +706,22 @@ func (c *Cache) finishUpload(ctx context.Context, u *upload, size int64, byKey b
 func (c *Cache) commit(ctx context.Context, u *upload, size int64, byKey bool) (entryID int64, keep bool, err error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	// A successful retry may beat the original, disconnected request
+	// through the server. Let outstanding writers wind down before store
+	// checks completeness. Never wait indefinitely for a stalled client.
+	if u.retried && u.busy > 0 && u.order != nil && !u.closed {
+		if u.idle == nil {
+			u.idle = make(chan struct{})
+		}
+		idle := u.idle
+		u.mu.Unlock()
+		select {
+		case <-idle:
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+		}
+		u.mu.Lock()
+	}
 	if u.digest != "" {
 		return u.entry, false, nil
 	}

@@ -193,12 +193,52 @@ func TestBrokenConnection(t *testing.T) {
 			t.Fatal(status)
 		}
 	}
-	m.putBlock(address, jsBlockID(2), content[2<<20:])
-	m.putList(address, jsBlockID(0), jsBlockID(1), jsBlockID(2))
+	if status := m.putBlock(address, jsBlockID(2), content[2<<20:]); status != http.StatusCreated {
+		t.Fatal(status)
+	}
+	if status, body := m.putList(address, jsBlockID(0), jsBlockID(1), jsBlockID(2)); status != http.StatusCreated {
+		t.Fatalf("%d %s", status, body)
+	}
 	if a := m.finalize("k", len(content)); !a.OK {
 		t.Fatal(a.Message)
 	}
 	equal(t, "restored", m.restore("k"), content)
+}
+
+func TestFinalizeWhileRetriedBlockDrains(t *testing.T) {
+	t.Parallel()
+	m := newMachine(t, newServer(), nil)
+	address := m.create("k")
+	data := []byte("complete")
+	conn := m.begin(address, jsBlockID(0), []byte("old"), len(data))
+	defer conn.Close()
+	u := client{vm: m.vm(guestVM), kind: api.CacheActions}.find("k", "v")
+	eventually(t, "the original block", func() bool {
+		u.mu.Lock()
+		defer u.mu.Unlock()
+		return u.busy == 1
+	})
+	if status := m.putBlock(address, jsBlockID(0), data); status != http.StatusCreated {
+		t.Fatal(status)
+	}
+	if status, body := m.putList(address, jsBlockID(0)); status != http.StatusCreated {
+		t.Fatalf("%d %s", status, body)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := m.finishByKey(t.Context(), u, int64(len(data)))
+		done <- err
+	}()
+	eventually(t, "finalize waiting for the original request", func() bool {
+		u.mu.Lock()
+		defer u.mu.Unlock()
+		return u.idle != nil
+	})
+	conn.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	equal(t, "restored retry", m.restore("k"), data)
 }
 
 // TestLateBlock repeats everything after the entry was saved.
