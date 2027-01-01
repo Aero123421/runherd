@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/blob"
 	"github.com/Aero123421/runherd/internal/client"
 	"github.com/Aero123421/runherd/internal/config"
 	"github.com/Aero123421/runherd/internal/github/githubtest"
@@ -117,7 +118,9 @@ func TestCache(t *testing.T) {
 			says(t, saved, "nothing found for linux-1", "saved linux-1", `Runherd: saved "linux-1" \(8 MiB\) in \d+\.\d s\.`)
 
 			line := narrow{left: new(atomic.Int64), open: make(chan struct{})}
-			line.left.Store(2 << 20)
+			// Allow one full verified chunk plus TLS and recipe overhead.
+			// The remaining bytes must still be in flight when the job reads.
+			line.left.Store(blob.MaxChunkSize + (128 << 10))
 			one.stop()
 			one.line = func(l net.Listener) net.Listener { line.Listener = l; return line }
 			one.run()

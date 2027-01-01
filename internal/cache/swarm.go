@@ -498,7 +498,7 @@ func (co *chunkCoord) recordDuration(d time.Duration) {
 	co.durations = append(co.durations, d)
 }
 
-func (co *chunkCoord) pickLocked(c *Cache, workerID int, now time.Time) (api.BlobSource, []blob.ChunkRange, bool, bool) {
+func (co *chunkCoord) pickLocked(c *Cache, now time.Time) (api.BlobSource, []blob.ChunkRange, bool, bool) {
 	if co.err != nil || co.remaining == 0 {
 		return api.BlobSource{}, nil, false, false
 	}
@@ -508,19 +508,15 @@ func (co *chunkCoord) pickLocked(c *Cache, workerID int, now time.Time) (api.Blo
 	var cands []int
 	if co.streaming {
 		end := min(len(co.order), co.firstPos+streamWindowChunks)
-		// Worker 0 prioritizes the head of the stream.
-		if workerID == 0 && co.firstPos < len(co.order) {
-			idx := co.order[co.firstPos]
-			if !co.done[idx] && co.inFlight[idx] == nil {
-				cands = append(cands, idx)
-			}
+		// Until the first verified bytes reach the reader, reserve the
+		// receive window for the head. Concurrent later chunks can otherwise
+		// exhaust a slow link before the reader sees any data.
+		if co.firstPos == 0 {
+			end = 1
 		}
 		for pos := co.firstPos; pos < end; pos++ {
 			idx := co.order[pos]
 			if co.done[idx] || co.inFlight[idx] != nil {
-				continue
-			}
-			if len(cands) > 0 && idx == cands[0] {
 				continue
 			}
 			cands = append(cands, idx)
@@ -534,7 +530,7 @@ func (co *chunkCoord) pickLocked(c *Cache, workerID int, now time.Time) (api.Blo
 		}
 	}
 	if len(cands) == 0 {
-		return api.BlobSource{}, nil, false, false
+		return api.BlobSource{}, nil, co.streaming && len(co.inFlight) > 0, false
 	}
 
 	// Count peers holding at least one candidate chunk (for per-peer cap).
@@ -787,7 +783,7 @@ func (c *Cache) fetchChunksSwarm(ctx context.Context, digest string, size int64,
 		}
 	}()
 
-	for wid := range workers {
+	for range workers {
 		wg.Go(func() {
 			for {
 				if tctx.Err() != nil {
@@ -799,7 +795,7 @@ func (c *Cache) fetchChunksSwarm(ctx context.Context, digest string, size int64,
 						co.mu.Unlock()
 						return
 					}
-					src, batch, wait, ok := co.pickLocked(c, wid, time.Now())
+					src, batch, wait, ok := co.pickLocked(c, time.Now())
 					if ok {
 						bctx, bcancel := context.WithCancel(tctx)
 						now := time.Now()
@@ -953,10 +949,8 @@ func (c *Cache) fetchChunkBatch(ctx context.Context, co *chunkCoord, src api.Blo
 		Blob:   co.digest,
 		Chunks: make([]string, len(batch)),
 	}
-	byHash := make(map[[32]byte]blob.ChunkRange, len(batch))
 	for i, cr := range batch {
 		reqBody.Chunks[i] = blob.ChunkDigestString(cr.Digest)
-		byHash[cr.Digest] = cr
 	}
 	payload, _ := json.Marshal(reqBody)
 	hdrs := http.Header{"Content-Type": []string{"application/json"}}
@@ -998,6 +992,7 @@ func (c *Cache) fetchChunkBatch(ctx context.Context, co *chunkCoord, src api.Blo
 	if resp.StatusCode == http.StatusServiceUnavailable {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, smallDrain))
 		c.stats.recordFailure(src.Agent, time.Now())
+		co.penalizeBatch(sk, batch)
 		return errBusy
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -1035,8 +1030,10 @@ func (c *Cache) fetchChunkBatch(ctx context.Context, co *chunkCoord, src api.Blo
 		var cd [32]byte
 		copy(cd[:], frameHdr[1:33])
 		sz := binary.BigEndian.Uint32(frameHdr[33:37])
-		cr, ok := byHash[cd]
-		if !ok || (status == api.PeerChunkOK && sz != cr.Size) {
+		// Responses follow request order. Equal hashes can occur at
+		// different offsets, particularly in sparse VM images.
+		cr := batch[i]
+		if cd != cr.Digest || (status == api.PeerChunkOK && sz != cr.Size) || (status == api.PeerChunkMissing && sz != 0) {
 			c.stats.recordFailure(src.Agent, time.Now())
 			co.penalizeBatch(sk, batch[i:])
 			return fmt.Errorf("%s: invalid chunk frame", src.Agent)
@@ -1062,18 +1059,19 @@ func (c *Cache) fetchChunkBatch(ctx context.Context, co *chunkCoord, src api.Blo
 			return fmt.Errorf("%s: unknown chunk frame status %d", src.Agent, status)
 		}
 		chunkStart := time.Now()
-		putErr := put(cr.Index, &stallReader{r: io.LimitReader(resp.Body, int64(sz)), cancel: cancel})
+		frame := &stallReader{r: io.LimitReader(resp.Body, int64(sz)), cancel: cancel}
+		putErr := put(cr.Index, frame)
+		if putErr == nil {
+			// A competing request may have already written this chunk.
+			// Consume the rest of this frame before parsing another header.
+			_, putErr = io.Copy(io.Discard, frame)
+		}
 		if putErr != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			c.stats.recordFailure(src.Agent, time.Now())
-			co.mu.Lock()
-			if co.chunkBadPeer[cr.Index] == nil {
-				co.chunkBadPeer[cr.Index] = map[string]time.Time{}
-			}
-			co.chunkBadPeer[cr.Index][sk] = time.Now().Add(maxPeerCooldown)
-			co.mu.Unlock()
+			co.penalizeBatch(sk, batch[i:])
 			return putErr
 		}
 		dur := time.Since(chunkStart)
@@ -1113,6 +1111,7 @@ func (c *Cache) fetchChunkViaRange(ctx context.Context, co *chunkCoord, src api.
 	if resp.StatusCode == http.StatusServiceUnavailable {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, smallDrain))
 		c.stats.recordFailure(src.Agent, time.Now())
+		co.penalizeBatch(sk, []blob.ChunkRange{cr})
 		return errBusy
 	}
 	wantOK := resp.StatusCode == http.StatusPartialContent && resp.ContentLength == int64(cr.Size) &&
@@ -1143,6 +1142,7 @@ func (co *chunkCoord) markDone(idx int, dur time.Duration) {
 	if !co.done[idx] {
 		co.done[idx] = true
 		co.remaining--
+		co.deadline = time.Now().Add(startTimeout)
 		co.recordDuration(dur)
 		co.advanceFirst()
 	}

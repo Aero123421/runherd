@@ -736,3 +736,32 @@ func TestSwarmInFlightRelay(t *testing.T) {
 		t.Fatalf("l1 assembly failed: %v", err)
 	}
 }
+
+// Sparse images can contain the same chunk at many offsets. Each frame must
+// advance the matching position even when every requested digest is identical.
+func TestSwarmRepeatedChunks(t *testing.T) {
+	t.Parallel()
+	data := make([]byte, 6*blob.MaxChunkSize)
+	digest := digestOf(data)
+	conf := newAgents(t)
+	s := newServer()
+	seedConf := conf()
+	seed := newMachine(t, s, seedConf)
+	seed.save("zeros", data)
+	sources := []api.BlobSource{{Agent: peerAgentID(t, seedConf), URL: seed.servePeers() + digest, Tier: "ssd"}}
+	recv := newMachine(t, s, conf())
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	if err := recv.Bring(ctx, digest, int64(len(data)), sources); err != nil {
+		t.Fatal(err)
+	}
+	f, err := recv.blobs.Open(digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	got, err := io.ReadAll(f)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("sparse image read %d bytes, want %d: %v", len(got), len(data), err)
+	}
+}
