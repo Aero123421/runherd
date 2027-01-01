@@ -21,7 +21,7 @@ Runherd pauses new jobs on `office-pc` while someone is using it.
 
 ## Quick start
 
-[Runherd v0.1.1](https://github.com/Aero123421/runherd/releases/tag/v0.1.1) is an evaluation release.
+[Runherd v0.1.2](https://github.com/Aero123421/runherd/releases/tag/v0.1.2) is an evaluation release.
 Start with one Linux machine that runs both the server and the jobs. See [what we've tested](#test-coverage).
 
 ### 1. Install Runherd
@@ -132,7 +132,7 @@ When you return, the workstation stops accepting new jobs. Running jobs continue
 
 | Task | Guides |
 |---|---|
-| Install and maintain Runherd | [Downloads and verification](docs/releases/v0.1.1.md) · [Installation](docs/install.md) · [Upgrades](docs/install.md#update) · [Backups](docs/install.md#back-up-and-restore) |
+| Install and maintain Runherd | [Downloads and verification](docs/releases/v0.1.2.md) · [Installation](docs/install.md) · [Upgrades](docs/install.md#update) · [Backups](docs/install.md#back-up-and-restore) |
 | Configure jobs | [GitHub Actions](docs/github.md) · [GitLab CI](docs/gitlab.md) · [VM images](docs/images.md) · [Cache volumes on Linux](actions/cache/README.md) |
 | Operate a pool | [Configuration](docs/configuration.md) · [Single sign-on and roles](docs/enterprise.md) · [High availability](docs/ha.md) |
 | Understand the design | [Architecture](docs/architecture.md) · [Threat model](docs/threat-model.md) |

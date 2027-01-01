@@ -25,6 +25,10 @@ Failover time depends on how quickly PostgreSQL detects broken connections and r
 TCP keepalives on the leader and pooled connections. A frozen process can still acknowledge keepalives. Consider
 setting `idle_in_transaction_session_timeout` for the Runherd database role to bound waits on idle transactions.
 
+On a standby, local `runherd status` reports that role. With a remote access token the command tries
+the configured servers and needs a response from the leader to report success. If some endpoints are
+unreachable, check their connection errors even if another server has replied that it is standing by.
+
 ## Upgrades
 
 Back up the database and keep the matching master key and configuration separately. For SQLite, stop and

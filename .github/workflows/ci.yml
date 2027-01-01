@@ -28,6 +28,12 @@ jobs:
       - run: npm run build
       - run: git diff --exit-code -- dist
       - run: node --test test/*.test.mjs
+      - name: Dashboard actions and refresh
+        working-directory: internal/ui
+        run: node --test app_test.mjs
+      - name: Installer recovery after service restart failures
+        working-directory: .
+        run: sh scripts/test-install.sh
 
   test:
     strategy:

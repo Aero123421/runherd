@@ -240,6 +240,12 @@ For multiple servers, follow the [upgrade order](ha.md#upgrades). Run the instal
 GitHub do not notice. Jobs of [GitLab](gitlab.md#updates) would break off, so let them finish first. Machines may lag
 behind the server by a minor version.
 
+On Linux and macOS, if the shell installer cannot restart a service, check the service logs, fix the cause
+and run the installer again. It remembers pending restarts in `.runherd-recovery/pending` in the installation
+directory and keeps the previous executable as `.runherd-recovery/runherd.old` until they succeed.
+Services that were stopped before the update and have no pending restart stay stopped. A restart failure
+does not trigger an automatic downgrade. Check database compatibility before restoring an older version.
+
 macOS takes the new version for another program, so it asks again whether Runherd may find devices on the local network.
 Until somebody clicks *Allow* on its screen, this Mac does not reach a server on another machine. Where nobody sits in
 front of it, allow your network once for all programs, with the addresses that you use, and restart the Mac:
@@ -257,7 +263,9 @@ two settings. They are for Ethernet and Wi-Fi. Whether they also cover the netwo
 With SQLite, the managed server service refuses to start if `runherd.db` or the master key is missing (for example,
 when `data_dir` is unmounted), rather than initializing a fresh database and identity. Choose a new filename for each
 snapshot. Runherd checks the copy with `PRAGMA quick_check` and checks for CA and signing records before publishing it.
-Existing files stay untouched. Use the server account so SQLite creates any temporary WAL files with the right owner,
+Existing files stay untouched. Keep snapshots outside the database directory. SQLite reserves the names
+`runherd.db-wal`, `runherd.db-shm` and `runherd.db-journal` beside the database even when it is closed.
+Use the server account so SQLite creates any temporary WAL files with the right owner,
 even if the backup is interrupted.
 
 On a Linux service installation, create a private backup directory once and run both commands as `runherd`.
