@@ -180,6 +180,16 @@ For SQLite, start just one server. For PostgreSQL, start one server and its stan
 Reconnect a test agent and run a job. Check an existing cache entry if the original
 agent disks are available. The database stores cache metadata. The bytes stay on the machines.
 
+Include a machine that was enrolled at backup time. Rehearse the following cases with
+test enrollment IDs. Check the restored machine list against the expected result in each case.
+
+| Evidence since the backup | Decision to verify |
+| --- | --- |
+| Successful removal, including a successful retry after a failure | Revoke the old enrollment ID once, even if several audit events name it. |
+| Failed removal with an audit event and a later inventory confirming the enrollment | Keep the verified enrollment unless you explicitly choose to revoke it. |
+| No removal event and a current inventory confirming the enrollment | Keep the verified enrollment. |
+| Original database unavailable and the records disagree or are incomplete | Record the uncertainty and the operator's decision. Rehearse revoking the old ID and rejoining the verified machine with a new token. |
+
 ## Recover with live agents
 
 An older snapshot can omit entire machines or VMs that started after the backup. A normal server may tell
@@ -218,11 +228,18 @@ SQLite or PostgreSQL before allowing normal traffic.
 4. Let active jobs finish where possible, or stop them out of band. Recovery mode cannot reconstruct lost
    assignments, renew certificates or keep a job alive past its own timeout. If a more current database is
    available, prefer that state. Never run two normal fleets against different copies of the database.
-5. Reconcile removals since the backup using an external record, such as exported `machine.remove` audit events.
-   Put the exact enrollment IDs in `revoked_agents` on **every** server before normal startup. Normal leadership
+5. Reconcile removals since the backup by enrollment ID. Runherd writes `machine.remove` to the audit log
+   **before** it changes the registration. An entry records an attempt. Even a verified audit chain cannot
+   tell you whether the removal succeeded. Compare exported events with the last confirmed machine list,
+   command results and an independent inventory. If the original database is gone and the outcome is
+   uncertain, document the decision for each affected ID. When in doubt, revoke the old enrollment
+   and rejoin the machine after verifying its identity.
+
+   Put the exact IDs you decided to revoke in `revoked_agents` on **every** server before normal startup. Normal leadership
    applies and audits these removals before serving. Recovery mode only observes. Separately account for tokens
    and other credentials restored from the backup, and restrict access until you have revoked any that are stale.
 6. Stop the foreground process with SIGINT or SIGTERM. Point the normal service configuration at the
    database and master key you verified. Start one normal server (`sudo runherd service restart server`
-   on Linux), verify its audit chain and machine list, then start any PostgreSQL standbys.
+   on Linux), verify its audit chain and compare the machine list with your decisions from step 5.
+   Then start any PostgreSQL standbys.
    Rejoin verified post-snapshot machines with new join tokens.
