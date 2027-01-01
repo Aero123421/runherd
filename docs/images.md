@@ -12,6 +12,10 @@ days, or for 30 with GitHub Enterprise Server. So images are made new every week
 previous one keeps it for a rollback, unless a new image needs the room: `runherd image list` shows what can be
 activated, and `runherd image activate ID` goes back to it.
 
+Runherd picks the previous build by activation order rather than wall-clock time. If a database from an older version
+already holds multiple retired builds without that order, it keeps them until the next activation records which build
+was active last.
+
 ## Linux
 
 One of your machines builds the image, starting from Ubuntu 24.04, and the others copy it. It contains what most jobs on

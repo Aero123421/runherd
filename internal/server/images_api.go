@@ -276,7 +276,7 @@ func (p *imagesPart) judge(report func(string, api.Problem), name string, img co
 	for _, b := range builds {
 		if b.Active {
 			active = b
-		} else if b.Recipe == "" && b.RetiredAt.IsZero() {
+		} else if b.Recipe == "" && b.RetiredAt.IsZero() && b.RetiredSeq == 0 {
 			imported = b
 		}
 	}

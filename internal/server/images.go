@@ -557,12 +557,18 @@ func (p *imagesPart) use(ctx context.Context, s *Server, b *store.Image, cancelW
 // one that has just been reported.
 func (p *imagesPart) prune(ctx context.Context, s *Server, name, recordedID string) error {
 	builds := p.builds(name)
-	var before, imported *store.Image
+	var imported *store.Image
+	var maxSeq uint64
 	for _, b := range builds {
+		if b.Active {
+			continue
+		}
 		switch {
-		case !b.RetiredAt.IsZero() && (before == nil || b.RetiredAt.After(before.RetiredAt)):
-			before = b
-		case b.RetiredAt.IsZero() && !b.Active && b.Recipe == "":
+		case !b.RetiredAt.IsZero() || b.RetiredSeq > 0:
+			if b.RetiredSeq > maxSeq {
+				maxSeq = b.RetiredSeq
+			}
+		case b.Recipe == "":
 			// The SQL order only resolves milliseconds. Prefer the import
 			// just accepted under p.mu, even if the clock moved backwards.
 			// After a restart the document retains the full timestamp.
@@ -572,8 +578,21 @@ func (p *imagesPart) prune(ctx context.Context, s *Server, name, recordedID stri
 			}
 		}
 	}
+	// Keep the retired build(s) with the highest RetiredSeq once activation
+	// order has been recorded. For legacy rows written before RetiredSeq existed
+	// (maxSeq == 0), keep all retired builds conservatively because wall-clock
+	// RetiredAt cannot prove which one was active last.
+	keepRetired := func(b *store.Image) bool {
+		if b.Active || (b.RetiredAt.IsZero() && b.RetiredSeq == 0) {
+			return false
+		}
+		if maxSeq > 0 {
+			return b.RetiredSeq == maxSeq
+		}
+		return true
+	}
 	for _, b := range builds {
-		if b.Active || b == before || b == imported || b.ID == p.task(name).ID {
+		if b.Active || keepRetired(b) || b == imported || b.ID == p.task(name).ID {
 			continue
 		}
 		if err := s.db.DeleteImage(ctx, b.ID); err != nil {

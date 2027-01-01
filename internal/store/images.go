@@ -23,9 +23,10 @@ type Image struct {
 	Manifest  string
 	Signature string
 	Recipe    string    // a hash of what it was made from; empty when a person imported it
-	Active    bool      // new VMs use it
-	RetiredAt time.Time // when another build took its place
-	BuiltOn   string    // name of the machine
+	Active     bool      // new VMs use it
+	RetiredAt  time.Time // when another build took its place
+	RetiredSeq uint64    `json:",omitempty"` // monotonic retirement order within Name; 0 when never retired or pre-upgrade
+	BuiltOn    string    // name of the machine
 	CreatedAt time.Time
 }
 
@@ -58,11 +59,33 @@ func (s *Store) activateImage(ctx context.Context, id string, after func(querier
 		if err != nil {
 			return err
 		}
+		var maxSeq uint64
+		retiring := false
+		for _, i := range all {
+			if i.ID == id {
+				out = i
+			}
+			if i.RetiredSeq > maxSeq {
+				maxSeq = i.RetiredSeq
+			}
+			if i.Active && i.ID != id {
+				retiring = true
+			}
+		}
+		if out == nil {
+			return ErrNotFound
+		}
+		var now time.Time
+		var nextSeq uint64
+		if retiring {
+			now = s.now()
+			nextSeq = maxSeq + 1
+		}
 		for _, i := range all {
 			if want := i.ID == id; i.Active != want {
-				i.Active, i.RetiredAt = want, time.Time{}
+				i.Active, i.RetiredAt, i.RetiredSeq = want, time.Time{}, 0
 				if !want {
-					i.RetiredAt = s.now()
+					i.RetiredAt, i.RetiredSeq = now, nextSeq
 				}
 				doc, err := json.Marshal(i)
 				if err != nil {
@@ -78,12 +101,6 @@ func (s *Store) activateImage(ctx context.Context, id string, after func(querier
 					return ErrNotFound
 				}
 			}
-			if i.ID == id {
-				out = i
-			}
-		}
-		if out == nil {
-			return ErrNotFound
 		}
 		if after != nil {
 			return after(q)
