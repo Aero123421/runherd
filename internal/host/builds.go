@@ -12,6 +12,7 @@ import (
 	"github.com/Aero123421/runherd/internal/api"
 	"github.com/Aero123421/runherd/internal/config"
 	"github.com/Aero123421/runherd/internal/hostinfo"
+	"github.com/Aero123421/runherd/internal/scheduler"
 	"github.com/Aero123421/runherd/internal/vm"
 )
 
@@ -162,9 +163,14 @@ func remaining(s api.AgentState, used api.Resources, vmCount int) api.Resources 
 	if s.MaxVMs > 0 && vmCount >= s.MaxVMs {
 		return api.Resources{}
 	}
-	totalCPU := int(float64(s.Room.CPU) * max(s.CPURatio, 1))
+	usedReserve := scheduler.ReserveMilli(used, s.CPURatio)
+	freeReserve := max(s.Room.CPU*1000-usedReserve, 0)
+	freeCPU := min(s.Room.CPU, freeReserve/1000)
+	if maxVCPUs := scheduler.MaxVCPUs(s.Room.CPU, s.CPURatio, s.MaxVCPUs); maxVCPUs > 0 {
+		freeCPU = min(freeCPU, max(maxVCPUs-used.CPU, 0))
+	}
 	return api.Resources{
-		CPU:       min(s.Room.CPU, max(totalCPU-used.CPU, 0)),
+		CPU:       freeCPU,
 		MemoryMiB: max(s.Room.MemoryMiB-used.MemoryMiB, 0),
 		DiskGiB:   max(s.Room.DiskGiB-used.DiskGiB, 0),
 	}

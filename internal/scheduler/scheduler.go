@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"time"
 
@@ -22,15 +23,24 @@ type Machine struct {
 	Accepting bool
 	Reason    string
 	// RestUntil keeps VMs away from a machine where they recently failed.
-	RestUntil    time.Time
-	Guests       []Guest
-	Room         api.Resources // all that guests may use together
-	CPURatio     float64
-	MaxVMs       int              // 0: no limit
-	Used         api.Resources    // by VMs that are there or on their way
-	Count        map[api.OS]int   // VMs by OS
-	Images       []string         // images that are ready
-	ImageDiskGiB map[string]int64 // optional per-image virtual disk floor on this machine
+	RestUntil time.Time
+	Guests    []Guest
+	Room      api.Resources // all that guests may use together
+	CPURatio  float64
+	// MaxVCPUs bounds total guest vCPUs (including build VMs). Zero means no
+	// extra ceiling beyond the CPURatio <= 1 guard.
+	MaxVCPUs int
+	MaxVMs   int           // 0: no limit
+	Used     api.Resources // by VMs that are there or on their way
+	// UsedExplicitReserveMilli sums CPUReserveMilli for VMs with an explicit
+	// cpu_reserve (plus build VMs at 1000m per CPU).
+	UsedExplicitReserveMilli int
+	// UsedImplicitCPU sums vCPUs for legacy VMs (CPUReserveMilli == 0) so
+	// ratio-based rounding is applied once to the aggregate instead of per VM.
+	UsedImplicitCPU int
+	Count           map[api.OS]int   // VMs by OS
+	Images          []string         // images that are ready
+	ImageDiskGiB    map[string]int64 // optional per-image virtual disk floor on this machine
 }
 
 func (m *Machine) need(r Request) api.Resources {
@@ -63,6 +73,83 @@ type Verdict struct {
 	Reason  string
 	// Never is set when the machine could not run it even if it were idle.
 	Never bool
+}
+
+// ReserveMilli returns r's real-core reservation in millicores on a machine with
+// cpuRatio: r.CPUReserveMilli when explicitly set, or ceil(r.CPU * 1000 / ratio).
+func ReserveMilli(r api.Resources, cpuRatio float64) int {
+	if r.CPUReserveMilli > 0 {
+		return r.CPUReserveMilli
+	}
+	return implicitReserveMilli(r.CPU, cpuRatio)
+}
+
+func implicitReserveMilli(vcpu int, cpuRatio float64) int {
+	if vcpu <= 0 {
+		return 0
+	}
+	return int(math.Ceil(float64(vcpu)*1000/max(cpuRatio, 1) - 1e-9))
+}
+
+func combinedReserveMilli(explicitMilli, implicitCPU int, cpuRatio float64) int {
+	return explicitMilli + implicitReserveMilli(implicitCPU, cpuRatio)
+}
+
+// MaxVCPUs returns the hard ceiling on total guest vCPUs (including build VMs),
+// or 0 when only real-core reservations bound explicit workloads. An explicit
+// maxVCPUs from the agent always applies (e.g. limits.cpu). When maxVCPUs is
+// omitted (e.g. older agents), CPURatio <= 1 still caps total vCPUs at roomCPU
+// so limits.cpu or cpu_ratio: 1 cannot be bypassed by cpu_reserve.
+func MaxVCPUs(roomCPU int, cpuRatio float64, maxVCPUs int) int {
+	if maxVCPUs > 0 {
+		return maxVCPUs
+	}
+	if max(cpuRatio, 1) <= 1 {
+		return roomCPU
+	}
+	return 0
+}
+
+func (m *Machine) cpuUsed() (explicitMilli, implicitCPU int) {
+	explicitMilli, implicitCPU = m.UsedExplicitReserveMilli, m.UsedImplicitCPU
+	// Direct callers may populate Used without calling Reserve (e.g., tests).
+	if explicitMilli == 0 && implicitCPU == 0 && m.Used.CPU > 0 {
+		if m.Used.CPUReserveMilli > 0 {
+			explicitMilli = m.Used.CPUReserveMilli
+		} else {
+			implicitCPU = m.Used.CPU
+		}
+	}
+	return explicitMilli, implicitCPU
+}
+
+// ReservedMilli returns the effective real-core reservation in millicores
+// currently consumed on m.
+func (m *Machine) ReservedMilli() int {
+	exp, imp := m.cpuUsed()
+	return combinedReserveMilli(exp, imp, m.CPURatio)
+}
+
+func (m *Machine) reserveAfter(r Request) (int, int) {
+	exp, imp := m.cpuUsed()
+	if r.Resources.CPUReserveMilli > 0 {
+		exp += r.Resources.CPUReserveMilli
+	} else {
+		imp += r.Resources.CPU
+	}
+	return exp, imp
+}
+
+func (m *Machine) cpuFits(r Request) bool {
+	if maxVCPUs := MaxVCPUs(m.Room.CPU, m.CPURatio, m.MaxVCPUs); maxVCPUs > 0 && m.Used.CPU+r.Resources.CPU > maxVCPUs {
+		return false
+	}
+	exp, imp := m.cpuUsed()
+	if exp == 0 && r.Resources.CPUReserveMilli <= 0 {
+		return imp+r.Resources.CPU <= m.cpus()
+	}
+	exp, imp = m.reserveAfter(r)
+	return combinedReserveMilli(exp, imp, m.CPURatio) <= m.Room.CPU*1000
 }
 
 func judge(now time.Time, m *Machine, r Request) (Verdict, bool) {
@@ -99,7 +186,7 @@ func judge(now time.Time, m *Machine, r Request) (Verdict, bool) {
 		return no(false, "already runs %d %s VMs", m.Count[r.Platform.OS], r.Platform.OS)
 	case m.MaxVMs > 0 && m.vms() >= m.MaxVMs:
 		return no(false, "already runs %d VMs", m.vms())
-	case m.Used.CPU+need.CPU > m.cpus(), m.Used.MemoryMiB+need.MemoryMiB > m.Room.MemoryMiB, m.Used.DiskGiB+need.DiskGiB > m.Room.DiskGiB:
+	case !m.cpuFits(r), m.Used.MemoryMiB+need.MemoryMiB > m.Room.MemoryMiB, m.Used.DiskGiB+need.DiskGiB > m.Room.DiskGiB:
 		return no(false, "is full")
 	case r.Image != "" && !slices.Contains(m.Images, r.Image):
 		return no(false, "does not have the image %s yet", r.Image)
@@ -131,16 +218,42 @@ func Pick(now time.Time, machines []*Machine, r Request, prefer ...string) (*Mac
 	if len(fit) == 0 {
 		return nil, verdicts
 	}
+	// Preserve exact legacy selection when neither the request nor any
+	// candidate machine uses explicit cpu_reserve.
+	useReserve := r.Resources.CPUReserveMilli > 0
+	if !useReserve {
+		for _, m := range fit {
+			if exp, _ := m.cpuUsed(); exp > 0 {
+				useReserve = true
+				break
+			}
+		}
+	}
+	if !useReserve {
+		load := func(m *Machine) int {
+			return (m.Used.CPU + r.Resources.CPU) * 4 / max(m.Room.CPU, 1)
+		}
+		return slices.MinFunc(fit, func(a, b *Machine) int {
+			return cmp.Or(
+				cmp.Compare(load(a), load(b)),
+				-compareBool(slices.Contains(prefer, a.ID), slices.Contains(prefer, b.ID)),
+				cmp.Compare(a.Used.CPU*b.Room.CPU, b.Used.CPU*a.Room.CPU),
+				cmp.Compare(a.ID, b.ID),
+			)
+		}), nil
+	}
 	// Quarters are coarse on purpose: a tenth more load matters less than a
-	// warm cache.
-	load := func(m *Machine) int {
-		return (m.Used.CPU + r.Resources.CPU) * 4 / max(m.Room.CPU, 1)
+	// warm cache. Using reserved millicores makes mixed workloads comparable.
+	load := func(m *Machine) int64 {
+		exp, imp := m.reserveAfter(r)
+		after := int64(combinedReserveMilli(exp, imp, m.CPURatio))
+		return after * 4 / max(int64(m.Room.CPU)*1000, 1)
 	}
 	return slices.MinFunc(fit, func(a, b *Machine) int {
 		return cmp.Or(
 			cmp.Compare(load(a), load(b)),
 			-compareBool(slices.Contains(prefer, a.ID), slices.Contains(prefer, b.ID)),
-			cmp.Compare(a.Used.CPU*b.Room.CPU, b.Used.CPU*a.Room.CPU),
+			cmp.Compare(int64(a.ReservedMilli())*int64(b.Room.CPU), int64(b.ReservedMilli())*int64(a.Room.CPU)),
 			cmp.Compare(a.ID, b.ID),
 		)
 	}), nil
@@ -159,10 +272,24 @@ func compareBool(a, b bool) int {
 // Reserve books a VM on a machine in the caller's copy.
 func (m *Machine) Reserve(r Request) {
 	m.Used = m.Used.Add(r.Resources)
+	if r.Resources.CPUReserveMilli > 0 {
+		m.UsedExplicitReserveMilli += r.Resources.CPUReserveMilli
+	} else {
+		m.UsedImplicitCPU += r.Resources.CPU
+	}
 	if m.Count == nil {
 		m.Count = map[api.OS]int{}
 	}
 	m.Count[r.Platform.OS]++
+}
+
+// ReserveBuild books an image build VM on a machine in the caller's copy. Build
+// VMs are CPU-heavy, so they reserve 1.0 real core per CPU unless specified.
+func (m *Machine) ReserveBuild(b api.Resources) {
+	if b.CPU > 0 && b.CPUReserveMilli <= 0 {
+		b.CPUReserveMilli = b.CPU * 1000
+	}
+	m.Reserve(Request{Resources: b})
 }
 
 // Release undoes Reserve.
@@ -170,6 +297,12 @@ func (m *Machine) Release(r Request) {
 	m.Used.CPU -= r.Resources.CPU
 	m.Used.MemoryMiB -= r.Resources.MemoryMiB
 	m.Used.DiskGiB -= r.Resources.DiskGiB
+	if r.Resources.CPUReserveMilli > 0 {
+		m.Used.CPUReserveMilli -= r.Resources.CPUReserveMilli
+		m.UsedExplicitReserveMilli -= r.Resources.CPUReserveMilli
+	} else {
+		m.UsedImplicitCPU -= r.Resources.CPU
+	}
 	m.Count[r.Platform.OS]--
 }
 
@@ -183,6 +316,7 @@ func (m *Machine) Fits(now time.Time, r Request) bool {
 func (m *Machine) Could(now time.Time, r Request) bool {
 	idle := *m
 	idle.Used, idle.Count = api.Resources{}, nil
+	idle.UsedExplicitReserveMilli, idle.UsedImplicitCPU = 0, 0
 	return idle.Fits(now, r)
 }
 
@@ -203,10 +337,23 @@ func Hold(now time.Time, machines []*Machine, r Request) *Machine {
 func (m *Machine) lacks(r Request) float64 {
 	need := m.need(r)
 	share := func(used, need, room int64) float64 { return float64(used+need-room) / float64(max(need, 1)) }
+	var cpuMiss float64
+	exp, imp := m.cpuUsed()
+	if exp == 0 && r.Resources.CPUReserveMilli <= 0 {
+		cpuMiss = share(int64(imp), int64(r.Resources.CPU), int64(m.cpus()))
+	} else {
+		afterExp, afterImp := m.reserveAfter(r)
+		afterMilli := combinedReserveMilli(afterExp, afterImp, m.CPURatio)
+		needMilli := ReserveMilli(r.Resources, m.CPURatio)
+		cpuMiss = float64(afterMilli-m.Room.CPU*1000) / float64(max(needMilli, 1))
+	}
 	miss := max(0,
-		share(int64(m.Used.CPU), int64(need.CPU), int64(m.cpus())),
+		cpuMiss,
 		share(m.Used.MemoryMiB, need.MemoryMiB, m.Room.MemoryMiB),
 		share(m.Used.DiskGiB, need.DiskGiB, m.Room.DiskGiB))
+	if maxVCPUs := MaxVCPUs(m.Room.CPU, m.CPURatio, m.MaxVCPUs); maxVCPUs > 0 {
+		miss = max(miss, share(int64(m.Used.CPU), int64(need.CPU), int64(maxVCPUs)))
+	}
 	if m.MaxVMs > 0 {
 		miss = max(miss, share(int64(m.vms()), 1, int64(m.MaxVMs)))
 	}

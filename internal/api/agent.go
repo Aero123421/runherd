@@ -77,6 +77,9 @@ type AgentState struct {
 	Building Resources `json:"building,omitzero"`
 	// CPURatio is how many guest CPUs may share one CPU of Room.
 	CPURatio float64 `json:"cpu_ratio"`
+	// MaxVCPUs bounds the total guest vCPUs on this machine, including build VMs.
+	// Zero means no separate ceiling beyond the legacy CPURatio <= 1 guard.
+	MaxVCPUs int `json:"max_vcpus,omitempty"`
 	// MaxVMs bounds the number of VMs. Zero means that only Room does.
 	MaxVMs int          `json:"max_vms,omitempty"`
 	Images []ImageState `json:"images,omitempty"`

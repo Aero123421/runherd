@@ -352,13 +352,18 @@ function machineState(m) {
 
 // Guests may share CPUs, so a machine can give more than it has.
 const cpus = m => Math.floor(m.state.room.cpu * Math.max(m.state.cpu_ratio || 1, 1));
+const cores = milli => String(Math.round(milli) / 1000);
+const legacyMilli = (vcpu, ratio) => vcpu > 0 ? Math.ceil(vcpu * 1000 / Math.max(ratio || 1, 1) - 1e-9) : 0;
+const hasReserve = m => m.used.cpu_reserve_milli > 0 && m.used.cpu_reserve_milli !== legacyMilli(m.used.cpu, m.state.cpu_ratio);
 
 const machineTable = machines => table([
   [t('Machine'), m => h('a', { href: `#/machines/${part(m.name)}` }, m.name)],
   [t('State'), machineState, 'wide'],
   [t('System'), m => `${m.facts.platform.os}/${m.facts.platform.arch}`],
   [t('VMs'), m => String(m.instances), 'number'],
-  [t('CPUs'), m => use(m.used.cpu, cpus(m), `${m.used.cpu} / ${cpus(m)}`)],
+  [t('CPUs'), m => hasReserve(m)
+    ? use(m.used.cpu_reserve_milli, m.state.room.cpu * 1000, `${cores(m.used.cpu_reserve_milli)} / ${m.state.room.cpu} (${t('{0} vCPUs', m.used.cpu)})`)
+    : use(m.used.cpu, cpus(m), `${m.used.cpu} / ${cpus(m)}`)],
   [t('Memory'), m => use(m.used.memory_mib, m.state.room.memory_mib, `${gib(m.used.memory_mib)} / ${gib(m.state.room.memory_mib)} GiB`)],
 ], machines, t('No machine has joined yet. Run “runherd machine add” on the server.'));
 
@@ -387,7 +392,9 @@ const pages = {
           [t('Running jobs'), o.running],
           [t('Waiting jobs'), o.queued],
           mayAll('viewer') && [t('Machines online'), on.length, `/ ${o.machines.length}`],
-          mayAll('viewer') && [t('CPUs in use'), sum(m => m.used.cpu), `/ ${sum(cpus)}`],
+          mayAll('viewer') && (on.some(hasReserve)
+            ? [t('Cores reserved'), cores(sum(m => m.used.cpu_reserve_milli || legacyMilli(m.used.cpu, m.state.cpu_ratio))), `/ ${sum(m => m.state.room.cpu)}`]
+            : [t('CPUs in use'), sum(m => m.used.cpu), `/ ${sum(cpus)}`]),
           [t('Cache'), size(o.cache.bytes)],
           mayAll('viewer') && [t('Cache hits'), rate(o.cache)],
         ]),
@@ -458,7 +465,9 @@ const pages = {
         [t('Drained because'), m.drained && m.drain_reason],
         [t('System'), t('{0}, {1} CPUs, {2} GiB of memory', f.os_version ?? f.platform.os, f.cpus, gib(f.memory_mib))],
         [t('For jobs'), t('{0} CPUs, {1} GiB of memory, {2} GiB of disk', room.cpu, gib(room.memory_mib), room.disk_gib)],
-        [t('In use'), t('{0} CPUs and {1} GiB of memory', m.used.cpu, gib(m.used.memory_mib))],
+        [t('In use'), hasReserve(m)
+          ? t('{0} of {1} cores ({2} vCPUs) and {3} GiB of memory', cores(m.used.cpu_reserve_milli), room.cpu, m.used.cpu, gib(m.used.memory_mib))
+          : t('{0} CPUs and {1} GiB of memory', m.used.cpu, gib(m.used.memory_mib))],
         [t('VMs'), `${m.instances}${m.state.building ? ` (${t('and an image is being built')})` : ''}`],
         [t('Runs'), f.backends?.map(b => `${b.guests.map(g => `${g.os}/${g.arch}`).join(', ')} (${b.name})`).join('; ')],
         [t('Labels'), Object.entries(m.labels ?? {}).map(([k, v]) => `${k}=${v}`).join(', ')],

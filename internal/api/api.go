@@ -63,14 +63,20 @@ func HostPlatform() Platform {
 
 // Resources is the shape of a VM, or room on a machine.
 type Resources struct {
-	CPU       int   `json:"cpu"`
-	MemoryMiB int64 `json:"memory_mib"`
-	DiskGiB   int64 `json:"disk_gib"`
+	CPU             int   `json:"cpu"`
+	CPUReserveMilli int   `json:"cpu_reserve_milli,omitempty"`
+	MemoryMiB       int64 `json:"memory_mib"`
+	DiskGiB         int64 `json:"disk_gib"`
 }
 
 // Add returns r + o.
 func (r Resources) Add(o Resources) Resources {
-	return Resources{r.CPU + o.CPU, r.MemoryMiB + o.MemoryMiB, r.DiskGiB + o.DiskGiB}
+	return Resources{
+		CPU:             r.CPU + o.CPU,
+		CPUReserveMilli: r.CPUReserveMilli + o.CPUReserveMilli,
+		MemoryMiB:       r.MemoryMiB + o.MemoryMiB,
+		DiskGiB:         r.DiskGiB + o.DiskGiB,
+	}
 }
 
 // GiB writes an amount of memory for people, such as 8 GiB or 1.5 GiB.

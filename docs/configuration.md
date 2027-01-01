@@ -102,6 +102,21 @@ When the active image reports a virtual disk size, Runherd reserves at least tha
 VMs. For example, an image with a 64 GiB virtual disk needs a reservation of 64 GiB even if its file takes only 2 GiB
 and the size specifies `disk: 10GiB`.
 
+Set `cpu_reserve` when different sizes share a host differently. It separates the vCPUs shown to the guest (`cpu`) from
+the real CPU cores reserved against the machine's `room.cpu` (stored internally in integer millicores, rounded up).
+Values must be finite numbers from `0.25` to `cpu`. For example, on an 8-core machine with the default `cpu_ratio: 2`,
+one build VM (`cpu: 4, cpu_reserve: 4`) and four test VMs (`cpu: 4, cpu_reserve: 1`) together reserve 8.0 cores while
+exposing 20 vCPUs. Image build VMs reserve 1.0 real core per CPU. Leaving `cpu_reserve` unset keeps the legacy
+`cpu_ratio` accounting unchanged. On machines with `limits.cpu` (or `cpu_ratio: 1`), Runherd still enforces the host's
+vCPU ceiling so `cpu_reserve` cannot bypass the owner's limit. Prometheus reports real-core reservations as
+`runherd_machine_reserved_cpus` alongside the existing `runherd_machine_used_cpus` vCPU total.
+
+`sizes.<name>.machines` restricts a size to machines carrying those labels. It is combined with `github[].machines`,
+`gitlab.machines`, and `warm.<name>.machines` using AND semantics. Conflicting values for the same label key are
+rejected by `runherd config check server` when they appear under `warm` or an explicit `github[].labels` entry;
+otherwise the conflicting size is not offered for that target. Changing `cpu_reserve` or `sizes.<name>.machines` retires
+idle warm VMs of that size.
+
 ```yaml server.yaml
 sizes:                              # example
   runherd-linux: {}                 # everything has a default: linux, x64, 4 CPUs, 8GiB, 64GiB
@@ -109,9 +124,11 @@ sizes:                              # example
     os: linux                       # linux, macos, windows
     arch: x64                       # x64, arm64
     cpu: 32
+    cpu_reserve: 16                 # example. Real cores reserved per VM (0.25 to cpu). Default: cpu / machine cpu_ratio.
     memory: 64GiB
     disk: 200GiB
     image: linux-x64                # an entry of images
+    machines: { tier: build }       # example. Only machines with these labels.
 
 warm:                               # example. VMs that are booted already, so that jobs start at once. Default: none.
   runherd-linux:

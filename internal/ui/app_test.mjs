@@ -1198,3 +1198,52 @@ test('#5: a failed jobs refresh after switching languages recovers in the new la
   assert.equal(calls, 3);
   assert.match(h.byId.get('main').text, /該当するジョブはありません/);
 });
+
+test('cpu_reserve displays reserved cores and vCPUs while keeping legacy simple', async () => {
+  const mixedMachine = {
+    id: 'm1',
+    name: 'mix',
+    online: true,
+    drained: false,
+    instances: 5,
+    used: { cpu: 20, cpu_reserve_milli: 8000, memory_mib: 24 * 1024 },
+    facts: { platform: { os: 'linux', arch: 'x64' }, cpus: 8, memory_mib: 64 * 1024, agent_version: '0.2' },
+    state: { accepting: true, cpu_ratio: 2, room: { cpu: 8, memory_mib: 64 * 1024, disk_gib: 500 }, images: [], tiers: [] },
+  };
+  const h = createHarness({
+    lang: 'en',
+    hash: '#/',
+    fetcher(url) {
+      if (url === '/api/v1/whoami') return Promise.resolve(jsonResp(200, { name: 'op', role: 'viewer' }));
+      if (url === '/api/v1/overview') return Promise.resolve(jsonResp(200, emptyOverview({ machines: [mixedMachine] })));
+      if (url === '/api/v1/jobs?limit=15') return Promise.resolve(jsonResp(200, []));
+      if (url === '/api/v1/machines/mix') return Promise.resolve(jsonResp(200, mixedMachine));
+      throw new Error('unexpected ' + url);
+    },
+  });
+  await h.flush();
+  assert.match(h.byId.get('main').text, /Cores reserved/);
+  assert.match(h.byId.get('main').text, /8 \/ 8 \(20 vCPUs\)/);
+
+  await h.navigate('#/machines/mix');
+  assert.match(h.byId.get('main').text, /8 of 8 cores \(20 vCPUs\) and 24 GiB of memory/);
+
+  // Older server without cpu_reserve_milli keeps the simple display.
+  const legacyMachine = {
+    ...mixedMachine,
+    used: { cpu: 4, memory_mib: 8 * 1024 },
+  };
+  const legacy = createHarness({
+    lang: 'en',
+    hash: '#/',
+    fetcher(url) {
+      if (url === '/api/v1/whoami') return Promise.resolve(jsonResp(200, { name: 'op', role: 'viewer' }));
+      if (url === '/api/v1/overview') return Promise.resolve(jsonResp(200, emptyOverview({ machines: [legacyMachine] })));
+      if (url === '/api/v1/jobs?limit=15') return Promise.resolve(jsonResp(200, []));
+      throw new Error('unexpected ' + url);
+    },
+  });
+  await legacy.flush();
+  assert.match(legacy.byId.get('main').text, /CPUs in use/);
+  assert.match(legacy.byId.get('main').text, /4 \/ 16/);
+});

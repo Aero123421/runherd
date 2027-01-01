@@ -375,6 +375,10 @@ func adminCount(n int, one, many string) string {
 func adminVerdicts(verdicts []scheduler.Verdict, who auth.Identity) []string {
 	lines := map[string]bool{}
 	for _, v := range verdicts {
+		if v.Machine == "" {
+			lines[v.Reason] = true
+			continue
+		}
 		if len(who.Targets) > 0 {
 			v.Machine = "a machine"
 		}
@@ -472,8 +476,10 @@ func adminAble(m api.Machine, size config.Size) bool {
 			guests = append(guests, scheduler.Guest{Platform: p})
 		}
 	}
-	never, _ := scheduler.Impossible(m.LastSeen, []*scheduler.Machine{{Guests: guests, Room: m.State.Room, CPURatio: m.State.CPURatio}},
-		scheduler.Request{Platform: size.Platform(), Resources: size.Resources()})
+	never, _ := scheduler.Impossible(m.LastSeen, []*scheduler.Machine{{
+		Labels: m.Labels, Guests: guests, Room: m.State.Room,
+		CPURatio: m.State.CPURatio, MaxVCPUs: m.State.MaxVCPUs,
+	}}, scheduler.Request{Platform: size.Platform(), Resources: size.Resources(), Labels: size.Machines})
 	return !never
 }
 

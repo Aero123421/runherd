@@ -129,20 +129,39 @@ func TestBuildCoordinatorRespectsGuestUsageAndMaxVMs(t *testing.T) {
 		vmSpace: roomyDisk,
 	})
 
-	// Guest uses 10 virtual CPUs (out of 8*2=16) and 13 GiB memory (out of 16 GiB).
+	// Guest uses 10 legacy virtual CPUs (5.0 real cores at CPURatio 2) and 13 GiB memory.
 	used = api.Resources{CPU: 10, MemoryMiB: 13 << 10, DiskGiB: 64}
 	count = 1
-	if got := c.linuxRoom(); got != (api.Resources{CPU: 6, MemoryMiB: 3 << 10, DiskGiB: 136}) {
-		t.Fatalf("linuxRoom() = %+v, want {CPU:6 MemoryMiB:3072 DiskGiB:136}", got)
+	if got := c.linuxRoom(); got != (api.Resources{CPU: 3, MemoryMiB: 3 << 10, DiskGiB: 136}) {
+		t.Fatalf("linuxRoom() = %+v, want {CPU:3 MemoryMiB:3072 DiskGiB:136}", got)
 	}
-	if got := c.macOSRoom(); got != (api.Resources{CPU: 6, MemoryMiB: 3 << 10, DiskGiB: 136}) {
-		t.Fatalf("macOSRoom() = %+v, want {CPU:6 MemoryMiB:3072 DiskGiB:136}", got)
+	if got := c.macOSRoom(); got != (api.Resources{CPU: 3, MemoryMiB: 3 << 10, DiskGiB: 136}) {
+		t.Fatalf("macOSRoom() = %+v, want {CPU:3 MemoryMiB:3072 DiskGiB:136}", got)
 	}
 	if c.canStartMacOS() {
 		t.Fatal("canStartMacOS() = true with only 3 GiB memory free, want false")
 	}
 
+	// Explicit cpu_reserve usage: 4 test VMs (16 vCPUs, 4000m) leave 4 real cores for builds.
+	used = api.Resources{CPU: 16, CPUReserveMilli: 4000, MemoryMiB: 4 << 10, DiskGiB: 64}
+	if got := c.linuxRoom(); got.CPU != 4 {
+		t.Fatalf("linuxRoom().CPU with 4000m reserved = %d, want 4", got.CPU)
+	}
+	// Two 4-core build VMs (8 vCPUs, 8000m) leave 0 real cores for builds.
+	used = api.Resources{CPU: 8, CPUReserveMilli: 8000, MemoryMiB: 4 << 10, DiskGiB: 64}
+	if got := c.linuxRoom(); got.CPU != 0 {
+		t.Fatalf("linuxRoom().CPU with 8000m reserved = %d, want 0", got.CPU)
+	}
+	// Hard limits.cpu / MaxVCPUs guard caps free build CPUs too.
+	state.MaxVCPUs = 8
+	used = api.Resources{CPU: 6, CPUReserveMilli: 2000, MemoryMiB: 4 << 10, DiskGiB: 64}
+	if got := c.linuxRoom(); got.CPU != 2 {
+		t.Fatalf("linuxRoom().CPU with MaxVCPUs=8 used=6 = %d, want 2", got.CPU)
+	}
+	state.MaxVCPUs = 0
+
 	// Linux build requesting 4 GiB must be rejected against the 3 GiB remaining.
+	used = api.Resources{CPU: 10, MemoryMiB: 13 << 10, DiskGiB: 64}
 	err := c.Build(t.Context(), vm.Build{ID: "bld_mem", Resources: api.Resources{CPU: 2, MemoryMiB: 4 << 10, DiskGiB: 64}})
 	if err == nil || !strings.Contains(err.Error(), "memory") {
 		t.Fatalf("Build() err = %v, want insufficient memory error", err)

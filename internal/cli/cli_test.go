@@ -72,6 +72,74 @@ func TestSizeList(t *testing.T) {
 	}
 }
 
+func TestCPUReserveDisplay(t *testing.T) {
+	var out strings.Builder
+	c := &cli{out: &out}
+	mixed := api.Machine{
+		Name: "m1", Online: true,
+		Facts:     api.Facts{Platform: api.Platform{OS: api.Linux, Arch: api.X64}, CPUs: 8, MemoryMiB: 64 << 10},
+		State:     api.AgentState{Accepting: true, Room: api.Resources{CPU: 8, MemoryMiB: 64 << 10}, CPURatio: 2},
+		Used:      api.Resources{CPU: 20, CPUReserveMilli: 8000, MemoryMiB: 24 << 10},
+		Instances: 5,
+	}
+	c.machines([]api.Machine{mixed})
+	if got := out.String(); !strings.Contains(got, "8/8 cores (20 vCPUs)") {
+		t.Errorf("machines() = %q, want reserved cores and vCPUs", got)
+	}
+	out.Reset()
+	c.machine(mixed)
+	if got := out.String(); !strings.Contains(got, "8 of 8 cores reserved (20 vCPUs)") {
+		t.Errorf("machine() = %q, want reserved cores and vCPUs", got)
+	}
+	// Legacy machine keeps simple display.
+	out.Reset()
+	legacy := api.Machine{
+		Name: "m2", Online: true,
+		Facts:     api.Facts{Platform: api.Platform{OS: api.Linux, Arch: api.X64}, CPUs: 8, MemoryMiB: 64 << 10},
+		State:     api.AgentState{Accepting: true, Room: api.Resources{CPU: 8, MemoryMiB: 64 << 10}, CPURatio: 2},
+		Used:      api.Resources{CPU: 4, CPUReserveMilli: 2000, MemoryMiB: 8 << 10},
+		Instances: 1,
+	}
+	c.machines([]api.Machine{legacy})
+	if got := out.String(); !strings.Contains(got, "4/16 CPUs") {
+		t.Errorf("legacy machines() = %q, want 4/16 CPUs", got)
+	}
+	// Missing reserve field (older server) keeps simple display.
+	out.Reset()
+	old := legacy
+	old.Used.CPUReserveMilli = 0
+	c.machines([]api.Machine{old})
+	if got := out.String(); !strings.Contains(got, "4/16 CPUs") {
+		t.Errorf("old server machines() = %q, want 4/16 CPUs", got)
+	}
+
+	// size list shows RESERVE column when any size sets cpu_reserve.
+	socket := filepath.Join(clienttest.SocketDir(t), client.SocketName)
+	l, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: httpjson.Handle(slog.New(slog.DiscardHandler), func(*http.Request) (any, error) {
+		return []api.Size{
+			{Name: "build", Resources: api.Resources{CPU: 4, CPUReserveMilli: 4000, MemoryMiB: 8 << 10, DiskGiB: 64}},
+			{Name: "test", Resources: api.Resources{CPU: 4, CPUReserveMilli: 1000, MemoryMiB: 4 << 10, DiskGiB: 64}},
+			{Name: "legacy", Resources: api.Resources{CPU: 4, MemoryMiB: 8 << 10, DiskGiB: 64}},
+		}, nil
+	})}
+	go srv.Serve(l)
+	defer srv.Close()
+	out.Reset()
+	c2 := &cli{out: &out, open: func() (*client.Client, error) { return client.Local(socket), nil }}
+	cmd := c2.sizeCommand()
+	cmd.SetArgs([]string{"list"})
+	if err := cmd.ExecuteContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); !strings.Contains(got, "RESERVE") || !strings.Contains(got, "auto") {
+		t.Errorf("size list with reserve = %q", got)
+	}
+}
+
 // Ctrl-C needs no message, but trouble does.
 func TestStopped(t *testing.T) {
 	ctx, stop := context.WithCancel(t.Context())

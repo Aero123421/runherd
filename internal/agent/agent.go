@@ -15,6 +15,7 @@ import (
 	"github.com/Aero123421/runherd/internal/hostinfo"
 	"github.com/Aero123421/runherd/internal/httpjson"
 	"github.com/Aero123421/runherd/internal/id"
+	"github.com/Aero123421/runherd/internal/scheduler"
 	"github.com/Aero123421/runherd/internal/vm"
 )
 
@@ -114,17 +115,25 @@ func (a *Agent) VMs() (n int) {
 }
 
 // Usage returns the resources reserved by all non-destroyed VMs and their count.
+// CPUReserveMilli is resolved per VM using the current CPURatio for legacy VMs.
 func (a *Agent) Usage() (api.Resources, int) {
+	var cpuRatio float64
+	if a.State != nil {
+		cpuRatio = a.State().CPURatio
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	var used api.Resources
+	var sm scheduler.Machine
+	sm.CPURatio = cpuRatio
 	var n int
 	for _, i := range a.instances {
 		if !i.gone {
-			used = used.Add(i.Spec.Resources)
+			sm.Reserve(scheduler.Request{Platform: i.Spec.Platform, Resources: i.Spec.Resources})
 			n++
 		}
 	}
+	used := sm.Used
+	used.CPUReserveMilli = sm.ReservedMilli()
 	return used, n
 }
 

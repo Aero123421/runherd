@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
 	"net"
 	"net/netip"
 	"net/url"
@@ -136,20 +138,53 @@ type GitLab struct {
 
 // Size is a VM shape. Its name is what people write after runs-on.
 type Size struct {
-	OS     api.OS   `yaml:"os,omitempty"`
-	Arch   api.Arch `yaml:"arch,omitempty"`
-	CPU    int      `yaml:"cpu,omitempty"`
-	Memory Bytes    `yaml:"memory,omitempty"`
-	Disk   Bytes    `yaml:"disk,omitempty"`
-	Image  string   `yaml:"image,omitempty"`
+	OS         api.OS            `yaml:"os,omitempty"`
+	Arch       api.Arch          `yaml:"arch,omitempty"`
+	CPU        int               `yaml:"cpu,omitempty"`
+	CPUReserve float64           `yaml:"cpu_reserve,omitempty"`
+	Memory     Bytes             `yaml:"memory,omitempty"`
+	Disk       Bytes             `yaml:"disk,omitempty"`
+	Image      string            `yaml:"image,omitempty"`
+	Machines   map[string]string `yaml:"machines,omitempty"`
 }
 
 // Platform is what the size runs.
 func (s Size) Platform() api.Platform { return api.Platform{OS: s.OS, Arch: s.Arch} }
 
+// ReserveMilli returns CPUReserve in millicores (1000 = 1 real core), rounded up
+// to avoid under-reserving, or 0 when unset (legacy ratio-based accounting).
+func (s Size) ReserveMilli() int {
+	if s.CPUReserve <= 0 || math.IsNaN(s.CPUReserve) || math.IsInf(s.CPUReserve, 0) {
+		return 0
+	}
+	return int(math.Ceil(s.CPUReserve*1000 - 1e-9))
+}
+
 // Resources is what a VM of the size gets.
 func (s Size) Resources() api.Resources {
-	return api.Resources{CPU: s.CPU, MemoryMiB: s.Memory.MiB(), DiskGiB: s.Disk.GiB()}
+	return api.Resources{
+		CPU:             s.CPU,
+		CPUReserveMilli: s.ReserveMilli(),
+		MemoryMiB:       s.Memory.MiB(),
+		DiskGiB:         s.Disk.GiB(),
+	}
+}
+
+// MergeLabels combines two machine label maps with AND semantics. It returns an
+// error if both maps set the same key to different values.
+func MergeLabels(a, b map[string]string) (map[string]string, error) {
+	if len(a) == 0 && len(b) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(a)+len(b))
+	maps.Copy(out, a)
+	for k, v := range b {
+		if prev, ok := out[k]; ok && prev != v {
+			return nil, fmt.Errorf("machine label %s conflicts (%q vs %q)", k, prev, v)
+		}
+		out[k] = v
+	}
+	return out, nil
 }
 
 // Warm keeps booted VMs waiting, so that jobs start at once.
@@ -776,8 +811,10 @@ func (c *Server) validate() error {
 			bad("%s.min_jobs: must not exceed max_jobs (%d)", where, g.MaxJobs)
 		}
 		for _, l := range g.Labels {
-			if _, ok := c.Sizes[l]; !ok {
+			if s, ok := c.Sizes[l]; !ok {
 				bad("%s.labels: there is no size %q", where, l)
+			} else if _, err := MergeLabels(g.Machines, s.Machines); err != nil {
+				bad("%s.labels: size %q conflicts with %s.machines: %v", where, l, where, err)
 			}
 		}
 		validateMachineLabels(where+".machines", g.Machines, bad)
@@ -814,7 +851,8 @@ func (c *Server) validate() error {
 		errs = append(errs, c.validateSize(name, s))
 	}
 	for name, w := range c.Warm {
-		if _, ok := c.Sizes[name]; !ok {
+		s, ok := c.Sizes[name]
+		if !ok {
 			bad("warm: there is no size %q", name)
 		}
 		if w.Count < 0 || w.Count > 100 {
@@ -835,6 +873,11 @@ func (c *Server) validate() error {
 			bad("warm.%s.idle_timeout: must be set when max exceeds count", name)
 		}
 		validateMachineLabels("warm."+name+".machines", w.Machines, bad)
+		if ok {
+			if _, err := MergeLabels(w.Machines, s.Machines); err != nil {
+				bad("warm.%s.machines: conflicts with sizes.%s.machines: %v", name, name, err)
+			}
+		}
 	}
 	for i, p := range c.Network.AllowPrivate {
 		if !p.IsValid() {
@@ -982,6 +1025,12 @@ func (c *Server) validateSize(name string, s Size) error {
 	if s.CPU < 1 || s.CPU > 512 {
 		bad(".cpu: must be between 1 and 512")
 	}
+	if s.CPUReserve != 0 {
+		if math.IsNaN(s.CPUReserve) || math.IsInf(s.CPUReserve, 0) || s.CPUReserve < 0.25 || s.CPUReserve > float64(s.CPU) {
+			bad(".cpu_reserve: must be a finite number between 0.25 and cpu (%d)", s.CPU)
+		}
+	}
+	validateMachineLabels("sizes."+name+".machines", s.Machines, bad)
 	if s.Memory < GiB || s.Disk < 10*GiB {
 		bad(": needs at least 1GiB of memory and 10GiB of disk")
 	}

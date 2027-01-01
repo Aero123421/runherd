@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -14,9 +15,22 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/scheduler"
 )
 
 func ratio(a, b int64) string { return fmt.Sprintf("%d/%d", a, b) }
+
+func cores(milli int) string {
+	return strings.TrimRight(strings.TrimRight(strconv.FormatFloat(float64(milli)/1000, 'f', 3, 64), "0"), ".")
+}
+
+func hasCustomReserve(m api.Machine) bool {
+	if m.Used.CPUReserveMilli <= 0 || m.Used.CPU <= 0 {
+		return false
+	}
+	legacy := scheduler.ReserveMilli(api.Resources{CPU: m.Used.CPU}, m.State.CPURatio)
+	return m.Used.CPUReserveMilli != legacy
+}
 
 func seg(s string) string { return url.PathEscape(s) }
 
@@ -131,7 +145,11 @@ func (c *cli) machine(m api.Machine) {
 	if s.Building.CPU > 0 {
 		busy += " and an image build"
 	}
-	c.line("  In use: %s with %d CPUs and %s", busy, m.Used.CPU, api.GiB(m.Used.MemoryMiB))
+	if hasCustomReserve(m) {
+		c.line("  In use: %s with %s of %d cores reserved (%s) and %s", busy, cores(m.Used.CPUReserveMilli), s.Room.CPU, count(m.Used.CPU, "vCPU", "vCPUs"), api.GiB(m.Used.MemoryMiB))
+	} else {
+		c.line("  In use: %s with %d CPUs and %s", busy, m.Used.CPU, api.GiB(m.Used.MemoryMiB))
+	}
 	for _, b := range f.Backends {
 		guests := make([]string, 0, len(b.Guests))
 		for _, g := range b.Guests {
@@ -301,14 +319,28 @@ func (c *cli) targetCommand() *cobra.Command {
 func (c *cli) sizeCommand() *cobra.Command {
 	list := command("list", "List what can be written after runs-on", cobra.NoArgs, func(ctx context.Context, _ []string) error {
 		return show(ctx, c, "sizes", func(list []api.Size) {
+			hasReserve := slices.ContainsFunc(list, func(s api.Size) bool { return s.Resources.CPUReserveMilli > 0 })
 			rows := make([][]string, 0, len(list))
 			for _, s := range list {
 				status := count(s.Machines, "machine", "machines")
 				if s.Problem != "" {
 					status = s.Problem
 				}
+				if hasReserve {
+					res := "auto"
+					if s.Resources.CPUReserveMilli > 0 {
+						res = cores(s.Resources.CPUReserveMilli)
+					}
+					rows = append(rows, []string{s.Name, s.Platform.String(), strconv.Itoa(s.Resources.CPU), res,
+						api.GiB(s.Resources.MemoryMiB), fmt.Sprintf("%d GiB", s.Resources.DiskGiB), status})
+					continue
+				}
 				rows = append(rows, []string{s.Name, s.Platform.String(), strconv.Itoa(s.Resources.CPU),
 					api.GiB(s.Resources.MemoryMiB), fmt.Sprintf("%d GiB", s.Resources.DiskGiB), status})
+			}
+			if hasReserve {
+				c.table("RUNS-ON SYSTEM CPUS RESERVE MEMORY DISK AVAILABLE", rows)
+				return
 			}
 			c.table("RUNS-ON SYSTEM CPUS MEMORY DISK AVAILABLE", rows)
 		})

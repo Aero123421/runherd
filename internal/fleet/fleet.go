@@ -591,6 +591,10 @@ func (f *Fleet) Launch(ctx context.Context, l Launch) (store.Instance, error) {
 	if !ok {
 		return store.Instance{}, fmt.Errorf("there is no size %q", l.Size)
 	}
+	mergedLabels, err := config.MergeLabels(size.Machines, l.Machines)
+	if err != nil {
+		return store.Instance{}, fmt.Errorf("size %q: %w", l.Size, err)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.uncertain != nil {
@@ -607,7 +611,7 @@ func (f *Fleet) Launch(ctx context.Context, l Launch) (store.Instance, error) {
 	i := &store.Instance{
 		ID: id.New("ins"), Purpose: l.Purpose, Size: l.Size,
 		Platform: size.Platform(), Resources: f.sizeResources(size), Image: size.Image,
-		Machines: l.Machines, TargetID: l.TargetID, ScaleSetID: l.ScaleSetID, App: l.App, Group: l.Group,
+		Machines: mergedLabels, TargetID: l.TargetID, ScaleSetID: l.ScaleSetID, App: l.App, Group: l.Group,
 		SSHKey: l.SSHKey, Max: l.Max, State: api.InstancePending, CreatedAt: f.now(),
 	}
 	if f.paused == nil {
@@ -664,14 +668,17 @@ func (f *Fleet) staleWarm(i *store.Instance) (string, bool) {
 		return "its size changed", true
 	}
 	if w, ok := f.cfg.Warm[i.Size]; ok {
-		if !maps.Equal(i.Machines, w.Machines) {
+		wantMachines, err := config.MergeLabels(size.Machines, w.Machines)
+		if err != nil || !maps.Equal(i.Machines, wantMachines) {
 			return "its machine labels changed", true
 		}
 		if i.AgentID != "" {
-			if a := f.agents[i.AgentID]; a != nil && !hasLabels(a.row.Labels, w.Machines) {
+			if a := f.agents[i.AgentID]; a != nil && !hasLabels(a.row.Labels, wantMachines) {
 				return "its machine no longer matches its labels", true
 			}
 		}
+	} else if !maps.Equal(i.Machines, size.Machines) {
+		return "its machine labels changed", true
 	}
 	return "", false
 }
@@ -1037,7 +1044,7 @@ func (f *Fleet) machineFor(now time.Time, a *agent, withUsed bool) *scheduler.Ma
 	m := &scheduler.Machine{
 		ID: a.row.ID, Name: a.row.Name, Labels: a.row.Labels,
 		Accepting: true, RestUntil: f.restUntilFor(a),
-		Room: a.row.State.Room, CPURatio: a.row.State.CPURatio, MaxVMs: a.row.State.MaxVMs,
+		Room: a.row.State.Room, CPURatio: a.row.State.CPURatio, MaxVCPUs: a.row.State.MaxVCPUs, MaxVMs: a.row.State.MaxVMs,
 	}
 	switch {
 	case !a.online(now):
@@ -1069,7 +1076,7 @@ func (f *Fleet) machineFor(now time.Time, a *agent, withUsed bool) *scheduler.Ma
 	}
 	if withUsed {
 		if b := a.row.State.Building; b.CPU > 0 { // a VM as well, but not one of ours
-			m.Reserve(scheduler.Request{Resources: b})
+			m.ReserveBuild(b)
 		}
 		for _, i := range f.byAgent[a.row.ID] {
 			m.Reserve(f.requestFor(a, i))
@@ -1425,11 +1432,15 @@ func (f *Fleet) Offered(size string, labels map[string]string) bool {
 	if !ok {
 		return false
 	}
+	merged, err := config.MergeLabels(s.Machines, labels)
+	if err != nil {
+		return false
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	need := s.Resources()
 	need.DiskGiB = 0
-	impossible, _ := scheduler.Impossible(f.now(), f.machines(), scheduler.Request{Platform: s.Platform(), Resources: need, Labels: labels})
+	impossible, _ := scheduler.Impossible(f.now(), f.machines(), scheduler.Request{Platform: s.Platform(), Resources: need, Labels: merged})
 	return !impossible
 }
 
@@ -2144,6 +2155,10 @@ func (f *Fleet) adaptiveWarm(i *store.Instance, now time.Time) (config.Warm, boo
 	if !ok {
 		return config.Warm{}, false
 	}
+	wantMachines, err := config.MergeLabels(size.Machines, w.Machines)
+	if err != nil {
+		return config.Warm{}, false
+	}
 	a := f.agents[i.AgentID]
 	expected := f.sizeResources(size)
 	if a != nil {
@@ -2152,7 +2167,7 @@ func (f *Fleet) adaptiveWarm(i *store.Instance, now time.Time) (config.Warm, boo
 	if i.Platform != size.Platform() || i.Resources != expected || i.Image != size.Image {
 		return config.Warm{}, false
 	}
-	if a == nil || !hasLabels(a.row.Labels, w.Machines) {
+	if a == nil || !hasLabels(a.row.Labels, wantMachines) {
 		return config.Warm{}, false
 	}
 	return w, true
@@ -2299,17 +2314,23 @@ func (f *Fleet) keepWarm(ctx context.Context) error {
 			}
 			waiting = waiting[1:]
 		}
-		for n := len(waiting); n < want; n++ {
-			i := &store.Instance{
-				ID: id.New("ins"), Purpose: api.PurposeWarm, Size: name,
-				Platform: size.Platform(), Resources: f.sizeResources(size), Image: size.Image,
-				Machines: maps.Clone(w.Machines),
-				State:    api.InstancePending, CreatedAt: now,
+		if len(waiting) < want {
+			wantMachines, err := config.MergeLabels(size.Machines, w.Machines)
+			if err != nil {
+				continue
 			}
-			if err := f.save(ctx, i, func(*store.Instance) {}); err != nil {
-				return err
+			for n := len(waiting); n < want; n++ {
+				i := &store.Instance{
+					ID: id.New("ins"), Purpose: api.PurposeWarm, Size: name,
+					Platform: size.Platform(), Resources: f.sizeResources(size), Image: size.Image,
+					Machines: wantMachines,
+					State:    api.InstancePending, CreatedAt: now,
+				}
+				if err := f.save(ctx, i, func(*store.Instance) {}); err != nil {
+					return err
+				}
+				f.addLive(i)
 			}
-			f.addLive(i)
 		}
 		for n := len(waiting); n > want; n-- {
 			if err := f.end(ctx, waiting[n-1], "no longer needed"); err != nil {

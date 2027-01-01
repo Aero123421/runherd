@@ -171,15 +171,21 @@ func (f *Fleet) Machines() []api.Machine {
 		m := api.Machine{
 			ID: a.row.ID, Name: a.row.Name, Labels: maps.Clone(a.row.Labels),
 			Online: (!a.unsynced || a.heard) && a.online(now), LastSeen: a.lastSeen(), Drained: a.row.Drained, DrainReason: a.row.DrainReason,
-			Facts: cloneFacts(a.row.Facts), State: cloneAgentState(a.row.State), NoGitHubSince: a.noGitHub, Used: a.row.State.Building,
+			Facts: cloneFacts(a.row.Facts), State: cloneAgentState(a.row.State), NoGitHubSince: a.noGitHub,
 		}
 		if until := f.restUntilFor(a); now.Before(until) {
 			m.RestingSince, m.RestingUntil, m.RestReason = f.restingSinceFor(a), until, a.failure
 		}
+		sm := &scheduler.Machine{Room: a.row.State.Room, CPURatio: a.row.State.CPURatio, MaxVCPUs: a.row.State.MaxVCPUs}
+		if b := a.row.State.Building; b.CPU > 0 {
+			sm.ReserveBuild(b)
+		}
 		for _, i := range f.byAgent[a.row.ID] {
-			m.Used = m.Used.Add(f.floorResourcesFor(a, i.Resources, i.Image))
+			sm.Reserve(f.requestFor(a, i))
 			m.Instances++
 		}
+		m.Used = sm.Used
+		m.Used.CPUReserveMilli = sm.ReservedMilli()
 		out = append(out, m)
 	}
 	slices.SortFunc(out, func(a, b api.Machine) int { return cmp.Compare(a.Name, b.Name) })
@@ -193,9 +199,13 @@ func (f *Fleet) Blocked(size string, labels map[string]string) (verdicts []sched
 	if !ok {
 		return nil, true
 	}
+	merged, err := config.MergeLabels(s.Machines, labels)
+	if err != nil {
+		return []scheduler.Verdict{{Reason: err.Error(), Never: true}}, true
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	r := scheduler.Request{Platform: s.Platform(), Resources: f.sizeResources(s), Image: s.Image, Labels: labels}
+	r := scheduler.Request{Platform: s.Platform(), Resources: f.sizeResources(s), Image: s.Image, Labels: merged}
 	machines := f.machines()
 	never, _ = scheduler.Impossible(f.now(), machines, r)
 	m, verdicts := scheduler.Pick(f.now(), machines, r)

@@ -23,6 +23,7 @@ export const texts = {
   "Canceled": "キャンセル済み",
   "Clear": "消去",
   "Clear the cache of {0}?": "{0} のキャッシュを消去しますか？",
+  "Cores reserved": "予約コア",
   "Details": "詳細",
   "Directory": "ディレクトリ",
   "Disk": "ディスク",
@@ -152,7 +153,9 @@ export const texts = {
   "{0} machine": "{0} 台",
   "{0} machines": "{0} 台",
   "{0} min": "{0} 分",
+  "{0} of {1} cores ({2} vCPUs) and {3} GiB of memory": "{1} コア中 {0} コア（{2} vCPU）、メモリ {3} GiB",
   "{0} s": "{0} 秒",
+  "{0} vCPUs": "{0} vCPU",
   "{0}, started by {1}": "{0}（{1} で開始）",
   "{0}, {1} CPUs, {2} GiB of memory": "{0}、CPU {1} 個、メモリ {2} GiB",
 };

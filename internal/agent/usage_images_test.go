@@ -59,7 +59,7 @@ func TestAgentUsage(t *testing.T) {
 		},
 	}
 	used, n := a.Usage()
-	want := api.Resources{CPU: 6, MemoryMiB: 12 << 10, DiskGiB: 164}
+	want := api.Resources{CPU: 6, CPUReserveMilli: 6000, MemoryMiB: 12 << 10, DiskGiB: 164}
 	if n != 2 || used != want {
 		t.Fatalf("Usage() = (%+v, %d), want (%+v, 2)", used, n, want)
 	}

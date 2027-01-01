@@ -108,6 +108,7 @@ func TestMetrics(t *testing.T) {
 		`runherd_jobs{size="runherd-macos",state="queued",target="me"} 0`,
 		`runherd_jobs{size="runherd-macos",state="running",target="me"} 0`,
 		`runherd_machine_online{machine="big"} 1`,
+		`runherd_machine_reserved_cpus{machine="big"} 8`,
 		`runherd_machine_room_cpus{machine="big"} 8`,
 		`runherd_machine_room_disk_bytes{machine="big"} 5.36870912e+11`,
 		`runherd_machine_room_memory_bytes{machine="big"} 1.7179869184e+10`,
@@ -166,7 +167,7 @@ func TestMetricsNow(t *testing.T) {
 	}
 	gone, cancel := context.WithCancel(t.Context())
 	cancel()
-	if got := collect(gone); len(got) != 8 || !slices.Contains(got, "runherd_machine_online big") {
+	if got := collect(gone); len(got) != 9 || !slices.Contains(got, "runherd_machine_online big") || !slices.Contains(got, "runherd_machine_reserved_cpus big") {
 		t.Errorf("without a database: %q", got)
 	}
 }

@@ -606,6 +606,9 @@ func (m *machine) look() {
 	}
 	disk.Free = m.free.add(now, disk.Free)
 	s.Room = room(m.cfg, m.info, disk)
+	if m.cfg.Limits.CPU > 0 {
+		s.MaxVCPUs = int(float64(s.Room.CPU) * max(m.cfg.CPURatio, 1))
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.problem != "" {
