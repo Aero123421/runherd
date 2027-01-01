@@ -174,7 +174,6 @@ func TestTunnelRejectsDeposedPGLeaderBeforeUpgrade(t *testing.T) {
 	// CheckLead relinquishes leadership when the token changes. Keep the
 	// real TLS handlers alive long enough to observe their HTTP response.
 	s := pgAgentHandlers(t, dsn)
-	s.cfg.URLs = []string{s.base}
 	m := s.machine("one", api.Facts{})
 	a := s.fleet.Agent(m.AgentID())
 	key, csr, err := pki.NewKey()

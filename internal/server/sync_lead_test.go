@@ -115,8 +115,7 @@ func TestSyncRejectsDeposedPGLeaderBeforeWatchdog(t *testing.T) {
 	// connection alive so the 3-second watchdog cannot have noticed takeover.
 	t.Run("immediate_readonly", func(t *testing.T) {
 		dsn := storetest.PostgresURL(t)
-		keyFile := filepath.Join(t.TempDir(), "master.key")
-		s, done := startPGServer(t, dsn, keyFile, nil, nil, true)
+		s := pgAgentHandlers(t, dsn)
 		m := s.machine("one", api.Facts{})
 		var resp1 api.SyncResponse
 		if _, err := m.Do(t.Context(), http.MethodPost, "/agent/v1/sync", api.SyncRequest{Session: "a", Seq: 1}, &resp1); err != nil {
@@ -124,12 +123,6 @@ func TestSyncRejectsDeposedPGLeaderBeforeWatchdog(t *testing.T) {
 		}
 		ctrl := pgConnect(t, dsn)
 		replaceLeadToken(t, ctrl, "taken-over-immediate")
-
-		select {
-		case <-done:
-			t.Fatal("watchdog stopped server prematurely")
-		default:
-		}
 		// Different revision and zero wait forces a pure read-only immediate reply.
 		_, err := m.Do(t.Context(), http.MethodPost, "/agent/v1/sync", api.SyncRequest{Session: "a", Seq: 2, Revision: "stale", WaitSeconds: 0}, &api.SyncResponse{})
 		if !httpjson.IsCode(err, api.CodeNotLeader) {
@@ -299,8 +292,7 @@ func TestSyncRejectsDeposedPGLeaderBeforeWatchdog(t *testing.T) {
 
 	t.Run("stale_seq_returns_not_leader_not_conflict", func(t *testing.T) {
 		dsn := storetest.PostgresURL(t)
-		keyFile := filepath.Join(t.TempDir(), "master.key")
-		s, _ := startPGServer(t, dsn, keyFile, nil, nil, true)
+		s := pgAgentHandlers(t, dsn)
 		m := s.machine("one", api.Facts{})
 		if _, err := m.Do(t.Context(), http.MethodPost, "/agent/v1/sync", api.SyncRequest{Session: "dup", Seq: 5}, &api.SyncResponse{}); err != nil {
 			t.Fatal(err)
@@ -380,8 +372,7 @@ func TestSyncAgentFailoverToNewPGLeader(t *testing.T) {
 
 func TestSyncUnknownAgentOnDeposedLeaderReturnsNotLeaderNotRemoved(t *testing.T) {
 	dsn := storetest.PostgresURL(t)
-	keyFile := filepath.Join(t.TempDir(), "master.key")
-	s1, done1 := startPGServer(t, dsn, keyFile, nil, nil, true)
+	s1 := pgAgentHandlers(t, dsn)
 
 	// Mint a valid CA-signed client cert for an agent absent from s1's memory.
 	key, csr, err := pki.NewKey()
@@ -412,11 +403,6 @@ func TestSyncUnknownAgentOnDeposedLeaderReturnsNotLeaderNotRemoved(t *testing.T)
 	// After takeover (before watchdog fires), the same unknown agent must get 503 not_leader, not 410 removed.
 	ctrl := pgConnect(t, dsn)
 	replaceLeadToken(t, ctrl, "taken-over-unknown-agent")
-	select {
-	case <-done1:
-		t.Fatal("watchdog stopped s1 prematurely")
-	default:
-	}
 	if _, err := unknown.Do(t.Context(), http.MethodPost, "/agent/v1/sync", api.SyncRequest{Session: "s", Seq: 2}, &api.SyncResponse{}); !httpjson.IsCode(err, api.CodeNotLeader) {
 		t.Fatalf("unknown agent sync on deposed s1 = %v, want %s", err, api.CodeNotLeader)
 	}

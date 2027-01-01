@@ -611,8 +611,7 @@ func TestCachePeerRejectsDeposedPGLeader(t *testing.T) {
 
 	t.Run("missing_caller", func(t *testing.T) {
 		dsn := storetest.PostgresURL(t)
-		keyFile := filepath.Join(t.TempDir(), "master.key")
-		s, done := startPGServer(t, dsn, keyFile, nil, nil, true)
+		s := pgAgentHandlers(t, dsn)
 		peer := s.machine("peer", api.Facts{})
 		_, peerID, peerSerial := peerCertSnapshot(t, peer)
 
@@ -645,11 +644,6 @@ func TestCachePeerRejectsDeposedPGLeader(t *testing.T) {
 
 		ctrl := pgConnect(t, dsn)
 		replaceLeadToken(t, ctrl, "taken-over-peer-missing-caller")
-		select {
-		case <-done:
-			t.Fatal("watchdog stopped server prematurely")
-		default:
-		}
 		if _, err := unknown.Do(t.Context(), http.MethodPost, api.PeerCheckPath, req, &api.PeerCheckResponse{}); !httpjson.IsCode(err, api.CodeNotLeader) {
 			t.Fatalf("missing caller on deposed leader = %v, want %s", err, api.CodeNotLeader)
 		}
@@ -657,8 +651,7 @@ func TestCachePeerRejectsDeposedPGLeader(t *testing.T) {
 
 	t.Run("unauthorized_caller", func(t *testing.T) {
 		dsn := storetest.PostgresURL(t)
-		keyFile := filepath.Join(t.TempDir(), "master.key")
-		s, done := startPGServer(t, dsn, keyFile, nil, nil, true)
+		s := pgAgentHandlers(t, dsn)
 		caller := s.machine("caller", api.Facts{})
 		callerSnap, _, _ := peerCertSnapshot(t, caller)
 		peer := s.machine("peer", api.Facts{})
@@ -702,11 +695,6 @@ func TestCachePeerRejectsDeposedPGLeader(t *testing.T) {
 
 		ctrl := pgConnect(t, dsn)
 		replaceLeadToken(t, ctrl, "taken-over-peer-unauthorized-caller")
-		select {
-		case <-done:
-			t.Fatal("watchdog stopped server prematurely")
-		default:
-		}
 		if _, err := oldCaller.Do(t.Context(), http.MethodPost, api.PeerCheckPath, req, &api.PeerCheckResponse{}); !httpjson.IsCode(err, api.CodeNotLeader) {
 			t.Fatalf("retired caller on deposed leader = %v, want %s", err, api.CodeNotLeader)
 		}

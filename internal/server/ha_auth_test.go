@@ -105,6 +105,8 @@ func pgAgentHandlers(t *testing.T, dsn string) *testServer {
 	srv.TLS = s.ca.ServerTLS()
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
+	// Enroll test machines against this listener, including after a renewal.
+	s.cfg.URLs = []string{srv.URL}
 	return &testServer{Server: s, t: t, base: srv.URL}
 }
 
