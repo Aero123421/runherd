@@ -1434,3 +1434,29 @@ test('cache repo page filters by prefix, preserves input focus across refresh, a
   await h.confirm('Clear matching', 'literal prefix');
   assert.equal(deleted[1], '/api/v1/cache/entries?repo=acme%2Fapp&prefix=npm%20');
 });
+
+test('job details show measured CPU in cores only for jobs with samples', async () => {
+  for (const lang of ['en', 'ja']) {
+    const h = createHarness({
+      lang,
+      hash: '#/jobs/measured',
+      fetcher(url) {
+        if (url === '/api/v1/whoami') return Promise.resolve(jsonResp(200, { name: 'v', role: 'viewer' }));
+        if (url === '/api/v1/overview') return Promise.resolve(jsonResp(200, emptyOverview()));
+        if (url.startsWith('/api/v1/jobs/')) {
+          return Promise.resolve(jsonResp(200, {
+            id: 'example', name: 'build', repo: 'acme/web', state: 'completed', label: 'linux',
+            queued_at: '2026-12-30T00:00:00Z', started_at: '2026-12-30T00:00:05Z', finished_at: '2026-12-30T00:00:30Z',
+            outcome: url.endsWith('/measured') ? { avg_cpu_milli: 2375 } : {},
+          }));
+        }
+        throw new Error('unexpected ' + url);
+      },
+    });
+    await h.flush();
+    const main = h.byId.get('main');
+    assert.match(main.textContent, lang === 'ja' ? /平均 CPU 使用量2\.375 コア/ : /Average CPU usage2\.375 cores/);
+    await h.navigate('#/jobs/legacy');
+    assert.doesNotMatch(main.textContent, /Average CPU usage|平均 CPU 使用量/);
+  }
+});

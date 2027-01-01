@@ -698,3 +698,14 @@ func TestJobStateDuringRetry(t *testing.T) {
 		}
 	}
 }
+
+func TestJobAverageCPU(t *testing.T) {
+	for milli, want := range map[int]string{0: "", 1: "0.001 cores", 1000: "1 core", 2375: "2.375 cores"} {
+		var out bytes.Buffer
+		c := &cli{out: &out}
+		c.job(api.JobDetail{Outcome: &api.RunResult{AvgCPUMilli: milli}})
+		if strings.Contains(out.String(), "Average CPU usage") != (want != "") || !strings.Contains(out.String(), want) {
+			t.Errorf("%d millicores: %s", milli, out.String())
+		}
+	}
+}

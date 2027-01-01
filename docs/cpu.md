@@ -34,6 +34,11 @@ Shared conversion helpers live in [weight.go](../internal/vm/weight.go)
 
 ## Average CPU observation in jobs
 
+For a completed job, open **Jobs** and select the job, or run `sudo runherd job show ID`.
+The average expresses time spent running on CPUs in units of one fully occupied core.
+For example, an average of 0.8 on a four-vCPU VM corresponds to about 20% of its total CPU capacity.
+Compare measurements across several runs before tuning a reservation. A short build step can still use all four vCPUs.
+
 On Linux guests, `runherd-guest` samples aggregate ticks and logical CPU count
 from `/proc/stat` alongside `peak_memory_mib`:
 

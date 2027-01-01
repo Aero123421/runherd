@@ -450,6 +450,7 @@ const pages = {
         [t('Queued'), clock(j.queued_at)],
         [t('Waited'), span(secondsBetween(j.queued_at, start ?? end ?? Date.now()))],
         [t('Duration'), jobTook(j)],
+        [t('Average CPU usage'), o?.avg_cpu_milli > 0 && (o.avg_cpu_milli === 1000 ? t('1 core') : t('{0} cores', cores(o.avg_cpu_milli)))],
         [t('Memory'), o?.peak_memory_mib && t('up to {0}', size(o.peak_memory_mib * 1048576))],
         [t('Cache'), o && (o.cache_hits || o.cache_misses) ? t('{0} found, {1} not found', o.cache_hits ?? 0, o.cache_misses ?? 0) : null],
         [t('VM'), j.vm?.reason && prose(j.vm.reason)],

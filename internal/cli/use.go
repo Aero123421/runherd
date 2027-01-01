@@ -24,6 +24,13 @@ func cores(milli int) string {
 	return strings.TrimRight(strings.TrimRight(strconv.FormatFloat(float64(milli)/1000, 'f', 3, 64), "0"), ".")
 }
 
+func countCores(milli int) string {
+	if milli == 1000 {
+		return "1 core"
+	}
+	return cores(milli) + " cores"
+}
+
 func hasCustomReserve(m api.Machine) bool {
 	if m.Used.CPUReserveMilli <= 0 || m.Used.CPU <= 0 {
 		return false
@@ -258,6 +265,9 @@ func (c *cli) job(j api.JobDetail) {
 		c.line("  The VM: %s", j.VM.Reason)
 	}
 	if o := j.Outcome; o != nil {
+		if o.AvgCPUMilli > 0 {
+			c.line("  Average CPU usage: %s", countCores(o.AvgCPUMilli))
+		}
 		c.line("  Used up to %s of memory; %d cache hits, %d misses", api.GiB(o.PeakMemoryMiB), o.CacheHits, o.CacheMisses)
 	}
 	if len(j.Waiting) > 0 {
