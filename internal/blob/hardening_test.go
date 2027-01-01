@@ -10,12 +10,14 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/hostinfo"
 )
 
 // verify and resolveVerified preserve disk reservation and quarantine
@@ -675,5 +677,560 @@ func TestSaveUsesSkipsReplacedBlob(t *testing.T) {
 	check(t, err)
 	if !info.ModTime().Equal(freshTime) {
 		t.Fatalf("saveUses overwrote replaced blob mtime: got %v, want %v", info.ModTime(), freshTime)
+	}
+}
+
+func TestMalformedQuarantineIsolatesTier(t *testing.T) {
+	goodData := content(301, mib)
+	goodDigest := digestOf(goodData)
+	badTierData := content(302, mib)
+	badTierDigest := digestOf(badTierData)
+
+	seedBlob := func(t *testing.T, dir string, data []byte) {
+		t.Helper()
+		d := digestOf(data)
+		p := filepath.Join(dir, filepath.FromSlash(name(d, true)))
+		check(t, os.MkdirAll(filepath.Dir(p), 0o700))
+		check(t, os.WriteFile(p, data, 0o600))
+	}
+
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, dir string)
+	}{
+		{"corrupt json", func(t *testing.T, dir string) {
+			check(t, os.WriteFile(filepath.Join(dir, quarantineFile), []byte("{not json"), 0o600))
+		}},
+		{"json null", func(t *testing.T, dir string) {
+			check(t, os.WriteFile(filepath.Join(dir, quarantineFile), []byte("null"), 0o600))
+		}},
+		{"invalid digest entry", func(t *testing.T, dir string) {
+			check(t, os.WriteFile(filepath.Join(dir, quarantineFile), []byte(`[{"digest":"bad","size":10,"synced":true}]`), 0o600))
+		}},
+		{"negative size after valid entry", func(t *testing.T, dir string) {
+			raw, err := json.Marshal([]quarantineEntry{
+				{Digest: goodDigest, Size: 100, Synced: true},
+				{Digest: badTierDigest, Size: -1, Synced: true},
+			})
+			check(t, err)
+			check(t, os.WriteFile(filepath.Join(dir, quarantineFile), raw, 0o600))
+		}},
+		{"duplicate key entry", func(t *testing.T, dir string) {
+			raw, err := json.Marshal([]quarantineEntry{
+				{Digest: badTierDigest, Size: 100, Synced: true},
+				{Digest: badTierDigest, Size: 200, Synced: true},
+			})
+			check(t, err)
+			check(t, os.WriteFile(filepath.Join(dir, quarantineFile), raw, 0o600))
+		}},
+		{"size total overflow", func(t *testing.T, dir string) {
+			raw := `[{"digest":"` + goodDigest + `","size":9223372036854775807,"synced":true},{"digest":"` + badTierDigest + `","size":1,"synced":true}]`
+			check(t, os.WriteFile(filepath.Join(dir, quarantineFile), []byte(raw), 0o600))
+		}},
+		{"directory", func(t *testing.T, dir string) {
+			check(t, os.Mkdir(filepath.Join(dir, quarantineFile), 0o700))
+		}},
+		{"symlink", func(t *testing.T, dir string) {
+			check(t, os.Symlink("other.json", filepath.Join(dir, quarantineFile)))
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run("degraded startup/"+tc.name, func(t *testing.T) {
+			badDir, goodDir := t.TempDir(), t.TempDir()
+			seedBlob(t, badDir, badTierData)
+			seedBlob(t, goodDir, goodData)
+			tc.setup(t, badDir)
+
+			var log bytes.Buffer
+			ctx, cancel := context.WithCancel(t.Context())
+			s, err := Open(ctx, Options{
+				Tiers: []config.Tier{ssd(badDir, 50*mib), ssd(goodDir, 50*mib)},
+				Log:   slog.New(slog.NewTextHandler(&log, nil)),
+				Space: plenty,
+			})
+			check(t, err)
+			defer func() {
+				cancel()
+				<-s.Done()
+			}()
+
+			if tiers := s.Tiers(); len(tiers) != 1 || tiers[0].Path != goodDir {
+				t.Fatalf("Tiers = %+v, want only %s", tiers, goodDir)
+			}
+			if _, err := s.Open(badTierDigest); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("bad tier blob Open = %v, want ErrNotFound", err)
+			}
+			f, err := s.Open(goodDigest)
+			if err != nil {
+				t.Fatalf("good tier blob Open = %v", err)
+			}
+			got, err := io.ReadAll(f)
+			f.Close()
+			check(t, err)
+			if !bytes.Equal(got, goodData) {
+				t.Fatal("good tier blob content mismatch")
+			}
+			if !strings.Contains(log.String(), "going on without it") {
+				t.Errorf("expected degraded startup error log, got: %s", log.String())
+			}
+			// Bad tier lock must have been released so another caller can lock it.
+			unlock, err := lockFile(t.Context(), filepath.Join(badDir, "lock"))
+			if err != nil {
+				t.Fatalf("bad tier remained locked: %v", err)
+			}
+			unlock()
+		})
+	}
+
+	t.Run("partial loadQuarantine leaves tier state untouched", func(t *testing.T) {
+		dir := t.TempDir()
+		raw, err := json.Marshal([]quarantineEntry{
+			{Digest: goodDigest, Size: 100, Synced: true},
+			{Digest: "invalid", Size: 50, Synced: true},
+		})
+		check(t, err)
+		check(t, os.WriteFile(filepath.Join(dir, quarantineFile), raw, 0o600))
+		root, err := os.OpenRoot(dir)
+		check(t, err)
+		defer root.Close()
+		s := newStore(Options{Log: slog.New(slog.DiscardHandler), Space: plenty})
+		tr := &tier{path: dir, root: root}
+		if err := s.loadQuarantine(tr); !errors.Is(err, errBadQuarantine) {
+			t.Fatalf("loadQuarantine err = %v, want errBadQuarantine", err)
+		}
+		if len(tr.quarantined) != 0 || tr.held != 0 {
+			t.Fatalf("partial state leaked: quarantined=%v held=%d", tr.quarantined, tr.held)
+		}
+	})
+
+	t.Run("all-bad tiers fail Open", func(t *testing.T) {
+		bad1, bad2 := t.TempDir(), t.TempDir()
+		check(t, os.WriteFile(filepath.Join(bad1, quarantineFile), []byte("{bad"), 0o600))
+		check(t, os.WriteFile(filepath.Join(bad2, quarantineFile), []byte("null"), 0o600))
+		if _, err := Open(t.Context(), Options{
+			Tiers: []config.Tier{ssd(bad1, 50*mib)},
+			Log:   slog.New(slog.DiscardHandler),
+			Space: plenty,
+		}); !errors.Is(err, errBadQuarantine) {
+			t.Fatalf("single bad tier Open err = %v, want errBadQuarantine", err)
+		}
+		if _, err := Open(t.Context(), Options{
+			Tiers: []config.Tier{ssd(bad1, 50*mib), ssd(bad2, 50*mib)},
+			Log:   slog.New(slog.DiscardHandler),
+			Space: plenty,
+		}); !errors.Is(err, errBadQuarantine) {
+			t.Fatalf("all-bad tiers Open err = %v, want errBadQuarantine", err)
+		}
+	})
+
+	t.Run("control valid quarantine.json opens normally", func(t *testing.T) {
+		dir1, dir2 := t.TempDir(), t.TempDir()
+		seedBlob(t, dir1, badTierData)
+		seedBlob(t, dir2, goodData)
+		raw, err := json.Marshal([]quarantineEntry{{Digest: badTierDigest, Size: int64(len(badTierData)), Synced: true}})
+		check(t, err)
+		check(t, os.WriteFile(filepath.Join(dir1, quarantineFile), raw, 0o600))
+		ctx, cancel := context.WithCancel(t.Context())
+		s, err := Open(ctx, Options{
+			Tiers: []config.Tier{ssd(dir1, 50*mib), ssd(dir2, 50*mib)},
+			Log:   slog.New(slog.DiscardHandler),
+			Space: plenty,
+		})
+		check(t, err)
+		defer func() {
+			cancel()
+			<-s.Done()
+		}()
+		s.work.Wait()
+		if len(s.Tiers()) != 2 {
+			t.Fatalf("Tiers = %d, want 2", len(s.Tiers()))
+		}
+		f, err := s.Open(goodDigest)
+		check(t, err)
+		f.Close()
+	})
+}
+
+func TestSettleTransientErrorsAndRetry(t *testing.T) {
+	origSync := syncFileFn
+	t.Cleanup(func() { syncFileFn = origSync })
+
+	t.Run("transient sync error keeps unpinned blob and retries via tidy", func(t *testing.T) {
+		var mu sync.Mutex
+		failSync := errors.New("transient sync error")
+		syncFileFn = func(f *os.File) error {
+			mu.Lock()
+			err := failSync
+			mu.Unlock()
+			if err != nil {
+				return err
+			}
+			return origSync(f)
+		}
+
+		dir := t.TempDir()
+		data := content(310, mib)
+		ctx, cancel := context.WithCancel(t.Context())
+		s, err := Open(ctx, Options{Tiers: []config.Tier{ssd(dir, 50*mib)}, Log: slog.New(slog.DiscardHandler), Space: plenty})
+		check(t, err)
+		defer func() {
+			cancel()
+			<-s.Done()
+		}()
+
+		d := add(t, s, data)
+		s.work.Wait()
+
+		tr := s.tiers[0]
+		s.mu.Lock()
+		p := s.blobs[d].ssd
+		_, queued := tr.settleRetry[p]
+		synced := p != nil && p.synced
+		s.mu.Unlock()
+		if p == nil || synced || !queued {
+			t.Fatalf("after transient sync error: present=%v synced=%v queued=%v, want true false true", p != nil, synced, queued)
+		}
+		f, err := s.Open(d)
+		if err != nil {
+			t.Fatalf("committed blob became unreadable after transient sync error: %v", err)
+		}
+		got, err := io.ReadAll(f)
+		f.Close()
+		check(t, err)
+		if !bytes.Equal(got, data) {
+			t.Fatal("blob content mismatch")
+		}
+		if _, err := os.Stat(filepath.Join(dir, name(d, false))); err != nil {
+			t.Fatalf(".new file missing after transient sync error: %v", err)
+		}
+
+		mu.Lock()
+		failSync = nil
+		mu.Unlock()
+		s.tidy(ctx)
+		s.work.Wait()
+
+		s.mu.Lock()
+		p = s.blobs[d].ssd
+		_, queued = tr.settleRetry[p]
+		synced = p != nil && p.synced
+		s.mu.Unlock()
+		if p == nil || !synced || queued {
+			t.Fatalf("after tidy retry: present=%v synced=%v queued=%v, want true true false", p != nil, synced, queued)
+		}
+		if _, err := os.Stat(filepath.Join(dir, name(d, true))); err != nil {
+			t.Fatalf("final file missing after tidy retry: %v", err)
+		}
+	})
+
+	t.Run("diskBroken sync error still fails tier", func(t *testing.T) {
+		syncFileFn = func(*os.File) error { return diskBroken[0] }
+		dir := t.TempDir()
+		ctx, cancel := context.WithCancel(t.Context())
+		s, err := Open(ctx, Options{Tiers: []config.Tier{ssd(dir, 50*mib)}, Log: slog.New(slog.DiscardHandler), Space: plenty})
+		check(t, err)
+		defer func() {
+			cancel()
+			<-s.Done()
+		}()
+
+		d := add(t, s, content(311, mib))
+		s.work.Wait()
+		if !s.tiers[0].failed.Load() {
+			t.Fatal("expected tier to fail on diskBroken sync error")
+		}
+		if _, err := s.Open(d); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("Open on failed tier = %v, want ErrNotFound", err)
+		}
+	})
+
+	t.Run("rename failure queues retry and succeeds on tidy", func(t *testing.T) {
+		syncFileFn = origSync
+		dir := t.TempDir()
+		data := content(312, mib)
+		d := digestOf(data)
+		finalPath := filepath.Join(dir, filepath.FromSlash(name(d, true)))
+		check(t, os.MkdirAll(filepath.Join(finalPath, "block"), 0o700))
+
+		ctx, cancel := context.WithCancel(t.Context())
+		s, err := Open(ctx, Options{Tiers: []config.Tier{ssd(dir, 50*mib)}, Log: slog.New(slog.DiscardHandler), Space: plenty})
+		check(t, err)
+		defer func() {
+			cancel()
+			<-s.Done()
+		}()
+
+		if got := add(t, s, data); got != d {
+			t.Fatalf("got digest %s, want %s", got, d)
+		}
+		s.work.Wait()
+
+		tr := s.tiers[0]
+		s.mu.Lock()
+		p := s.blobs[d].ssd
+		_, queued := tr.settleRetry[p]
+		synced := p != nil && p.synced
+		s.mu.Unlock()
+		if p == nil || synced || !queued {
+			t.Fatalf("after rename failure: present=%v synced=%v queued=%v, want true false true", p != nil, synced, queued)
+		}
+
+		check(t, os.RemoveAll(finalPath))
+		s.tidy(ctx)
+		s.work.Wait()
+
+		s.mu.Lock()
+		p = s.blobs[d].ssd
+		_, queued = tr.settleRetry[p]
+		synced = p != nil && p.synced
+		s.mu.Unlock()
+		if p == nil || !synced || queued {
+			t.Fatalf("after tidy retry: present=%v synced=%v queued=%v, want true true false", p != nil, synced, queued)
+		}
+		if _, err := os.Stat(finalPath); err != nil {
+			t.Fatalf("final file missing after rename retry: %v", err)
+		}
+	})
+}
+
+func TestHoldDoesNotEvictOnPreallocateFailure(t *testing.T) {
+	origPrealloc := preallocateFn
+	t.Cleanup(func() { preallocateFn = origPrealloc })
+
+	t.Run("transient diskFull with free space does not evict", func(t *testing.T) {
+		preallocateFn = origPrealloc
+		dir := t.TempDir()
+		s, _ := open(t, nil, ssd(dir, 5*mib))
+		d := add(t, s, content(320, 3*mib))
+
+		preallocateFn = func(*os.File, int64, int64) (bool, error) {
+			return false, diskFull[0]
+		}
+		if _, err := s.Create(3 * mib); !errors.Is(err, ErrFull) {
+			t.Fatalf("Create err = %v, want ErrFull", err)
+		}
+		f, err := s.Open(d)
+		if err != nil {
+			t.Fatalf("idle blob was evicted on failed preallocate: %v", err)
+		}
+		f.Close()
+		s.mu.Lock()
+		held, unseen := s.tiers[0].held, s.tiers[0].unseen
+		s.mu.Unlock()
+		if held != 0 || unseen != 0 {
+			t.Fatalf("leaked reserve: held=%d unseen=%d", held, unseen)
+		}
+	})
+
+	t.Run("non-diskFull preallocate error does not evict", func(t *testing.T) {
+		preallocateFn = origPrealloc
+		dir := t.TempDir()
+		s, _ := open(t, nil, ssd(dir, 5*mib))
+		d := add(t, s, content(321, 3*mib))
+
+		wantErr := errors.New("unexpected preallocate failure")
+		preallocateFn = func(*os.File, int64, int64) (bool, error) {
+			return false, wantErr
+		}
+		if _, err := s.Create(3 * mib); !errors.Is(err, wantErr) {
+			t.Fatalf("Create err = %v, want %v", err, wantErr)
+		}
+		if f, err := s.Open(d); err != nil {
+			t.Fatalf("idle blob was evicted on non-diskFull error: %v", err)
+		} else {
+			f.Close()
+		}
+	})
+
+	t.Run("control evicts when preallocate succeeds", func(t *testing.T) {
+		preallocateFn = origPrealloc
+		dir := t.TempDir()
+		s, _ := open(t, nil, ssd(dir, 5*mib))
+		d := add(t, s, content(322, 3*mib))
+
+		w, err := s.Create(3 * mib)
+		if err != nil {
+			t.Fatalf("Create err = %v, want nil", err)
+		}
+		w.Abort()
+		if _, err := s.Open(d); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("idle blob was not evicted after successful preallocate: %v", err)
+		}
+	})
+
+	t.Run("control evicts and retries on physical disk full", func(t *testing.T) {
+		preallocateFn = origPrealloc
+		dir := t.TempDir()
+		var mu sync.Mutex
+		var calls int
+		space := func(string) (hostinfo.Disk, error) {
+			mu.Lock()
+			c := calls
+			mu.Unlock()
+			if c == 0 {
+				return hostinfo.Disk{Total: 100 * mib, Free: 100 * mib}, nil
+			}
+			return hostinfo.Disk{Total: 100 * mib, Free: 1 * mib}, nil
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		s, err := Open(ctx, Options{Tiers: []config.Tier{ssd(dir, 5*mib)}, Log: slog.New(slog.DiscardHandler), Space: space})
+		check(t, err)
+		defer func() {
+			cancel()
+			<-s.Done()
+		}()
+		d := add(t, s, content(323, 3*mib))
+		s.work.Wait()
+
+		preallocateFn = func(f *os.File, from, to int64) (bool, error) {
+			mu.Lock()
+			calls++
+			c := calls
+			mu.Unlock()
+			if c == 1 {
+				return false, diskFull[0]
+			}
+			return origPrealloc(f, from, to)
+		}
+		w, err := s.Create(3 * mib)
+		if err != nil {
+			t.Fatalf("Create err = %v, want nil (calls=%d)", err, calls)
+		}
+		w.Abort()
+		if calls != 2 {
+			t.Fatalf("preallocate calls = %d, want 2", calls)
+		}
+		if _, err := s.Open(d); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("idle blob was not evicted on physical disk full: %v", err)
+		}
+	})
+}
+
+func TestSaveQuarantineIndependentOfTierMutex(t *testing.T) {
+	dir := t.TempDir()
+	d := digestOf(content(330, mib))
+	ctx, cancel := context.WithCancel(t.Context())
+	s, err := Open(ctx, Options{Tiers: []config.Tier{ssd(dir, 50*mib)}, Log: slog.New(slog.DiscardHandler), Space: plenty})
+	check(t, err)
+	defer func() {
+		cancel()
+		<-s.Done()
+	}()
+
+	tr := s.tiers[0]
+	s.mu.Lock()
+	s.quarantineKeyLocked(tr, d, true, 123)
+	s.mu.Unlock()
+
+	tr.mu.Lock()
+	done := make(chan struct{})
+	go func() {
+		s.saveQuarantine(tr)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		tr.mu.Unlock()
+		t.Fatal("saveQuarantine blocked on tier.mu")
+	}
+	tr.mu.Unlock()
+
+	if _, err := os.Stat(filepath.Join(dir, quarantineFile)); err != nil {
+		t.Fatalf("quarantine.json not written: %v", err)
+	}
+}
+
+func TestOpenAndPinFallbackOnPermissionError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 000 does not fail as root")
+	}
+	for _, mode := range []string{"OpenContext", "OpenDirect", "Pin", "PinLocal"} {
+		t.Run(mode, func(t *testing.T) {
+			fast, slow := t.TempDir(), t.TempDir()
+			data := content(340, 2*mib)
+			s, _ := open(t, logTo(new(bytes.Buffer)), ssd(fast, 50*mib), hdd(slow, 50*mib))
+			d := add(t, s, data)
+			s.mu.Lock()
+			p := s.blobs[d].ssd
+			s.mu.Unlock()
+			check(t, s.demote(t.Context(), p, false))
+			s.work.Wait()
+
+			ssdPath := filepath.Join(fast, filepath.FromSlash(name(d, true)))
+			hddPath := filepath.Join(slow, filepath.FromSlash(name(d, true)))
+			ssdTarget, hddTarget := ssdPath, hddPath
+			restoreMode := os.FileMode(0o600)
+			if mode == "Pin" || mode == "PinLocal" {
+				// checkPinPlace uses Lstat, which fails with EACCES when the parent dir is unreadable.
+				ssdTarget, hddTarget = filepath.Dir(ssdPath), filepath.Dir(hddPath)
+				restoreMode = 0o700
+			}
+			check(t, os.Chmod(ssdTarget, 0))
+			t.Cleanup(func() { _ = os.Chmod(ssdTarget, restoreMode) })
+
+			switch mode {
+			case "OpenContext":
+				f, err := s.OpenContext(t.Context(), d)
+				if err != nil {
+					t.Fatalf("OpenContext failed instead of falling back to HDD: %v", err)
+				}
+				got, err := io.ReadAll(f)
+				f.Close()
+				check(t, err)
+				if !bytes.Equal(got, data) {
+					t.Fatal("content mismatch")
+				}
+			case "OpenDirect":
+				f, err := s.OpenDirect(d)
+				if err != nil {
+					t.Fatalf("OpenDirect failed instead of falling back to HDD: %v", err)
+				}
+				got, err := io.ReadAll(f)
+				f.Close()
+				check(t, err)
+				if !bytes.Equal(got, data) {
+					t.Fatal("content mismatch")
+				}
+			case "Pin":
+				gotPath, rel, err := s.Pin(t.Context(), d)
+				if err != nil {
+					t.Fatalf("Pin failed instead of falling back to HDD: %v", err)
+				}
+				defer rel()
+				if gotPath != hddPath {
+					t.Fatalf("Pin path = %q, want HDD %q", gotPath, hddPath)
+				}
+			case "PinLocal":
+				rel, err := s.PinLocal(t.Context(), d)
+				if err != nil {
+					t.Fatalf("PinLocal failed instead of falling back to HDD: %v", err)
+				}
+				rel()
+			}
+
+			// Control: when both copies are unreadable, return fs.ErrPermission.
+			check(t, os.Chmod(hddTarget, 0))
+			t.Cleanup(func() { _ = os.Chmod(hddTarget, restoreMode) })
+			switch mode {
+			case "OpenContext":
+				if _, err := s.OpenContext(t.Context(), d); !errors.Is(err, fs.ErrPermission) {
+					t.Fatalf("OpenContext with both unreadable = %v, want ErrPermission", err)
+				}
+			case "OpenDirect":
+				if _, err := s.OpenDirect(d); !errors.Is(err, fs.ErrPermission) {
+					t.Fatalf("OpenDirect with both unreadable = %v, want ErrPermission", err)
+				}
+			case "Pin":
+				if _, _, err := s.Pin(t.Context(), d); !errors.Is(err, fs.ErrPermission) {
+					t.Fatalf("Pin with both unreadable = %v, want ErrPermission", err)
+				}
+			case "PinLocal":
+				if _, err := s.PinLocal(t.Context(), d); !errors.Is(err, fs.ErrPermission) {
+					t.Fatalf("PinLocal with both unreadable = %v, want ErrPermission", err)
+				}
+			}
+		})
 	}
 }

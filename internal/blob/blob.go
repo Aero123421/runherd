@@ -200,7 +200,7 @@ func (s *Store) start(ctx context.Context) error {
 		switch {
 		case err == nil:
 			s.tiers = append(s.tiers, t)
-		case isOneOf(err, diskBroken) || errors.Is(err, fs.ErrNotExist):
+		case isOneOf(err, diskBroken) || errors.Is(err, fs.ErrNotExist) || errors.Is(err, errBadQuarantine):
 			broken = err
 			s.log.Error("a disk does not work, going on without it", "path", c.Path, "error", err)
 		default:
@@ -291,15 +291,16 @@ func (s *Store) clearQuarantinedLocked(t *tier, digest string, synced bool) {
 func (s *Store) quarantinePlace(p *place) bool {
 	t := p.t
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	s.mu.Lock()
 	if p.b.on(t) != p || t.failed.Load() {
 		s.mu.Unlock()
+		t.mu.Unlock()
 		return false
 	}
 	s.quarantineKeyLocked(t, p.b.digest, p.synced, p.size)
 	s.take(p)
 	s.mu.Unlock()
+	t.mu.Unlock()
 	s.saveQuarantine(t)
 	return true
 }
@@ -344,6 +345,7 @@ func (s *Store) put(t *tier, digest string, size int64, used time.Time, synced b
 // take forgets one copy of a blob. mu is held.
 func (s *Store) take(p *place) {
 	delete(p.t.indexQueue, p)
+	delete(p.t.settleRetry, p)
 	b := p.b
 	if b.best() == p {
 		s.changed(b.digest)
@@ -403,16 +405,37 @@ func (s *Store) Open(digest string) (*File, error) {
 	return s.OpenContext(context.Background(), digest)
 }
 
+// nextPlace returns p if it has not already failed during this lookup, or
+// another copy of b that has not failed yet. mu is held.
+func nextPlace(b *blob, p *place, failed map[*place]bool) *place {
+	if p != nil && !failed[p] {
+		return p
+	}
+	if b == nil {
+		return nil
+	}
+	for _, alt := range b.places() {
+		if !failed[alt] {
+			return alt
+		}
+	}
+	return nil
+}
+
 // OpenContext is like Open but lets a caller stop waiting for a transfer.
 // A local promotion may continue for other readers.
 func (s *Store) OpenContext(ctx context.Context, digest string) (*File, error) {
 	var firstErr error
+	var failed map[*place]bool
 	for stay := false; ; {
 		if err := context.Cause(ctx); err != nil {
 			return nil, err
 		}
 		s.mu.Lock()
 		b, p, t := s.find(digest, stay)
+		if t == nil {
+			p = nextPlace(b, p, failed)
+		}
 		if t != nil {
 			t.followers++
 		}
@@ -442,9 +465,16 @@ func (s *Store) OpenContext(ctx context.Context, digest string) (*File, error) {
 			continue
 		}
 		if !errors.Is(err, fs.ErrNotExist) && !isOneOf(err, diskBroken) {
-			return nil, err
+			if firstErr == nil {
+				firstErr = err
+			}
+			if failed == nil {
+				failed = map[*place]bool{}
+			}
+			failed[p] = true
+			stay = true
 		}
-		// That copy is out, but there may be another one.
+		// That copy is out or unreadable, but there may be another one.
 	}
 }
 
@@ -452,9 +482,11 @@ func (s *Store) OpenContext(ctx context.Context, digest string) (*File, error) {
 // an SSD or following a transfer, or ErrNotFound. It counts as a use.
 func (s *Store) OpenDirect(digest string) (*File, error) {
 	var firstErr error
+	var failed map[*place]bool
 	for {
 		s.mu.Lock()
-		_, p, _ := s.find(digest, true)
+		b, p, _ := s.find(digest, true)
+		p = nextPlace(b, p, failed)
 		s.mu.Unlock()
 		if p == nil {
 			if firstErr != nil {
@@ -473,9 +505,15 @@ func (s *Store) OpenDirect(digest string) (*File, error) {
 			continue
 		}
 		if !errors.Is(err, fs.ErrNotExist) && !isOneOf(err, diskBroken) {
-			return nil, err
+			if firstErr == nil {
+				firstErr = err
+			}
+			if failed == nil {
+				failed = map[*place]bool{}
+			}
+			failed[p] = true
 		}
-		// That copy is out, but there may be another one.
+		// That copy is out or unreadable, but there may be another one.
 	}
 }
 
@@ -616,10 +654,10 @@ func (s *Store) checkPinPlace(p *place) (string, error) {
 			s.take(p)
 		}
 		s.mu.Unlock()
+		t.mu.Unlock()
 		if quarantined {
 			s.saveQuarantine(t)
 		}
-		t.mu.Unlock()
 		return "", fmt.Errorf("blob %s is %w", file, errNotRegular)
 	}
 	full := filepath.Join(t.path, filepath.FromSlash(file))
@@ -633,9 +671,13 @@ func (s *Store) checkPinPlace(p *place) (string, error) {
 // blob is checked.
 func (s *Store) Pin(ctx context.Context, digest string) (path string, release func(), err error) {
 	var firstErr error
-	for {
+	var failed map[*place]bool
+	for stay := false; ; {
 		s.mu.Lock()
-		b, p, t := s.find(digest, false)
+		b, p, t := s.find(digest, stay)
+		if t == nil {
+			p = nextPlace(b, p, failed)
+		}
 		if b != nil {
 			b.pins++
 		}
@@ -675,7 +717,7 @@ func (s *Store) Pin(ctx context.Context, digest string) (path string, release fu
 				return "", nil, ctx.Err()
 			}
 			s.mu.Lock()
-			p = b.best() // still on the HDD if the SSD has no room
+			p = nextPlace(b, b.best(), failed) // still on the HDD if the SSD has no room
 			s.mu.Unlock()
 			if p == nil && err != nil {
 				s.unpin(b)
@@ -684,6 +726,9 @@ func (s *Store) Pin(ctx context.Context, digest string) (path string, release fu
 		}
 		if p == nil {
 			s.unpin(b)
+			if firstErr != nil && len(failed) > 0 {
+				return "", nil, firstErr
+			}
 			continue
 		}
 		// The file keeps this name from now on, because the blob is pinned.
@@ -699,7 +744,15 @@ func (s *Store) Pin(ctx context.Context, digest string) (path string, release fu
 				}
 				continue
 			}
-			return "", nil, err
+			if firstErr == nil {
+				firstErr = err
+			}
+			if failed == nil {
+				failed = map[*place]bool{}
+			}
+			failed[p] = true
+			stay = true
+			continue
 		}
 		return path, sync.OnceFunc(func() { s.unpin(b) }), nil
 	}
@@ -710,9 +763,11 @@ func (s *Store) Pin(ctx context.Context, digest string) (path string, release fu
 // pending verification of the digest to finish.
 func (s *Store) PinLocal(ctx context.Context, digest string) (release func(), err error) {
 	var firstErr error
+	var failed map[*place]bool
 	for {
 		s.mu.Lock()
 		b, p, _ := s.find(digest, true)
+		p = nextPlace(b, p, failed)
 		if b != nil {
 			b.pins++
 		}
@@ -737,6 +792,9 @@ func (s *Store) PinLocal(ctx context.Context, digest string) (release func(), er
 		}
 		if p == nil {
 			s.unpin(b)
+			if firstErr != nil && len(failed) > 0 {
+				return nil, firstErr
+			}
 			continue
 		}
 		if _, err := s.checkPinPlace(p); err != nil {
@@ -750,7 +808,14 @@ func (s *Store) PinLocal(ctx context.Context, digest string) (release func(), er
 				}
 				continue
 			}
-			return nil, err
+			if firstErr == nil {
+				firstErr = err
+			}
+			if failed == nil {
+				failed = map[*place]bool{}
+			}
+			failed[p] = true
+			continue
 		}
 		return sync.OnceFunc(func() { s.unpin(b) }), nil
 	}

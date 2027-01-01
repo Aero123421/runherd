@@ -81,10 +81,12 @@ func (s *Store) tidy(ctx context.Context) {
 	s.saveUses()
 	hdds := s.disks(true)
 	for _, t := range hdds {
+		s.retrySettle(t)
 		s.trim(ctx, t)
 		s.flushQuarantine(t)
 	}
 	for _, t := range s.disks(false) {
+		s.retrySettle(t)
 		if len(hdds) > 0 {
 			s.demoteOld(ctx, t)
 		}

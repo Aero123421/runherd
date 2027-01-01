@@ -36,10 +36,12 @@ type tier struct {
 	checked chan struct{} // closed when verify is done with them
 
 	mu     sync.Mutex  // held while files change their names and while room is given out
+	qmu    sync.Mutex  // serializes quarantine.json writes independently of mu
 	failed atomic.Bool // set under Store.mu, when all blobs leave the tier
 
 	// Guarded by Store.mu.
 	unsynced              []*place            // for settle
+	settleRetry           map[*place]struct{} // failed settles awaiting retry from tidy
 	indexQueue            map[*place]struct{} // new uploads awaiting a background recipe scan
 	indexRunning          bool
 	settling              bool
@@ -170,42 +172,91 @@ func (t *tier) letGo() {
 	}
 }
 
+var errBadQuarantine = errors.New("quarantine metadata is unusable")
+
 // loadQuarantine reads persisted quarantine entries for t into t.quarantined
 // and t.held. Called during openTier before the tier is exposed.
 func (s *Store) loadQuarantine(t *tier) error {
-	data, err := t.root.ReadFile(quarantineFile)
+	linfo, err := t.root.Lstat(quarantineFile)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("cannot read %s: %w", quarantineFile, err)
+		if isOneOf(err, diskBroken) {
+			return fmt.Errorf("cannot read %s: %w", quarantineFile, err)
+		}
+		return fmt.Errorf("%w: cannot stat %s: %w", errBadQuarantine, quarantineFile, err)
+	}
+	if !linfo.Mode().IsRegular() {
+		return fmt.Errorf("%w: %s is not a regular file", errBadQuarantine, quarantineFile)
+	}
+	f, err := t.root.Open(quarantineFile)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		if isOneOf(err, diskBroken) {
+			return fmt.Errorf("cannot read %s: %w", quarantineFile, err)
+		}
+		return fmt.Errorf("%w: cannot open %s: %w", errBadQuarantine, quarantineFile, err)
+	}
+	info, statErr := f.Stat()
+	if statErr != nil {
+		_ = f.Close()
+		if isOneOf(statErr, diskBroken) {
+			return fmt.Errorf("cannot read %s: %w", quarantineFile, statErr)
+		}
+		return fmt.Errorf("%w: cannot stat %s: %w", errBadQuarantine, quarantineFile, statErr)
+	}
+	if !info.Mode().IsRegular() || !os.SameFile(linfo, info) {
+		_ = f.Close()
+		return fmt.Errorf("%w: %s changed while opening", errBadQuarantine, quarantineFile)
+	}
+	data, err := io.ReadAll(f)
+	_ = f.Close()
+	if err != nil {
+		if isOneOf(err, diskBroken) {
+			return fmt.Errorf("cannot read %s: %w", quarantineFile, err)
+		}
+		return fmt.Errorf("%w: cannot read %s: %w", errBadQuarantine, quarantineFile, err)
 	}
 	var entries []quarantineEntry
 	if err := json.Unmarshal(data, &entries); err != nil {
-		return fmt.Errorf("cannot parse %s: %w", quarantineFile, err)
+		return fmt.Errorf("%w: cannot parse %s: %w", errBadQuarantine, quarantineFile, err)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if entries == nil {
+		return fmt.Errorf("%w: %s must be a JSON array", errBadQuarantine, quarantineFile)
+	}
+	parsed := make(map[quarantineKey]int64, len(entries))
+	var total int64
 	for _, e := range entries {
 		if !valid(e.Digest) || e.Size < 0 {
-			return fmt.Errorf("invalid entry in %s: %q (%d bytes)", quarantineFile, e.Digest, e.Size)
-		}
-		if t.quarantined == nil {
-			t.quarantined = map[quarantineKey]int64{}
+			return fmt.Errorf("%w: invalid entry in %s: %q (%d bytes)", errBadQuarantine, quarantineFile, e.Digest, e.Size)
 		}
 		key := quarantineKey{digest: e.Digest, synced: e.Synced}
-		if prev, ok := t.quarantined[key]; ok {
-			t.held -= prev
+		if prev, ok := parsed[key]; ok {
+			return fmt.Errorf("%w: duplicate entry in %s for %q (synced=%v, sizes %d and %d)", errBadQuarantine, quarantineFile, e.Digest, e.Synced, prev, e.Size)
 		}
-		t.quarantined[key] = e.Size
-		t.held += e.Size
+		if e.Size > math.MaxInt64-total {
+			return fmt.Errorf("%w: %s size total overflows", errBadQuarantine, quarantineFile)
+		}
+		parsed[key] = e.Size
+		total += e.Size
 	}
+	if len(parsed) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	t.quarantined = parsed
+	t.held += total
+	s.mu.Unlock()
 	return nil
 }
 
 var (
 	preallocateFn = preallocate
 	syncDirFn     = syncDir
+	syncFileFn    = func(f *os.File) error { return f.Sync() }
 )
 
 // flushQuarantine retries persisting quarantine.json if a previous save or
@@ -217,14 +268,15 @@ func (s *Store) flushQuarantine(t *tier) {
 	if !need {
 		return
 	}
-	t.mu.Lock()
 	s.saveQuarantine(t)
-	t.mu.Unlock()
 }
 
 // saveQuarantine atomically writes t.quarantined to quarantine.json if it has
-// changed (or removes the file when empty). t.mu must be held and s.mu must not.
+// changed (or removes the file when empty). s.mu must not be held; t.qmu
+// serializes file updates independently of t.mu.
 func (s *Store) saveQuarantine(t *tier) {
+	t.qmu.Lock()
+	defer t.qmu.Unlock()
 	s.mu.Lock()
 	dirty := t.quarantineDirty
 	needDirSync := t.quarantineNeedDirSync
@@ -642,8 +694,8 @@ func (s *Store) verify(t *tier) {
 			s.clearQuarantinedLocked(t, l.digest, l.synced)
 			s.mu.Unlock()
 		}
-		s.saveQuarantine(t)
 		t.mu.Unlock()
+		s.saveQuarantine(t)
 		if checkOther != nil {
 			l.size = actualSize
 			go func() {
@@ -773,8 +825,8 @@ func (s *Store) resolveVerified(t *tier, l leftover, file string, actualSize int
 			s.clearQuarantinedLocked(t, l.digest, l.synced)
 			s.mu.Unlock()
 		}
-		s.saveQuarantine(t)
 		t.mu.Unlock()
+		s.saveQuarantine(t)
 		checkOther = nextOther
 	}
 }
@@ -923,27 +975,38 @@ func (s *Store) settle(p *place) {
 	if !synced {
 		f, openErr := t.root.OpenFile(first, os.O_RDWR, 0)
 		if openErr != nil {
-			_ = s.check(t, openErr)
-			return // gone, or it is checked at the next start
+			if !errors.Is(openErr, fs.ErrNotExist) {
+				err = s.check(t, openErr)
+				if !t.failed.Load() {
+					s.mu.Lock()
+					if p.b.on(t) == p && !p.synced {
+						s.queueSettleRetryLocked(t, p)
+					}
+					s.mu.Unlock()
+					s.log.Warn("could not open a blob to sync; will retry", "digest", p.b.digest, "error", err)
+				}
+			}
+			return // gone, or it is checked at the next start or retry
 		}
 		if err = writeOut(f, size); err == nil {
-			err = f.Sync()
+			err = syncFileFn(f)
 		}
-		f.Close()
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
 	}
 
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	s.mu.Lock()
 	ours, pinned := p.b.on(t) == p, p.b.pins > 0
 	synced, twice := p.synced, p.twice
-	drop := ours && !synced && !pinned && err != nil
-	if drop {
-		s.take(p)
+	if !ours || (synced && !twice) {
+		delete(t.settleRetry, p)
 	}
 	s.mu.Unlock()
 	switch {
 	case !ours:
+		t.mu.Unlock()
 		return
 	case synced:
 		if twice && !pinned {
@@ -951,17 +1014,30 @@ func (s *Store) settle(p *place) {
 				s.mu.Lock()
 				if p.b.on(t) == p {
 					p.twice = false
+					delete(t.settleRetry, p)
+				}
+				s.mu.Unlock()
+			} else if !t.failed.Load() {
+				s.mu.Lock()
+				if p.b.on(t) == p {
+					s.queueSettleRetryLocked(t, p)
 				}
 				s.mu.Unlock()
 			}
 		}
-		return
-	case drop:
-		s.remove(t, first)
-		_ = s.check(t, err)
+		t.mu.Unlock()
 		return
 	case err != nil:
-		_ = s.check(t, err)
+		err = s.check(t, err)
+		if !t.failed.Load() {
+			s.mu.Lock()
+			if p.b.on(t) == p && !p.synced {
+				s.queueSettleRetryLocked(t, p)
+			}
+			s.mu.Unlock()
+			s.log.Warn("could not sync a blob; will retry", "digest", p.b.digest, "error", err)
+		}
+		t.mu.Unlock()
 		return
 	case pinned:
 		err = t.root.Link(first, final)
@@ -972,15 +1048,56 @@ func (s *Store) settle(p *place) {
 		s.mu.Lock()
 		if p.b.on(t) == p {
 			p.synced, p.twice = true, pinned
+			delete(t.settleRetry, p)
 			s.clearQuarantinedLocked(t, p.b.digest, true)
 		}
 		s.mu.Unlock()
+		t.mu.Unlock()
 		s.saveQuarantine(t)
 		return
 	}
-	// Some file systems have no links. The blob gets its name later then.
-	if err = s.check(t, err); !t.failed.Load() && !pinned {
-		s.log.Warn("could not make a blob permanent", "digest", p.b.digest, "error", err)
+	// Some file systems have no links, or a transient error blocked rename.
+	// Retry during tidy so the blob reaches its final name later.
+	if err = s.check(t, err); !t.failed.Load() {
+		s.mu.Lock()
+		if p.b.on(t) == p {
+			s.queueSettleRetryLocked(t, p)
+		}
+		s.mu.Unlock()
+		if !pinned {
+			s.log.Warn("could not make a blob permanent", "digest", p.b.digest, "error", err)
+		}
+	}
+	t.mu.Unlock()
+}
+
+// queueSettleRetryLocked records p for a later settle retry from tidy. mu is held.
+func (s *Store) queueSettleRetryLocked(t *tier, p *place) {
+	if s.stopped || t.failed.Load() {
+		return
+	}
+	if t.settleRetry == nil {
+		t.settleRetry = make(map[*place]struct{})
+	}
+	t.settleRetry[p] = struct{}{}
+}
+
+// retrySettle moves previously failed settles back onto t.unsynced.
+func (s *Store) retrySettle(t *tier) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped || t.failed.Load() || len(t.settleRetry) == 0 {
+		return
+	}
+	for p := range t.settleRetry {
+		delete(t.settleRetry, p)
+		if p.b.on(t) == p && (!p.synced || p.twice) {
+			t.unsynced = append(t.unsynced, p)
+		}
+	}
+	if len(t.unsynced) > 0 && !t.settling {
+		t.settling = true
+		s.work.Go(func() { s.settleAll(t) })
 	}
 }
 
@@ -1097,44 +1214,67 @@ func (s *Store) hold(w *Writer, n int64, evict bool) error {
 		}
 		return ErrFull
 	}
-	var files []string
-	var manifestDigests []string
-	for _, p := range out {
-		files = append(files, p.names()...)
-		manifestDigests = append(manifestDigests, p.b.digest)
-		s.take(p)
-	}
+	from := w.reserved
 	w.reserved += n
 	w.unseen += n
 	t.held += n
 	t.unseen += n
+	to := w.reserved
+	s.mu.Unlock()
+
+	evicted := false
+	commitEvict := func() {
+		if evicted || len(out) == 0 {
+			return
+		}
+		evicted = true
+		var files []string
+		var manifestDigests []string
+		s.mu.Lock()
+		for _, p := range out {
+			if p.b.on(t) == p && p.b.pins == 0 {
+				files = append(files, p.names()...)
+				manifestDigests = append(manifestDigests, p.b.digest)
+				s.take(p)
+			}
+		}
+		s.mu.Unlock()
+		s.remove(t, files...)
+		for _, d := range manifestDigests {
+			s.removeManifest(t, d)
+		}
+	}
+
+	var seen bool
+	var err error
+	if n > 0 {
+		seen, err = preallocateFn(w.f, from, to)
+		if err != nil && len(out) > 0 && isOneOf(err, diskFull) {
+			if d, dErr := s.o.Space(t.path); dErr == nil && d.Free < n {
+				commitEvict()
+				seen, err = preallocateFn(w.f, from, to)
+			}
+		}
+		if err != nil {
+			s.mu.Lock()
+			w.reserved -= n
+			w.unseen -= n
+			t.held -= n
+			t.unseen -= n
+			s.mu.Unlock()
+			return s.check(t, err)
+		}
+	}
+	commitEvict()
+	s.mu.Lock()
+	if seen {
+		w.unseen -= n
+		t.unseen -= n
+	}
 	if t.used+t.held > t.limit/10*9 {
 		s.tidySoon()
 	}
 	s.mu.Unlock()
-	s.remove(t, files...)
-	for _, d := range manifestDigests {
-		s.removeManifest(t, d)
-	}
-	if n == 0 {
-		return nil
-	}
-	seen, err := preallocateFn(w.f, w.reserved-n, w.reserved)
-	if err != nil {
-		s.mu.Lock()
-		w.reserved -= n
-		w.unseen -= n
-		t.held -= n
-		t.unseen -= n
-		s.mu.Unlock()
-		return s.check(t, err)
-	}
-	if seen {
-		s.mu.Lock()
-		w.unseen -= n
-		t.unseen -= n
-		s.mu.Unlock()
-	}
 	return nil
 }
 

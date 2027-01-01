@@ -20,21 +20,34 @@ var (
 // preallocate gives a file the room between two sizes, if the file system can do
 // that.
 func preallocate(f *os.File, from, to int64) (done bool, err error) {
+	if to <= from {
+		return true, nil
+	}
 	c, err := f.SyscallConn()
 	if err != nil {
 		return false, err
 	}
-	var failed error
+	need := to - from
+	var store unix.Fstore_t
+	var st unix.Stat_t
+	var failed, statErr error
 	err = c.Control(func(fd uintptr) {
-		// The new room comes after what the file has already.
-		failed = unix.FcntlFstore(fd, unix.F_PREALLOCATE, &unix.Fstore_t{Flags: unix.F_ALLOCATEALL, Posmode: unix.F_PEOFPOSMODE, Length: to - from})
+		// F_PEOFPOSMODE adds length after the file's physical EOF.
+		store = unix.Fstore_t{Flags: unix.F_ALLOCATEALL, Posmode: unix.F_PEOFPOSMODE, Length: need}
+		failed = unix.FcntlFstore(fd, unix.F_PREALLOCATE, &store)
+		if failed == nil {
+			statErr = unix.Fstat(int(fd), &st)
+		}
 	})
 	if err != nil {
 		return false, err
 	}
 	switch failed {
 	case nil:
-		return true, nil
+		if statErr != nil || to <= 0 {
+			return false, nil
+		}
+		return store.Bytesalloc >= need && st.Blocks >= (to-1)/512+1, nil
 	case unix.ENOTSUP, unix.EOPNOTSUPP, unix.EINVAL, unix.EINTR:
 		return false, nil
 	}

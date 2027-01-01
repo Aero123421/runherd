@@ -490,7 +490,6 @@ func (w *Writer) publishStopped(digest string, size int64, copied bool, recipeRa
 			checked = existing
 		}
 	}
-	defer t.mu.Unlock()
 	var err error
 	if keep {
 		if err = t.root.Mkdir(path.Dir(file), 0o700); err == nil || errors.Is(err, fs.ErrExist) {
@@ -552,8 +551,9 @@ func (w *Writer) publishStopped(digest string, size int64, copied bool, recipeRa
 		delete(s.transfers, digest)
 	}
 	s.mu.Unlock()
-	s.saveQuarantine(t)
 	w.release(rest)
+	t.mu.Unlock()
+	s.saveQuarantine(t)
 	return state, s.check(t, err)
 }
 
