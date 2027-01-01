@@ -18,12 +18,11 @@ import (
 )
 
 // TestAdminAuditTidyStopsDroppingWhenTampered verifies that tidy preserves the
-// audit log and its start mark when VerifyAudit reports ErrTampered, even with
-// a very short retention period.
+// audit log and its start mark when all events have expired but the chain is damaged.
 func TestAdminAuditTidyStopsDroppingWhenTampered(t *testing.T) {
 	data, file := t.TempDir(), filepath.Join(t.TempDir(), "audit.jsonl")
 	here := func(c *config.Server) {
-		c.DataDir, c.Audit.File, c.Audit.Retention = data, file, config.Duration(time.Millisecond)
+		c.DataDir, c.Audit.File, c.Audit.Retention = data, file, config.Duration(time.Hour)
 	}
 	s := startServer(t, here)
 	c := s.person(api.RoleAdmin)
@@ -38,13 +37,20 @@ func TestAdminAuditTidyStopsDroppingWhenTampered(t *testing.T) {
 	db, err := sql.Open("sqlite", "file:"+filepath.Join(data, "runherd.db")+"?_pragma=busy_timeout(5000)")
 	adminCheck(t, err)
 	defer db.Close()
-	_, err = db.ExecContext(t.Context(), "UPDATE audit SET actor = 'nobody' WHERE seq = 2")
+	changed, err := db.ExecContext(t.Context(), "UPDATE audit SET actor = 'nobody' WHERE seq = 2")
 	adminCheck(t, err)
+	n, err := changed.RowsAffected()
+	adminCheck(t, err)
+	if n != 1 {
+		t.Fatalf("changed %d rows, want one audit event", n)
+	}
 
-	time.Sleep(5 * time.Millisecond)
+	// The startup pass can overlap the writes. Advance only the explicit
+	// cleanup pass so the background pass cannot expire untampered events.
+	now := time.Now().Add(2 * time.Hour)
 
 	for i := range 2 {
-		adminCheck(t, s.admin.audit.tidy(t.Context(), s.Server))
+		adminCheck(t, s.admin.audit.tidy(t.Context(), s.Server, now))
 		var count int
 		adminCheck(t, db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM audit").Scan(&count))
 		if count != 4 {
