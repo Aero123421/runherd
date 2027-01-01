@@ -320,6 +320,10 @@ func TestAccess(t *testing.T) {
 		{""},
 		{"https://a:7443", "http://b:7443"},
 	} {
+		j := Join{Servers: bad, ID: "i", Fingerprint: "f", Secret: "s"}
+		if _, err := ParseJoin(j.String()); err == nil {
+			t.Errorf("ParseJoin(%v) succeeded, want error", bad)
+		}
 		tok := Access{Servers: bad, Fingerprint: "f", Token: "t"}.String()
 		if _, err := ParseAccess(tok); err == nil {
 			t.Errorf("ParseAccess(%v) succeeded, want error", bad)

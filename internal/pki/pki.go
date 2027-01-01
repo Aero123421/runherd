@@ -693,7 +693,24 @@ func ParseJoin(s string) (Join, error) {
 	if !ok || err != nil || json.Unmarshal(b, &j) != nil || len(j.Servers) == 0 || j.Fingerprint == "" || j.Secret == "" {
 		return j, fmt.Errorf("this is not a join token, make one with `runherd machine add` on the server")
 	}
+	if err := ValidateServerURLs(j.Servers); err != nil {
+		return Join{}, fmt.Errorf("this join token has an invalid server URL: %w", err)
+	}
 	return j, nil
+}
+
+// CheckCA verifies the single trust anchor that the agent will persist. The
+// TLS connection is pinned separately, before the token is sent.
+func (j Join) CheckCA(caPEM string) error {
+	block, rest := pem.Decode([]byte(caPEM))
+	if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 || len(strings.TrimSpace(string(rest))) != 0 {
+		return errors.New("expected one CA certificate from the server")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil || !cert.IsCA || fingerprint(cert) != j.Fingerprint {
+		return errors.New("the server returned a different CA from the join token")
+	}
+	return nil
 }
 
 // Access is what a client needs to use the admin API, in one string: where the
@@ -720,12 +737,20 @@ func ParseAccess(s string) (Access, error) {
 	if !ok || err != nil || json.Unmarshal(b, &a) != nil || len(a.Servers) == 0 || a.Fingerprint == "" || a.Token == "" {
 		return a, errors.New("this is not an access token, make one with `runherd token create` on the server")
 	}
-	for _, srv := range a.Servers {
-		if err := validateAccessServerURL(srv); err != nil {
-			return Access{}, fmt.Errorf("this access token has an invalid server URL: %w", err)
-		}
+	if err := ValidateServerURLs(a.Servers); err != nil {
+		return Access{}, fmt.Errorf("this access token has an invalid server URL: %w", err)
 	}
 	return a, nil
+}
+
+// ValidateServerURLs checks every endpoint, including failover addresses.
+func ValidateServerURLs(servers []string) error {
+	for _, srv := range servers {
+		if err := validateAccessServerURL(srv); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func validateAccessServerURL(raw string) error {

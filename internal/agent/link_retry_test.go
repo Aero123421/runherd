@@ -4,18 +4,24 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
 	"github.com/Aero123421/runherd/internal/httpjson"
 	"github.com/Aero123421/runherd/internal/pki"
+	"github.com/Aero123421/runherd/internal/secrets"
+	"github.com/Aero123421/runherd/internal/store/storetest"
 )
 
 func TestSyncWithoutDeadlineTimesOutForLastServer(t *testing.T) {
@@ -311,7 +317,55 @@ func TestJoinRetryPolicy(t *testing.T) {
 		s2 = "https://two.example:7443"
 		s3 = "https://three.example:7443"
 	)
-	baseJoin := pki.Join{ID: "j1", Secret: "sec", Fingerprint: "fp", Servers: []string{s1, s2}}
+	box, err := secrets.Open(t.Context(), config.KeySource{File: filepath.Join(t.TempDir(), "key")}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, err := pki.Open(t.Context(), storetest.Open(t), box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseJoin := pki.Join{ID: "j1", Secret: "sec", Fingerprint: ca.Fingerprint(), Servers: []string{s1, s2}}
+	reply := func(r *http.Request, root string, servers []string) (*http.Response, error) {
+		var req api.EnrollRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			return nil, err
+		}
+		cert, _, err := ca.IssueAgent(req.CSR, "a1")
+		if err != nil {
+			return nil, err
+		}
+		b, err := json.Marshal(api.EnrollResponse{AgentID: "a1", Certificate: cert, CA: root, Servers: servers})
+		if err != nil {
+			return nil, err
+		}
+		return jsonResp(r, http.StatusOK, string(b)), nil
+	}
+	for _, tc := range []struct {
+		name, pin, root string
+		servers         []string
+	}{
+		{"different CA", "different", ca.PEM(), nil},
+		{"additional root", ca.Fingerprint(), ca.PEM() + ca.PEM(), nil},
+		{"insecure server", ca.Fingerprint(), ca.PEM(), []string{s1, "http://two.example:7443"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits int
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				hits++
+				return reply(r, tc.root, tc.servers)
+			})}
+			j := baseJoin
+			j.Fingerprint = tc.pin
+			dir := t.TempDir()
+			if err := joinWithClient(t.Context(), dir, j, "host", api.Facts{}, client); err == nil || hits != 1 {
+				t.Errorf("got %v after %d attempts, want refusal after one", err, hits)
+			}
+			if _, err := os.Stat(filepath.Join(dir, identityFile)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("saved an invalid identity")
+			}
+		})
+	}
 
 	t.Run("does not replay on ambiguous errors", func(t *testing.T) {
 		cases := []struct {
@@ -400,7 +454,7 @@ func TestJoinRetryPolicy(t *testing.T) {
 						return tc.do(r)
 					}
 					s2Hits.Add(1)
-					return jsonResp(r, http.StatusOK, `{"agent_id":"a1","certificate":"cert","ca":"ca"}`), nil
+					return reply(r, ca.PEM(), nil)
 				})}
 				dir := t.TempDir()
 				if err := joinWithClient(t.Context(), dir, baseJoin, "host", api.Facts{}, c); err != nil {

@@ -55,6 +55,9 @@ func loadIdentity(dir string) (*Identity, error) {
 }
 
 func (id *Identity) save(dir string) error {
+	if err := pki.ValidateServerURLs(id.Servers); err != nil {
+		return fmt.Errorf("invalid agent server URL: %w", err)
+	}
 	b, err := json.Marshal(id)
 	if err != nil {
 		return err
@@ -104,6 +107,12 @@ func joinWithClient(ctx context.Context, dir string, j pki.Join, name string, fa
 		if !got || strings.TrimSpace(resp.AgentID) == "" || strings.TrimSpace(resp.Certificate) == "" || strings.TrimSpace(resp.CA) == "" {
 			return fmt.Errorf("%s: the server gave an incomplete enroll response", server)
 		}
+		if err := j.CheckCA(resp.CA); err != nil {
+			return fmt.Errorf("%s: %w", server, err)
+		}
+		if _, err := tls.X509KeyPair([]byte(resp.Certificate), []byte(key)); err != nil {
+			return fmt.Errorf("%s: the server gave an invalid agent certificate: %w", server, err)
+		}
 		servers := resp.Servers
 		if len(servers) == 0 {
 			servers = j.Servers
@@ -133,6 +142,9 @@ func OpenLink(dir string) (*Link, error) {
 	id, err := loadIdentity(dir)
 	if err != nil {
 		return nil, err
+	}
+	if err := pki.ValidateServerURLs(id.Servers); err != nil {
+		return nil, fmt.Errorf("invalid agent server URL: %w", err)
 	}
 	l := &Link{dir: dir}
 	if l.tls, err = pki.ClientTLS(id.CA, l.certificate); err != nil {
