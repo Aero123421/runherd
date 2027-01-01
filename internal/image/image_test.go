@@ -665,6 +665,60 @@ func TestBuildStops(t *testing.T) {
 	}
 }
 
+func TestConcurrentImport(t *testing.T) {
+	for _, cancelFirst := range []bool{false, true} {
+		t.Run(map[bool]string{true: "cancel", false: "complete"}[cancelFirst], func(t *testing.T) {
+			dir := t.TempDir()
+			dst := filepath.Join(dir, "linux")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			r, w := io.Pipe()
+			defer w.Close()
+			done := make(chan error, 1)
+			go func() {
+				err := publishImport(ctx, dst, r)
+				r.CloseWithError(err)
+				done <- err
+			}()
+			// Wait until the first writer has opened its own staging file.
+			if _, err := io.WriteString(w, "first"); err != nil {
+				t.Fatal(err)
+			}
+			if err := publishImport(t.Context(), dst, strings.NewReader("second image")); err != nil {
+				t.Fatal(err)
+			}
+			assertImage := func(want string) {
+				t.Helper()
+				if got, err := os.ReadFile(dst); err != nil || string(got) != want {
+					t.Fatalf("published %q, %v, want %q", got, err, want)
+				}
+			}
+			assertImage("second image")
+			if cancelFirst {
+				cancel()
+			} else if _, err := io.WriteString(w, " image"); err != nil {
+				t.Fatal(err)
+			}
+			w.Close()
+			err := <-done
+			if cancelFirst {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatal(err)
+				}
+				assertImage("second image")
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				assertImage("first image")
+			}
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+				t.Fatalf("unexpected files after import: %v, %v", entries, err)
+			}
+		})
+	}
+}
+
 func TestImport(t *testing.T) {
 	t.Parallel()
 	x := newMachine(t)

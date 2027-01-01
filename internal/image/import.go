@@ -81,18 +81,24 @@ func Import(ctx context.Context, dir, name, file string) error {
 	if err := enough(diskSpace, dir, copied.Size()); err != nil {
 		return fmt.Errorf("%w, or let the cache use less with cache.tiers in agent.yaml", err)
 	}
-	to := filepath.Join(dir, importDir, name)
+	return publishImport(ctx, filepath.Join(dir, importDir, name), in)
+}
+
+// Each writer owns its partial file. The last successful rename wins, and no
+// writer can continue changing the inode another one handed to the agent.
+func publishImport(ctx context.Context, to string, in io.Reader) error {
+	tmp := filepath.Join(filepath.Dir(to), rand.Text()+partial)
 	// The agent may run as another user, who has to be able to read the file.
-	out, err := os.OpenFile(to+partial, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		return err
 	}
 	_, err = io.Copy(out, reader{ctx, in})
-	if err = errors.Join(err, out.Sync(), out.Close()); err == nil {
-		err = os.Rename(to+partial, to)
+	if err = errors.Join(err, out.Sync(), out.Close(), ctx.Err()); err == nil {
+		err = os.Rename(tmp, to)
 	}
 	if err != nil {
-		_ = os.Remove(to + partial)
+		_ = os.Remove(tmp)
 		return fmt.Errorf("cannot copy the image: %w", err)
 	}
 	return nil
