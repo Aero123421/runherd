@@ -481,6 +481,31 @@ func usageDuration(seconds int64) string {
 	}
 }
 
+func formatUsageCost(jobs, unpriced, excluded int, cost, currency string, missingRate bool) (billedOK bool, costStr string) {
+	if missingRate && unpriced == 0 && excluded == 0 {
+		unpriced = jobs
+	}
+	if jobs == 0 {
+		return false, "-"
+	}
+	switch {
+	case excluded >= jobs:
+		return false, "excluded"
+	case unpriced >= jobs:
+		return false, "unpriced"
+	case unpriced+excluded >= jobs:
+		return false, fmt.Sprintf("%d unpriced, %d excluded", unpriced, excluded)
+	case unpriced > 0 && excluded > 0:
+		return true, fmt.Sprintf("%s %s (%d unpriced, %d excluded)", cost, currency, unpriced, excluded)
+	case unpriced > 0:
+		return true, fmt.Sprintf("%s %s (%d unpriced)", cost, currency, unpriced)
+	case excluded > 0:
+		return true, fmt.Sprintf("%s %s (%d excluded)", cost, currency, excluded)
+	default:
+		return true, cost + " " + currency
+	}
+}
+
 func (c *cli) usage(u api.UsageResponse) {
 	c.line("Window: %s (%s to %s)", u.Window, u.From.UTC().Format(time.RFC3339), u.To.UTC().Format(time.RFC3339))
 	if u.Truncated {
@@ -535,30 +560,27 @@ func (c *cli) usage(u api.UsageResponse) {
 		}
 		row := []string{name, strconv.Itoa(r.Jobs), strconv.Itoa(r.VMs), usageDuration(r.ExecutionSeconds), usageDuration(r.VMSeconds), usageDuration(r.AvgWaitSeconds)}
 		if u.Pricing != nil {
-			cost := r.Cost + " " + u.Pricing.Currency
-			switch {
-			case r.PricingExcluded:
-				cost = "excluded"
-			case r.Jobs > 0 && r.UnpricedJobs >= r.Jobs:
-				cost = "unpriced"
-			case r.UnpricedJobs > 0:
-				cost = fmt.Sprintf("%s %s (%d unpriced)", r.Cost, u.Pricing.Currency, r.UnpricedJobs)
+			billedStr, costStr := "-", "excluded"
+			if !r.PricingExcluded {
+				var billedOK bool
+				billedOK, costStr = formatUsageCost(r.Jobs, r.UnpricedJobs, 0, r.Cost, u.Pricing.Currency, false)
+				if billedOK {
+					billedStr = usageDuration(r.BilledSeconds)
+				}
 			}
-			row = append(row, usageDuration(r.BilledSeconds), cost)
+			row = append(row, billedStr, costStr)
 		}
 		rows = append(rows, row)
 	}
 	if u.OtherRepos != nil {
 		row := []string{fmt.Sprintf("Other (%s)", count(u.OtherRepos.Repos, "repo", "repos")), strconv.Itoa(u.OtherRepos.Jobs), strconv.Itoa(u.OtherRepos.VMs), usageDuration(u.OtherRepos.ExecutionSeconds), usageDuration(u.OtherRepos.VMSeconds), "-"}
 		if u.Pricing != nil {
-			cost := u.OtherRepos.Cost + " " + u.Pricing.Currency
-			switch {
-			case u.OtherRepos.Jobs > 0 && u.OtherRepos.UnpricedJobs >= u.OtherRepos.Jobs:
-				cost = "unpriced"
-			case u.OtherRepos.UnpricedJobs > 0:
-				cost = fmt.Sprintf("%s %s (%d unpriced)", u.OtherRepos.Cost, u.Pricing.Currency, u.OtherRepos.UnpricedJobs)
+			billedOK, costStr := formatUsageCost(u.OtherRepos.Jobs, u.OtherRepos.UnpricedJobs, u.OtherRepos.ExcludedJobs, u.OtherRepos.Cost, u.Pricing.Currency, false)
+			billedStr := "-"
+			if billedOK {
+				billedStr = usageDuration(u.OtherRepos.BilledSeconds)
 			}
-			row = append(row, usageDuration(u.OtherRepos.BilledSeconds), cost)
+			row = append(row, billedStr, costStr)
 		}
 		rows = append(rows, row)
 	}
@@ -574,12 +596,16 @@ func (c *cli) usage(u api.UsageResponse) {
 		for _, s := range u.Sizes {
 			row := []string{s.Size, strconv.Itoa(s.Jobs), strconv.Itoa(s.VMs), usageDuration(s.ExecutionSeconds), usageDuration(s.VMSeconds)}
 			if u.Pricing != nil {
-				rateStr, costStr := "unpriced", "-"
+				rateStr := "no rate"
 				if s.Priced {
 					rateStr = s.Rate + "/min"
-					costStr = s.Cost + " " + u.Pricing.Currency
 				}
-				row = append(row, rateStr, usageDuration(s.BilledSeconds), costStr)
+				billedOK, costStr := formatUsageCost(s.Jobs, s.UnpricedJobs, s.ExcludedJobs, s.Cost, u.Pricing.Currency, !s.Priced)
+				billedStr := "-"
+				if billedOK {
+					billedStr = usageDuration(s.BilledSeconds)
+				}
+				row = append(row, rateStr, billedStr, costStr)
 			}
 			sRows = append(sRows, row)
 		}

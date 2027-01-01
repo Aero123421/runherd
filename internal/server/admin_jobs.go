@@ -167,6 +167,10 @@ func (a adminAPI) listJobs(r *http.Request, who auth.Identity) (any, error) {
 		return nil, err
 	}
 	f := store.JobFilter{Repo: q.Get("repo"), Limit: limit}
+	hostFilter, err := parseHostFilter(q.Get("host"))
+	if err != nil {
+		return nil, err
+	}
 	if q.Get("state") != "" {
 		for _, s := range strings.Split(q.Get("state"), ",") {
 			if !slices.Contains(adminJobStates, api.JobState(s)) {
@@ -178,6 +182,14 @@ func (a adminAPI) listJobs(r *http.Request, who auth.Identity) (any, error) {
 	v, err := a.view(ctx, who)
 	if err != nil {
 		return nil, err
+	}
+	if hostFilter != "" {
+		targetIDs, includeEmpty := hostTargets(v, hostFilter)
+		if len(targetIDs) == 0 && !includeEmpty {
+			return []api.Job{}, nil
+		}
+		f.TargetIDs = targetIDs
+		f.IncludeEmptyTarget = includeEmpty
 	}
 	rows, err := a.jobsFor(ctx, v, f)
 	if err != nil {
@@ -243,6 +255,30 @@ func (a adminAPI) machineNames() map[string]string {
 	return names
 }
 
+// hostTargets returns every GitHub target ID (including retired targets) on
+// the normalized origin host. When host is the installation's only GitHub
+// origin, includeEmpty is true so legacy jobs without TargetID stay included.
+func hostTargets(v *adminView, host string) (ids []string, includeEmpty bool) {
+	hostSet := map[string]bool{}
+	for _, t := range v.all {
+		if t.Kind != "github" && t.Kind != "" {
+			continue
+		}
+		h := targetOriginHost(t.URL)
+		if h == "" {
+			continue
+		}
+		hostSet[h] = true
+		if h == host {
+			ids = append(ids, t.ID)
+		}
+	}
+	if len(hostSet) == 1 && hostSet[host] {
+		includeEmpty = true
+	}
+	return ids, includeEmpty
+}
+
 func adminJob(j *store.Job, v *adminView, vm *store.Instance, machines map[string]string) api.Job {
 	out := api.Job{
 		ID: j.ID, Repo: j.Repo, Name: j.Name, Workflow: j.Workflow, Event: j.Event, Label: j.Label,
@@ -255,6 +291,7 @@ func adminJob(j *store.Job, v *adminView, vm *store.Instance, machines map[strin
 	}
 	if t := v.all[j.TargetID]; t != nil {
 		out.Target = t.Name
+		out.Host = targetOriginHost(t.URL)
 		if u, err := url.Parse(t.URL); err == nil && j.RunID != 0 {
 			out.URL = u.Scheme + "://" + u.Host + "/" + j.Repo + "/actions/runs/" + strconv.FormatInt(j.RunID, 10)
 		}

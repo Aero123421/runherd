@@ -340,10 +340,10 @@ function jobState(j) {
 
 const jobTook = j => j.started_at && span(secondsBetween(j.started_at, j.finished_at ?? Date.now()));
 
-const jobTable = (jobs, empty) => table([
+const jobTable = (jobs, empty, showHost = false) => table([
   [t('State'), jobState],
   [t('Job'), j => h('a', { href: `#/jobs/${part(j.id)}` }, j.name || j.id), 'wide'],
-  [t('Repository'), j => j.repo, 'wide'],
+  [t('Repository'), j => showHost && j.host ? `${j.repo} (${j.host})` : j.repo, 'wide'],
   [t('Runs on'), j => h('code', null, j.label)],
   [t('Machine'), j => j.machine && (mayAll('viewer') ? h('a', { href: `#/machines/${part(j.machine)}` }, j.machine) : j.machine)],
   [t('Queued'), j => since(j.queued_at)],
@@ -384,6 +384,24 @@ function imageState(phase) {
 }
 
 const rate = c => c.hits + c.misses ? `${Math.round(c.hits / (c.hits + c.misses) * 100)} %` : '–';
+
+function usageCost(row, currency, missingRate = false) {
+  if (row.pricing_excluded) return { billed: '–', cost: t('Excluded') };
+  const jobs = row.jobs ?? 0;
+  let unpriced = row.unpriced_jobs ?? 0;
+  const excluded = row.excluded_jobs ?? 0;
+  if (missingRate && unpriced === 0 && excluded === 0 && !row.priced_jobs) unpriced = jobs;
+  if (jobs === 0) return { billed: '–', cost: '–' };
+  if (excluded >= jobs) return { billed: '–', cost: t('Excluded') };
+  if (unpriced >= jobs) return { billed: '–', cost: t('Unpriced') };
+  if (unpriced + excluded >= jobs) return { billed: '–', cost: t('{0} unpriced, {1} excluded', unpriced, excluded) };
+  const billed = usageTime(row.billed_seconds ?? 0);
+  const base = row.cost || '0';
+  if (unpriced > 0 && excluded > 0) return { billed, cost: t('{0} {1} ({2} unpriced, {3} excluded)', base, currency, unpriced, excluded) };
+  if (unpriced > 0) return { billed, cost: t('{0} {1} ({2} unpriced)', base, currency, unpriced) };
+  if (excluded > 0) return { billed, cost: t('{0} {1} ({2} excluded)', base, currency, excluded) };
+  return { billed, cost: `${base} ${currency}` };
+}
 
 /** numbers takes rows of [title, number, what follows it]. */
 const numbers = rows => h('dl', { class: 'panel numbers' }, rows.filter(Boolean).map(([k, v, more]) => h('div', null, h('dt', null, k), h('dd', null, String(v), more && h('small', null, more)))));
@@ -429,8 +447,11 @@ const pages = {
     const q = new URLSearchParams({ limit: '100' });
     if (filter.state) q.set('state', filter.state);
     if (filter.repo) q.set('repo', filter.repo);
+    if (filter.host) q.set('host', filter.host);
     const jobs = await get('jobs?' + q, { signal });
-    return [panel(t('Jobs'), jobs.length === 100 ? t('The latest {0}', 100) : some(jobs.length, '{0} entry', '{0} entries'), jobTable(jobs, t('No jobs match.')))];
+    const hosts = new Set(jobs.map(j => j.host).filter(Boolean));
+    const showHost = Boolean(filter.host) || hosts.size > 1;
+    return [panel(t('Jobs'), jobs.length === 100 ? t('The latest {0}', 100) : some(jobs.length, '{0} entry', '{0} entries'), jobTable(jobs, t('No jobs match.'), showHost))];
   },
 
   async job(id, signal) {
@@ -528,26 +549,22 @@ const pages = {
     const priced = Boolean(u.pricing);
     syncUsageSortCost(priced);
     if (!priced && usageFilter.sort === 'cost') usageFilter.sort = 'execution';
-    const hosts = new Set(u.repos.map(r => r.host).filter(Boolean));
+    const hosts = new Set(u.repos.map(r => r.host || ''));
     const multiHost = hosts.size > 1;
     const repoLink = r => {
-      const label = multiHost && r.host ? `${r.repo} (${r.host})` : r.repo;
+      // A legacy row with no known origin must not link to every host.
+      if (!r.host) return t('{0} (unknown host)', r.repo);
+      const label = multiHost ? `${r.repo} (${r.host})` : r.repo;
       return h('a', {
         href: '#/jobs',
         onclick(e) {
           e.preventDefault();
           filter.repo = r.repo;
+          filter.host = r.host;
           filter.state = '';
           location.hash = '#/jobs';
         },
       }, label);
-    };
-    const costText = r => {
-      if (r.pricing_excluded) return t('Excluded');
-      const unpriced = r.unpriced_jobs ?? 0;
-      if (r.jobs > 0 && unpriced >= r.jobs) return t('Unpriced');
-      if (unpriced > 0) return t('{0} {1} ({2} unpriced)', r.cost || '0', u.pricing.currency, unpriced);
-      return `${r.cost || '0'} ${u.pricing.currency}`;
     };
     const repoRows = [
       ...u.repos.map(r => ({ ...r, other: false })),
@@ -561,6 +578,7 @@ const pages = {
         billed_seconds: u.other_repos.billed_seconds,
         cost: u.other_repos.cost,
         unpriced_jobs: u.other_repos.unpriced_jobs ?? 0,
+        excluded_jobs: u.other_repos.excluded_jobs ?? 0,
         pricing_excluded: false,
       }] : []),
     ];
@@ -572,8 +590,8 @@ const pages = {
       [t('VM time'), r => usageTime(r.vm_seconds), 'number'],
       [t('Avg wait'), r => r.other ? '–' : usageTime(r.avg_wait_seconds), 'number'],
       ...(priced ? [
-        [t('Billed time'), r => r.pricing_excluded || (r.jobs > 0 && (r.unpriced_jobs ?? 0) >= r.jobs) ? '–' : usageTime(r.billed_seconds ?? 0), 'number'],
-        [t('Hosted equivalent'), r => costText(r), 'number'],
+        [t('Billed time'), r => usageCost(r, u.pricing.currency).billed, 'number'],
+        [t('Hosted equivalent'), r => usageCost(r, u.pricing.currency).cost, 'number'],
       ] : []),
     ];
     const sizeCols = [
@@ -584,8 +602,8 @@ const pages = {
       [t('VM time'), s => usageTime(s.vm_seconds), 'number'],
       ...(priced ? [
         [t('Rate'), s => s.priced ? t('{0} / min', s.rate) : t('No rate'), 'number'],
-        [t('Billed time'), s => s.priced ? usageTime(s.billed_seconds ?? 0) : '–', 'number'],
-        [t('Hosted equivalent'), s => s.priced ? `${s.cost || '0'} ${u.pricing.currency}` : '–', 'number'],
+        [t('Billed time'), s => usageCost(s, u.pricing.currency, !s.priced).billed, 'number'],
+        [t('Hosted equivalent'), s => usageCost(s, u.pricing.currency, !s.priced).cost, 'number'],
       ] : []),
     ];
     const notes = [];
@@ -700,7 +718,7 @@ function picture(lines) {
 
 // ---- moving between pages and staying up to date
 
-const filter = { state: '', repo: '' };
+const filter = { state: '', repo: '', host: '' };
 const usageFilter = { window: '7d', sort: 'execution' };
 const cacheFilter = { repo: '', prefix: '' };
 let usageHasPricing = false;
@@ -810,12 +828,36 @@ function restoreFocus(box, saved) {
   else $('main').focus({ preventScroll: true });
 }
 
+function syncJobHostFilter() {
+  const box = $('job-host-filter');
+  if (!box) return;
+  if (!filter.host) {
+    box.hidden = true;
+    box.replaceChildren();
+    return;
+  }
+  box.hidden = false;
+  box.replaceChildren(
+    h('span', null, t('Host: {0}', filter.host)),
+    h('button', {
+      type: 'button',
+      onclick() {
+        filter.host = '';
+        syncJobHostFilter();
+        $('main').focus({ preventScroll: true });
+        refresh();
+      },
+    }, t('Clear host')),
+  );
+}
+
 function filters() {
   const options = [['', t('All')], ['queued', t('Waiting')], ['assigned', t('Starting')], ['running', t('Running')], ['completed', t('Finished')]];
   return [title(t('Jobs')), h('div', { class: 'panel filters' },
     h('label', null, t('State'), h('select', { onchange(e) { filter.state = e.target.value; refresh(); } },
       options.map(([v, text]) => h('option', { value: v, selected: v === filter.state }, text)))),
-    h('label', null, t('Repository'), h('input', { type: 'search', placeholder: 'owner/name', value: filter.repo, onchange(e) { filter.repo = e.target.value.trim(); refresh(); } })))];
+    h('label', null, t('Repository'), h('input', { type: 'search', placeholder: 'owner/name', value: filter.repo, onchange(e) { filter.repo = e.target.value.trim(); refresh(); } })),
+    h('span', { id: 'job-host-filter', class: 'filter-host', hidden: !filter.host }))];
 }
 
 function syncUsageSortCost(priced) {
@@ -896,6 +938,7 @@ async function refresh() {
       if (shown !== null && shown !== here) $('main').focus();
       shown = here;
     }
+    if (page === 'jobs') syncJobHostFilter();
     // Do not pull the page away from under a selection, an edited control, or a button being pressed.
     const box = $('content');
     const busy = isBusy(box);

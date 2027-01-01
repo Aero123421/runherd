@@ -114,6 +114,8 @@ td button { min-height: 27px; padding: 1px 10px; }
 .filters { display: flex; flex-wrap: wrap; gap: 10px 20px; padding: 12px 14px; }
 .filters label { display: flex; align-items: center; gap: 8px; color: var(--soft); }
 .filters :is(input, select) { color: var(--text); }
+.filter-host { display: inline-flex; align-items: center; gap: 8px; color: var(--soft); }
+.filter-host[hidden] { display: none; }
 .usage-notes { padding: 10px 14px; }
 .usage-notes p { margin: 0; font-size: 0.9rem; overflow-wrap: anywhere; }
 .usage-notes p + p { margin-top: 6px; }

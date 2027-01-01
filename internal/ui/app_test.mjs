@@ -1330,9 +1330,9 @@ test('usage page renders EN/JA metrics, notices, scoped view, and repo click-thr
     } else {
       assert.match(text, /71 時間/);
       assert.match(text, /124\.50/);
-      assert.match(text, /単価未設定/);
+      assert.match(text, /未算定/);
       assert.match(text, /待機・未割当 VM/);
-      assert.match(text, /単価未設定ジョブ 2 件と対象外ジョブ 1 件/);
+      assert.match(text, /未算定ジョブ 2 件と対象外ジョブ 1 件/);
       assert.match(text, /集計上限に達しました/);
       assert.match(text, /VM 時間のみ/);
       assert.match(text, /換算時間/);
@@ -1344,13 +1344,14 @@ test('usage page renders EN/JA metrics, notices, scoped view, and repo click-thr
     const sortSel = h.byId.get('main').querySelectorAll('select')[1];
     assert.ok(sortSel.children.some(o => o.value === 'cost'));
 
-    // Clicking repository navigates to #/jobs filtered by repo.
+    // Clicking repository navigates to #/jobs filtered by repo and host.
     const repoLink = h.byId.get('main').querySelectorAll('a').find(a => a.text === 'acme/web');
     assert.ok(repoLink);
     repoLink.dispatch('click', { preventDefault() {} });
     assert.equal(h.location.hash, '#/jobs');
     await h.navigate('#/jobs');
     assert.match(lastJobsUrl, /repo=acme%2Fweb/);
+    assert.match(lastJobsUrl, /host=https%3A%2F%2Fgithub\.com/);
 
     // Scoped unpriced caller hides Overhead and removes cost sort option.
     priced = false;
@@ -1358,6 +1359,135 @@ test('usage page renders EN/JA metrics, notices, scoped view, and repo click-thr
     const unscopedText = h.byId.get('main').textContent;
     assert.doesNotMatch(unscopedText, /Warm & idle VMs|待機・未割当 VM/);
     assert.ok(!sortSel.children.some(o => o.value === 'cost') || !h.byId.get('main').querySelectorAll('select')[1].children.some(o => o.value === 'cost'));
+  }
+});
+
+test('#28: usage sizes and Other distinguish exact zero, partial, unpriced, and excluded (EN/JA)', async () => {
+  for (const lang of ['en', 'ja']) {
+    const h = createHarness({
+      lang,
+      hash: '#/usage',
+      fetcher(url) {
+        if (url === '/api/v1/whoami') return Promise.resolve(jsonResp(200, { name: 'admin', role: 'admin' }));
+        if (url === '/api/v1/overview') return Promise.resolve(jsonResp(200, emptyOverview()));
+        if (url.startsWith('/api/v1/usage?')) {
+          return Promise.resolve(jsonResp(200, {
+            window: '24h',
+            from: '2026-07-09T00:00:00Z',
+            to: '2026-07-10T00:00:00Z',
+            pricing: { currency: 'USD', round_to_seconds: 60, min_duration_seconds: 0, rates: { zero: '0.1', unk: '0.1', exc: '0.1', mix: '0.1' } },
+            total: { repos: 2, jobs: 9, vms: 0, execution_seconds: 300, vm_seconds: 0, billed_seconds: 180, cost: '0.30', unpriced_jobs: 3, excluded_jobs: 4 },
+            repos: [],
+            other_repos: { repos: 1, jobs: 1, vms: 0, execution_seconds: 125, vm_seconds: 0, billed_seconds: 0, cost: '0.00', unpriced_jobs: 0, excluded_jobs: 1 },
+            sizes: [
+              { size: 'zero', jobs: 1, vms: 0, execution_seconds: 0, vm_seconds: 0, priced: true, rate: '0.1', priced_jobs: 1, billed_seconds: 0, cost: '0.00' },
+              { size: 'unk', jobs: 1, vms: 0, execution_seconds: 0, vm_seconds: 0, priced: true, rate: '0.1', unpriced_jobs: 1, billed_seconds: 0, cost: '0.00' },
+              { size: 'exc', jobs: 1, vms: 0, execution_seconds: 125, vm_seconds: 0, priced: true, rate: '0.1', excluded_jobs: 1, billed_seconds: 0, cost: '0.00' },
+              { size: 'unkexc', jobs: 2, vms: 0, execution_seconds: 60, vm_seconds: 0, priced: true, rate: '0.1', unpriced_jobs: 1, excluded_jobs: 1, billed_seconds: 0, cost: '0.00' },
+              { size: 'mix', jobs: 3, vms: 0, execution_seconds: 125, vm_seconds: 0, priced: true, rate: '0.1', priced_jobs: 1, unpriced_jobs: 1, excluded_jobs: 1, billed_seconds: 180, cost: '0.30' },
+              { size: 'norate', jobs: 1, vms: 0, execution_seconds: 60, vm_seconds: 0, priced: false, excluded_jobs: 1 },
+              { size: 'vmonly', jobs: 0, vms: 1, execution_seconds: 0, vm_seconds: 30, priced: true, rate: '0.1', billed_seconds: 0, cost: '0.00' },
+            ],
+            gitlab: [],
+          }));
+        }
+        throw new Error('unexpected ' + url);
+      },
+    });
+
+    await h.flush();
+    const tables = h.byId.get('main').querySelectorAll('table');
+    const repoRows = tables[0].querySelector('tbody').querySelectorAll('tr').map(r => r.textContent);
+    const sizeRows = tables[1].querySelector('tbody').querySelectorAll('tr').map(r => r.textContent);
+    if (lang === 'en') {
+      assert.match(repoRows[0], /Other \(1 repo\).*–Excluded$/);
+      assert.match(sizeRows[0], /zero.*0\.1 \/ min0 s0\.00 USD/);
+      assert.match(sizeRows[1], /unk.*0\.1 \/ min–Unpriced/);
+      assert.match(sizeRows[2], /exc.*0\.1 \/ min–Excluded/);
+      assert.match(sizeRows[3], /unkexc.*0\.1 \/ min–1 unpriced, 1 excluded/);
+      assert.match(sizeRows[4], /mix.*0\.1 \/ min3 min0\.30 USD \(1 unpriced, 1 excluded\)/);
+      assert.match(sizeRows[5], /norate.*No rate–Excluded/);
+      assert.match(sizeRows[6], /vmonly.*0\.1 \/ min––/);
+    } else {
+      assert.match(repoRows[0], /その他（1 リポジトリ）.*–対象外$/);
+      assert.match(sizeRows[0], /zero.*0\.1 \/ 分0 秒0\.00 USD/);
+      assert.match(sizeRows[1], /unk.*0\.1 \/ 分–未算定/);
+      assert.match(sizeRows[2], /exc.*0\.1 \/ 分–対象外/);
+      assert.match(sizeRows[3], /unkexc.*0\.1 \/ 分–未算定 1 件、対象外 1 件/);
+      assert.match(sizeRows[4], /mix.*0\.1 \/ 分3 分0\.30 USD（未算定 1 件、対象外 1 件）/);
+      assert.match(sizeRows[5], /norate.*単価なし–対象外/);
+      assert.match(sizeRows[6], /vmonly.*0\.1 \/ 分––/);
+    }
+  }
+});
+
+test('#29: multi-host usage link filters jobs by origin and allows clearing host filter (EN/JA)', async () => {
+  for (const lang of ['en', 'ja']) {
+    const jobsUrls = [];
+    const h = createHarness({
+      lang,
+      hash: '#/usage',
+      fetcher(url) {
+        if (url === '/api/v1/whoami') return Promise.resolve(jsonResp(200, { name: 'admin', role: 'admin' }));
+        if (url === '/api/v1/overview') return Promise.resolve(jsonResp(200, emptyOverview()));
+        if (url.startsWith('/api/v1/usage?')) {
+          return Promise.resolve(jsonResp(200, {
+            window: '7d',
+            from: '2026-07-01T00:00:00Z',
+            to: '2026-07-08T00:00:00Z',
+            total: { repos: 3, jobs: 3, vms: 3, execution_seconds: 180, vm_seconds: 180 },
+            repos: [
+              { repo: 'teamkit/iris', host: 'https://github.com', jobs: 1, vms: 1, execution_seconds: 60, vm_seconds: 60, avg_wait_seconds: 1 },
+              { repo: 'teamkit/iris', host: 'https://ghes.example.com', jobs: 1, vms: 1, execution_seconds: 60, vm_seconds: 60, avg_wait_seconds: 1 },
+              { repo: 'teamkit/iris', jobs: 1, vms: 1, execution_seconds: 60, vm_seconds: 60, avg_wait_seconds: 1 },
+            ],
+            sizes: [],
+            gitlab: [],
+          }));
+        }
+        if (url.startsWith('/api/v1/jobs?')) {
+          jobsUrls.push(url);
+          const u = new URL('http://x' + url);
+          const host = u.searchParams.get('host');
+          const rows = [
+            { id: 'ja', target: 'teamkit', host: 'https://github.com', repo: 'teamkit/iris', name: 'build-a', label: 'linux', state: 'completed', result: 'succeeded', queued_at: '2026-07-07T00:00:00Z' },
+            { id: 'jb', target: 'ghes', host: 'https://ghes.example.com', repo: 'teamkit/iris', name: 'build-b', label: 'linux', state: 'completed', result: 'succeeded', queued_at: '2026-07-07T01:00:00Z' },
+          ];
+          return Promise.resolve(jsonResp(200, host ? rows.filter(r => r.host === host) : rows));
+        }
+        throw new Error('unexpected ' + url);
+      },
+    });
+
+    await h.flush();
+    const links = h.byId.get('main').querySelectorAll('a');
+    const aLink = links.find(a => a.text === 'teamkit/iris (https://github.com)');
+    const bLink = links.find(a => a.text === 'teamkit/iris (https://ghes.example.com)');
+    assert.ok(aLink && bLink);
+    assert.equal(links.filter(a => a.text?.startsWith('teamkit/iris')).length, 2);
+    assert.match(h.byId.get('main').textContent, lang === 'en' ? /unknown host/ : /ホスト不明/);
+
+    aLink.dispatch('click', { preventDefault() {} });
+    await h.navigate('#/jobs');
+    assert.equal(jobsUrls[0], '/api/v1/jobs?limit=100&repo=teamkit%2Firis&host=https%3A%2F%2Fgithub.com');
+
+    const chip = h.byId.get('main').querySelectorAll('span').find(el => el.id === 'job-host-filter');
+    assert.ok(chip);
+    assert.equal(chip.hidden, false);
+    assert.match(chip.textContent, lang === 'en' ? /Host: https:\/\/github\.com/ : /ホスト: https:\/\/github\.com/);
+    const content = h.byId.get('main').querySelectorAll('div').find(el => el.id === 'content');
+    assert.match(content.textContent, /teamkit\/iris \(https:\/\/github\.com\)/);
+    assert.doesNotMatch(content.textContent, /build-b/);
+
+    const clearBtn = chip.querySelector('button');
+    assert.ok(clearBtn);
+    assert.equal(clearBtn.textContent, lang === 'en' ? 'Clear host' : 'ホスト解除');
+    clearBtn.dispatch('click', {});
+    await h.flush();
+    assert.equal(chip.hidden, true);
+    assert.equal(jobsUrls[1], '/api/v1/jobs?limit=100&repo=teamkit%2Firis');
+    assert.match(content.textContent, /build-a/);
+    assert.match(content.textContent, /build-b/);
   }
 });
 

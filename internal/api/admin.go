@@ -105,6 +105,7 @@ const (
 type Job struct {
 	ID         string    `json:"id"`
 	Target     string    `json:"target"`
+	Host       string    `json:"host,omitempty"`
 	Repo       string    `json:"repo"`
 	Name       string    `json:"name"`
 	Workflow   string    `json:"workflow,omitempty"`
@@ -469,6 +470,9 @@ type UsageSize struct {
 	BilledSeconds    int64  `json:"billed_seconds,omitempty"`
 	Rate             string `json:"rate,omitempty"`
 	Priced           bool   `json:"priced,omitempty"`
+	PricedJobs       int    `json:"priced_jobs,omitempty"`
+	UnpricedJobs     int    `json:"unpriced_jobs,omitempty"`
+	ExcludedJobs     int    `json:"excluded_jobs,omitempty"`
 	CostMicros       int64  `json:"cost_micros,omitempty"`
 	Cost             string `json:"cost,omitempty"`
 }

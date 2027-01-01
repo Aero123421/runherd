@@ -56,7 +56,17 @@ func TestUsageCommand(t *testing.T) {
 				BilledSeconds: 60, Cost: "2", UnpricedJobs: 1,
 			},
 		},
-		Sizes:  []api.UsageSize{{Size: "linux", Jobs: 3, VMs: 3, ExecutionSeconds: 71 * 3600, VMSeconds: 72 * 3600, Priced: true, Rate: "2", BilledSeconds: 71 * 3600, Cost: "8520"}},
+		OtherRepos: &api.UsageTotals{
+			Repos: 2, Jobs: 2, VMs: 2, ExecutionSeconds: 120, VMSeconds: 140,
+			BilledSeconds: 0, Cost: "0", UnpricedJobs: 1, ExcludedJobs: 1,
+		},
+		Sizes: []api.UsageSize{
+			{Size: "linux", Jobs: 3, VMs: 3, ExecutionSeconds: 71 * 3600, VMSeconds: 72 * 3600, Priced: true, PricedJobs: 3, Rate: "2", BilledSeconds: 71 * 3600, Cost: "8520"},
+			{Size: "zero-exact", Jobs: 1, VMs: 1, ExecutionSeconds: 0, VMSeconds: 10, Priced: true, PricedJobs: 1, Rate: "2", BilledSeconds: 0, Cost: "0"},
+			{Size: "unk-rate", Jobs: 1, VMs: 1, ExecutionSeconds: 30, VMSeconds: 40, Priced: true, UnpricedJobs: 1, Rate: "2", BilledSeconds: 0, Cost: "0"},
+			{Size: "partial", Jobs: 3, VMs: 3, ExecutionSeconds: 180, VMSeconds: 200, Priced: true, PricedJobs: 1, UnpricedJobs: 1, ExcludedJobs: 1, Rate: "2", BilledSeconds: 60, Cost: "2"},
+			{Size: "no-rate", Jobs: 1, VMs: 1, ExecutionSeconds: 60, VMSeconds: 70, Priced: false, ExcludedJobs: 1},
+		},
 		GitLab: []api.UsageGitLabGroup{{Group: "team/gl", Size: "linux", VMs: 2, VMSeconds: 1200}},
 	}
 	srv := &http.Server{Handler: httpjson.Handle(nil, func(r *http.Request) (any, error) {
@@ -77,7 +87,11 @@ func TestUsageCommand(t *testing.T) {
 		t.Fatalf("query = %q", gotQuery)
 	}
 	text := out.String()
-	for _, want := range []string{"71 h", "8520 JPY", "acme/web", "unpriced", "2 JPY (1 unpriced)", "team/gl", "Reference cost only", "1 unpriced jobs"} {
+	for _, want := range []string{
+		"71 h", "8520 JPY", "acme/web", "unpriced", "2 JPY (1 unpriced)",
+		"1 unpriced, 1 excluded", "0 JPY", "2 JPY (1 unpriced, 1 excluded)",
+		"no rate", "excluded", "team/gl", "Reference cost only", "1 unpriced jobs",
+	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("missing %q in:\n%s", want, text)
 		}
@@ -93,6 +107,9 @@ func TestUsageCommand(t *testing.T) {
 	var decoded api.UsageResponse
 	if err := json.Unmarshal([]byte(out.String()), &decoded); err != nil || decoded.Pricing == nil || decoded.Pricing.Currency != "JPY" {
 		t.Fatalf("json = %q, err = %v", out.String(), err)
+	}
+	if decoded.OtherRepos == nil || decoded.OtherRepos.ExcludedJobs != 1 || decoded.Sizes[3].PricedJobs != 1 || decoded.Sizes[3].UnpricedJobs != 1 || decoded.Sizes[3].ExcludedJobs != 1 {
+		t.Fatalf("decoded coverage mismatch: %+v", decoded)
 	}
 
 	// Cache list --prefix passes query param.

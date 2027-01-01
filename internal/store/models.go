@@ -489,26 +489,19 @@ func (s *Store) DeleteScaleSet(ctx context.Context, id string) error {
 
 // JobFilter narrows Jobs. Zero fields do not filter.
 type JobFilter struct {
-	States     []api.JobState
-	ScaleSetID string
-	Repo       string
-	Limit      int  // default 100
-	Oldest     bool // oldest first instead of newest first
+	States             []api.JobState
+	ScaleSetID         string
+	Repo               string
+	TargetIDs          []string // when set (or IncludeEmptyTarget is true), match only these target IDs
+	IncludeEmptyTarget bool     // also match jobs with empty/missing TargetID
+	Limit              int      // default 100
+	Oldest             bool     // oldest first instead of newest first
 }
 
 func (s *Store) Jobs(ctx context.Context, f JobFilter) ([]*Job, error) {
-	where, args := "WHERE 1 = 1", []any{}
-	if len(f.States) > 0 {
-		where += " AND state IN (" + marks(len(f.States)) + ")"
-		for _, st := range f.States {
-			args = append(args, string(st))
-		}
-	}
-	if f.ScaleSetID != "" {
-		where, args = where+" AND scale_set_id = ?", append(args, f.ScaleSetID)
-	}
-	if f.Repo != "" { // GitHub does not care about the case of names either
-		where, args = where+" AND LOWER(repo) = ?", append(args, strings.ToLower(f.Repo))
+	where, args, err := s.jobFilterWhere(f)
+	if err != nil {
+		return nil, err
 	}
 	if f.Limit <= 0 {
 		f.Limit = 100

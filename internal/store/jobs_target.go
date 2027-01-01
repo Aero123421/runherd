@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 )
@@ -41,6 +40,44 @@ func (s *Store) jobScopeExpressions() (string, string) {
 	return expr, acctExpr
 }
 
+// jobFilterWhere builds the SQL WHERE clause for f, applying optional target
+// filters (including legacy empty TargetIDs when requested) before LIMIT.
+func (s *Store) jobFilterWhere(f JobFilter) (string, []any, error) {
+	where, args := "WHERE 1 = 1", []any{}
+	if len(f.States) > 0 {
+		where += " AND state IN (" + marks(len(f.States)) + ")"
+		for _, st := range f.States {
+			args = append(args, string(st))
+		}
+	}
+	if f.ScaleSetID != "" {
+		where, args = where+" AND scale_set_id = ?", append(args, f.ScaleSetID)
+	}
+	if f.Repo != "" { // GitHub does not care about the case of names either
+		where, args = where+" AND LOWER(repo) = ?", append(args, strings.ToLower(f.Repo))
+	}
+	targetIDs := normalizeTerms(f.TargetIDs, false)
+	if len(targetIDs) > 0 || f.IncludeEmptyTarget {
+		expr, _ := s.jobScopeExpressions()
+		var tconds []string
+		if len(targetIDs) > 0 {
+			tconds = append(tconds, expr+" IN ("+marks(len(targetIDs))+")")
+			for _, id := range targetIDs {
+				enc, err := s.encodeJSONTerm(id)
+				if err != nil {
+					return "", nil, err
+				}
+				args = append(args, enc)
+			}
+		}
+		if f.IncludeEmptyTarget {
+			tconds = append(tconds, "("+expr+" IS NULL OR "+expr+" = '')")
+		}
+		where += " AND (" + strings.Join(tconds, " OR ") + ")"
+	}
+	return where, args, nil
+}
+
 // EnsureJobIndexes prepares scoped history lookups on the leader, including
 // jobs written before the current server version or after a downgrade.
 func (s *Store) EnsureJobIndexes(ctx context.Context) error {
@@ -76,18 +113,9 @@ func (s *Store) JobsFor(ctx context.Context, f JobFilter, targetIDs, repos, acco
 		limit = 100
 	}
 
-	where, args := "WHERE 1 = 1", []any{}
-	if len(f.States) > 0 {
-		where += " AND state IN (" + marks(len(f.States)) + ")"
-		for _, st := range f.States {
-			args = append(args, string(st))
-		}
-	}
-	if f.ScaleSetID != "" {
-		where, args = where+" AND scale_set_id = ?", append(args, f.ScaleSetID)
-	}
-	if f.Repo != "" {
-		where, args = where+" AND LOWER(repo) = ?", append(args, strings.ToLower(f.Repo))
+	where, args, err := s.jobFilterWhere(f)
+	if err != nil {
+		return nil, err
 	}
 
 	expr, acctExpr := s.jobScopeExpressions()
@@ -95,14 +123,11 @@ func (s *Store) JobsFor(ctx context.Context, f JobFilter, targetIDs, repos, acco
 	if len(targets) > 0 {
 		conds = append(conds, expr+" IN ("+marks(len(targets))+")")
 		for _, id := range targets {
-			if s.postgres {
-				encoded, err := json.Marshal(id)
-				if err != nil {
-					return nil, err
-				}
-				id = string(encoded[1 : len(encoded)-1])
+			enc, err := s.encodeJSONTerm(id)
+			if err != nil {
+				return nil, err
 			}
-			args = append(args, id)
+			args = append(args, enc)
 		}
 	}
 	if len(normRepos) > 0 {

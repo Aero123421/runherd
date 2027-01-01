@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -130,12 +131,15 @@ type usageRepoKey struct {
 }
 
 type usageSizeAgg struct {
-	jobs        int
-	vms         int
-	executionMS int64
-	vmMS        int64
-	billedMS    int64
-	costMicros  int64
+	jobs         int
+	vms          int
+	executionMS  int64
+	vmMS         int64
+	billedMS     int64
+	costMicros   int64
+	pricedJobs   int
+	unpricedJobs int
+	excludedJobs int
 }
 
 type usageRepoBucket struct {
@@ -384,6 +388,9 @@ func (a adminAPI) buildUsageSnapshot(ctx context.Context, window string, from, t
 		cur.vmMS += delta.vmMS
 		cur.billedMS += delta.billedMS
 		cur.costMicros = satAdd(cur.costMicros, delta.costMicros)
+		cur.pricedJobs += delta.pricedJobs
+		cur.unpricedJobs += delta.unpricedJobs
+		cur.excludedJobs += delta.excludedJobs
 		b.sizes[size] = cur
 	}
 
@@ -474,19 +481,25 @@ func (a adminAPI) buildUsageSnapshot(ctx context.Context, window string, from, t
 		}
 
 		var billedMS, costMicros int64
+		var pricedCount, unpricedCount, excludedCount int
 		if pricingEnabled {
 			if b.pricingExcluded {
 				b.excludedJobs++
+				excludedCount = 1
 			} else if rate, hasRate := pricing.Rates[sizeName]; !hasRate {
 				b.unpricedJobs++
 				b.unpricedExecMS += execMS
+				unpricedCount = 1
 			} else if !execKnown {
 				b.unpricedJobs++
+				unpricedCount = 1
 			} else if bm, cm, ok := pricing.BillJob(execMS, rate); ok {
 				billedMS, costMicros = bm, cm
+				pricedCount = 1
 			} else {
 				b.unpricedJobs++
 				b.unpricedExecMS += execMS
+				unpricedCount = 1
 			}
 		}
 
@@ -498,12 +511,15 @@ func (a adminAPI) buildUsageSnapshot(ctx context.Context, window string, from, t
 		b.billedMS += billedMS
 		b.costMicros = satAdd(b.costMicros, costMicros)
 		addSize(b, sizeName, usageSizeAgg{
-			jobs:        1,
-			vms:         vmCount,
-			executionMS: execMS,
-			vmMS:        vmDedicatedMS,
-			billedMS:    billedMS,
-			costMicros:  costMicros,
+			jobs:         1,
+			vms:          vmCount,
+			executionMS:  execMS,
+			vmMS:         vmDedicatedMS,
+			billedMS:     billedMS,
+			costMicros:   costMicros,
+			pricedJobs:   pricedCount,
+			unpricedJobs: unpricedCount,
+			excludedJobs: excludedCount,
 		})
 	}
 
@@ -676,6 +692,9 @@ func (a adminAPI) filterUsage(snap *usageSnapshot, v *adminView, sortBy string, 
 			cur.vmMS += agg.vmMS
 			cur.billedMS += agg.billedMS
 			cur.costMicros = satAdd(cur.costMicros, agg.costMicros)
+			cur.pricedJobs += agg.pricedJobs
+			cur.unpricedJobs += agg.unpricedJobs
+			cur.excludedJobs += agg.excludedJobs
 			sizeTotals[sz] = cur
 		}
 	}
@@ -793,6 +812,9 @@ func (a adminAPI) filterUsage(snap *usageSnapshot, v *adminView, sortBy string, 
 		}
 		if pricingEnabled {
 			item.BilledSeconds = msToSeconds(agg.billedMS)
+			item.PricedJobs = agg.pricedJobs
+			item.UnpricedJobs = agg.unpricedJobs
+			item.ExcludedJobs = agg.excludedJobs
 			if rate, hasRate := pricing.Rates[sz]; hasRate {
 				item.Priced = true
 				item.Rate = rate.String()
@@ -823,12 +845,52 @@ func (a adminAPI) filterUsage(snap *usageSnapshot, v *adminView, sortBy string, 
 	return res
 }
 
+func formatOrigin(scheme, hostname, port string) string {
+	scheme = strings.ToLower(scheme)
+	host := strings.ToLower(hostname)
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	if port != "" {
+		return scheme + "://" + net.JoinHostPort(host, port)
+	}
+	if strings.Contains(host, ":") {
+		return scheme + "://[" + host + "]"
+	}
+	return scheme + "://" + host
+}
+
 func targetOriginHost(raw string) string {
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" || u.Host == "" {
+	if err != nil || u.Opaque != "" || u.User != nil || u.Hostname() == "" {
 		return ""
 	}
-	return strings.ToLower(u.Scheme + "://" + u.Host)
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	return formatOrigin(scheme, u.Hostname(), u.Port())
+}
+
+func parseHostFilter(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if raw != strings.TrimSpace(raw) || strings.Contains(raw, "#") {
+		return "", httpjson.Errorf(api.CodeBadRequest, "host: http(s) origin URL such as https://github.com")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Opaque != "" || u.User != nil || u.Hostname() == "" {
+		return "", httpjson.Errorf(api.CodeBadRequest, "host: http(s) origin URL such as https://github.com")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", httpjson.Errorf(api.CodeBadRequest, "host: http(s) origin URL such as https://github.com")
+	}
+	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", httpjson.Errorf(api.CodeBadRequest, "host: http(s) origin URL such as https://github.com")
+	}
+	return formatOrigin(scheme, u.Hostname(), u.Port()), nil
 }
 
 func vmEndTime(vm store.UsageInstance) time.Time {

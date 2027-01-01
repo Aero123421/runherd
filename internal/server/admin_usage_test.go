@@ -202,23 +202,34 @@ func TestAdminUsageDurationsPricingAndScope(t *testing.T) {
 		t.Fatalf("gitlab = %+v, want 2 groups", u.GitLab)
 	}
 
-	// Verify explicit "0" rate is marked Priced=true while "unknown" is Priced=false.
-	var sawFree, sawUnknown bool
+	// Verify explicit "0" rate is marked Priced=true while "unknown" is Priced=false,
+	// and per-size counts match repo pricing classification.
+	var sawFree, sawUnknown, sawLinux, sawMac bool
 	for _, sz := range u.Sizes {
-		if sz.Size == "free" {
+		switch sz.Size {
+		case "free":
 			sawFree = true
-			if !sz.Priced || sz.Rate != "0" || sz.Cost != "0.00" {
+			if !sz.Priced || sz.Rate != "0" || sz.Cost != "0.00" || sz.PricedJobs != 1 || sz.UnpricedJobs != 0 || sz.ExcludedJobs != 0 {
 				t.Fatalf("free size = %+v", sz)
 			}
-		}
-		if sz.Size == "unknown" {
+		case "unknown":
 			sawUnknown = true
-			if sz.Priced {
-				t.Fatalf("unknown size should not be priced: %+v", sz)
+			if sz.Priced || sz.PricedJobs != 0 || sz.UnpricedJobs != 1 || sz.ExcludedJobs != 0 {
+				t.Fatalf("unknown size = %+v", sz)
+			}
+		case "rh-linux":
+			sawLinux = true
+			if !sz.Priced || sz.Jobs != 3 || sz.PricedJobs != 2 || sz.UnpricedJobs != 0 || sz.ExcludedJobs != 1 {
+				t.Fatalf("rh-linux size = %+v", sz)
+			}
+		case "rh-macos":
+			sawMac = true
+			if !sz.Priced || sz.Jobs != 1 || sz.PricedJobs != 1 || sz.UnpricedJobs != 0 || sz.ExcludedJobs != 0 {
+				t.Fatalf("rh-macos size = %+v", sz)
 			}
 		}
 	}
-	if !sawFree || !sawUnknown {
+	if !sawFree || !sawUnknown || !sawLinux || !sawMac {
 		t.Fatalf("missing sizes in %+v", u.Sizes)
 	}
 
@@ -451,5 +462,92 @@ func TestAdminUsageScopedNotStarvedByGlobalCap(t *testing.T) {
 	}
 	if su.Total.Repos != 1 || su.Total.Jobs != 1 || su.Repos[0].Repo != "acme/website" {
 		t.Fatalf("scoped caller starved: %+v", su)
+	}
+}
+
+func TestAdminUsageSizeAndOtherCostCoverage(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	minZero := config.Duration(0)
+
+	s := startServer(t, func(c *config.Server) {
+		c.Sizes = map[string]config.Size{
+			"zero-ok":  {CPU: 2, Memory: 4 * config.GiB, Disk: 64 * config.GiB},
+			"unk-only": {CPU: 2, Memory: 4 * config.GiB, Disk: 64 * config.GiB},
+			"exc-only": {CPU: 2, Memory: 4 * config.GiB, Disk: 64 * config.GiB},
+			"mixed":    {CPU: 2, Memory: 4 * config.GiB, Disk: 64 * config.GiB},
+			"norate":   {CPU: 2, Memory: 4 * config.GiB, Disk: 64 * config.GiB},
+			"norate-x": {CPU: 2, Memory: 4 * config.GiB, Disk: 64 * config.GiB},
+		}
+		c.Pricing = config.Pricing{
+			Currency:    "USD",
+			RoundTo:     config.Duration(time.Minute),
+			MinDuration: &minZero,
+			Exclude:     []string{"acme/excluded"},
+			Rates: map[string]config.Rate{
+				"zero-ok":  100_000, // $0.10/min
+				"unk-only": 100_000,
+				"exc-only": 100_000,
+				"mixed":    100_000,
+			},
+		}
+	})
+	s.admin.usage.now = func() time.Time { return now }
+	adminCheck(t, s.db.PutTarget(ctx, &store.Target{ID: "tgt_acme", Kind: "github", Name: "acme", URL: "https://github.com/acme"}))
+
+	reqID := int64(0)
+	put := func(id, repo, label string, start, end time.Time, startLocal bool) {
+		reqID++
+		adminCheck(t, s.db.PutJob(ctx, &store.Job{
+			ID: id, ScaleSetID: "s1", TargetID: "tgt_acme", RequestID: reqID,
+			Label: label, Repo: repo, State: api.JobCompleted, Result: "succeeded",
+			StartLocal: startLocal, QueuedAt: start, StartedAt: start, FinishedAt: end,
+		}))
+	}
+	// Exact zero (0s known with min_duration: 0).
+	put("j1", "acme/app", "zero-ok", now.Add(-10*time.Minute), now.Add(-10*time.Minute), false)
+	// Rate configured, unknown duration only.
+	put("j2", "acme/app", "unk-only", now.Add(-9*time.Minute), now.Add(-8*time.Minute), true)
+	// Rate configured, excluded only (125s).
+	put("j3", "acme/excluded", "exc-only", now.Add(-15*time.Minute), now.Add(-15*time.Minute+125*time.Second), false)
+	// Rate configured, mixed: 125s known ($0.30) + unknown + excluded.
+	put("j4", "acme/app", "mixed", now.Add(-20*time.Minute), now.Add(-20*time.Minute+125*time.Second), false)
+	put("j5", "acme/app", "mixed", now.Add(-19*time.Minute), now.Add(-18*time.Minute), true)
+	put("j6", "acme/excluded", "mixed", now.Add(-17*time.Minute), now.Add(-16*time.Minute), false)
+	// No rate configured: excluded only vs unpriced+excluded.
+	put("j7", "acme/excluded", "norate", now.Add(-14*time.Minute), now.Add(-13*time.Minute), false)
+	put("j8", "acme/app", "norate-x", now.Add(-13*time.Minute), now.Add(-12*time.Minute), false)
+	put("j9", "acme/excluded", "norate-x", now.Add(-12*time.Minute), now.Add(-11*time.Minute), false)
+
+	// Sort by cost descending with limit=1 so acme/excluded lands in OtherRepos.
+	u := adminGet[api.UsageResponse](t, s.person(api.RoleAdmin), "usage?window=24h&sort=cost&limit=1")
+	if u.OtherRepos == nil || u.OtherRepos.Repos != 1 || u.OtherRepos.ExcludedJobs != 4 || u.OtherRepos.UnpricedJobs != 0 {
+		t.Fatalf("other_repos = %+v, want 1 repo with 4 excluded jobs", u.OtherRepos)
+	}
+	bySize := map[string]api.UsageSize{}
+	for _, sz := range u.Sizes {
+		bySize[sz.Size] = sz
+	}
+	want := map[string]struct {
+		priced                         bool
+		pricedJobs, unpriced, excluded int
+		cost                           string
+		billed                         int64
+	}{
+		"zero-ok":  {true, 1, 0, 0, "0.00", 0},
+		"unk-only": {true, 0, 1, 0, "0.00", 0},
+		"exc-only": {true, 0, 0, 1, "0.00", 0},
+		"mixed":    {true, 1, 1, 1, "0.30", 180},
+		"norate":   {false, 0, 0, 1, "", 0},
+		"norate-x": {false, 0, 1, 1, "", 0},
+	}
+	for name, w := range want {
+		got, ok := bySize[name]
+		if !ok {
+			t.Fatalf("missing size %q in %+v", name, u.Sizes)
+		}
+		if got.Priced != w.priced || got.PricedJobs != w.pricedJobs || got.UnpricedJobs != w.unpriced || got.ExcludedJobs != w.excluded || got.Cost != w.cost || got.BilledSeconds != w.billed {
+			t.Fatalf("size %s = %+v, want %+v", name, got, w)
+		}
 	}
 }
