@@ -91,13 +91,13 @@ type Fleet struct {
 	now    func() time.Time
 	opened time.Time
 
-	mu         sync.Mutex
-	agents     map[string]*agent
-	live       map[string]*store.Instance
-	byAgent    map[string]map[string]*store.Instance // live instances with non-empty AgentID
-	demand     map[string][]time.Time                // adaptive warm pools: last demand time per concurrency level (1..max)
-	paused     *api.Pause
-	wakes      map[string]chan struct{} // closed at the next change, by Changed's key
+	mu             sync.Mutex
+	agents         map[string]*agent
+	live           map[string]*store.Instance
+	byAgent        map[string]map[string]*store.Instance // live instances with non-empty AgentID
+	demand         map[string][]time.Time                // adaptive warm pools: last demand time per concurrency level (1..max)
+	paused         *api.Pause
+	wakes          map[string]chan struct{} // closed at the next change, by Changed's key
 	tunnels        map[string]*tunnel
 	cacheHints     cacheHints
 	imageDisks     imageDiskMap

@@ -629,9 +629,9 @@ func TestRestStateBackwardClockJumpAndCrashRecovery(t *testing.T) {
 	// Pre-restart sibling placed before future failedAt must not double-count.
 	sib := &store.Instance{
 		ID: "ins_sib", AgentID: "a", Purpose: api.PurposeGitHub, Size: "small",
-		Platform: api.Platform{OS: api.Linux, Arch: api.X64},
+		Platform:  api.Platform{OS: api.Linux, Arch: api.X64},
 		Resources: api.Resources{CPU: 2, MemoryMiB: 4 << 10, DiskGiB: 10},
-		Image: "linux", State: api.InstanceReady, CreatedAt: future.Add(-time.Second), PlacedAt: future.Add(-time.Second),
+		Image:     "linux", State: api.InstanceReady, CreatedAt: future.Add(-time.Second), PlacedAt: future.Add(-time.Second),
 	}
 	if err := p.db.PutInstance(t.Context(), sib); err != nil {
 		t.Fatal(err)
@@ -659,9 +659,9 @@ func TestRestStateBackwardClockJumpAndCrashRecovery(t *testing.T) {
 	// Recover a rest reset when PutInstance committed a newer StartedAt before a crash.
 	started := &store.Instance{
 		ID: "ins_started", AgentID: "a", Purpose: api.PurposeGitHub, Size: "small",
-		Platform: api.Platform{OS: api.Linux, Arch: api.X64},
+		Platform:  api.Platform{OS: api.Linux, Arch: api.X64},
 		Resources: api.Resources{CPU: 2, MemoryMiB: 4 << 10, DiskGiB: 10},
-		Image: "linux", State: api.InstanceRunning, CreatedAt: p.clock, PlacedAt: p.clock, StartedAt: p.clock.Add(time.Second),
+		Image:     "linux", State: api.InstanceRunning, CreatedAt: p.clock, PlacedAt: p.clock, StartedAt: p.clock.Add(time.Second),
 		JobID: "job-recovered",
 	}
 	if err := p.db.PutInstance(t.Context(), started); err != nil {
