@@ -869,3 +869,63 @@ func writeChunkBatch(t *testing.T, w http.ResponseWriter, r *http.Request, data 
 		_, _ = w.Write(data[offs[i] : offs[i]+int64(descs[i].Size)])
 	}
 }
+
+// An alternate peer may have evicted the last chunk by the time a slow
+// primary triggers a speculative request. Only a verified copy may win.
+func TestSwarmMissingHedgeKeepsPrimary(t *testing.T) {
+	t.Parallel()
+	data := deterministicBytes(50, blob.MinChunkSize)
+	_, descs, err := blob.IndexCDC(bytes.NewReader(data))
+	if err != nil || len(descs) != 1 {
+		t.Fatalf("descs=%d, err=%v", len(descs), err)
+	}
+	conf := newAgents(t)
+	primary, spare := conf(), conf()
+	hedged := make(chan struct{}, 1)
+	var requests atomic.Int32
+	primaryURL := badPeer(t, primary, func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		select {
+		case <-hedged:
+		case <-r.Context().Done():
+			return
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
+		writeChunkBatch(t, w, r, data, descs)
+	})
+	spareURL := badPeer(t, spare, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", api.PeerChunksContentType)
+		var h [37]byte
+		h[0] = api.PeerChunkMissing
+		copy(h[1:], descs[0].Digest[:])
+		_, _ = w.Write(h[:])
+		_ = http.NewResponseController(w).Flush()
+		select {
+		case hedged <- struct{}{}:
+		default:
+		}
+	})
+	digest := digestOf(data)
+	sources := []api.BlobSource{
+		{Agent: peerAgentID(t, primary), URL: primaryURL + digest, Tier: "ssd", SameSubnet: true},
+		{Agent: peerAgentID(t, spare), URL: spareURL + digest, Tier: "hdd", Mode: "shared"},
+	}
+	missing := []blob.ChunkRange{{Index: 0, Size: descs[0].Size, Digest: descs[0].Digest}}
+	recv := newMachine(t, newServer(), conf())
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	err = recv.fetchChunksSwarm(ctx, digest, int64(len(data)), sources, missing, false, nil, func(idx int, r io.Reader) error {
+		got, err := io.ReadAll(r)
+		if err != nil || idx != 0 || !bytes.Equal(got, data) {
+			return fmt.Errorf("chunk %d: received %d bytes, err=%v", idx, len(got), err)
+		}
+		return nil
+	})
+	if err != nil || requests.Load() != 1 {
+		t.Fatalf("primary requests=%d, transfer err=%v", requests.Load(), err)
+	}
+}
