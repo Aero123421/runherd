@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -79,6 +80,20 @@ type Cache struct {
 	uploadStartIdle time.Duration
 	uploadIdle      time.Duration
 
+	// Optional timing overrides for background replica tests.
+	replicaPoll       time.Duration
+	replicaBackoffMin time.Duration
+	replicaBackoffMax time.Duration
+	replicaLocalWait  time.Duration
+
+	fgTransfers atomic.Int32 // active outbound foreground peer transfers
+	fgInbound   atomic.Int32 // active inbound foreground peer streams
+
+	repMu      sync.Mutex
+	repDesired []api.ReplicaSpec
+	repActive  *replicaActive
+	repWake    chan struct{} // capacity 1
+
 	mu       sync.Mutex
 	vms      map[string]*vm
 	busy     map[string]int        // GitLab's requests in progress, by the VM's address
@@ -94,6 +109,7 @@ func New(o Options) *Cache {
 		commitFor:       15 * time.Second,
 		uploadStartIdle: time.Hour,
 		uploadIdle:      silence,
+		repWake:         make(chan struct{}, 1),
 		vms:             map[string]*vm{},
 		busy:            map[string]int{},
 		peerPool:        map[string]*peerEntry{},
@@ -464,10 +480,14 @@ func (c *Cache) open(ctx context.Context, digest string, size int64, sources []a
 	if err := context.Cause(ctx); err != nil {
 		return nil, "", err
 	}
+	bg := isBackgroundPriority(ctx)
 	ctx, cancel := context.WithTimeout(ctx, startTimeout)
 	defer cancel()
-	f, err = c.o.Blobs.Fetch(ctx, digest, size, func(ctx context.Context) (io.ReadCloser, error) {
-		return c.fetch(ctx, size, sources)
+	f, err = c.o.Blobs.Fetch(ctx, digest, size, func(fctx context.Context) (io.ReadCloser, error) {
+		if bg {
+			fctx = withBackgroundPriority(fctx)
+		}
+		return c.fetch(fctx, size, sources)
 	})
 	return f, "another machine", err
 }

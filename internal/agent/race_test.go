@@ -86,7 +86,8 @@ func (c *attachGateCache) PrepareVolume(ctx context.Context, _ string, r api.Att
 	return api.AttachResponse{Hit: true, MatchedKey: r.Key, Serial: serial, Size: 128}, "/cache/" + serial, finish, nil
 }
 
-func (c *attachGateCache) Ended(string) {}
+func (c *attachGateCache) Ended(string)                  {}
+func (c *attachGateCache) SetReplicas([]api.ReplicaSpec) {}
 
 type gateAttachBackend struct {
 	vm.Backend
@@ -960,7 +961,8 @@ func (c *orderingCache) PrepareVolume(_ context.Context, _ string, r api.AttachR
 	}, nil
 }
 
-func (c *orderingCache) Ended(string) {}
+func (c *orderingCache) Ended(string)                  {}
+func (c *orderingCache) SetReplicas([]api.ReplicaSpec) {}
 
 func TestAttachSerializedWithDestroyAndNoFalseSuccess(t *testing.T) {
 	t.Run("destroy waits for in-flight attach and late nil does not publish", func(t *testing.T) {
@@ -1097,7 +1099,8 @@ func (b *adoptListBackend) Ended(id string) {
 	b.ended = append(b.ended, id)
 	b.mu.Unlock()
 }
-func (b *adoptListBackend) Tiers() []api.TierState { return nil }
+func (b *adoptListBackend) Tiers() []api.TierState        { return nil }
+func (b *adoptListBackend) SetReplicas([]api.ReplicaSpec) {}
 
 func TestAdoptRetainsUnreadableRecordAndRetriesOrphan(t *testing.T) {
 	t.Run("IO error retains record and does not destroy VM", func(t *testing.T) {

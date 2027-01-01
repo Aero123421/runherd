@@ -283,6 +283,7 @@ func (b *recBackend) Images() vm.Images                          { return noImag
 func (b *recBackend) Configure(context.Context, api.Reach) error { return nil }
 func (b *recBackend) Ended(id string)                            { b.mu.Lock(); b.ended = append(b.ended, id); b.mu.Unlock() }
 func (b *recBackend) Tiers() []api.TierState                     { return nil }
+func (b *recBackend) SetReplicas([]api.ReplicaSpec)              {}
 func (b *recBackend) snap() (started, destroyed, ended []string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

@@ -33,6 +33,10 @@ const (
 
 	// maxPeerStreams keeps some of this machine's disks and network for itself.
 	maxPeerStreams = 32
+	// maxBackgroundPeerStreams caps total active inbound peer streams at which
+	// low-priority background replication requests are admitted, reserving the
+	// remaining slots for foreground jobs and image rollouts.
+	maxBackgroundPeerStreams = 8
 	// maxPeerChecks caps concurrent membership checks sent to the server per agent.
 	maxPeerChecks = 8
 	// peerCheckTimeout bounds each membership check so it completes before a
@@ -183,6 +187,8 @@ type transfer struct {
 	size    int64
 	off     int64 // read so far
 	tries   int
+	bg      bool
+	fgDone  func()
 
 	agent string // who sends
 
@@ -198,14 +204,28 @@ func (c *Cache) fetch(ctx context.Context, size int64, sources []api.BlobSource)
 	if c.peerTLS == nil || len(sources) == 0 {
 		return nil, errors.New("no other machine has it")
 	}
+	bg := isBackgroundPriority(ctx)
+	var fgDone func()
+	if !bg {
+		c.fgTransfers.Add(1)
+		c.cancelReplicaIfRunning()
+		fgDone = sync.OnceFunc(func() {
+			if c.fgTransfers.Add(-1) == 0 {
+				c.wakeReplicas()
+			}
+		})
+	}
 	tctx, stop := context.WithCancel(ctx)
-	t := &transfer{ctx: tctx, stop: stop, peerFor: c.peerFor, sources: slices.Clone(sources), size: size}
+	t := &transfer{ctx: tctx, stop: stop, peerFor: c.peerFor, sources: slices.Clone(sources), size: size, bg: bg, fgDone: fgDone}
 	rand.Shuffle(len(t.sources), func(i, j int) { t.sources[i], t.sources[j] = t.sources[j], t.sources[i] })
 	slices.SortStableFunc(t.sources, func(a, b api.BlobSource) int {
 		return -cmp.Compare(a.Tier, b.Tier) // ssd before hdd
 	})
 	if err := t.open(); err != nil {
 		stop()
+		if fgDone != nil {
+			fgDone()
+		}
 		return nil, err
 	}
 	return t, nil
@@ -319,6 +339,9 @@ func (t *transfer) askOnce(client *http.Client, url string) (reused bool, status
 	if req.URL.Scheme != "https" {
 		cancel()
 		return false, 0, errors.New("peer URL must use https")
+	}
+	if t.bg {
+		req.Header.Set(api.HeaderPeerPriority, api.PeerPriorityBackground)
 	}
 	want := http.StatusOK
 	if t.off > 0 {
@@ -435,6 +458,9 @@ func (t *transfer) Close() error {
 	t.body, t.cancel = nil, nil
 	t.mu.Unlock()
 	t.stop()
+	if t.fgDone != nil {
+		t.fgDone()
+	}
 	if cancel != nil {
 		cancel()
 	}
@@ -452,7 +478,26 @@ func (c *Cache) ServePeers(ctx context.Context, l net.Listener) error {
 	if c.o.Server == nil {
 		return errors.New("other agents can only be served with a server link")
 	}
-	streams := make(chan struct{}, maxPeerStreams)
+	var slotMu sync.Mutex
+	active := 0
+	acquire := func(background bool) bool {
+		slotMu.Lock()
+		defer slotMu.Unlock()
+		limit := maxPeerStreams
+		if background {
+			limit = maxBackgroundPeerStreams
+		}
+		if active >= limit {
+			return false
+		}
+		active++
+		return true
+	}
+	release := func() {
+		slotMu.Lock()
+		active--
+		slotMu.Unlock()
+	}
 	checks := make(chan struct{}, maxPeerChecks)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+api.PeerBlobPath+"{digest}", func(w http.ResponseWriter, r *http.Request) {
@@ -463,12 +508,20 @@ func (c *Cache) ServePeers(ctx context.Context, l net.Listener) error {
 			http.Error(w, msg, status)
 			return
 		}
-		select {
-		case streams <- struct{}{}:
-			defer func() { <-streams }()
-		default:
+		bg := isBackgroundRequest(r)
+		if !acquire(bg) {
 			http.Error(w, "too many transfers", http.StatusServiceUnavailable)
 			return
+		}
+		defer release()
+		if !bg {
+			c.fgInbound.Add(1)
+			c.cancelReplicaIfRunning()
+			defer func() {
+				if c.fgInbound.Add(-1) == 0 {
+					c.wakeReplicas()
+				}
+			}()
 		}
 		digest := r.PathValue("digest")
 		f, err := c.o.Blobs.OpenDirect(digest)

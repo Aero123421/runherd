@@ -124,3 +124,48 @@ func (h *cacheHints) lookup(now time.Time, scaleSetID string) []string {
 	}
 	return out
 }
+
+// CacheHintPeers returns the agents that share an active scale-set cache hint
+// with any of the given holder agent IDs. It does not mutate hint state.
+func (f *Fleet) CacheHintPeers(holders []string) map[string]bool {
+	if len(holders) == 0 {
+		return nil
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.cacheHints.bySet) == 0 {
+		return nil
+	}
+	now := f.now()
+	want := make(map[string]bool, len(holders))
+	for _, id := range holders {
+		if id != "" {
+			want[id] = true
+		}
+	}
+	if len(want) == 0 {
+		return nil
+	}
+	var peers map[string]bool
+	for _, entries := range f.cacheHints.bySet {
+		matched := false
+		for _, e := range entries {
+			if now.Before(e.until) && want[e.agentID] {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		for _, e := range entries {
+			if now.Before(e.until) && !want[e.agentID] {
+				if peers == nil {
+					peers = map[string]bool{}
+				}
+				peers[e.agentID] = true
+			}
+		}
+	}
+	return peers
+}

@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -35,8 +36,12 @@ type cachePart struct {
 	now      func() time.Time
 	// warned holds what is in the log already, see cacheWarn.
 	warned sync.Map
+	// replicas holds the latest desired background replica plan per agent ID.
+	replicas atomic.Pointer[map[string][]api.ReplicaSpec]
 
 	mu sync.Mutex
+	// sticky keeps assigned replica targets stable for replicaStickyFor.
+	sticky map[string]replicaAssignment
 	// counts is kept for compatibility with tests that initialize cachePart directly.
 	counts map[string]store.CacheCount
 	// dayCounts are the lookups that the database does not know of yet, by UTC day
@@ -94,6 +99,9 @@ func (p *cachePart) run(ctx context.Context, s *Server) error {
 	// Apply changed repository limits soon after a restart, ahead of the
 	// heavier job history cleanup that starts after at least a minute.
 	firstClean := 2*time.Second + rand.N(3*time.Second)
+	var wg sync.WaitGroup
+	wg.Go(func() { p.runReplicas(ctx, s, replicaPlanEvery) })
+	defer wg.Wait()
 	return p.runWithSchedule(ctx, s, time.Minute, time.Hour, firstClean)
 }
 

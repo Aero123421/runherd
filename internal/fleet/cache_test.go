@@ -153,3 +153,26 @@ func TestCacheHintsWarmBoundedAndPreferIsolated(t *testing.T) {
 		t.Errorf("follow-up ss1 VM on %q, want a", q.on(id))
 	}
 }
+
+func TestCacheHintPeers(t *testing.T) {
+	p := newPool(t, Config{})
+	p.clock = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	p.mu.Lock()
+	p.cacheHints.record(p.clock, "ss1", "shared-a")
+	p.cacheHints.record(p.clock, "ss1", "ded-a")
+	p.cacheHints.record(p.clock, "ss2", "ded-b")
+	p.mu.Unlock()
+
+	peers := p.CacheHintPeers([]string{"shared-a"})
+	if !peers["ded-a"] || peers["ded-b"] || peers["shared-a"] {
+		t.Fatalf("CacheHintPeers = %v, want only ded-a", peers)
+	}
+	if len(p.CacheHintPeers(nil)) != 0 {
+		t.Fatal("expected empty peers for nil holders")
+	}
+
+	p.clock = p.clock.Add(cacheHintTTL + time.Second)
+	if len(p.CacheHintPeers([]string{"shared-a"})) != 0 {
+		t.Fatal("expected expired hints to be ignored")
+	}
+}

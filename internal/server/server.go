@@ -400,6 +400,7 @@ func (s *Server) settings(a *store.Agent) api.AgentSettings {
 	return api.AgentSettings{
 		Reach: s.cfg.Network.Reach(), Proxy: s.cfg.Network.GuestProxy(),
 		SigningKey: s.ca.SigningKey(), Images: s.images.specs(s, a),
+		Replicate: s.cache.replicasFor(a.ID),
 	}
 }
 

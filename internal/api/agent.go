@@ -159,6 +159,17 @@ type AgentSettings struct {
 	Images []ImageSpec `json:"images,omitempty"`
 	// SigningKey checks the signatures of images.
 	SigningKey string `json:"signing_key,omitempty"`
+	// Replicate asks an idle dedicated machine to pull background copies of
+	// cache blobs that currently live only on shared workstations.
+	Replicate []ReplicaSpec `json:"replicate,omitempty"`
+}
+
+// ReplicaSpec is one cache blob an idle dedicated machine should copy in the
+// background so shared workstation sleep or power-off does not cause misses.
+type ReplicaSpec struct {
+	Digest  string       `json:"digest"`
+	Size    int64        `json:"size"`
+	Sources []BlobSource `json:"sources,omitempty"`
 }
 
 // Reach is where guests may go besides the internet, and where they may not although

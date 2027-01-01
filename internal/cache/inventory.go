@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/http"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/Aero123421/runherd/internal/api"
@@ -24,9 +25,12 @@ const (
 	maxReport = 2_000
 )
 
-// Run keeps the server informed about which blobs are here, and deletes those that
-// no entry refers to any more.
+// Run keeps the server informed about which blobs are here, deletes those that
+// no entry refers to any more, and runs opportunistic background replication.
 func (c *Cache) Run(ctx context.Context) error {
+	var wg sync.WaitGroup
+	c.runReplicaLoop(ctx, &wg)
+	defer wg.Wait()
 	var known uint64 // the latest change that the server knows
 	var counted, reaped time.Time
 	wait := reportEvery

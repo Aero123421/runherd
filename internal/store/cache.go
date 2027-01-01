@@ -903,6 +903,68 @@ func (s *Store) BlobHolders(ctx context.Context, digest string) ([]BlobHolder, e
 	return out, rows.Err()
 }
 
+// SharedOnlyBlobs returns up to limit live cache blobs (lost_since = 0) held by
+// at least one agent in sharedAgents and zero agents in dedicatedAgents, newest
+// used_at first.
+func (s *Store) SharedOnlyBlobs(ctx context.Context, sharedAgents, dedicatedAgents []string, limit int) ([]api.BlobState, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	shared := cleanAgentList(sharedAgents)
+	if len(shared) == 0 {
+		return nil, nil
+	}
+	dedicated := cleanAgentList(dedicatedAgents)
+	args := make([]any, 0, len(shared)+len(dedicated)+1)
+	var b strings.Builder
+	b.WriteString(`SELECT e.digest, MAX(e.size) AS size, MAX(e.used_at) AS last_used FROM cache_entries e WHERE e.lost_since = 0 AND EXISTS (SELECT 1 FROM cache_blobs sb WHERE sb.digest = e.digest AND sb.agent_id IN (`)
+	b.WriteString(marks(len(shared)))
+	b.WriteString(`))`)
+	for _, id := range shared {
+		args = append(args, id)
+	}
+	if len(dedicated) > 0 {
+		b.WriteString(` AND NOT EXISTS (SELECT 1 FROM cache_blobs db WHERE db.digest = e.digest AND db.agent_id IN (`)
+		b.WriteString(marks(len(dedicated)))
+		b.WriteString(`))`)
+		for _, id := range dedicated {
+			args = append(args, id)
+		}
+	}
+	b.WriteString(` GROUP BY e.digest ORDER BY last_used DESC, e.digest ASC LIMIT ?`)
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, s.sql(b.String()), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []api.BlobState
+	for rows.Next() {
+		var bs api.BlobState
+		var lastUsed int64
+		if err := rows.Scan(&bs.Digest, &bs.Size, &lastUsed); err != nil {
+			return nil, err
+		}
+		out = append(out, bs)
+	}
+	return out, rows.Err()
+}
+
+func cleanAgentList(ids []string) []string {
+	var out []string
+	for _, id := range ids {
+		if id != "" {
+			out = append(out, id)
+		}
+	}
+	if len(out) <= 1 {
+		return out
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
 // UnusedBlobs returns blobs of an agent that no entry has referred to since
 // before. ExpireCache is what notices that, so without it there are none. Younger
 // ones are left alone: their entry may be about to appear. One that appeared

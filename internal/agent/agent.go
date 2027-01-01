@@ -76,6 +76,8 @@ type Cache interface {
 	Lines(instance string) []string
 	// Tiers reports the fill level.
 	Tiers() []api.TierState
+	// SetReplicas replaces the desired background cache replicas for this machine.
+	SetReplicas(specs []api.ReplicaSpec)
 }
 
 // Agent is a running agent.
@@ -337,6 +339,9 @@ func (a *Agent) applyWith(ctx context.Context, resp *api.SyncResponse, withBacke
 
 	a.reach = &resp.Settings.Reach
 	a.configure(ctx)
+	if a.Cache != nil {
+		a.Cache.SetReplicas(resp.Settings.Replicate)
+	}
 	if a.shouldUpdateImages(resp.Settings, withBackends) {
 		a.Backend.Images().Want(resp.Settings)
 	} else if a.Log != nil {
