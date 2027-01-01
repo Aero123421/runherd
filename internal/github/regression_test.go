@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -2613,5 +2614,388 @@ func TestCompletionWithoutRunnerUsesOnlyProviderTimes(t *testing.T) {
 	advance(r, api.JobRunning, finish.Add(time.Second))
 	if !staleCompletion(r, finish, "", "") {
 		t.Fatal("accepted a finish before the provider start time")
+	}
+}
+
+// #16/#21 (review findings 3 & 4): stale non-zero completions must not clobber
+// JobAssigned or empty-InstanceID JobRunning; zero-FinishTime completions must
+// replace provisional AcquireMiss rows; superseding completions must update
+// FinishedAt; and zero-timestamp JobAssigned/JobStarted must reopen re-offered
+// AcquireMiss rows while rejecting stale non-zero timestamps.
+func TestStaleCompletionAndAcquireMissEdgeCases(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db, err := store.Open(ctx, "", filepath.Join(t.TempDir(), "runherd.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	box, err := secrets.Open(ctx, config.KeySource{File: filepath.Join(t.TempDir(), "master.key")}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := fleet.Open(ctx, db, box, fleet.Config{Sizes: sizes, Jobs: config.Jobs{MaxDuration: config.Duration(time.Hour), BootTimeout: config.Duration(5 * time.Minute)}}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tgt := &store.Target{ID: "tgt_f34", Kind: "github", App: "app", Name: "acme", URL: "https://github.example/acme"}
+	if err := db.PutTarget(ctx, tgt); err != nil {
+		t.Fatal(err)
+	}
+	set := &store.ScaleSet{ID: "set_f34", TargetID: tgt.ID, Label: "linux", RemoteID: 34}
+	if err := db.PutScaleSet(ctx, set); err != nil {
+		t.Fatal(err)
+	}
+	newVM := func(runner string) *store.Instance {
+		t.Helper()
+		vm, err := f.Launch(ctx, fleet.Launch{Purpose: api.PurposeGitHub, Size: "linux", TargetID: tgt.ID, ScaleSetID: set.ID, App: "app"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Update(ctx, vm.ID, func(i *store.Instance) { i.Runner = runner }); err != nil {
+			t.Fatal(err)
+		}
+		return &vm
+	}
+	vmA := newVM("runner-A")
+	vmB := newVM("runner-B")
+	c := &Controller{DB: db, Box: box, Fleet: f, Sizes: sizes, Log: log}
+	w := &worker{c: c, duty: duty{label: "linux"}, target: *tgt, set: set, log: log, lock: make(chan struct{}, 1), news: make(chan struct{}, 1)}
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	base := func(reqID int64, a, s, fin time.Time) scaleset.JobMessageBase {
+		return scaleset.JobMessageBase{
+			RunnerRequestID: reqID, OwnerName: "acme", RepositoryName: "site",
+			JobDisplayName: "build", QueueTime: t0, ScaleSetAssignTime: a, RunnerAssignTime: s, FinishTime: fin,
+		}
+	}
+
+	// 1. JobAssigned with provider AssignedAt (t+38) rejects unseen stale completions (t+11)
+	// from known old runner, unknown runner, and empty runner without finishing vmA.
+	if err := w.record(ctx, &scaleset.RunnerScaleSetMessage{
+		MessageID:           10,
+		JobAssignedMessages: []*scaleset.JobAssigned{{JobMessageBase: base(1, t0.Add(38*time.Second), time.Time{}, time.Time{})}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		msgID  int
+		runner string
+	}{
+		{11, "runner-A"},
+		{12, "runner-pruned"},
+		{13, ""},
+	} {
+		if err := w.record(ctx, &scaleset.RunnerScaleSetMessage{
+			MessageID:            tc.msgID,
+			JobCompletedMessages: []*scaleset.JobCompleted{{Result: "abandoned", RunnerName: tc.runner, JobMessageBase: base(1, time.Time{}, time.Time{}, t0.Add(11*time.Second))}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		j, err := db.JobByRequest(ctx, set.ID, 1)
+		if err != nil || j.State != api.JobAssigned || j.Result != "" || !j.FinishedAt.IsZero() {
+			t.Fatalf("JobAssigned clobbered by stale msg %d (%q): %+v (err=%v)", tc.msgID, tc.runner, j, err)
+		}
+	}
+	if gotA, err := db.Instance(ctx, vmA.ID); err != nil || gotA.State == api.InstanceEnding {
+		t.Fatalf("vmA should not be finished by stale completion on JobAssigned: %+v err=%v", gotA, err)
+	}
+	// Completion at the exact provider AssignedAt is accepted.
+	if err := w.record(ctx, &scaleset.RunnerScaleSetMessage{
+		MessageID:            14,
+		JobCompletedMessages: []*scaleset.JobCompleted{{Result: "canceled", JobMessageBase: base(1, time.Time{}, time.Time{}, t0.Add(38*time.Second))}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	j1, err := db.JobByRequest(ctx, set.ID, 1)
+	if err != nil || j1.State != api.JobCompleted || j1.Result != "canceled" || !j1.FinishedAt.Equal(t0.Add(38*time.Second)) {
+		t.Fatalf("JobAssigned real completion rejected: %+v (err=%v)", j1, err)
+	}
+
+	// 1b. Local AssignedAt (from acquire / zero ScaleSetAssignTime) accepts an earlier
+	// provider completion, and a subsequent provider JobAssigned replaces it so stale
+	// completions are rejected afterward.
+	localAssigned := &store.Job{ID: "job_local_assign", ScaleSetID: set.ID, TargetID: tgt.ID, RequestID: 2, Label: "linux", Repo: "acme/site", State: api.JobQueued, QueuedAt: t0}
+	advance(localAssigned, api.JobAssigned, time.Time{})
+	if err := db.PutJob(ctx, localAssigned); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.record(ctx, &scaleset.RunnerScaleSetMessage{
+		MessageID:            20,
+		JobCompletedMessages: []*scaleset.JobCompleted{{Result: "canceled", JobMessageBase: base(2, time.Time{}, time.Time{}, t0.Add(5*time.Second))}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	j2, err := db.JobByRequest(ctx, set.ID, 2)
+	if err != nil || j2.State != api.JobCompleted || j2.Result != "canceled" {
+		t.Fatalf("local-AssignedAt job rejected earlier provider completion: %+v (err=%v)", j2, err)
+	}
+	localAssigned2 := &store.Job{ID: "job_local_assign2", ScaleSetID: set.ID, TargetID: tgt.ID, RequestID: 3, Label: "linux", Repo: "acme/site", State: api.JobQueued, QueuedAt: t0}
+	advance(localAssigned2, api.JobAssigned, time.Time{})
+	if err := db.PutJob(ctx, localAssigned2); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.record(ctx, &scaleset.RunnerScaleSetMessage{
+		MessageID:           30,
+		JobAssignedMessages: []*scaleset.JobAssigned{{JobMessageBase: base(3, t0.Add(38*time.Second), time.Time{}, time.Time{})}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.record(ctx, &scaleset.RunnerScaleSetMessage{
+		MessageID:            31,
+		JobCompletedMessages: []*scaleset.JobCompleted{{Result: "abandoned", RunnerName: "runner-A", JobMessageBase: base(3, time.Time{}, time.Time{}, t0.Add(11*time.Second))}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	j3, err := db.JobByRequest(ctx, set.ID, 3)
+	if err != nil || j3.State != api.JobAssigned || j3.StartLocal || !j3.AssignedAt.Equal(t0.Add(38*time.Second)) {
+		t.Fatalf("upgraded JobAssigned clobbered by stale completion: %+v (err=%v)", j3, err)
+	}
+
+	// 2. JobRunning with empty InstanceID and provider StartedAt (t+38) rejects unseen
+	// stale completions (t+11) from known old runner, unknown runner, and empty runner.
+	if err := w.record(ctx, &scaleset.RunnerScaleSetMessage{
+		MessageID:          40,
+		JobStartedMessages: []*scaleset.JobStarted{{RunnerName: "runner-missing", JobMessageBase: base(4, time.Time{}, t0.Add(38*time.Second), time.Time{})}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		msgID  int
+		runner string
+	}{
+		{41, "runner-A"},
+		{42, "runner-pruned"},
+		{43, ""},
+	} {
+		if err := w.record(ctx, &scaleset.RunnerScaleSetMessage{
+			MessageID:            tc.msgID,
+			JobCompletedMessages: []*scaleset.JobCompleted{{Result: "abandoned", RunnerName: tc.runner, JobMessageBase: base(4, time.Time{}, time.Time{}, t0.Add(11*time.Second))}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		j, err := db.JobByRequest(ctx, set.ID, 4)
+		if err != nil || j.State != api.JobRunning || j.InstanceID != "" || j.Result != "" {
+			t.Fatalf("empty-InstanceID JobRunning clobbered by stale msg %d (%q): %+v (err=%v)", tc.msgID, tc.runner, j, err)
+		}
+	}
+	if err := w.record(ctx, &scaleset.RunnerScaleSetMessage{
+		MessageID:            44,
+		JobCompletedMessages: []*scaleset.JobCompleted{{Result: "succeeded", RunnerName: "runner-B", JobMessageBase: base(4, time.Time{}, t0.Add(38*time.Second), t0.Add(88*time.Second))}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	j4, err := db.JobByRequest(ctx, set.ID, 4)
+	if err != nil || j4.State != api.JobCompleted || j4.Result != "succeeded" || j4.InstanceID != vmB.ID || !j4.FinishedAt.Equal(t0.Add(88*time.Second)) {
+		t.Fatalf("empty-InstanceID JobRunning real completion rejected: %+v (err=%v)", j4, err)
+	}
+
+	// 3. Real zero-FinishTime JobCompleted replaces provisional AcquireMiss row and
+	// prevents later stale JobAssigned/JobStarted or another zero-time completion.
+	if err := db.PutJob(ctx, &store.Job{
+		ID: "job_miss_zero_cancel", ScaleSetID: set.ID, TargetID: tgt.ID, RequestID: 5, Label: "linux", Repo: "acme/site",
+		State: api.JobCompleted, Result: "gone", AcquireMiss: true, QueuedAt: t0, FinishedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.record(ctx, &scaleset.RunnerScaleSetMessage{
+		MessageID:            50,
+		JobCompletedMessages: []*scaleset.JobCompleted{{Result: "canceled", JobMessageBase: base(5, time.Time{}, time.Time{}, time.Time{})}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	j5, err := db.JobByRequest(ctx, set.ID, 5)
+	if err != nil || j5.State != api.JobCompleted || j5.Result != "canceled" || j5.AcquireMiss {
+		t.Fatalf("zero-time cancel did not replace AcquireMiss: %+v (err=%v)", j5, err)
+	}
+	if err := w.record(ctx, &scaleset.RunnerScaleSetMessage{
+		MessageID:           51,
+		JobAssignedMessages: []*scaleset.JobAssigned{{JobMessageBase: base(5, time.Time{}, time.Time{}, time.Time{})}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.record(ctx, &scaleset.RunnerScaleSetMessage{
+		MessageID:            52,
+		JobCompletedMessages: []*scaleset.JobCompleted{{Result: "failed", JobMessageBase: base(5, time.Time{}, time.Time{}, time.Time{})}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	j5, err = db.JobByRequest(ctx, set.ID, 5)
+	if err != nil || j5.State != api.JobCompleted || j5.Result != "canceled" {
+		t.Fatalf("finalized zero-time cancel was reopened or overwritten: %+v (err=%v)", j5, err)
+	}
+
+	// 4. Newer non-zero completion superseding an earlier JobCompleted (!AcquireMiss)
+	// without an intervening start message updates FinishedAt along with LastFinishedAt.
+	if err := w.record(ctx, &scaleset.RunnerScaleSetMessage{
+		MessageID:            60,
+		JobCompletedMessages: []*scaleset.JobCompleted{{Result: "failed", RunnerName: "runner-A", JobMessageBase: base(6, time.Time{}, time.Time{}, t0.Add(11*time.Second))}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.record(ctx, &scaleset.RunnerScaleSetMessage{
+		MessageID:            61,
+		JobCompletedMessages: []*scaleset.JobCompleted{{Result: "succeeded", RunnerName: "runner-B", JobMessageBase: base(6, time.Time{}, time.Time{}, t0.Add(88*time.Second))}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	j6, err := db.JobByRequest(ctx, set.ID, 6)
+	if err != nil || j6.State != api.JobCompleted || j6.Result != "succeeded" || j6.InstanceID != vmB.ID ||
+		!j6.FinishedAt.Equal(t0.Add(88*time.Second)) || !j6.LastFinishedAt.Equal(t0.Add(88*time.Second)) {
+		t.Fatalf("superseding completion left stale FinishedAt: %+v (err=%v)", j6, err)
+	}
+
+	// 5. Re-offered AcquireMiss job (!LastFinishedAt.IsZero()) reopens on authoritative
+	// zero-timestamp JobAssigned/JobStarted, while still rejecting stale non-zero times.
+	for _, tc := range []struct {
+		name  string
+		reqID int64
+		msgID int
+		start bool
+	}{
+		{"assign", 7, 70, false},
+		{"start", 8, 80, true},
+	} {
+		if err := db.PutJob(ctx, &store.Job{
+			ID: "job_reoffer_zero_" + tc.name, ScaleSetID: set.ID, TargetID: tgt.ID, RequestID: tc.reqID, Label: "linux", Repo: "acme/site",
+			State: api.JobCompleted, Result: "gone", AcquireMiss: true, QueuedAt: t0, FinishedAt: time.Now().UTC(), LastFinishedAt: t0.Add(15 * time.Second),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var m *scaleset.RunnerScaleSetMessage
+		wantState := api.JobAssigned
+		if tc.start {
+			wantState = api.JobRunning
+			m = &scaleset.RunnerScaleSetMessage{
+				MessageID:          tc.msgID,
+				JobStartedMessages: []*scaleset.JobStarted{{RunnerName: "runner-B", JobMessageBase: base(tc.reqID, time.Time{}, time.Time{}, time.Time{})}},
+			}
+		} else {
+			m = &scaleset.RunnerScaleSetMessage{
+				MessageID:           tc.msgID,
+				JobAssignedMessages: []*scaleset.JobAssigned{{JobMessageBase: base(tc.reqID, time.Time{}, time.Time{}, time.Time{})}},
+			}
+		}
+		if err := w.record(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+		j, err := db.JobByRequest(ctx, set.ID, tc.reqID)
+		if err != nil || j.State != wantState || j.Result != "" || j.AcquireMiss || !j.StartLocal || !j.LastFinishedAt.Equal(t0.Add(15*time.Second)) {
+			t.Fatalf("re-offered AcquireMiss zero-time %s = %+v (err=%v)", tc.name, j, err)
+		}
+	}
+	if got := canReopenSyntheticGone(&store.Job{AcquireMiss: true, LastFinishedAt: t0.Add(15 * time.Second)}, t0.Add(15*time.Second)); got {
+		t.Fatal("stale non-zero timestamp reopened re-offered AcquireMiss")
+	}
+	if got := canReopenSyntheticGone(&store.Job{AcquireMiss: false}, time.Time{}); got {
+		t.Fatal("non-AcquireMiss job reopened via canReopenSyntheticGone")
+	}
+}
+
+// #21 (review finding 4): w.acquire must not retry POST /acquirejobs on
+// ambiguous 5xx responses, while preserving 401 session refresh and pre-acquire
+// admin token exchange 401/403 retries within the worker's RetryConfig.Max.
+func TestAcquireRetrySafetyAndCompatibility(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db, err := store.Open(ctx, "", filepath.Join(t.TempDir(), "runherd.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	g := githubtest.New(t)
+	g.Install("acme", "Organization")
+
+	var acquirePosts, regCalls atomic.Int32
+	var failAcquire atomic.Int32
+	var failRegOnce atomic.Bool
+	g.Intercept(func(rw http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/acquirejobs") {
+			acquirePosts.Add(1)
+			if status := int(failAcquire.Load()); status != 0 {
+				http.Error(rw, http.StatusText(status), status)
+				return true
+			}
+		}
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/actions/runner-registration") {
+			if failRegOnce.Load() {
+				if regCalls.Add(1) == 1 {
+					http.Error(rw, http.StatusText(http.StatusForbidden), http.StatusForbidden)
+					return true
+				}
+				return false
+			}
+			// Issue a short-lived admin JWT (<60s remaining) so the SDK refreshes
+			// it on the next acquire call, exercising pre-acquire 401/403 retry.
+			claims := fmt.Sprintf(`{"exp":%d,"target":"acme"}`, time.Now().Add(30*time.Second).Unix())
+			b64 := base64.RawURLEncoding.EncodeToString
+			tok := b64([]byte(`{"alg":"HS256","typ":"JWT"}`)) + "." + b64([]byte(claims)) + "." + b64([]byte("signature"))
+			rw.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(rw, `{"url":%q,"token":%q}`, g.URL+"/tenant/", tok)
+			return true
+		}
+		return false
+	})
+
+	w := newEnsureWorker(t, g, db, store.Target{}, nil, "", false)
+	if ok, err := w.ensure(ctx); !ok || err != nil {
+		t.Fatalf("ensure = (%t, %v)", ok, err)
+	}
+	sess, err := w.client.MessageSessionClient(ctx, w.set.RemoteID, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close(ctx)
+	w.session = sess
+
+	// Seed a queued job directly.
+	if err := db.PutJob(ctx, &store.Job{
+		ID: "job_acq_retry", ScaleSetID: w.set.ID, TargetID: w.target.ID,
+		RequestID: 500, Label: "linux", Repo: "acme/site", State: api.JobQueued, QueuedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Ambiguous 5xx responses (500, 502, 503, 504) must NOT be retried inside SDK.
+	for _, status := range []int{http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout} {
+		acquirePosts.Store(0)
+		failAcquire.Store(int32(status))
+		if err := w.acquire(retryOnceCtx(t)); err == nil {
+			t.Fatalf("status %d: expected error from acquire", status)
+		}
+		if n := acquirePosts.Load(); n != 1 {
+			t.Fatalf("status %d: acquirejobs POST count = %d, want 1", status, n)
+		}
+		j, err := db.JobByRequest(ctx, w.set.ID, 500)
+		if err != nil || j.State != api.JobQueued {
+			t.Fatalf("status %d: job = %+v (err=%v), want still queued", status, j, err)
+		}
+	}
+	failAcquire.Store(0)
+
+	// 2. Expired session token (401 on acquirejobs) still refreshes session and succeeds.
+	acquirePosts.Store(0)
+	g.ExpireTokens()
+	if err := w.acquire(retryOnceCtx(t)); err != nil {
+		t.Fatalf("acquire with expired token failed: %v", err)
+	}
+	if n := acquirePosts.Load(); n != 2 {
+		t.Fatalf("acquire with expired token POST count = %d, want 2 (401 + post-refresh)", n)
+	}
+
+	// 3. Pre-acquire admin token exchange 403 retry still runs within c.Max.
+	if err := db.PutJob(ctx, &store.Job{
+		ID: "job_acq_admin_retry", ScaleSetID: w.set.ID, TargetID: w.target.ID,
+		RequestID: 501, Label: "linux", Repo: "acme/site", State: api.JobQueued, QueuedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	regCalls.Store(0)
+	failRegOnce.Store(true)
+	if err := w.acquire(retryOnceCtx(t)); err != nil {
+		t.Fatalf("acquire with transient admin token 403 failed: %v", err)
+	}
+	if n := regCalls.Load(); n != 2 {
+		t.Fatalf("runner-registration calls = %d, want 2", n)
 	}
 }

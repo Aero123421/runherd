@@ -872,11 +872,9 @@ func (w *worker) record(ctx context.Context, m *scaleset.RunnerScaleSetMessage) 
 				finishInstance = instance != "" && r.State == api.JobCompleted && r.InstanceID == instance && !j.FinishTime.IsZero() && r.LastFinishedAt.Equal(j.FinishTime)
 				return false
 			}
-			if r.AcquireMiss && !j.FinishTime.IsZero() {
-				r.FinishedAt = j.FinishTime.UTC()
-			}
 			advance(r, api.JobCompleted, j.FinishTime)
 			if !j.FinishTime.IsZero() && j.FinishTime.After(r.LastFinishedAt) {
+				r.FinishedAt = j.FinishTime.UTC()
 				r.LastFinishedAt = j.FinishTime.UTC()
 			}
 			r.AcquireMiss = false
@@ -919,8 +917,13 @@ func (w *worker) record(ctx context.Context, m *scaleset.RunnerScaleSetMessage) 
 				reopen(r)
 			}
 			prev := r.State
+			prevAssigned, prevLocal := r.AssignedAt, r.StartLocal
 			advance(r, api.JobAssigned, j.ScaleSetAssignTime)
-			return r.State != prev
+			if r.State == api.JobAssigned && r.StartLocal && !j.ScaleSetAssignTime.IsZero() {
+				r.AssignedAt = j.ScaleSetAssignTime.UTC()
+				r.StartLocal = false
+			}
+			return r.State != prev || !r.AssignedAt.Equal(prevAssigned) || r.StartLocal != prevLocal
 		}); err != nil {
 			return err
 		}
@@ -984,18 +987,23 @@ func staleCompletion(r *store.Job, finish time.Time, runnerName, instance string
 	if !finish.IsZero() && !r.LastFinishedAt.IsZero() && !finish.After(r.LastFinishedAt) {
 		return true
 	}
-	if r.State == api.JobRunning && r.InstanceID != "" {
-		if instance != "" {
-			return instance != r.InstanceID
-		}
-		if runnerName != "" {
-			return true
+	if r.State == api.JobRunning {
+		if r.InstanceID != "" {
+			if instance != "" {
+				return instance != r.InstanceID
+			}
+			if runnerName != "" {
+				return true
+			}
 		}
 		if !r.StartLocal && !finish.IsZero() && !r.StartedAt.IsZero() && finish.Before(r.StartedAt) {
 			return true
 		}
 	}
-	if finish.IsZero() && r.State == api.JobCompleted {
+	if r.State == api.JobAssigned && !r.StartLocal && !finish.IsZero() && !r.AssignedAt.IsZero() && finish.Before(r.AssignedAt) {
+		return true
+	}
+	if finish.IsZero() && r.State == api.JobCompleted && !r.AcquireMiss {
 		return true
 	}
 	return false
@@ -1074,6 +1082,7 @@ func advance(r *store.Job, to api.JobState, when time.Time) {
 	r.State = to
 	switch to {
 	case api.JobAssigned:
+		r.StartLocal = when.IsZero()
 		r.AssignedAt = at(when)
 	case api.JobRunning:
 		r.StartLocal = when.IsZero()
@@ -1095,7 +1104,7 @@ func canReopenSyntheticGone(r *store.Job, when time.Time) bool {
 	if !r.AcquireMiss {
 		return false
 	}
-	if !r.LastFinishedAt.IsZero() {
+	if !when.IsZero() && !r.LastFinishedAt.IsZero() {
 		return when.After(r.LastFinishedAt)
 	}
 	return true
@@ -1261,10 +1270,21 @@ func (w *worker) acquire(ctx context.Context) error {
 	for n, j := range queued {
 		ids[n] = j.RequestID
 	}
-	// Do not let the SDK replay POST /acquirejobs: after a lost response on a
-	// committed acquire, a non-idempotent retry omits already-acquired IDs and
-	// can hide them as gone before JobAssigned arrives.
-	acquireCtx := scaleset.WithRequestRetry(ctx, func(c *scaleset.RetryConfig) { c.Max = 0 })
+	// Do not let the SDK replay POST /acquirejobs on transport errors or
+	// ambiguous 5xx responses: after a lost or failed response on a committed
+	// acquire, a non-idempotent retry omits already-acquired IDs and can hide
+	// them as gone before JobAssigned arrives. Keep c.Max from the worker
+	// context so pre-acquire admin token exchange 401/403 retries (applied by
+	// the SDK after ShouldRetry) and OnRateLimit policies still run;
+	// AcquireJobs handles 401 session refresh outside RetryConfig.
+	acquireCtx := scaleset.WithRequestRetry(ctx, func(c *scaleset.RetryConfig) {
+		c.ShouldRetry = func(ctx context.Context, _ *http.Response, _ error) (bool, error) {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return false, ctxErr
+			}
+			return false, nil
+		}
+	})
 	got, err := w.session.AcquireJobs(acquireCtx, ids)
 	if err != nil {
 		return fmt.Errorf("take jobs: %w", err)
