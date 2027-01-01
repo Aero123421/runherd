@@ -1273,7 +1273,7 @@ func (c *Cache) fetchParallel(ctx context.Context, digest string, size int64, so
 		var mu sync.Mutex
 		next := 1 // block 0 is already opened above
 		peerBusy := map[string]int{}
-		dead := map[string]bool{}
+		failures := rangeFailures{}
 		var firstErr error
 
 		pickBlock := func() (int, bool) {
@@ -1300,10 +1300,11 @@ func (c *Cache) fetchParallel(ctx context.Context, digest string, size int64, so
 			err0 := c.drainRangeBody(pctx, pSrc, pResp, pCancel, pStart, blk0, w, *buf)
 			mu.Lock()
 			peerBusy[pSrc.Agent]--
+			failures.record(pSrc.Agent, false, err0)
 			mu.Unlock()
 			if err0 != nil && blk0.cur < blk0.end && pctx.Err() == nil {
 				// Resume remaining bytes of block 0 from another peer.
-				if rerr := c.retryRangeBlock(pctx, sources, size, blk0, w, *buf, &mu, peerBusy, dead, &firstErr); rerr != nil {
+				if rerr := c.retryRangeBlock(pctx, sources, size, blk0, w, *buf, &mu, peerBusy, failures, &firstErr); rerr != nil {
 					return
 				}
 			}
@@ -1312,7 +1313,7 @@ func (c *Cache) fetchParallel(ctx context.Context, digest string, size int64, so
 				if !ok {
 					return
 				}
-				if rerr := c.retryRangeBlock(pctx, sources, size, &blocks[idx], w, *buf, &mu, peerBusy, dead, &firstErr); rerr != nil {
+				if rerr := c.retryRangeBlock(pctx, sources, size, &blocks[idx], w, *buf, &mu, peerBusy, failures, &firstErr); rerr != nil {
 					return
 				}
 			}
@@ -1326,7 +1327,7 @@ func (c *Cache) fetchParallel(ctx context.Context, digest string, size int64, so
 					if !ok {
 						return
 					}
-					if rerr := c.retryRangeBlock(pctx, sources, size, &blocks[idx], w, *buf, &mu, peerBusy, dead, &firstErr); rerr != nil {
+					if rerr := c.retryRangeBlock(pctx, sources, size, &blocks[idx], w, *buf, &mu, peerBusy, failures, &firstErr); rerr != nil {
 						return
 					}
 				}
@@ -1419,7 +1420,22 @@ func (c *Cache) probeRangeBlock0(ctx context.Context, sources []api.BlobSource, 
 	}
 }
 
-func (c *Cache) retryRangeBlock(pctx context.Context, sources []api.BlobSource, size int64, blk *rangeBlock, w *blob.Writer, buf []byte, mu *sync.Mutex, peerBusy map[string]int, dead map[string]bool, firstErr *error) error {
+// rangeFailures shares the retry budget across all workers on this transfer.
+// The caller holds the same lock used for peerBusy.
+type rangeFailures map[string]int
+
+func (f rangeFailures) record(agent string, permanent bool, err error) {
+	switch {
+	case permanent:
+		f[agent] = maxSlowFails
+	case errors.Is(err, errSlowPeer):
+		f[agent]++
+	case err == nil && f[agent] < maxSlowFails:
+		delete(f, agent)
+	}
+}
+
+func (c *Cache) retryRangeBlock(pctx context.Context, sources []api.BlobSource, size int64, blk *rangeBlock, w *blob.Writer, buf []byte, mu *sync.Mutex, peerBusy map[string]int, failures rangeFailures, firstErr *error) error {
 	var tries int
 	var lastAgent string
 	deadline := time.Now().Add(rangeBlockTimeout)
@@ -1445,7 +1461,7 @@ func (c *Cache) retryRangeBlock(pctx context.Context, sources []api.BlobSource, 
 		}
 		var alive []api.BlobSource
 		for _, s := range sources {
-			if !dead[s.Agent] {
+			if failures[s.Agent] < maxSlowFails {
 				alive = append(alive, s)
 			}
 		}
@@ -1481,15 +1497,13 @@ func (c *Cache) retryRangeBlock(pctx context.Context, sources []api.BlobSource, 
 		before := blk.cur
 		permanent, busy, err := c.fetchRangeBlock(pctx, chosen, size, blk, w, buf)
 		rel()
-		if blk.cur > before {
+		if blk.cur > before && !errors.Is(err, errSlowPeer) {
 			deadline = time.Now().Add(rangeBlockTimeout)
 		}
 
 		mu.Lock()
 		peerBusy[chosen.Agent]--
-		if permanent {
-			dead[chosen.Agent] = true
-		}
+		failures.record(chosen.Agent, permanent, err)
 		mu.Unlock()
 
 		if errors.Is(err, errNoRange) {

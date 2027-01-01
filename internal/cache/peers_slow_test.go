@@ -335,5 +335,22 @@ func TestTransferSlowPeerFailover(t *testing.T) {
 		if elapsed > 3*time.Second {
 			t.Errorf("fetchParallel failover took %v, expected bounded failover", elapsed)
 		}
+
+		// With no healthy fallback, receiving a few bytes on each retry
+		// must not keep resetting the retry budget.
+		before := slowReqs.Load()
+		onlySlow := newMachine(t, newServer(), conf())
+		f, err = onlySlow.fetchParallel(t.Context(), digest, int64(len(content)), sources[:1])
+		if err == nil {
+			_, err = io.Copy(io.Discard, f)
+			f.Close()
+		}
+		if err == nil {
+			t.Fatal("unexpected success with only a trickling peer")
+		}
+		// Two blocks may already be in flight when the last slow window ends.
+		if n := slowReqs.Load() - before; n < maxSlowFails || n > maxSlowFails+1 {
+			t.Fatalf("single slow peer got %d requests, want %d or %d", n, maxSlowFails, maxSlowFails+1)
+		}
 	})
 }

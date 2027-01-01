@@ -60,6 +60,8 @@ const (
 )
 
 var (
+	errSlowPeer = errors.New("too slow")
+
 	// slowWindow is how much active Read time a peer stream may spend before
 	// checking that it delivered at least slowMinRate bytes/s. Counting only
 	// time spent inside Read avoids treating a paused consumer as a stalled peer.
@@ -97,7 +99,7 @@ func (g *slowGuard) record(elapsed time.Duration, n int, done bool) (healthy boo
 		g.reset()
 		return true, nil
 	}
-	err = fmt.Errorf("too slow (%d bytes in %v)", g.readBytes, g.readTime.Round(time.Millisecond))
+	err = fmt.Errorf("%w (%d bytes in %v)", errSlowPeer, g.readBytes, g.readTime.Round(time.Millisecond))
 	g.reset()
 	return false, err
 }
