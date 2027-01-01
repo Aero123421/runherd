@@ -171,8 +171,10 @@ func TestTunnelRejectsInvalidOrAlreadyReservedBeforeUpgrade(t *testing.T) {
 
 func TestTunnelRejectsDeposedPGLeaderBeforeUpgrade(t *testing.T) {
 	dsn := storetest.PostgresURL(t)
-	keyFile := filepath.Join(t.TempDir(), "master.key")
-	s, done := startPGServer(t, dsn, keyFile, nil, nil, true)
+	// CheckLead relinquishes leadership when the token changes. Keep the
+	// real TLS handlers alive long enough to observe their HTTP response.
+	s := pgAgentHandlers(t, dsn)
+	s.cfg.URLs = []string{s.base}
 	m := s.machine("one", api.Facts{})
 	a := s.fleet.Agent(m.AgentID())
 	key, csr, err := pki.NewKey()
@@ -194,15 +196,15 @@ func TestTunnelRejectsDeposedPGLeaderBeforeUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	request := func() *http.Response {
+		return rawTunnelRequest(t, s.Server, s.base, pair, "tun-from-new-leader", api.TunnelProtocol)
+	}
+	if resp := request(); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("active leader with unknown tunnel: got %d, want 404", resp.StatusCode)
+	}
 	ctrl := pgConnect(t, dsn)
 	replaceLeadToken(t, ctrl, "taken-over-tunnel")
-	select {
-	case <-done:
-		t.Fatal("watchdog stopped server prematurely")
-	default:
-	}
-
-	resp := rawTunnelRequest(t, s.Server, s.base, pair, "tun-from-new-leader", api.TunnelProtocol)
+	resp := request()
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("deposed leader tunnel status = %d, want 503", resp.StatusCode)
 	}

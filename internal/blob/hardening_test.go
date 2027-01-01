@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1142,7 +1143,39 @@ func TestSaveQuarantineIndependentOfTierMutex(t *testing.T) {
 	}
 }
 
+func TestPermissionErrorKeepsBothCopies(t *testing.T) {
+	s, _ := open(t, logTo(new(bytes.Buffer)), ssd(t.TempDir(), 50*mib), hdd(t.TempDir(), 50*mib))
+	d := add(t, s, content(341, mib))
+	s.mu.Lock()
+	fast := s.blobs[d].ssd
+	s.mu.Unlock()
+	check(t, s.demote(t.Context(), fast, false))
+	s.work.Wait()
+
+	denied := &fs.PathError{Op: "open", Path: fast.name(), Err: fs.ErrPermission}
+	if retry, err := s.recheckOpenError(fast, fast.name(), denied); retry || !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("permission error: retry=%t err=%v", retry, err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.blobs[d]
+	if b == nil || b.ssd != fast || b.hdd == nil {
+		t.Fatal("transient access error removed a copy")
+	}
+	failed := map[*place]bool{fast: true}
+	if nextPlace(b, fast, failed) != b.hdd {
+		t.Fatal("the readable HDD copy was not selected")
+	}
+	failed[b.hdd] = true
+	if nextPlace(b, fast, failed) != nil {
+		t.Fatal("retried a failed copy")
+	}
+}
+
 func TestOpenAndPinFallbackOnPermissionError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows chmod changes the read-only attribute and cannot deny reads")
+	}
 	if os.Geteuid() == 0 {
 		t.Skip("chmod 000 does not fail as root")
 	}
