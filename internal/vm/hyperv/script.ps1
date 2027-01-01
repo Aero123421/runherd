@@ -176,8 +176,8 @@ function Get-VMInfoIfPresent($cs) {
 }
 
 # Throws unless Hyper-V affirmatively confirms that no registered VM references
-# the target directory, disk, ownership note, or recorded GUID (and no VM has
-# incomplete path metadata).
+# the target directory, disk, ownership note, recorded GUID, or exact VM name
+# (and no VM has incomplete path metadata).
 function Assert-NoReferencingVMFor($a, [string]$verb) {
     $targetId = Get-TargetVMId $a
     $wantGuid = if ($a -and $a.id) { Convert-Guid ([string]$a.id) } else { '' }
@@ -201,6 +201,9 @@ function Assert-NoReferencingVMFor($a, [string]$verb) {
         }
         if ($targetId -and (Test-NotePrefix $info.notes "runherd:v1:id=$($targetId):")) {
             throw "refusing to $verb '$($a.name)': unverified VM $($info.id) ('$($info.name)') carries ownership note for '$targetId'"
+        }
+        if ($a -and $a.name -and $info.name -ieq [string]$a.name) {
+            throw "refusing to $verb '$($a.name)': unverified VM $($info.id) ('$($info.name)') matches VM name"
         }
     }
 }
@@ -414,6 +417,28 @@ function Remove-PortRuleWithRetry($service, $port, $targets, [int]$maxAttempts =
     throw $msg
 }
 
+function Get-NewPortRules($rules, $oldKeys, [int]$minWeight, [int]$maxWeight) {
+    @(foreach ($r in @($rules)) {
+        if ($null -eq $r) { continue }
+        $w = [int]$r.Weight
+        if ($w -lt $minWeight -or $w -gt $maxWeight) { continue }
+        $k = Get-PortRuleKey $r
+        if ($k -and $oldKeys -and $oldKeys.ContainsKey($k)) { continue }
+        $r
+    })
+}
+
+function Invoke-RollbackPortRules($service, $port, $addedRules) {
+    $targets = @($addedRules | Where-Object { $null -ne $_ })
+    if ($targets.Count -eq 0) { return $null }
+    try {
+        $null = Remove-PortRuleWithRetry $service $port $targets
+        return $null
+    } catch {
+        return $_
+    }
+}
+
 # Replaces all rules on the port of a VM. Add-VMNetworkAdapterExtendedAcl takes one rule
 # per call and some time for each. This is the interface below it, which takes all at once.
 function Set-PortRule($id, $rules) {
@@ -466,15 +491,37 @@ function Set-PortRule($id, $rules) {
             $add = $service.GetMethodParameters('AddFeatureSettings')
             $add.AffectedConfiguration = $port.__PATH
             $add.FeatureSettings = [string[]]$new
-            Wait-Result ($service.InvokeMethod('AddFeatureSettings', $add, $null))
+            $addErr = $null
+            try {
+                Wait-Result ($service.InvokeMethod('AddFeatureSettings', $add, $null))
+            } catch {
+                $addErr = $_
+            }
+            if ($addErr) {
+                $rollbackErr = $null
+                $partialCount = 0
+                try {
+                    $afterAdd = @(Get-PortRule $port | Where-Object { $null -ne $_ })
+                    $partialRules = @(Get-NewPortRules $afterAdd $oldKeys $minNewWeight $weight)
+                    $partialCount = $partialRules.Count
+                    $rollbackErr = Invoke-RollbackPortRules $service $port $partialRules
+                } catch {
+                    $rollbackErr = $_
+                }
+                if ($rollbackErr) {
+                    throw "$($addErr.Exception.Message); failed to roll back $partialCount partial rule(s): $($rollbackErr.Exception.Message)"
+                }
+                throw $addErr
+            }
 
             $afterAdd = @(Get-PortRule $port | Where-Object { $null -ne $_ })
-            $addedCount = @($afterAdd | Where-Object {
-                $k = Get-PortRuleKey $_
-                ((-not $k) -or (-not $oldKeys.ContainsKey($k))) -and [int]$_.Weight -ge $minNewWeight -and [int]$_.Weight -le $weight
-            }).Count
-            if ($addedCount -ne $ruleList.Count) {
-                throw "Hyper-V has $addedCount new rules for the network instead of $($ruleList.Count); keeping previous rules"
+            $addedRules = @(Get-NewPortRules $afterAdd $oldKeys $minNewWeight $weight)
+            if ($addedRules.Count -ne $ruleList.Count) {
+                $rollbackErr = Invoke-RollbackPortRules $service $port $addedRules
+                if ($rollbackErr) {
+                    throw "Hyper-V has $($addedRules.Count) new rules for the network instead of $($ruleList.Count); failed to roll back partial rules: $($rollbackErr.Exception.Message)"
+                }
+                throw "Hyper-V has $($addedRules.Count) new rules for the network instead of $($ruleList.Count); keeping previous rules"
             }
         }
         if ($old.Count -gt 0) {

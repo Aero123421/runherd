@@ -241,6 +241,23 @@ type protectRequest struct {
 	Rules   []rule `json:"rules"`
 }
 
+// enforceRefreshInterval bounds how long cached VM protection state is trusted
+// before re-applying Set-VMNetworkProtection to repair external ACL, guard, or
+// extended port rule drift.
+const enforceRefreshInterval = 10 * time.Minute
+
+func policyRefreshDue(before *policy, beforeAt time.Time, want policy, now time.Time) bool {
+	return before == nil || !reflect.DeepEqual(*before, want) || beforeAt.IsZero() || now.Sub(beforeAt) >= enforceRefreshInterval
+}
+
+func staleRefreshDue(done map[string]string, doneAt map[string]time.Time, id, hostMAC string, now time.Time) bool {
+	if hostMAC == "" || done[id] != hostMAC {
+		return true
+	}
+	at := doneAt[id]
+	return at.IsZero() || now.Sub(at) >= enforceRefreshInterval
+}
+
 // enforce brings the rules of all VMs up to date and refreshes upstream DNS servers.
 func (b *Backend) enforce(ctx context.Context) error {
 	b.reloadBroken()
@@ -257,6 +274,7 @@ func (b *Backend) enforce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	now := time.Now()
 	hostMAC := hostLinkMAC(s)
 	var policyErr error
 	wantLocal, err := b.policyFor(s, true)
@@ -286,13 +304,14 @@ func (b *Backend) enforce(ctx context.Context) error {
 		b.enforcedDirect = nil
 	}
 	beforeLocal, beforeDirect := b.protectedLocal, b.protectedDirect
+	beforeLocalAt, beforeDirectAt := b.protectedLocalAt, b.protectedDirectAt
 	hasActualLocal, hasActualDirect, hasStale := false, false, false
 	for id, r := range b.vms {
 		if _, broken := b.broken[id]; broken {
 			continue
 		}
 		if !b.subnetContainsGuest(r.Address) {
-			if hostMAC == "" || b.staleClosed[id] != hostMAC {
+			if staleRefreshDue(b.staleClosed, b.staleClosedAt, id, hostMAC, now) {
 				hasStale = true
 			}
 			continue
@@ -318,8 +337,8 @@ func (b *Backend) enforce(ctx context.Context) error {
 		// still have the previous ones and need them again when it is back.
 		wantDirect.dns = beforeDirect.dns
 	}
-	needLocal := hasLocal && (beforeLocal == nil || !reflect.DeepEqual(*beforeLocal, wantLocal))
-	needDirect := hasDirect && (beforeDirect == nil || !reflect.DeepEqual(*beforeDirect, wantDirect))
+	needLocal := hasLocal && policyRefreshDue(beforeLocal, beforeLocalAt, wantLocal, now)
+	needDirect := hasDirect && policyRefreshDue(beforeDirect, beforeDirectAt, wantDirect, now)
 	if !needLocal && !needDirect && !hasStale {
 		if brokenErr == nil {
 			b.mu.Lock()
@@ -347,6 +366,7 @@ func (b *Backend) enforce(ctx context.Context) error {
 	}
 	vms := make(map[string]record, len(b.vms))
 	staleDone := maps.Clone(b.staleClosed)
+	staleDoneAt := maps.Clone(b.staleClosedAt)
 	hasActualLocal, hasActualDirect = false, false
 	for id, r := range b.vms {
 		if _, broken := b.broken[id]; broken {
@@ -369,16 +389,18 @@ func (b *Backend) enforce(ctx context.Context) error {
 	}
 	if needLocal {
 		b.protectedLocal = nil
+		b.protectedLocalAt = time.Time{}
 	}
 	if needDirect {
 		b.protectedDirect = nil
+		b.protectedDirectAt = time.Time{}
 	}
 	b.mu.Unlock()
 
 	needAnyProtect := false
 	for id, r := range vms {
 		if !b.subnetContainsGuest(r.Address) {
-			if hostMAC == "" || staleDone[id] != hostMAC {
+			if staleRefreshDue(staleDone, staleDoneAt, id, hostMAC, now) {
 				needAnyProtect = true
 				break
 			}
@@ -397,7 +419,7 @@ func (b *Backend) enforce(ctx context.Context) error {
 	var newlyClosed []string
 	for id, r := range vms {
 		if !b.subnetContainsGuest(r.Address) {
-			if staleDone[id] == hostMAC {
+			if !staleRefreshDue(staleDone, staleDoneAt, id, hostMAC, now) {
 				continue
 			}
 			p := b.failClosedPolicy(r.LocalDNS)
@@ -433,9 +455,11 @@ func (b *Backend) enforce(ctx context.Context) error {
 	brokenNow := len(b.broken) > 0
 	if needLocal && localErr == nil && (hasActualLocal || (brokenErr == nil && !brokenNow)) {
 		b.protectedLocal = &wantLocal
+		b.protectedLocalAt = now
 	}
 	if needDirect && directErr == nil && (hasActualDirect || (brokenErr == nil && !brokenNow)) {
 		b.protectedDirect = &wantDirect
+		b.protectedDirectAt = now
 	}
 	if brokenErr == nil && !brokenNow {
 		if needLocal && localErr == nil {
@@ -451,7 +475,11 @@ func (b *Backend) enforce(ctx context.Context) error {
 	for _, id := range newlyClosed {
 		if _, ok := b.vms[id]; ok {
 			if _, isBroken := b.broken[id]; !isBroken {
+				if b.staleClosedAt == nil {
+					b.staleClosedAt = map[string]time.Time{}
+				}
 				b.staleClosed[id] = hostMAC
+				b.staleClosedAt[id] = now
 			}
 		}
 	}

@@ -35,6 +35,8 @@ func TestScriptSetPortRuleContracts(t *testing.T) {
 		"function Select-GuardWeights($existingRules, [int]$minWeight)",
 		"function New-GuardRuleInstances($class, $weights)",
 		"function New-PortRuleInstances($class, $ruleList, [int]$startWeight)",
+		"function Get-NewPortRules($rules, $oldKeys, [int]$minWeight, [int]$maxWeight)",
+		"function Invoke-RollbackPortRules($service, $port, $addedRules)",
 		"function Remove-PortRuleWithRetry($service, $port, $targets, [int]$maxAttempts = 3)",
 		"$slot = $maxUsed + 1",
 		"if ((-not $hasHigh) -and ($maxUsed -lt 64))",
@@ -44,9 +46,13 @@ func TestScriptSetPortRuleContracts(t *testing.T) {
 		"Hyper-V did not install all temporary deny-all guard rules",
 		"keeping deny-all guard rules",
 		"failed to remove $($stillThere.Count) Hyper-V port rule(s) after $maxAttempts attempts",
+		"failed to roll back partial rules",
+		"failed to roll back $partialCount partial rule(s)",
 		"keeping previous rules",
 		"function Assert-NoReferencingVMFor($a, [string]$verb)",
 		"Assert-NoReferencingVMFor $a 'update network rules for'",
+		"$a -and $a.name -and $info.name -ieq [string]$a.name",
+		"matches VM name",
 		"function Set-VMNetworkProtection([string]$vmId, [string]$hostMac, $rules)",
 		"Set-VMNetworkProtection $vmId $a.hostMac $a.rules",
 		"Set-VMNetworkProtection $found.id $a.hostMac $a.rules",
@@ -1093,5 +1099,178 @@ func TestBackendCloseIdempotent(t *testing.T) {
 	cm.mu.Unlock()
 	if closes != 2 {
 		t.Fatalf("expected sys.Close forwarded, got %d", closes)
+	}
+}
+
+func TestPortRulePartialAddRollbackModel(t *testing.T) {
+	type simRule struct {
+		key    string
+		weight int
+		action int
+	}
+	getNew := func(after []simRule, oldKeys map[string]bool, minW, maxW int) []simRule {
+		var out []simRule
+		for _, r := range after {
+			if r.weight < minW || r.weight > maxW {
+				continue
+			}
+			if r.key != "" && oldKeys[r.key] {
+				continue
+			}
+			out = append(out, r)
+		}
+		return out
+	}
+	apply := func(old []simRule, newCount int, addedByHost []simRule, addErr, rollbackErr error) ([]simRule, error) {
+		oldKeys := map[string]bool{}
+		maxUsed := 0
+		for _, r := range old {
+			if r.key != "" {
+				oldKeys[r.key] = true
+			}
+			if slot := r.weight / 1000; slot > maxUsed {
+				maxUsed = slot
+			}
+		}
+		slot := maxUsed + 1
+		maxW := slot*1000 + 999
+		minW := maxW - newCount + 1
+		state := append(slices.Clone(old), addedByHost...)
+		remove := func(targets []simRule) error {
+			if rollbackErr != nil {
+				return rollbackErr
+			}
+			drop := map[string]bool{}
+			for _, r := range targets {
+				drop[r.key] = true
+			}
+			state = slices.DeleteFunc(state, func(r simRule) bool { return drop[r.key] })
+			return nil
+		}
+		added := getNew(state, oldKeys, minW, maxW)
+		if addErr != nil {
+			if len(added) > 0 {
+				if err := remove(added); err != nil {
+					return state, fmt.Errorf("%w; rollback failed: %w", addErr, err)
+				}
+			}
+			return state, addErr
+		}
+		if len(added) != newCount {
+			if len(added) > 0 {
+				if err := remove(added); err != nil {
+					return state, fmt.Errorf("count mismatch %d != %d; rollback failed: %w", len(added), newCount, err)
+				}
+			}
+			return state, fmt.Errorf("count mismatch %d != %d; keeping previous rules", len(added), newCount)
+		}
+		state = slices.DeleteFunc(state, func(r simRule) bool { return oldKeys[r.key] })
+		return state, nil
+	}
+
+	old := []simRule{{key: "old-1", weight: 1999, action: 2}}
+	partialAllow := []simRule{{key: "new-1", weight: 2999, action: 1}}
+
+	// Count mismatch rolls back partial high-priority allow rule and leaves previous rule intact.
+	after, err := apply(old, 3, partialAllow, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "keeping previous rules") {
+		t.Fatalf("expected count mismatch error, got %v", err)
+	}
+	if !slices.Equal(after, old) {
+		t.Fatalf("expected old rules preserved after partial-add rollback, got %+v", after)
+	}
+
+	// AddFeatureSettings throwing after partial apply also rolls back partial rule.
+	after, err = apply(old, 3, partialAllow, errors.New("boom"), nil)
+	if err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("expected add error, got %v", err)
+	}
+	if !slices.Equal(after, old) {
+		t.Fatalf("expected old rules preserved after throwing partial add, got %+v", after)
+	}
+
+	// Rollback failure surfaces clearly rather than claiming previous rules are intact.
+	after, err = apply(old, 3, partialAllow, nil, errors.New("remove denied"))
+	if err == nil || !strings.Contains(err.Error(), "rollback failed") || strings.Contains(err.Error(), "keeping previous rules") {
+		t.Fatalf("expected explicit rollback failure, got %v", err)
+	}
+	if len(after) != 2 {
+		t.Fatalf("expected failed rollback state returned unchanged for inspection, got %+v", after)
+	}
+}
+
+func TestEnforcePeriodicDriftRefresh(t *testing.T) {
+	b, m := testBackend(t)
+	writeRecord(t, b, "local-1", record{Address: netip.MustParseAddr("127.77.0.10"), VMID: testGUID1, Owner: "tok-l", LocalDNS: true, Base: "linux-x64@one.vhdx"})
+	writeRecord(t, b, "direct-1", record{Address: netip.MustParseAddr("127.77.0.11"), VMID: testGUID2, Owner: "tok-d", LocalDNS: false, Base: "linux-x64@one.vhdx"})
+	writeRecord(t, b, "stale-1", record{Address: netip.MustParseAddr("10.213.0.10"), VMID: "33333333-3333-3333-3333-333333333333", Owner: "tok-s", LocalDNS: true, Base: "linux-x64@one.vhdx"})
+
+	reach := api.Reach{Block: prefixes("130.92.0.0/16")}
+	if err := b.Configure(t.Context(), reach); err != nil {
+		t.Fatalf("initial Configure failed: %v", err)
+	}
+	if got := len(m.requests(t, "protect")); got != 3 {
+		t.Fatalf("initial protect count = %d, want 3", got)
+	}
+
+	// Immediate repeat with identical state does not churn.
+	if err := b.Configure(t.Context(), reach); err != nil {
+		t.Fatalf("repeat Configure failed: %v", err)
+	}
+	if got := len(m.requests(t, "protect")); got != 3 {
+		t.Fatalf("repeat Configure churned protect calls: got %d, want 3", got)
+	}
+
+	// Aging the cache past enforceRefreshInterval re-applies protection to repair external drift.
+	aged := time.Now().Add(-enforceRefreshInterval - time.Second)
+	b.mu.Lock()
+	b.protectedLocalAt = aged
+	b.protectedDirectAt = aged
+	b.staleClosedAt["stale-1"] = aged
+	b.mu.Unlock()
+
+	if err := b.Configure(t.Context(), reach); err != nil {
+		t.Fatalf("drift-refresh Configure failed: %v", err)
+	}
+	reqs := m.requests(t, "protect")
+	if len(reqs) != 6 {
+		t.Fatalf("after refresh interval, protect count = %d, want 6", len(reqs))
+	}
+	refreshed := map[string]bool{}
+	for _, raw := range reqs[3:] {
+		var pr protectRequest
+		if err := json.Unmarshal(raw, &pr); err != nil {
+			t.Fatal(err)
+		}
+		refreshed[pr.Name] = true
+	}
+	for _, want := range []string{"runherd-local-1", "runherd-direct-1", "runherd-stale-1"} {
+		if !refreshed[want] {
+			t.Errorf("periodic drift refresh skipped %s (got %v)", want, refreshed)
+		}
+	}
+
+	// Immediately repeating after refresh does not churn again.
+	if err := b.Configure(t.Context(), reach); err != nil {
+		t.Fatalf("post-refresh Configure failed: %v", err)
+	}
+	if got := len(m.requests(t, "protect")); got != 6 {
+		t.Fatalf("post-refresh Configure churned protect calls: got %d, want 6", got)
+	}
+
+	// A failed periodic refresh clears the timestamp so the next Configure retries immediately.
+	b.mu.Lock()
+	b.protectedLocalAt = aged
+	b.mu.Unlock()
+	m.answer(t, "protect", "!transient drift repair failure")
+	if err := b.Configure(t.Context(), reach); err == nil || !strings.Contains(err.Error(), "transient drift repair failure") {
+		t.Fatalf("expected failed refresh error, got %v", err)
+	}
+	m.answer(t, "protect", "{}")
+	if err := b.Configure(t.Context(), reach); err != nil {
+		t.Fatalf("retry after failed refresh failed: %v", err)
+	}
+	if got := len(m.requests(t, "protect")); got != 8 {
+		t.Fatalf("expected failed refresh to retry local-1 once, got %d total calls (want 8)", got)
 	}
 }

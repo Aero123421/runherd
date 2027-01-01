@@ -86,24 +86,27 @@ type Backend struct {
 	probed  time.Time
 	facts   facts
 
-	mu              sync.Mutex
-	vms             map[string]record
-	broken          map[string]error  // VM IDs whose vm.json is unreadable or invalid
-	staleClosed     map[string]string // out-of-subnet VM ID -> host MAC already given fail-closed ACLs
-	next            uint32            // which address a guest gets, see nth
-	port            int               // the guest port
-	dnsPort         int               // defaults to 53; tests may override
-	reach           api.Reach
-	enforcedLocal   *policy // rules for VMs using the host DNS proxy (nil while any record is broken)
-	enforcedDirect  *policy // rules for legacy VMs using direct upstream DNS (nil while any record is broken)
-	protectedLocal  *policy // last policy applied to all healthy in-subnet local-DNS VMs
-	protectedDirect *policy // last policy applied to all healthy in-subnet direct-DNS VMs
-	noNAT           error
-	listener        *listener
-	dns             *dnsForwarder
-	reopenListener  bool
-	reopenDNS       bool
-	yielding        bool
+	mu                sync.Mutex
+	vms               map[string]record
+	broken            map[string]error     // VM IDs whose vm.json is unreadable or invalid
+	staleClosed       map[string]string    // out-of-subnet VM ID -> host MAC already given fail-closed ACLs
+	staleClosedAt     map[string]time.Time // out-of-subnet VM ID -> last fail-closed protect time
+	next              uint32               // which address a guest gets, see nth
+	port              int                  // the guest port
+	dnsPort           int                  // defaults to 53; tests may override
+	reach             api.Reach
+	enforcedLocal     *policy   // rules for VMs using the host DNS proxy (nil while any record is broken)
+	enforcedDirect    *policy   // rules for legacy VMs using direct upstream DNS (nil while any record is broken)
+	protectedLocal    *policy   // last policy applied to all healthy in-subnet local-DNS VMs
+	protectedDirect   *policy   // last policy applied to all healthy in-subnet direct-DNS VMs
+	protectedLocalAt  time.Time // last time all healthy in-subnet local-DNS VMs were protected
+	protectedDirectAt time.Time // last time all healthy in-subnet direct-DNS VMs were protected
+	noNAT             error
+	listener          *listener
+	dns               *dnsForwarder
+	reopenListener    bool
+	reopenDNS         bool
+	yielding          bool
 }
 
 // record is what has to be known about a VM after a restart of the agent. It is on
@@ -369,7 +372,7 @@ func newBackend(o Options, sys system) (*Backend, error) {
 	b := &Backend{
 		Options: o, sys: sys, shell: newShell(sys.powershell, sys.bind, o.Log),
 		subnet: subnet.Masked(), host: subnet.Masked().Addr().Next(), port: api.GuestPort,
-		vms: map[string]record{}, broken: map[string]error{}, staleClosed: map[string]string{}, next: rand.Uint32(),
+		vms: map[string]record{}, broken: map[string]error{}, staleClosed: map[string]string{}, staleClosedAt: map[string]time.Time{}, next: rand.Uint32(),
 	}
 	b.images = &images{b: b, poke: make(chan struct{}, 1), bases: map[string]base{}, failures: map[string]failure{}}
 	entries, err := vm.ReadStateDir(b.path("vms"))
@@ -472,12 +475,15 @@ func (b *Backend) reloadBroken() {
 		b.vms[id] = diskRec
 		delete(b.broken, id)
 		delete(b.staleClosed, id)
+		delete(b.staleClosedAt, id)
 		if diskRec.LocalDNS {
 			b.enforcedLocal = nil
 			b.protectedLocal = nil
+			b.protectedLocalAt = time.Time{}
 		} else {
 			b.enforcedDirect = nil
 			b.protectedDirect = nil
+			b.protectedDirectAt = time.Time{}
 		}
 		b.mu.Unlock()
 	}
@@ -1077,6 +1083,7 @@ func (b *Backend) Destroy(ctx context.Context, id string) error {
 	delete(b.vms, id)
 	delete(b.broken, id)
 	delete(b.staleClosed, id)
+	delete(b.staleClosedAt, id)
 	return nil
 }
 
@@ -1133,12 +1140,15 @@ func (b *Backend) remove(ctx context.Context, id string) error {
 		b.vms[id] = diskRec
 		delete(b.broken, id)
 		delete(b.staleClosed, id)
+		delete(b.staleClosedAt, id)
 		if diskRec.LocalDNS {
 			b.enforcedLocal = nil
 			b.protectedLocal = nil
+			b.protectedLocalAt = time.Time{}
 		} else {
 			b.enforcedDirect = nil
 			b.protectedDirect = nil
+			b.protectedDirectAt = time.Time{}
 		}
 		b.mu.Unlock()
 		r, hasRecord = diskRec, true
