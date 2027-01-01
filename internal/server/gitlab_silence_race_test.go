@@ -201,24 +201,34 @@ func TestGitLabSilenceRecheckUnderFleetLock(t *testing.T) {
 
 	t.Run("pause recheck preserves VM gaining SSH conn in lock window", func(t *testing.T) {
 		inst := newVMs(t, "pause-conn", 1)[0]
-		if err := s.fleet.Pause(t.Context(), &api.Pause{Reason: "maint"}); err != nil {
-			t.Fatal(err)
+		// Plan from a paused snapshot. A live pause before the connection
+		// arrives would let the server's own upkeep end this idle VM first.
+		now := time.Now()
+		actions := s.gitlab.planUpkeep([]store.Instance{inst}, true, now, now)
+		if len(actions) != 1 || actions[0].kind != actPaused {
+			t.Fatalf("planned actions = %+v, want single actPaused", actions)
 		}
-		t.Cleanup(func() { _ = s.fleet.Pause(context.WithoutCancel(t.Context()), nil) })
 		beforeEnd := func() {
 			s.gitlab.mu.Lock()
 			s.gitlab.conns[inst.ID] = 1
 			s.gitlab.groupConns["pause-conn"] = 1
 			s.gitlab.mu.Unlock()
+			if err := s.fleet.Pause(t.Context(), &api.Pause{Reason: "maint"}); err != nil {
+				t.Fatal(err)
+			}
 		}
 		t.Cleanup(func() {
+			_ = s.fleet.Pause(context.WithoutCancel(t.Context()), nil)
 			s.gitlab.mu.Lock()
 			delete(s.gitlab.conns, inst.ID)
 			delete(s.gitlab.groupConns, "pause-conn")
 			s.gitlab.mu.Unlock()
 		})
-		if err := s.gitlab.applyUpkeepWith(t.Context(), []upkeepAction{{kind: actPaused, inst: inst}}, time.Now(), beforeEnd); err != nil {
+		if err := s.gitlab.applyUpkeepWith(t.Context(), actions, now, beforeEnd); err != nil {
 			t.Fatal(err)
+		}
+		if s.fleet.Paused() == nil {
+			t.Fatal("did not exercise the recheck with a live pause")
 		}
 		if got, ok := s.fleet.Instance(inst.ID); !ok || got.State != api.InstanceAssigned {
 			t.Fatalf("VM ended despite SSH conn gained before EndIfPaused: %+v (ok=%t)", got, ok)
