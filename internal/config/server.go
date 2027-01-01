@@ -52,6 +52,7 @@ type Server struct {
 	Jobs    Jobs             `yaml:"jobs,omitempty"`
 	Network ServerNetwork    `yaml:"network,omitempty"`
 	Cache   Cache            `yaml:"cache,omitempty"`
+	Pricing Pricing          `yaml:"pricing,omitempty"`
 	Auth    Auth             `yaml:"auth,omitempty"`
 	Audit   Audit            `yaml:"audit,omitempty"`
 	Metrics Metrics          `yaml:"metrics,omitempty"`
@@ -1005,6 +1006,7 @@ func (c *Server) validate() error {
 			errs = append(errs, err)
 		}
 	}
+	c.validatePricing(bad)
 	return errors.Join(errs...)
 }
 

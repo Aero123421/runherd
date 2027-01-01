@@ -117,6 +117,12 @@ class FakeNode {
     if (node === this) return true;
     return this.children.some(c => c.contains?.(node));
   }
+  remove() {
+    if (!this.parentNode) return;
+    const i = this.parentNode.children.indexOf(this);
+    if (i >= 0) this.parentNode.children.splice(i, 1);
+    this.parentNode = null;
+  }
   querySelector(sel) {
     return this.querySelectorAll(sel)[0] ?? null;
   }
@@ -1246,4 +1252,159 @@ test('cpu_reserve displays reserved cores and vCPUs while keeping legacy simple'
   await legacy.flush();
   assert.match(legacy.byId.get('main').text, /CPUs in use/);
   assert.match(legacy.byId.get('main').text, /4 \/ 16/);
+});
+
+test('usage page renders EN/JA metrics, notices, scoped view, and repo click-through', async () => {
+  for (const lang of ['en', 'ja']) {
+    let priced = true;
+    let lastJobsUrl = '';
+    const calls = [];
+    const h = createHarness({
+      lang,
+      hash: '#/usage',
+      fetcher(url) {
+        calls.push(url);
+        if (url === '/api/v1/whoami') {
+          return Promise.resolve(jsonResp(200, priced ? { name: 'op', role: 'operator' } : { name: 'v', role: 'viewer', targets: ['acme/web'] }));
+        }
+        if (url === '/api/v1/overview') return Promise.resolve(jsonResp(200, emptyOverview()));
+        if (url.startsWith('/api/v1/jobs?')) {
+          lastJobsUrl = url;
+          return Promise.resolve(jsonResp(200, []));
+        }
+        if (url.startsWith('/api/v1/usage?')) {
+          const base = {
+            window: '7d',
+            from: '2026-07-01T00:00:00Z',
+            to: '2026-07-08T00:00:00Z',
+            truncated: true,
+            covered_from: '2026-07-03T00:00:00Z',
+            total: {
+              repos: 2, jobs: 5, vms: 6,
+              execution_seconds: 71 * 3600, vm_seconds: 72 * 3600,
+              billed_seconds: priced ? 71 * 3600 : 0,
+              cost: priced ? '124.50' : '',
+              unpriced_jobs: priced ? 2 : 0,
+              excluded_jobs: priced ? 1 : 0,
+            },
+            repos: [{
+              repo: 'acme/web', host: 'https://github.com',
+              jobs: 4, vms: 5, execution_seconds: 71 * 3600, vm_seconds: 72 * 3600,
+              avg_wait_seconds: 120, billed_seconds: priced ? 71 * 3600 : 0,
+              cost: priced ? '124.50' : '', pricing_excluded: false,
+            }],
+            other_repos: { repos: 1, jobs: 1, vms: 1, execution_seconds: 60, vm_seconds: 70, billed_seconds: 60, cost: '0.00' },
+            sizes: [{ size: 'runherd-linux', jobs: 4, vms: 5, execution_seconds: 71 * 3600, vm_seconds: 72 * 3600, priced, rate: priced ? '0.016' : '', cost: priced ? '124.50' : '' }],
+            gitlab: [{ group: 'acme/gl', size: 'runherd-linux', vms: 2, vm_seconds: 3600 }],
+          };
+          if (priced) {
+            base.pricing = { currency: 'USD', round_to_seconds: 60, min_duration_seconds: 60, rates: { 'runherd-linux': '0.016' } };
+            base.overhead = { warm_idle_seconds: 1800, unassigned_vm_seconds: 600, unassigned_vms: 2, failed_before_job_vms: 1 };
+          }
+          return Promise.resolve(jsonResp(200, base));
+        }
+        throw new Error('unexpected ' + url);
+      },
+    });
+
+    await h.flush();
+    const text = h.byId.get('main').textContent;
+    if (lang === 'en') {
+      assert.match(text, /71 h/);
+      assert.doesNotMatch(text, /2 days/);
+      assert.match(text, /124\.50/);
+      assert.match(text, /Warm & idle VMs/);
+      assert.match(text, /2 unpriced jobs and 1 excluded jobs/);
+      assert.match(text, /Scan limit reached/);
+      assert.match(text, /VM time only; GitLab jobs are not reported/);
+    } else {
+      assert.match(text, /71 時間/);
+      assert.match(text, /124\.50/);
+      assert.match(text, /待機・未割当 VM/);
+      assert.match(text, /単価未設定ジョブ 2 件と対象外ジョブ 1 件/);
+      assert.match(text, /集計上限に達しました/);
+      assert.match(text, /VM 時間のみ/);
+    }
+
+    // Cost sort option is present when priced.
+    const sortSel = h.byId.get('main').querySelectorAll('select')[1];
+    assert.ok(sortSel.children.some(o => o.value === 'cost'));
+
+    // Clicking repository navigates to #/jobs filtered by repo.
+    const repoLink = h.byId.get('main').querySelectorAll('a').find(a => a.text === 'acme/web');
+    assert.ok(repoLink);
+    repoLink.dispatch('click', { preventDefault() {} });
+    assert.equal(h.location.hash, '#/jobs');
+    await h.navigate('#/jobs');
+    assert.match(lastJobsUrl, /repo=acme%2Fweb/);
+
+    // Scoped unpriced caller hides Overhead and removes cost sort option.
+    priced = false;
+    await h.navigate('#/usage');
+    const unscopedText = h.byId.get('main').textContent;
+    assert.doesNotMatch(unscopedText, /Warm & idle VMs|待機・未割当 VM/);
+    assert.ok(!sortSel.children.some(o => o.value === 'cost') || !h.byId.get('main').querySelectorAll('select')[1].children.some(o => o.value === 'cost'));
+  }
+});
+
+test('cache repo page filters by prefix, preserves input focus across refresh, and clears matching', async () => {
+  const deleted = [];
+  const requested = [];
+  const h = createHarness({
+    lang: 'en',
+    hash: '#/cache',
+    fetcher(url, init) {
+      if (init?.method === 'DELETE') {
+        deleted.push(url);
+        return Promise.resolve(jsonResp(200, { entries: 1 }));
+      }
+      requested.push(url);
+      if (url === '/api/v1/whoami') return Promise.resolve(jsonResp(200, { name: 'op', role: 'operator' }));
+      if (url === '/api/v1/overview') return Promise.resolve(jsonResp(200, emptyOverview()));
+      if (url === '/api/v1/cache') {
+        return Promise.resolve(jsonResp(200, {
+          bytes: 200, entries: 2, hits: 1, misses: 1,
+          repos: [{ repo: 'acme/app', bytes: 200, entries: 2, used_at: '2026-07-08T00:00:00Z' }],
+        }));
+      }
+      if (url.startsWith('/api/v1/cache/entries?')) {
+        const u = new URL('https://x' + url);
+        const prefix = u.searchParams.get('prefix') ?? '';
+        const rows = [
+          { key: 'npm-1', kind: 'actions', scope: 'refs/heads/main', size: 100, created_at: '2026-07-07T00:00:00Z', used_at: '2026-07-08T00:00:00Z' },
+          { key: 'go-1', kind: 'actions', scope: 'refs/heads/main', size: 100, created_at: '2026-07-07T00:00:00Z', used_at: '2026-07-08T00:00:00Z' },
+        ].filter(r => r.key.startsWith(prefix));
+        return Promise.resolve(jsonResp(200, rows));
+      }
+      throw new Error('unexpected ' + url);
+    },
+  });
+
+  await h.flush();
+  const repoLink = h.byId.get('main').querySelectorAll('a').find(a => a.text === 'acme/app');
+  assert.ok(repoLink);
+  assert.equal(repoLink.getAttribute('href'), '#/cache/acme%2Fapp');
+
+  await h.navigate('#/cache/acme%2Fapp');
+  const input = h.byId.get('main').querySelector('input');
+  assert.ok(input);
+  input.focus();
+  input.value = 'npm-';
+  input.dispatch('change');
+  await h.flush();
+
+  assert.ok(requested.some(u => u.includes('prefix=npm-')));
+  assert.equal(h.document.activeElement, input);
+  assert.match(h.byId.get('main').textContent, /npm-1/);
+  assert.doesNotMatch(h.byId.get('main').textContent, /go-1/);
+
+  // 5s background refresh keeps input node and focus intact.
+  await h.advance(5000);
+  assert.equal(h.byId.get('main').querySelector('input'), input);
+  assert.equal(h.document.activeElement, input);
+
+  // Operator clears only matching prefix.
+  await h.confirm('Clear matching', 'drop npm');
+  assert.equal(deleted.length, 1);
+  assert.equal(deleted[0], '/api/v1/cache/entries?repo=acme%2Fapp&prefix=npm-');
 });

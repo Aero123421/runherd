@@ -880,7 +880,7 @@ func TestCacheObjects(t *testing.T) {
 		// What is downloaded stays longer.
 		used := func() time.Time {
 			t.Helper()
-			e, err := s.db.CacheEntries(ctx, "runner/t1_abcdef/project/42", 2)
+			e, err := s.db.CacheEntries(ctx, "runner/t1_abcdef/project/42", "", 2)
 			if err != nil || len(e) != 1 {
 				t.Fatalf("%d entries, %v", len(e), err)
 			}
@@ -1276,7 +1276,7 @@ func TestCacheObjectUnsignedRangeUseCache(t *testing.T) {
 		}
 		used := func() time.Time {
 			t.Helper()
-			e, err := s.db.CacheEntries(ctx, "project/9", 1)
+			e, err := s.db.CacheEntries(ctx, "project/9", "", 1)
 			if err != nil || len(e) != 1 {
 				t.Fatalf("entries = %v, %v", e, err)
 			}

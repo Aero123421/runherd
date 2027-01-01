@@ -197,7 +197,7 @@ func TestUseCache(t *testing.T) {
 			c.now = saved.Add(tt.now)
 			_, err := s.FindCache(t.Context(), api.CacheActions, []store.CacheScope{{RepoID: "1", Ref: "refs/heads/main"}}, []string{"k"}, "v", delivers)
 			check(t, err)
-			e, err := s.CacheEntries(t.Context(), "name/1", 1)
+			e, err := s.CacheEntries(t.Context(), "name/1", "", 1)
 			check(t, err)
 			if got := e[0].UsedAt.Sub(saved); got != tt.used {
 				t.Errorf("used after %v, noted as %v instead of %v", tt.now, got, tt.used)
@@ -442,7 +442,7 @@ func TestExpireCache(t *testing.T) {
 		main := store.CacheScope{RepoID: "1", Ref: "refs/heads/main"}
 		left := func(what string, want ...string) {
 			t.Helper()
-			entries, err := s.CacheEntries(ctx, "name/1", 10)
+			entries, err := s.CacheEntries(ctx, "name/1", "", 10)
 			check(t, err)
 			var got []string
 			for _, e := range entries {

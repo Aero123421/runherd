@@ -93,6 +93,18 @@ func (s *Store) EnsureSessionIndexes(ctx context.Context) error {
 	})
 }
 
+// EnsureUsageIndexes runs on the normal leader before it serves requests.
+// A standby opening the database must not take table locks on live jobs.
+// This index is compatible with earlier binaries and needs no schema bump.
+func (s *Store) EnsureUsageIndexes(ctx context.Context) error {
+	return s.tx(ctx, func(q querier) error {
+		if _, err := q.ExecContext(ctx, "CREATE INDEX IF NOT EXISTS jobs_finished ON jobs (state, finished_at) WHERE finished_at > 0"); err != nil {
+			return fmt.Errorf("prepare usage indexes: %w", err)
+		}
+		return nil
+	})
+}
+
 func (s *Store) migrate(ctx context.Context) error {
 	types := strings.NewReplacer("SERIALKEY", "INTEGER PRIMARY KEY AUTOINCREMENT", "BYTES", "BLOB", "BYTEORDER", "TEXT")
 	if s.postgres {

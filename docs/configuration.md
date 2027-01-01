@@ -234,6 +234,22 @@ cache:
 their own. Be careful with `pull_request_target`, `issue_comment` and `workflow_run`: they often handle a stranger's
 code in the name of the default branch.
 
+### Usage and reference pricing
+
+Reference pricing is off by default. Runherd ships no built-in vendor rates and no default currency. See
+[usage and reference costs](usage.md) for measurement boundaries, rounding rules, and disclosures.
+
+```yaml server.yaml
+pricing:                            # example. Reference hosted-runner rates per minute; default: none.
+  currency: USD                     # 3-letter uppercase ISO 4217 code (e.g. USD, JPY, EUR)
+  round_to: 1m                      # per-job ceiling unit, whole seconds from 1s to 1h (default: 1m)
+  min_duration: 1m                  # minimum billed duration per started job, 0s to 1h (default: round_to)
+  exclude: [acme/public-docs]       # accounts or owner/repo excluded from cost
+  rates:                            # per-minute rate by size name; unlisted sizes are unpriced
+    runherd-linux: "0.016"
+    build-server: "0.128"
+```
+
 ### GitLab
 
 ```yaml server.yaml

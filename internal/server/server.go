@@ -229,6 +229,9 @@ func (s *Server) open(ctx context.Context) (err error) {
 	if err := s.db.EnsureSessionIndexes(ctx); err != nil {
 		return err
 	}
+	if err := s.db.EnsureUsageIndexes(ctx); err != nil {
+		return err
+	}
 	initial, err := s.admin.audit.prepare(s)
 	if err != nil {
 		return err

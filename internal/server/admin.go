@@ -36,6 +36,7 @@ type adminPart struct {
 	audit   adminAudit
 	outside adminOutside
 	metrics metricsPart
+	usage   usageCache
 	tokens  sync.Mutex // held while the name of a new token is checked
 
 	mu     sync.Mutex
@@ -90,6 +91,7 @@ func (p *adminPart) routes(s *Server, mux *http.ServeMux) {
 	everywhere("POST pause", api.RoleOperator, a.pause)
 	everywhere("POST resume", api.RoleOperator, a.resume)
 	limited("GET sizes", api.RoleViewer, a.listSizes)
+	limited("GET usage", api.RoleViewer, a.showUsage)
 	limited("GET cache", api.RoleViewer, a.showCache)
 	limited("GET cache/entries", api.RoleViewer, a.listCacheEntries)
 	limited("DELETE cache/entries", api.RoleOperator, a.purgeCache)
@@ -453,7 +455,11 @@ func (a adminAPI) listCacheEntries(r *http.Request, who auth.Identity) (any, err
 	if err != nil {
 		return nil, err
 	}
-	entries, err := a.db.CacheEntries(r.Context(), repo, limit)
+	prefix, err := adminText("prefix", q.Get("prefix"), 512)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := a.db.CacheEntries(r.Context(), repo, prefix, limit)
 	return adminList(entries), err
 }
 

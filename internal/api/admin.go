@@ -371,3 +371,96 @@ type GitLabInstance struct {
 	Platform Platform      `json:"platform"`
 	Usable   bool          `json:"usable"` // SSH key accepted
 }
+
+// UsageResponse summarizes completed GitHub jobs, dedicated VM time, optional
+// hosted-runner reference costs, and GitLab VM-group time over a rolling window.
+type UsageResponse struct {
+	Window      string             `json:"window"`
+	From        time.Time          `json:"from"`
+	To          time.Time          `json:"to"`
+	Truncated   bool               `json:"truncated,omitempty"`
+	CoveredFrom time.Time          `json:"covered_from,omitzero"`
+	Pricing     *UsagePricing      `json:"pricing,omitempty"`
+	Total       UsageTotals        `json:"total"`
+	Repos       []UsageRepo        `json:"repos"`
+	OtherRepos  *UsageTotals       `json:"other_repos,omitempty"`
+	Sizes       []UsageSize        `json:"sizes"`
+	GitLab      []UsageGitLabGroup `json:"gitlab"`
+	Overhead    *UsageOverhead     `json:"overhead,omitempty"`
+}
+
+// UsagePricing describes the active server.yaml reference pricing rules without
+// exposing raw exclusion patterns that could name hidden repositories.
+type UsagePricing struct {
+	Currency           string            `json:"currency"`
+	RoundToSeconds     int64             `json:"round_to_seconds"`
+	MinDurationSeconds int64             `json:"min_duration_seconds"`
+	Rates              map[string]string `json:"rates"`
+}
+
+// UsageTotals aggregates job, VM, and optional reference cost totals.
+type UsageTotals struct {
+	Repos                    int    `json:"repos"`
+	Jobs                     int    `json:"jobs"`
+	SucceededJobs            int    `json:"succeeded_jobs"`
+	FailedJobs               int    `json:"failed_jobs"`
+	CanceledJobs             int    `json:"canceled_jobs"`
+	RefusedJobs              int    `json:"refused_jobs"`
+	VMs                      int    `json:"vms"`
+	ExecutionSeconds         int64  `json:"execution_seconds"`
+	VMSeconds                int64  `json:"vm_seconds"`
+	WaitSeconds              int64  `json:"wait_seconds"`
+	BilledSeconds            int64  `json:"billed_seconds,omitempty"`
+	CostMicros               int64  `json:"cost_micros,omitempty"`
+	Cost                     string `json:"cost,omitempty"`
+	UnpricedJobs             int    `json:"unpriced_jobs,omitempty"`
+	UnpricedExecutionSeconds int64  `json:"unpriced_execution_seconds,omitempty"`
+	ExcludedJobs             int    `json:"excluded_jobs,omitempty"`
+}
+
+// UsageRepo holds usage metrics for one repository on one GitHub origin host.
+type UsageRepo struct {
+	Repo             string `json:"repo"`
+	Host             string `json:"host"`
+	Jobs             int    `json:"jobs"`
+	FailedJobs       int    `json:"failed_jobs"`
+	VMs              int    `json:"vms"`
+	ExecutionSeconds int64  `json:"execution_seconds"`
+	VMSeconds        int64  `json:"vm_seconds"`
+	AvgWaitSeconds   int64  `json:"avg_wait_seconds"`
+	BilledSeconds    int64  `json:"billed_seconds,omitempty"`
+	CostMicros       int64  `json:"cost_micros,omitempty"`
+	Cost             string `json:"cost,omitempty"`
+	UnpricedJobs     int    `json:"unpriced_jobs,omitempty"`
+	PricingExcluded  bool   `json:"pricing_excluded,omitempty"`
+}
+
+// UsageSize breaks down visible GitHub usage by runs-on size name.
+type UsageSize struct {
+	Size             string `json:"size"`
+	Jobs             int    `json:"jobs"`
+	VMs              int    `json:"vms"`
+	ExecutionSeconds int64  `json:"execution_seconds"`
+	VMSeconds        int64  `json:"vm_seconds"`
+	BilledSeconds    int64  `json:"billed_seconds,omitempty"`
+	Rate             string `json:"rate,omitempty"`
+	Priced           bool   `json:"priced,omitempty"`
+	CostMicros       int64  `json:"cost_micros,omitempty"`
+	Cost             string `json:"cost,omitempty"`
+}
+
+// UsageGitLabGroup reports VM-level usage for a GitLab autoscaler group and size.
+type UsageGitLabGroup struct {
+	Group     string `json:"group"`
+	Size      string `json:"size"`
+	VMs       int    `json:"vms"`
+	VMSeconds int64  `json:"vm_seconds"`
+}
+
+// UsageOverhead reports fleet-wide warm-pool and unassigned VM time for unscoped callers.
+type UsageOverhead struct {
+	WarmIdleSeconds     int64 `json:"warm_idle_seconds"`
+	UnassignedVMSeconds int64 `json:"unassigned_vm_seconds"`
+	UnassignedVMs       int   `json:"unassigned_vms"`
+	FailedBeforeJobVMs  int   `json:"failed_before_job_vms"`
+}

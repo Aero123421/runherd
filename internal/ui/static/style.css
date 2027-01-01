@@ -114,6 +114,10 @@ td button { min-height: 27px; padding: 1px 10px; }
 .filters { display: flex; flex-wrap: wrap; gap: 10px 20px; padding: 12px 14px; }
 .filters label { display: flex; align-items: center; gap: 8px; color: var(--soft); }
 .filters :is(input, select) { color: var(--text); }
+.usage-notes { padding: 10px 14px; }
+.usage-notes p { margin: 0; font-size: 0.9rem; overflow-wrap: anywhere; }
+.usage-notes p + p { margin-top: 6px; }
+.panel-actions { display: flex; justify-content: flex-end; margin: -8px 0 20px; }
 
 dialog { width: min(460px, calc(100vw - 32px)); padding: 0; border: 1px solid var(--edge); border-radius: 4px; background: var(--panel); color: inherit; box-shadow: 0 12px 36px rgb(0 0 0 / 0.28); }
 dialog::backdrop { background: rgb(0 0 0 / 0.5); }

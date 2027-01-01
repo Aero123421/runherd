@@ -1434,9 +1434,17 @@ func (s *Store) PurgeCache(ctx context.Context, repo, keyPrefix string) (int64, 
 	return res.RowsAffected()
 }
 
-// CacheEntries lists a repository's entries, most recently used first.
-func (s *Store) CacheEntries(ctx context.Context, repo string, limit int) ([]*api.CacheEntry, error) {
-	rows, err := s.db.QueryContext(ctx, s.sql("SELECT "+entryColumns+" FROM cache_entries WHERE repo = ? ORDER BY used_at DESC, id DESC LIMIT ?"), repo, limit)
+// CacheEntries lists a repository's entries, most recently used first,
+// optionally restricted to keys starting with prefix (byte-exact comparison).
+func (s *Store) CacheEntries(ctx context.Context, repo, prefix string, limit int) ([]*api.CacheEntry, error) {
+	where := "repo = ?"
+	args := []any{repo}
+	if prefix != "" {
+		where += " AND key >= ? AND key < ?"
+		args = append(args, prefix, prefix+string(utf8.MaxRune))
+	}
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, s.sql("SELECT "+entryColumns+" FROM cache_entries WHERE "+where+" ORDER BY used_at DESC, id DESC LIMIT ?"), args...)
 	if err != nil {
 		return nil, err
 	}

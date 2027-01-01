@@ -1,0 +1,288 @@
+package server
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Aero123421/runherd/internal/api"
+	"github.com/Aero123421/runherd/internal/config"
+	"github.com/Aero123421/runherd/internal/httpjson"
+	"github.com/Aero123421/runherd/internal/store"
+)
+
+func TestAdminUsageDurationsPricingAndScope(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+
+	s := startServer(t, func(c *config.Server) {
+		c.Sizes = map[string]config.Size{
+			"rh-linux": {CPU: 2, Memory: 4 * config.GiB, Disk: 64 * config.GiB},
+			"rh-macos": {OS: api.MacOS, Arch: api.ARM64, CPU: 4, Memory: 8 * config.GiB, Disk: 100 * config.GiB},
+			"free":     {CPU: 2, Memory: 4 * config.GiB, Disk: 64 * config.GiB},
+			"unknown":  {CPU: 2, Memory: 4 * config.GiB, Disk: 64 * config.GiB},
+		}
+		c.Pricing = config.Pricing{
+			Currency: "USD",
+			RoundTo:  config.Duration(time.Minute),
+			Exclude:  []string{"acme/public-secret"},
+			Rates: map[string]config.Rate{
+				"rh-linux": 16_000, // $0.016/min
+				"rh-macos": 62_000, // $0.062/min
+				"free":     0,      // explicitly priced at 0
+			},
+		}
+	})
+	s.admin.usage.now = func() time.Time { return now }
+
+	// Two GitHub hosts + one retired target with #deleted fragment.
+	adminCheck(t, s.db.PutTarget(ctx, &store.Target{ID: "tgt_acme", Kind: "github", Name: "acme", URL: "https://github.com/acme"}))
+	adminCheck(t, s.db.PutTarget(ctx, &store.Target{ID: "tgt_ghes", Kind: "github", Name: "ghes-acme", URL: "https://ghes.example.com/acme#deleted-1"}))
+
+	// Warm VM claimed for acme/website: 2h warm idle should NOT be charged to repo.
+	adminCheck(t, s.db.PutInstance(ctx, &store.Instance{
+		ID: "ins_warm_claimed", Purpose: api.PurposeGitHub, Size: "rh-linux", TargetID: "tgt_acme",
+		State: api.InstanceGone, Report: &api.JobReport{Repository: "acme/website"},
+		CreatedAt:  now.Add(-3 * time.Hour),
+		PlacedAt:   now.Add(-3 * time.Hour),
+		ReadyAt:    now.Add(-3*time.Hour + 10*time.Second),
+		AssignedAt: now.Add(-1*time.Hour + 10*time.Second), // 2h idle
+		StartedAt:  now.Add(-1*time.Hour + 15*time.Second),
+		FinishedAt: now.Add(-1*time.Hour + 76*time.Second), // 61s exec -> 2m billed ($0.032)
+		GoneAt:     now.Add(-1*time.Hour + 78*time.Second),
+	}))
+	adminCheck(t, s.db.PutJob(ctx, &store.Job{
+		ID: "job_web", ScaleSetID: "set_deleted", TargetID: "tgt_acme", RequestID: 1,
+		Label: "rh-linux", Repo: "acme/website", State: api.JobCompleted, Result: "succeeded",
+		InstanceID: "ins_warm_claimed",
+		QueuedAt:   now.Add(-1 * time.Hour),
+		StartedAt:  now.Add(-1*time.Hour + 15*time.Second),
+		FinishedAt: now.Add(-1*time.Hour + 76*time.Second),
+	}))
+
+	// Reopened job: earlier failed VM + retry VM -> 2 VMs in vm_seconds, 1 billed job.
+	adminCheck(t, s.db.PutInstance(ctx, &store.Instance{
+		ID: "ins_retry_1", Purpose: api.PurposeGitHub, Size: "rh-linux", TargetID: "tgt_acme",
+		State: api.InstanceGone, Failed: true, Report: &api.JobReport{Repository: "Acme/Website"},
+		CreatedAt: now.Add(-50 * time.Minute),
+		PlacedAt:  now.Add(-50 * time.Minute), ReadyAt: now.Add(-50*time.Minute + 5*time.Second),
+		AssignedAt: now.Add(-50*time.Minute + 5*time.Second), FinishedAt: now.Add(-50*time.Minute + 25*time.Second),
+		GoneAt: now.Add(-50*time.Minute + 25*time.Second),
+	}))
+	adminCheck(t, s.db.PutInstance(ctx, &store.Instance{
+		ID: "ins_retry_2", Purpose: api.PurposeGitHub, Size: "rh-macos", TargetID: "tgt_acme",
+		State: api.InstanceGone, Report: &api.JobReport{Repository: "acme/website"},
+		CreatedAt: now.Add(-45 * time.Minute),
+		PlacedAt:  now.Add(-45 * time.Minute), ReadyAt: now.Add(-45*time.Minute + 5*time.Second),
+		AssignedAt: now.Add(-45*time.Minute + 5*time.Second), StartedAt: now.Add(-45*time.Minute + 6*time.Second),
+		FinishedAt: now.Add(-45*time.Minute + 18*time.Second), // 12s exec -> 1m billed ($0.062)
+		GoneAt:     now.Add(-45*time.Minute + 20*time.Second),
+	}))
+	adminCheck(t, s.db.PutJob(ctx, &store.Job{
+		ID: "job_retry", ScaleSetID: "set_deleted", TargetID: "tgt_acme", RequestID: 2,
+		Label: "rh-macos", Repo: "acme/website", State: api.JobCompleted, Result: "failed",
+		InstanceID: "ins_retry_2",
+		QueuedAt:   now.Add(-50 * time.Minute), StartedAt: now.Add(-45*time.Minute + 6*time.Second),
+		FinishedAt: now.Add(-45*time.Minute + 18*time.Second),
+	}))
+
+	// Unstarted canceled job -> 0s, $0.
+	adminCheck(t, s.db.PutJob(ctx, &store.Job{
+		ID: "job_cancel", ScaleSetID: "set_deleted", TargetID: "tgt_acme", RequestID: 3,
+		Label: "rh-linux", Repo: "acme/website", State: api.JobCompleted, Result: "canceled",
+		QueuedAt: now.Add(-40 * time.Minute), FinishedAt: now.Add(-39 * time.Minute),
+	}))
+
+	// Hook-refused fork job -> 0s, $0, VM goes to unassigned overhead.
+	adminCheck(t, s.db.PutInstance(ctx, &store.Instance{
+		ID: "ins_refused", Purpose: api.PurposeGitHub, Size: "rh-linux", TargetID: "tgt_acme",
+		State: api.InstanceGone, Report: &api.JobReport{Repository: "acme/website", Refused: "fork"},
+		CreatedAt: now.Add(-35 * time.Minute),
+		PlacedAt:  now.Add(-35 * time.Minute), FinishedAt: now.Add(-34 * time.Minute), GoneAt: now.Add(-34 * time.Minute),
+	}))
+	adminCheck(t, s.db.PutJob(ctx, &store.Job{
+		ID: "job_refused", ScaleSetID: "set_deleted", TargetID: "tgt_acme", RequestID: 4,
+		Label: "rh-linux", Repo: "acme/website", State: api.JobCompleted, Result: "failed",
+		InstanceID: "ins_refused", QueuedAt: now.Add(-35 * time.Minute), FinishedAt: now.Add(-34 * time.Minute),
+	}))
+
+	// Unpriced size & explicit zero rate in sibling hidden repo acme/internal.
+	adminCheck(t, s.db.PutJob(ctx, &store.Job{
+		ID: "job_unpriced", ScaleSetID: "set_other", TargetID: "tgt_acme", RequestID: 5,
+		Label: "unknown", Repo: "acme/internal", State: api.JobCompleted, Result: "succeeded",
+		QueuedAt: now.Add(-30 * time.Minute), StartedAt: now.Add(-29 * time.Minute), FinishedAt: now.Add(-28 * time.Minute),
+	}))
+	adminCheck(t, s.db.PutJob(ctx, &store.Job{
+		ID: "job_free", ScaleSetID: "set_other", TargetID: "tgt_acme", RequestID: 6,
+		Label: "free", Repo: "acme/internal", State: api.JobCompleted, Result: "succeeded",
+		QueuedAt: now.Add(-27 * time.Minute), StartedAt: now.Add(-26 * time.Minute), FinishedAt: now.Add(-25 * time.Minute),
+	}))
+
+	// Excluded repo (name must never leak in UsagePricing).
+	adminCheck(t, s.db.PutJob(ctx, &store.Job{
+		ID: "job_excl", ScaleSetID: "set_other", TargetID: "tgt_acme", RequestID: 7,
+		Label: "rh-linux", Repo: "acme/public-secret", State: api.JobCompleted, Result: "succeeded",
+		QueuedAt: now.Add(-24 * time.Minute), StartedAt: now.Add(-23 * time.Minute), FinishedAt: now.Add(-22 * time.Minute),
+	}))
+
+	// Same repo name on GHES must remain separate.
+	adminCheck(t, s.db.PutJob(ctx, &store.Job{
+		ID: "job_ghes", ScaleSetID: "set_ghes", TargetID: "tgt_ghes", RequestID: 1,
+		Label: "rh-linux", Repo: "acme/website", State: api.JobCompleted, Result: "succeeded",
+		QueuedAt: now.Add(-20 * time.Minute), StartedAt: now.Add(-19 * time.Minute), FinishedAt: now.Add(-18 * time.Minute),
+	}))
+
+	// Unmatched warm VM and failed-before-job GitHub VM.
+	adminCheck(t, s.db.PutInstance(ctx, &store.Instance{
+		ID: "ins_warm_idle", Purpose: api.PurposeWarm, Size: "rh-linux",
+		State: api.InstanceGone, CreatedAt: now.Add(-10 * time.Minute), PlacedAt: now.Add(-10 * time.Minute), FinishedAt: now.Add(-5 * time.Minute), GoneAt: now.Add(-5 * time.Minute),
+	}))
+	adminCheck(t, s.db.PutInstance(ctx, &store.Instance{
+		ID: "ins_fail_boot", Purpose: api.PurposeGitHub, Size: "rh-linux", TargetID: "tgt_acme",
+		State: api.InstanceGone, Failed: true, CreatedAt: now.Add(-8 * time.Minute), PlacedAt: now.Add(-8 * time.Minute), FinishedAt: now.Add(-7 * time.Minute), GoneAt: now.Add(-7 * time.Minute),
+	}))
+
+	// GitLab VMs in two groups.
+	adminCheck(t, s.db.PutInstance(ctx, &store.Instance{
+		ID: "ins_gl_1", Purpose: api.PurposeGitLab, Group: "acme/runners", Size: "rh-linux",
+		State: api.InstanceGone, CreatedAt: now.Add(-15 * time.Minute), PlacedAt: now.Add(-15 * time.Minute), FinishedAt: now.Add(-10 * time.Minute), GoneAt: now.Add(-10 * time.Minute),
+	}))
+	adminCheck(t, s.db.PutInstance(ctx, &store.Instance{
+		ID: "ins_gl_2", Purpose: api.PurposeGitLab, Group: "other/runners", Size: "rh-linux",
+		State: api.InstanceGone, CreatedAt: now.Add(-12 * time.Minute), PlacedAt: now.Add(-12 * time.Minute), FinishedAt: now.Add(-10 * time.Minute), GoneAt: now.Add(-10 * time.Minute),
+	}))
+
+	admin := s.person(api.RoleAdmin)
+	scoped := s.person(api.RoleViewer, "acme/website")
+	gitlab := s.person(api.RoleGitLab)
+
+	// GitLab token denied.
+	if err := adminDo(t, gitlab, http.MethodGet, "usage", nil); !httpjson.IsCode(err, api.CodeForbidden) {
+		t.Fatalf("gitlab usage err = %v, want forbidden", err)
+	}
+	// Invalid query params rejected.
+	for _, path := range []string{"usage?window=1y", "usage?sort=bogus", "usage?limit=0", "usage?limit=201"} {
+		if err := adminDo(t, admin, http.MethodGet, path, nil); !httpjson.IsCode(err, api.CodeBadRequest) {
+			t.Fatalf("%s err = %v, want bad_request", path, err)
+		}
+	}
+
+	u := adminGet[api.UsageResponse](t, admin, "usage?window=24h&sort=cost&limit=2")
+	if u.Pricing == nil || u.Pricing.Currency != "USD" || u.Pricing.RoundToSeconds != 60 || u.Pricing.MinDurationSeconds != 60 {
+		t.Fatalf("pricing = %+v", u.Pricing)
+	}
+	// Verify Total covers all 4 repo buckets (github.com website, ghes website, internal, public-secret).
+	if u.Total.Repos != 4 {
+		t.Fatalf("total.repos = %d, want 4 (%+v)", u.Total.Repos, u.Repos)
+	}
+	if u.OtherRepos == nil || u.OtherRepos.Repos != 2 {
+		t.Fatalf("other_repos = %+v, want 2 repos", u.OtherRepos)
+	}
+	// 2m ($0.032) + 1m ($0.062) + ghes 1m ($0.016) = $0.110 -> "0.11"
+	if u.Total.Cost != "0.11" || u.Total.CostMicros != 110_000 {
+		t.Fatalf("total cost = %q (%d), want 0.11 (110000)", u.Total.Cost, u.Total.CostMicros)
+	}
+	if u.Total.UnpricedJobs != 1 || u.Total.ExcludedJobs != 1 || u.Total.RefusedJobs != 1 {
+		t.Fatalf("total coverage = %+v", u.Total)
+	}
+	if u.Overhead == nil || u.Overhead.WarmIdleSeconds != 7200+300 || u.Overhead.FailedBeforeJobVMs != 1 || u.Overhead.UnassignedVMs != 3 {
+		t.Fatalf("overhead = %+v", u.Overhead)
+	}
+	// Top repo is github.com acme/website (case-merged Acme/Website).
+	web := u.Repos[0]
+	if web.Repo != "acme/website" || web.Host != "https://github.com" || web.Jobs != 2 || web.VMs != 3 || web.ExecutionSeconds != 73 || web.VMSeconds != 123 || web.Cost != "0.09" {
+		t.Fatalf("web repo = %+v", web)
+	}
+	if len(u.GitLab) != 2 {
+		t.Fatalf("gitlab = %+v, want 2 groups", u.GitLab)
+	}
+
+	// Verify explicit "0" rate is marked Priced=true while "unknown" is Priced=false.
+	var sawFree, sawUnknown bool
+	for _, sz := range u.Sizes {
+		if sz.Size == "free" {
+			sawFree = true
+			if !sz.Priced || sz.Rate != "0" || sz.Cost != "0.00" {
+				t.Fatalf("free size = %+v", sz)
+			}
+		}
+		if sz.Size == "unknown" {
+			sawUnknown = true
+			if sz.Priced {
+				t.Fatalf("unknown size should not be priced: %+v", sz)
+			}
+		}
+	}
+	if !sawFree || !sawUnknown {
+		t.Fatalf("missing sizes in %+v", u.Sizes)
+	}
+
+	// Verify scoped viewer sees only acme/website, no overhead, no other GitLab groups,
+	// and never sees excluded repo name anywhere.
+	su := adminGet[api.UsageResponse](t, scoped, "usage?window=24h")
+	if su.Overhead != nil {
+		t.Fatalf("scoped caller saw overhead: %+v", su.Overhead)
+	}
+	if len(su.GitLab) != 0 {
+		t.Fatalf("scoped caller saw gitlab groups: %+v", su.GitLab)
+	}
+	if su.Total.Repos != 2 || su.Total.UnpricedJobs != 0 || su.Total.ExcludedJobs != 0 {
+		t.Fatalf("scoped total = %+v, want 2 website repos (github.com + ghes), 0 unpriced, 0 excluded", su.Total)
+	}
+	if strings.Contains(fmt.Sprintf("%+v", su), "public-secret") || strings.Contains(fmt.Sprintf("%+v", su), "internal") {
+		t.Fatalf("scoped response leaked hidden repo names: %+v", su)
+	}
+}
+
+func TestAdminUsageCoalescedCacheAndCachePrefix(t *testing.T) {
+	ctx := t.Context()
+	s := startServer(t)
+	var c usageCache
+	c.ttl = 5 * time.Second
+	var loads atomic.Int32
+	var wg sync.WaitGroup
+	gate := make(chan struct{})
+	for range 10 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := c.load(ctx, "7d", func(_ context.Context, _ time.Time) (*usageSnapshot, error) {
+				loads.Add(1)
+				<-gate
+				return &usageSnapshot{window: "7d"}, nil
+			})
+			if err != nil {
+				t.Errorf("load: %v", err)
+			}
+		}()
+	}
+	time.Sleep(20 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+	if got := loads.Load(); got != 1 {
+		t.Fatalf("coalesced loads = %d, want 1", got)
+	}
+
+	// Cache entries prefix query param on admin API.
+	now := time.Now().UTC()
+	for i, k := range []string{"npm-one", "npm-two", "go-mod"} {
+		id := fmt.Sprintf("up%d", i)
+		e := api.CacheEntry{Kind: api.CacheActions, Repo: "acme/app", Scope: "refs/heads/main", Key: k, Version: "v"}
+		adminCheck(t, s.db.ReserveCache(ctx, &store.CacheUpload{ID: id, Agent: "a", Instance: "i", RepoID: "r", Until: now.Add(time.Hour), Entry: e}))
+		_, err := s.db.CommitCache(ctx, id, "i", "a", fmt.Sprintf("d%d", i), 10)
+		adminCheck(t, err)
+	}
+	admin := s.person(api.RoleAdmin)
+	got := adminGet[[]api.CacheEntry](t, admin, "cache/entries?repo=acme/app&prefix=npm-&limit=10")
+	if len(got) != 2 {
+		t.Fatalf("filtered entries = %+v, want 2", got)
+	}
+	if err := adminDo(t, admin, http.MethodGet, "cache/entries?repo=acme/app&prefix="+strings.Repeat("a", 513), nil); !httpjson.IsCode(err, api.CodeBadRequest) {
+		t.Fatalf("long prefix err = %v, want bad_request", err)
+	}
+}

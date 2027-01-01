@@ -383,11 +383,15 @@ func (c *cli) cacheCommand() *cobra.Command {
 		})
 	})
 	var limit int
+	var listPrefix string
 	list := command("list REPOSITORY", "List what a repository has cached", cobra.ExactArgs(1), func(ctx context.Context, args []string) error {
 		if limit < 1 || limit > 1000 {
 			return errors.New("--limit: a number from 1 to 1000, please")
 		}
 		q := url.Values{"repo": {args[0]}, "limit": {strconv.Itoa(limit)}}
+		if listPrefix != "" {
+			q.Set("prefix", listPrefix)
+		}
 		return show(ctx, c, "cache/entries?"+q.Encode(), func(list []api.CacheEntry) {
 			rows := make([][]string, 0, len(list))
 			for _, e := range list {
@@ -404,6 +408,7 @@ func (c *cli) cacheCommand() *cobra.Command {
 		})
 	})
 	list.Flags().IntVar(&limit, "limit", 100, "how many entries to show (1 to 1000)")
+	list.Flags().StringVar(&listPrefix, "prefix", "", "only keys that start with this")
 	var prefix string
 	var all bool
 	clear := command("clear [REPOSITORY]", "Delete cached data", cobra.MaximumNArgs(1), func(ctx context.Context, args []string) error {
@@ -428,4 +433,146 @@ func (c *cli) cacheCommand() *cobra.Command {
 	clear.Flags().StringVar(&prefix, "prefix", "", "only keys that start with this")
 	clear.Flags().BoolVar(&all, "all", false, "of all repositories")
 	return group("cache", "The cache of all jobs", summary, list, clear)
+}
+
+// --- usage
+
+func (c *cli) usageCommand() *cobra.Command {
+	var window, sortBy string
+	var limit int
+	cmd := command("usage", "Show repository duration, VM usage, and optional reference costs", cobra.NoArgs, func(ctx context.Context, _ []string) error {
+		if limit < 1 || limit > 200 {
+			return errors.New("--limit: a number from 1 to 200, please")
+		}
+		q := url.Values{"window": {window}, "sort": {sortBy}, "limit": {strconv.Itoa(limit)}}
+		return show(ctx, c, "usage?"+q.Encode(), c.usage)
+	})
+	cmd.Flags().StringVar(&window, "window", "7d", "rolling window: 24h, 7d or 30d")
+	cmd.Flags().StringVar(&sortBy, "sort", "execution", "ranking order: execution, vm, jobs or cost")
+	cmd.Flags().IntVar(&limit, "limit", 50, "maximum repositories to list (1 to 200)")
+	return cmd
+}
+
+func usageDuration(seconds int64) string {
+	if seconds < 0 {
+		seconds = 0
+	}
+	switch {
+	case seconds < 60:
+		return fmt.Sprintf("%d s", seconds)
+	case seconds < 3600:
+		return fmt.Sprintf("%d min", (seconds+30)/60)
+	default:
+		tenths := (seconds + 180) / 360
+		if tenths%10 == 0 {
+			return fmt.Sprintf("%d h", tenths/10)
+		}
+		return fmt.Sprintf("%d.%d h", tenths/10, tenths%10)
+	}
+}
+
+func (c *cli) usage(u api.UsageResponse) {
+	c.line("Window: %s (%s to %s)", u.Window, u.From.UTC().Format(time.RFC3339), u.To.UTC().Format(time.RFC3339))
+	if u.Truncated {
+		c.line("Note: scan cap reached; oldest covered time is %s.", u.CoveredFrom.UTC().Format(time.RFC3339))
+	}
+	summary := fmt.Sprintf("Total: %s across %s, %s execution, %s VM time",
+		count(u.Total.Jobs, "job", "jobs"),
+		count(u.Total.Repos, "repo", "repos"),
+		usageDuration(u.Total.ExecutionSeconds),
+		usageDuration(u.Total.VMSeconds))
+	if u.Pricing != nil {
+		summary += fmt.Sprintf(", %s billed, %s %s hosted equivalent (reference)",
+			usageDuration(u.Total.BilledSeconds), u.Total.Cost, u.Pricing.Currency)
+	}
+	c.line("%s", summary)
+	if u.Overhead != nil {
+		c.line("Overhead: %s warm/idle, %s unassigned (%s)",
+			usageDuration(u.Overhead.WarmIdleSeconds),
+			usageDuration(u.Overhead.UnassignedVMSeconds),
+			count(u.Overhead.UnassignedVMs, "VM", "VMs"))
+	}
+	if u.Pricing != nil {
+		if u.Total.UnpricedJobs > 0 || u.Total.ExcludedJobs > 0 {
+			c.line("Coverage note: %d unpriced jobs, %d excluded jobs.", u.Total.UnpricedJobs, u.Total.ExcludedJobs)
+		}
+	}
+
+	multiHost := false
+	firstHost := ""
+	for _, r := range u.Repos {
+		if r.Host == "" {
+			continue
+		}
+		if firstHost == "" {
+			firstHost = r.Host
+		} else if r.Host != firstHost {
+			multiHost = true
+			break
+		}
+	}
+
+	c.line("")
+	header := "REPOSITORY JOBS VMS EXECUTION VM WAIT"
+	if u.Pricing != nil {
+		header += " BILLED REF-COST"
+	}
+	rows := make([][]string, 0, len(u.Repos)+1)
+	for _, r := range u.Repos {
+		name := r.Repo
+		if multiHost && r.Host != "" {
+			name = r.Repo + " (" + r.Host + ")"
+		}
+		row := []string{name, strconv.Itoa(r.Jobs), strconv.Itoa(r.VMs), usageDuration(r.ExecutionSeconds), usageDuration(r.VMSeconds), usageDuration(r.AvgWaitSeconds)}
+		if u.Pricing != nil {
+			cost := r.Cost + " " + u.Pricing.Currency
+			if r.PricingExcluded {
+				cost = "excluded"
+			}
+			row = append(row, usageDuration(r.BilledSeconds), cost)
+		}
+		rows = append(rows, row)
+	}
+	if u.OtherRepos != nil {
+		row := []string{fmt.Sprintf("Other (%s)", count(u.OtherRepos.Repos, "repo", "repos")), strconv.Itoa(u.OtherRepos.Jobs), strconv.Itoa(u.OtherRepos.VMs), usageDuration(u.OtherRepos.ExecutionSeconds), usageDuration(u.OtherRepos.VMSeconds), "-"}
+		if u.Pricing != nil {
+			row = append(row, usageDuration(u.OtherRepos.BilledSeconds), u.OtherRepos.Cost+" "+u.Pricing.Currency)
+		}
+		rows = append(rows, row)
+	}
+	c.table(header, rows)
+
+	if len(u.Sizes) > 0 {
+		c.line("")
+		sHeader := "SIZE JOBS VMS EXECUTION VM"
+		if u.Pricing != nil {
+			sHeader += " RATE BILLED REF-COST"
+		}
+		sRows := make([][]string, 0, len(u.Sizes))
+		for _, s := range u.Sizes {
+			row := []string{s.Size, strconv.Itoa(s.Jobs), strconv.Itoa(s.VMs), usageDuration(s.ExecutionSeconds), usageDuration(s.VMSeconds)}
+			if u.Pricing != nil {
+				rateStr, costStr := "unpriced", "-"
+				if s.Priced {
+					rateStr = s.Rate + "/min"
+					costStr = s.Cost + " " + u.Pricing.Currency
+				}
+				row = append(row, rateStr, usageDuration(s.BilledSeconds), costStr)
+			}
+			sRows = append(sRows, row)
+		}
+		c.table(sHeader, sRows)
+	}
+
+	if len(u.GitLab) > 0 {
+		c.line("\nGitLab VMs (VM time only; jobs are not reported):")
+		gRows := make([][]string, 0, len(u.GitLab))
+		for _, g := range u.GitLab {
+			gRows = append(gRows, []string{g.Group, g.Size, strconv.Itoa(g.VMs), usageDuration(g.VMSeconds)})
+		}
+		c.table("GROUP SIZE VMS VM", gRows)
+	}
+	if u.Pricing != nil {
+		c.line("\nReference cost only: multiplies completed GitHub job durations by server.yaml rates and does not reflect free public repos, plan minutes, discounts, or host hardware/power costs.")
+	}
 }

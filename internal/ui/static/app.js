@@ -176,6 +176,14 @@ function span(seconds) {
   return t(name, Math.floor(seconds / size));
 }
 
+/** usageTime formats cumulative durations in seconds, minutes or hours (never days). */
+function usageTime(seconds) {
+  seconds = Math.max(0, Number(seconds) || 0);
+  if (seconds < 60) return t('{0} s', Math.round(seconds));
+  if (seconds < 3600) return t('{0} min', Math.round(seconds / 60));
+  return t('{0} h', (seconds / 3600).toFixed(1).replace(/\.0$/, ''));
+}
+
 const secondsBetween = (a, b) => (new Date(b) - new Date(a)) / 1000;
 const clock = at => new Date(at).toLocaleString(language);
 
@@ -512,6 +520,93 @@ const pages = {
     ], images, t('None yet.'), i => i.id ? `id:${i.id}` : `name:${i.name}`))];
   },
 
+  async usage(_arg, signal) {
+    const q = new URLSearchParams({ window: usageFilter.window, sort: usageFilter.sort, limit: '50' });
+    const u = await get('usage?' + q, { signal });
+    const priced = Boolean(u.pricing);
+    syncUsageSortCost(priced);
+    if (!priced && usageFilter.sort === 'cost') usageFilter.sort = 'execution';
+    const hosts = new Set(u.repos.map(r => r.host).filter(Boolean));
+    const multiHost = hosts.size > 1;
+    const repoLink = r => {
+      const label = multiHost && r.host ? `${r.repo} (${r.host})` : r.repo;
+      return h('a', {
+        href: '#/jobs',
+        onclick(e) {
+          e.preventDefault();
+          filter.repo = r.repo;
+          filter.state = '';
+          location.hash = '#/jobs';
+        },
+      }, label);
+    };
+    const costText = (cost, excluded) => excluded ? t('Excluded') : `${cost || '0'} ${u.pricing.currency}`;
+    const repoRows = [
+      ...u.repos.map(r => ({ ...r, other: false })),
+      ...(u.other_repos ? [{
+        other: true,
+        repo: t('Other ({0})', some(u.other_repos.repos, '{0} repo', '{0} repos')),
+        jobs: u.other_repos.jobs,
+        vms: u.other_repos.vms,
+        execution_seconds: u.other_repos.execution_seconds,
+        vm_seconds: u.other_repos.vm_seconds,
+        billed_seconds: u.other_repos.billed_seconds,
+        cost: u.other_repos.cost,
+        pricing_excluded: false,
+      }] : []),
+    ];
+    const repoCols = [
+      [t('Repository'), r => r.other ? r.repo : repoLink(r), 'wide'],
+      [t('Jobs'), r => String(r.jobs), 'number'],
+      [t('VMs'), r => String(r.vms), 'number'],
+      [t('Execution time'), r => use(r.execution_seconds, u.total.execution_seconds, usageTime(r.execution_seconds))],
+      [t('VM time'), r => usageTime(r.vm_seconds), 'number'],
+      [t('Avg wait'), r => r.other ? '–' : usageTime(r.avg_wait_seconds), 'number'],
+      ...(priced ? [
+        [t('Billed time'), r => r.pricing_excluded ? '–' : usageTime(r.billed_seconds ?? 0), 'number'],
+        [t('Hosted equivalent'), r => costText(r.cost, r.pricing_excluded), 'number'],
+      ] : []),
+    ];
+    const sizeCols = [
+      [t('Runs on'), s => h('code', null, s.size)],
+      [t('Jobs'), s => String(s.jobs), 'number'],
+      [t('VMs'), s => String(s.vms), 'number'],
+      [t('Execution time'), s => usageTime(s.execution_seconds), 'number'],
+      [t('VM time'), s => usageTime(s.vm_seconds), 'number'],
+      ...(priced ? [
+        [t('Rate'), s => s.priced ? t('{0} / min', s.rate) : t('No rate'), 'number'],
+        [t('Hosted equivalent'), s => s.priced ? `${s.cost || '0'} ${u.pricing.currency}` : '–', 'number'],
+      ] : []),
+    ];
+    const notes = [];
+    if (u.truncated) notes.push(t('Scan limit reached. Oldest covered time: {0}.', clock(u.covered_from)));
+    if (priced) {
+      notes.push(t('Reference cost multiplies completed GitHub job execution durations (rounded to {0}, minimum {1}) by server.yaml rates. It does not reflect free public repositories, included plan minutes, discounts, or host hardware and power costs.', usageTime(u.pricing.round_to_seconds), usageTime(u.pricing.min_duration_seconds)));
+      if ((u.total.unpriced_jobs ?? 0) > 0 || (u.total.excluded_jobs ?? 0) > 0) {
+        notes.push(t('{0} unpriced jobs and {1} excluded jobs are omitted from the hosted equivalent total.', u.total.unpriced_jobs ?? 0, u.total.excluded_jobs ?? 0));
+      }
+    }
+    return [
+      numbers([
+        [t('Completed jobs'), u.total.jobs],
+        [t('Execution time'), usageTime(u.total.execution_seconds)],
+        [t('VM time'), usageTime(u.total.vm_seconds)],
+        u.overhead && [t('Warm & idle VMs'), usageTime(u.overhead.warm_idle_seconds + u.overhead.unassigned_vm_seconds)],
+        priced && [t('Billed time'), usageTime(u.total.billed_seconds ?? 0)],
+        priced && [t('Hosted equivalent ({0})', u.pricing.currency), u.total.cost || '0'],
+      ]),
+      notes.length ? h('div', { class: 'panel usage-notes' }, notes.map(n => h('p', { class: 'soft' }, n))) : null,
+      panel(t('Repositories'), some(u.total.repos, '{0} repo', '{0} repos'), table(repoCols, repoRows, t('No completed jobs in this period.'))),
+      panel(t('Sizes'), null, table(sizeCols, u.sizes ?? [], t('No completed jobs in this period.'))),
+      u.gitlab?.length ? panel(t('GitLab VMs'), t('VM time only; GitLab jobs are not reported'), table([
+        [t('Group'), g => g.group, 'wide'],
+        [t('Runs on'), g => h('code', null, g.size)],
+        [t('VMs'), g => String(g.vms), 'number'],
+        [t('VM time'), g => usageTime(g.vm_seconds), 'number'],
+      ], u.gitlab, t('None yet.'))) : null,
+    ];
+  },
+
   async cache(_arg, signal) {
     const c = await get('cache', { signal });
     return [
@@ -524,12 +619,37 @@ const pages = {
         mayAll('viewer') && [t('Cache hits'), rate(c)],
       ]),
       panel(t('Repositories'), null, table([
-        [t('Repository'), r => r.repo, 'wide'],
+        [t('Repository'), r => h('a', { href: `#/cache/${part(r.repo)}` }, r.repo), 'wide'],
         [t('Size'), r => size(r.bytes), 'number'],
         [t('Entries'), r => String(r.entries), 'number'],
         [t('Last used'), r => since(r.used_at)],
         ['', r => may('operator') && action(t('Clear'), t('Clear the cache of {0}?', r.repo), t('Its next jobs start without a cache.'), reason => api('DELETE', `cache/entries?repo=${part(r.repo)}`, reason ? { reason } : undefined), 'clear'), 'actions'],
       ], c.repos ?? [], t('Nothing is cached yet.'), r => r.repo)),
+    ];
+  },
+
+  async cacheRepo(repo, signal) {
+    if (cacheFilter.repo !== repo) {
+      cacheFilter.repo = repo;
+      cacheFilter.prefix = '';
+    }
+    const q = new URLSearchParams({ repo, limit: '100' });
+    if (cacheFilter.prefix) q.set('prefix', cacheFilter.prefix);
+    const entries = await get('cache/entries?' + q, { signal });
+    const clearPrefix = cacheFilter.prefix;
+    const clearButton = may('operator') && (clearPrefix
+      ? action(t('Clear matching'), t('Clear cache entries starting with {0} in {1}?', clearPrefix, repo), t('Its next jobs start without matching cached entries.'), reason => api('DELETE', `cache/entries?repo=${part(repo)}&prefix=${part(clearPrefix)}`, reason ? { reason } : undefined), 'clear-matching')
+      : action(t('Clear'), t('Clear the cache of {0}?', repo), t('Its next jobs start without a cache.'), reason => api('DELETE', `cache/entries?repo=${part(repo)}`, reason ? { reason } : undefined), 'clear'));
+    return [
+      panel(t('Cache entries'), entries.length === 100 ? t('The latest {0}', 100) : some(entries.length, '{0} entry', '{0} entries'), table([
+        [t('Key'), e => h('code', null, e.key), 'wide'],
+        [t('Kind'), e => e.kind],
+        [t('Branch'), e => e.scope],
+        [t('Size'), e => size(e.size), 'number'],
+        [t('Saved'), e => since(e.created_at)],
+        [t('Last used'), e => since(e.used_at)],
+      ], entries, clearPrefix ? t('No cache entries match this prefix.') : t('Nothing is cached yet.'))),
+      clearButton ? h('div', { class: 'panel-actions' }, clearButton) : null,
     ];
   },
 
@@ -550,6 +670,7 @@ const nav = [
   [() => t('Operation')],
   ['', () => t('Overview'), () => true, 'M2.5 2.5h5.5v6.5H2.5zM11 2.5h4.5v3.5H11zM11 9h4.5v6.5H11zM2.5 12h5.5v3.5H2.5z'],
   ['jobs', () => t('Jobs'), () => true, 'M2.5 4h1M6.5 4h9M2.5 9h1M6.5 9h9M2.5 14h1M6.5 14h9'],
+  ['usage', () => t('Usage'), () => true, 'M3 14.5V9.5M7 14.5V4.5M11 14.5V7.5M15 14.5V3.5'],
   ['machines', () => t('Machines'), () => mayAll('viewer'), 'M2.5 3h13v5h-13zM2.5 10h13v5h-13zM5 5.5h.01M5 12.5h.01M9 5.5h4M9 12.5h4'],
   [() => t('Administration')],
   ['images', () => t('Images'), () => mayAll('viewer'), 'M9 2.2 15.5 5.6 9 9 2.5 5.6zM2.5 9 9 12.4 15.5 9M2.5 12.4 9 15.8 15.5 12.4'],
@@ -569,6 +690,9 @@ function picture(lines) {
 // ---- moving between pages and staying up to date
 
 const filter = { state: '', repo: '' };
+const usageFilter = { window: '7d', sort: 'execution' };
+const cacheFilter = { repo: '', prefix: '' };
+let usageHasPricing = false;
 let shown = null, started = false, round = 0, boot = 0; // shown is the address of the page on the screen
 let refreshTimer = null, startTimer = null, activeAbort = null, refreshing = false;
 
@@ -683,6 +807,44 @@ function filters() {
     h('label', null, t('Repository'), h('input', { type: 'search', placeholder: 'owner/name', value: filter.repo, onchange(e) { filter.repo = e.target.value.trim(); refresh(); } })))];
 }
 
+function syncUsageSortCost(priced) {
+  usageHasPricing = priced;
+  const sel = $('usage-sort');
+  if (!sel) return;
+  const existing = [...sel.children].find(o => o.value === 'cost');
+  if (priced && !existing) {
+    sel.append(h('option', { value: 'cost', selected: usageFilter.sort === 'cost' }, t('Hosted equivalent')));
+  } else if (!priced && existing) {
+    if (sel.value === 'cost') sel.value = 'execution';
+    existing.remove();
+  }
+}
+
+function usageFilters() {
+  const windows = [['24h', t('Last 24 hours')], ['7d', t('Last 7 days')], ['30d', t('Last 30 days')]];
+  const sorts = [['execution', t('Execution time')], ['vm', t('VM time')], ['jobs', t('Jobs')]];
+  if (usageHasPricing) sorts.push(['cost', t('Hosted equivalent')]);
+  return [title(t('Usage')), h('div', { class: 'panel filters' },
+    h('label', null, t('Period'), h('select', { onchange(e) { usageFilter.window = e.target.value; refresh(); } },
+      windows.map(([v, text]) => h('option', { value: v, selected: v === usageFilter.window }, text)))),
+    h('label', null, t('Sort by'), h('select', { id: 'usage-sort', onchange(e) { usageFilter.sort = e.target.value; refresh(); } },
+      sorts.map(([v, text]) => h('option', { value: v, selected: v === usageFilter.sort }, text)))))];
+}
+
+function cacheFilters(repo) {
+  if (cacheFilter.repo !== repo) {
+    cacheFilter.repo = repo;
+    cacheFilter.prefix = '';
+  }
+  return [below(t('Cache'), 'cache', repo), h('div', { class: 'panel filters' },
+    h('label', null, t('Key prefix'), h('input', {
+      type: 'search',
+      placeholder: 'Linux-node-',
+      value: cacheFilter.prefix,
+      onchange(e) { cacheFilter.prefix = e.target.value.trim(); refresh(); },
+    })))];
+}
+
 async function refresh() {
   activeAbort?.abort();
   clearTimeout(refreshTimer);
@@ -701,14 +863,15 @@ async function refresh() {
       name = null;
       throw new Failure(404, t('Page not found.'));
     }
-    const page = arg ? { jobs: 'job', machines: 'machine' }[name] : name || 'overview';
+    const page = arg ? { jobs: 'job', machines: 'machine', cache: 'cacheRepo' }[name] : name || 'overview';
     const result = await (pages[page] ?? pages.overview)(arg, controller.signal);
     if (mine !== round || controller.signal.aborted) return; // somebody moved on meanwhile
     const content = Array.isArray(result) ? result : result.content;
     const overview = Array.isArray(result) ? null : result.overview;
     if (shown !== here || !$('content')) {
       if (shown !== null && shown !== here) clearError();
-      $('main').replaceChildren(...page === 'jobs' ? filters() : [], h('div', { id: 'content' }));
+      const head = page === 'jobs' ? filters() : page === 'usage' ? usageFilters() : page === 'cacheRepo' ? cacheFilters(arg) : [];
+      $('main').replaceChildren(...head, h('div', { id: 'content' }));
       markNav(name);
       if (shown !== null && shown !== here) $('main').focus();
       shown = here;
