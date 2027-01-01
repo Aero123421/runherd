@@ -5,8 +5,6 @@ import (
 	"context"
 	"errors"
 	"hash/fnv"
-	"net/netip"
-	"net/url"
 	"reflect"
 	"slices"
 	"time"
@@ -297,17 +295,6 @@ func machineBuilding(m api.Machine) bool {
 	return m.State.Building.CPU > 0 || m.State.Building.MemoryMiB > 0 || m.State.Building.DiskGiB > 0
 }
 
-func machineLoadPct(m api.Machine) int {
-	pct := 0
-	if m.State.Room.CPU > 0 {
-		pct = int(min(100, (m.Used.CPU*100)/m.State.Room.CPU))
-	}
-	if machineBuilding(m) {
-		pct = min(100, pct+35)
-	}
-	return pct
-}
-
 func machineTierCap(m api.Machine) int64 {
 	var total int64
 	for _, t := range m.State.Tiers {
@@ -350,36 +337,9 @@ func anySameSubnet(targetPeerURL string, sources []api.BlobSource) bool {
 		return false
 	}
 	for _, src := range sources {
-		if sameSubnet(targetPeerURL, src.URL) {
+		if samePeerSubnet(targetPeerURL, src.URL) {
 			return true
 		}
 	}
 	return false
-}
-
-func sameSubnet(urlA, urlB string) bool {
-	ipA, okA := peerHostIP(urlA)
-	ipB, okB := peerHostIP(urlB)
-	if !okA || !okB || ipA.Is4() != ipB.Is4() {
-		return false
-	}
-	if ipA.Is4() {
-		return netip.PrefixFrom(ipA, 24).Contains(ipB)
-	}
-	return netip.PrefixFrom(ipA, 64).Contains(ipB)
-}
-
-func peerHostIP(raw string) (netip.Addr, bool) {
-	if raw == "" {
-		return netip.Addr{}, false
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return netip.Addr{}, false
-	}
-	addr, err := netip.ParseAddr(u.Hostname())
-	if err != nil {
-		return netip.Addr{}, false
-	}
-	return addr.Unmap(), true
 }

@@ -98,6 +98,8 @@ type Cache struct {
 	vms      map[string]*vm
 	busy     map[string]int        // GitLab's requests in progress, by the VM's address
 	peerPool map[string]*peerEntry // pinned per-agent transports
+	stats    peerStats
+	outbound chan struct{} // global cap across outbound peer transfers
 }
 
 // New returns a cache without any VMs.
@@ -113,6 +115,7 @@ func New(o Options) *Cache {
 		vms:             map[string]*vm{},
 		busy:            map[string]int{},
 		peerPool:        map[string]*peerEntry{},
+		outbound:        make(chan struct{}, maxOutboundPeerStreams),
 	}
 	if len(o.Key) >= 32 {
 		copy(c.key, o.Key[:32])
@@ -441,55 +444,42 @@ func (c *Cache) Bring(ctx context.Context, digest string, size int64, sources []
 }
 
 func (c *Cache) bring(ctx context.Context, digest string, size int64, sources []api.BlobSource) (from string, err error) {
-	f, from, err := c.open(ctx, digest, size, sources)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close() // the transfer ends when nobody wants it
-	done := make(chan error, 1)
-	go func() {
-		// The end of a blob can only be read once its digest has been checked.
-		n, err := f.ReadAt(make([]byte, 1), max(f.Size()-1, 0))
-		if n == 1 || f.Size() == 0 && errors.Is(err, io.EOF) {
-			err = nil
+	recipeBad := map[string]bool{}
+	for {
+		f, from, recipeFrom, err := c.openWithBlacklist(ctx, digest, size, sources, false, recipeBad)
+		if err != nil {
+			return "", err
 		}
-		done <- err
-	}()
-	select {
-	case err := <-done:
+		done := make(chan error, 1)
+		go func() {
+			// The end of a blob can only be read once its digest has been checked.
+			n, err := f.ReadAt(make([]byte, 1), max(f.Size()-1, 0))
+			if n == 1 || f.Size() == 0 && errors.Is(err, io.EOF) {
+				err = nil
+			}
+			done <- err
+		}()
+		select {
+		case err = <-done:
+		case <-ctx.Done():
+			f.Close()
+			return "", ctx.Err()
+		}
+		f.Close()
+		if errors.Is(err, blob.ErrBadRecipe) && recipeFrom != "" && !recipeBad[recipeFrom] {
+			recipeBad[recipeFrom] = true
+			c.stats.recordFailure(recipeFrom, time.Now())
+			continue
+		}
 		return from, err
-	case <-ctx.Done():
-		return "", ctx.Err()
 	}
 }
 
 // open returns a blob that is here, or one that is arriving from another machine,
 // and says which for the job's log. Its content is certain to come.
 func (c *Cache) open(ctx context.Context, digest string, size int64, sources []api.BlobSource) (f *blob.File, from string, err error) {
-	if f, err := c.o.Blobs.OpenContext(ctx, digest); err == nil {
-		switch f.Kind() {
-		case "ssd":
-			from = "this machine's SSD"
-		case "hdd":
-			from = "this machine's hard disk"
-		default: // somebody else has just asked for it
-			from = "another machine"
-		}
-		return f, from, nil
-	}
-	if err := context.Cause(ctx); err != nil {
-		return nil, "", err
-	}
-	bg := isBackgroundPriority(ctx)
-	ctx, cancel := context.WithTimeout(ctx, startTimeout)
-	defer cancel()
-	f, err = c.o.Blobs.Fetch(ctx, digest, size, func(fctx context.Context) (io.ReadCloser, error) {
-		if bg {
-			fctx = withBackgroundPriority(fctx)
-		}
-		return c.fetch(fctx, size, sources)
-	})
-	return f, "another machine", err
+	f, from, _, err = c.openWithBlacklist(ctx, digest, size, sources, true, nil)
+	return f, from, err
 }
 
 // entry is something that the job's log tells about.

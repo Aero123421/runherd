@@ -71,7 +71,7 @@ func machineLoadPct(m api.Machine) int {
 	if m.State.Room.CPU > 0 {
 		pct = min(100, m.Used.CPU*100/m.State.Room.CPU)
 	}
-	if m.State.Building.CPU > 0 || m.State.Building.MemoryMiB > 0 {
+	if machineBuilding(m) {
 		pct = min(100, pct+35)
 	}
 	return pct

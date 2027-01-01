@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,8 +15,10 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Aero123421/runherd/internal/api"
@@ -470,7 +474,8 @@ func (t *transfer) Close() error {
 	return nil
 }
 
-// ServePeers hands blobs to other agents until ctx ends.
+// ServePeers hands blobs, recipes, have bitfields, and chunk batches to other
+// agents until ctx ends.
 func (c *Cache) ServePeers(ctx context.Context, l net.Listener) error {
 	if c.o.Peer == nil {
 		return errors.New("other agents can only be served with a certificate")
@@ -478,27 +483,41 @@ func (c *Cache) ServePeers(ctx context.Context, l net.Listener) error {
 	if c.o.Server == nil {
 		return errors.New("other agents can only be served with a server link")
 	}
-	var slotMu sync.Mutex
-	active := 0
-	acquire := func(background bool) bool {
-		slotMu.Lock()
-		defer slotMu.Unlock()
-		limit := maxPeerStreams
-		if background {
+	checks := make(chan struct{}, maxPeerChecks)
+	var active atomic.Int32
+	setLoad := func(w http.ResponseWriter) {
+		w.Header().Set(api.HeaderPeerLoad, strconv.Itoa(int(active.Load()))+"/"+strconv.Itoa(maxPeerStreams))
+	}
+	claimStream := func(w http.ResponseWriter, r *http.Request) func() {
+		bg := isBackgroundRequest(r)
+		limit := int32(maxPeerStreams)
+		if bg {
 			limit = maxBackgroundPeerStreams
 		}
-		if active >= limit {
-			return false
+		for {
+			n := active.Load()
+			if n >= limit {
+				setLoad(w)
+				http.Error(w, "too many transfers", http.StatusServiceUnavailable)
+				return nil
+			}
+			if active.CompareAndSwap(n, n+1) {
+				break
+			}
 		}
-		active++
-		return true
+		setLoad(w)
+		if !bg {
+			c.fgInbound.Add(1)
+			c.cancelReplicaIfRunning()
+		}
+		return func() {
+			active.Add(-1)
+			if !bg && c.fgInbound.Add(-1) == 0 {
+				c.wakeReplicas()
+			}
+		}
 	}
-	release := func() {
-		slotMu.Lock()
-		active--
-		slotMu.Unlock()
-	}
-	checks := make(chan struct{}, maxPeerChecks)
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+api.PeerBlobPath+"{digest}", func(w http.ResponseWriter, r *http.Request) {
 		// Verify admission before claiming a stream slot so deleted or
@@ -508,21 +527,11 @@ func (c *Cache) ServePeers(ctx context.Context, l net.Listener) error {
 			http.Error(w, msg, status)
 			return
 		}
-		bg := isBackgroundRequest(r)
-		if !acquire(bg) {
-			http.Error(w, "too many transfers", http.StatusServiceUnavailable)
+		release := claimStream(w, r)
+		if release == nil {
 			return
 		}
 		defer release()
-		if !bg {
-			c.fgInbound.Add(1)
-			c.cancelReplicaIfRunning()
-			defer func() {
-				if c.fgInbound.Add(-1) == 0 {
-					c.wakeReplicas()
-				}
-			}()
-		}
 		digest := r.PathValue("digest")
 		f, err := c.o.Blobs.OpenDirect(digest)
 		if err != nil {
@@ -535,6 +544,118 @@ func (c *Cache) ServePeers(ctx context.Context, l net.Listener) error {
 		defer f.Close()
 		if _, err := serve(steady{w, http.NewResponseController(w)}, r, digest, time.Time{}, f); err != nil {
 			c.o.Log.Warn("could only send a part of a blob to another agent", "digest", digest, "error", err)
+		}
+	})
+	mux.HandleFunc("GET "+api.PeerBlobPath+"{digest}"+api.PeerRecipeSuffix, func(w http.ResponseWriter, r *http.Request) {
+		if status, msg := c.allowPeer(r.Context(), r.TLS, checks); status != 0 {
+			http.Error(w, msg, status)
+			return
+		}
+		setLoad(w)
+		digest := r.PathValue("digest")
+		raw, err := c.o.Blobs.Recipe(r.Context(), digest)
+		if err != nil {
+			http.Error(w, "no recipe", http.StatusNotFound)
+			return
+		}
+		conn := http.NewResponseController(w)
+		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		defer func() { _ = conn.SetWriteDeadline(time.Time{}) }()
+		w.Header().Set("Content-Type", api.PeerRecipeContentType)
+		w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(raw)
+	})
+	mux.HandleFunc("GET "+api.PeerBlobPath+"{digest}"+api.PeerHaveSuffix, func(w http.ResponseWriter, r *http.Request) {
+		if status, msg := c.allowPeer(r.Context(), r.TLS, checks); status != 0 {
+			http.Error(w, msg, status)
+			return
+		}
+		setLoad(w)
+		digest := r.PathValue("digest")
+		bits, _, complete, ok := c.o.Blobs.HaveChunks(digest)
+		if !ok {
+			http.Error(w, "no such blob", http.StatusNotFound)
+			return
+		}
+		if complete {
+			w.Header().Set(api.HeaderPeerHave, "all")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		conn := http.NewResponseController(w)
+		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		defer func() { _ = conn.SetWriteDeadline(time.Time{}) }()
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", strconv.Itoa(len(bits)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(bits)
+	})
+	mux.HandleFunc("POST "+api.PeerChunksPath, func(w http.ResponseWriter, r *http.Request) {
+		if status, msg := c.allowPeer(r.Context(), r.TLS, checks); status != 0 {
+			http.Error(w, msg, status)
+			return
+		}
+		release := claimStream(w, r)
+		if release == nil {
+			return
+		}
+		defer release()
+		var req api.PeerChunksRequest
+		dec := json.NewDecoder(io.LimitReader(r.Body, maxMessage))
+		if err := dec.Decode(&req); err != nil {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		if len(req.Chunks) == 0 || len(req.Chunks) > api.MaxPeerChunkBatch {
+			http.Error(w, "invalid chunk batch size", http.StatusBadRequest)
+			return
+		}
+		want := make([][32]byte, len(req.Chunks))
+		for i, s := range req.Chunks {
+			d, ok := blob.ParseChunkDigest(s)
+			if !ok {
+				http.Error(w, "invalid chunk digest", http.StatusBadRequest)
+				return
+			}
+			want[i] = d
+		}
+		w.Header().Set("Content-Type", api.PeerChunksContentType)
+		w.WriteHeader(http.StatusOK)
+		sw := steady{w, http.NewResponseController(w)}
+		buf := chunkWireBuffers.Get().(*[]byte)
+		defer chunkWireBuffers.Put(buf)
+		var hdr [1 + 32 + 4]byte
+		for _, cd := range want {
+			rc, sz, err := c.o.Blobs.OpenChunk(cd, req.Blob)
+			if err != nil || sz <= 0 || sz > int64(blob.RecipeMaxChunkSize) {
+				if rc != nil {
+					_ = rc.Close()
+				}
+				hdr[0] = api.PeerChunkMissing
+				copy(hdr[1:33], cd[:])
+				binary.BigEndian.PutUint32(hdr[33:37], 0)
+				if _, werr := sw.Write(hdr[:]); werr != nil {
+					return
+				}
+				_ = sw.conn.Flush()
+				continue
+			}
+			hdr[0] = api.PeerChunkOK
+			copy(hdr[1:33], cd[:])
+			binary.BigEndian.PutUint32(hdr[33:37], uint32(sz))
+			if _, werr := sw.Write(hdr[:]); werr != nil {
+				_ = rc.Close()
+				return
+			}
+			n, cerr := io.CopyBuffer(sw, io.LimitReader(rc, sz), *buf)
+			_ = rc.Close()
+			if cerr != nil || n != sz {
+				// Abort the response so the receiver cannot treat a partial
+				// frame as a completed chunk stream.
+				panic(http.ErrAbortHandler)
+			}
+			_ = sw.conn.Flush()
 		}
 	})
 	only1 := new(http.Protocols)
