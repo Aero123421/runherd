@@ -28,6 +28,9 @@ func newInventoryCache(t *testing.T, srv *blockingInventoryServer) (*Cache, *blo
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Cancellation starts shutdown. Wait for background renames to finish
+	// before TempDir removes the tier.
+	t.Cleanup(func() { <-blobs.Done() })
 	c := New(Options{Blobs: blobs, Server: srv, Log: slog.New(slog.DiscardHandler)})
 	return c, blobs
 }

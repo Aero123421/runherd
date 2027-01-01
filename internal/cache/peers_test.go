@@ -1194,6 +1194,7 @@ func TestServePeersHDDDoesNotPromote(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { <-b.Done() })
 	m := &machine{
 		Cache:  New(Options{Blobs: b, Server: s, Peer: conf(), Log: log}),
 		t:      t,

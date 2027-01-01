@@ -250,6 +250,7 @@ func newMachineWith(t testing.TB, s *fakeServer, peer *tls.Config, tiers ...conf
 		h.Close()
 		stop()
 		<-stopped
+		<-blobs.Done()
 	})
 	m.url = h.URL
 	return m

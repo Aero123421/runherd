@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Aero123421/runherd/internal/api"
@@ -478,6 +479,10 @@ func TestRunPreparerRespectsAccepting(t *testing.T) {
 }
 
 func TestBuildCoordinatorGatesMacOSOnLimitsAndDoesNotSelfCancel(t *testing.T) {
+	synctest.Test(t, testMacOSBuildLimits)
+}
+
+func testMacOSBuildLimits(t *testing.T) {
 	var (
 		mu    sync.Mutex
 		state = api.AgentState{
@@ -511,10 +516,9 @@ func TestBuildCoordinatorGatesMacOSOnLimitsAndDoesNotSelfCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- c.runPreparer(ctx) }()
 
 	// Blocked when CPU < 2, memory < 4 GiB, or MaxVMs reached.
-	for _, tc := range []struct {
+	for i, tc := range []struct {
 		used  api.Resources
 		count int
 	}{
@@ -525,7 +529,12 @@ func TestBuildCoordinatorGatesMacOSOnLimitsAndDoesNotSelfCancel(t *testing.T) {
 		mu.Lock()
 		used, count = tc.used, tc.count
 		mu.Unlock()
-		time.Sleep(40 * time.Millisecond)
+		// Install the initial limit before the first admission check.
+		if i == 0 {
+			go func() { done <- c.runPreparer(ctx) }()
+		}
+		time.Sleep(2 * c.pollEvery)
+		synctest.Wait()
 		if prep.runs.Load() != 0 {
 			t.Fatalf("preparer started under limit %+v count=%d", tc.used, tc.count)
 		}
@@ -548,7 +557,8 @@ func TestBuildCoordinatorGatesMacOSOnLimitsAndDoesNotSelfCancel(t *testing.T) {
 	used = api.Resources{CPU: 8, MemoryMiB: 16 << 10}
 	state.Accepting = false
 	mu.Unlock()
-	time.Sleep(50 * time.Millisecond)
+	time.Sleep(2 * c.pollEvery)
+	synctest.Wait()
 	if prep.active.Load() != 1 {
 		t.Fatal("existing macOS build was canceled when guest usage/Accepting changed")
 	}
