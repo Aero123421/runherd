@@ -47,6 +47,7 @@ type cachePart struct {
 	// dayCounts are the lookups that the database does not know of yet, by UTC day
 	// and repository.
 	dayCounts map[string]map[string]store.CacheCount
+	swarm     swarmTracker
 }
 
 const (
@@ -249,6 +250,19 @@ func (s *Server) cacheLookup(r *http.Request, a *store.Agent) (any, error) {
 		out.Entry = e
 		if local {
 			s.fleet.NoteCache(in.Instance, a.ID)
+		} else if !in.LookupOnly && e.Size >= minSwarmBlobSize && peerBlobURL(a.Facts.PeerURL, e.Digest) != "" {
+			now := s.cache.now
+			if now == nil {
+				now = time.Now
+			}
+			ts := now()
+			ms := machines()
+			exclude := make(map[string]bool, len(out.Sources))
+			for _, src := range out.Sources {
+				exclude[src.Agent] = true
+			}
+			out.Sources = append(out.Sources, s.cache.swarm.leechers(e.Digest, a.ID, a.Facts.PeerURL, ms, exclude, maxSwarmLeechers, ts)...)
+			s.cache.swarm.record(e.Digest, a.ID, ts)
 		}
 		if !in.LookupOnly {
 			s.cache.count(j.Report.Repository, 1, 0)
@@ -397,8 +411,11 @@ func (s *Server) cacheObjectGet(ctx context.Context, a *store.Agent, in *api.Obj
 		return out, nil
 	}
 	e, err := s.db.CacheEntry(ctx, api.CacheObject, store.CacheScope{RepoID: project}, key, "")
+	local := false
+	var ms []api.Machine
 	if err == nil {
-		out.Sources, _, err = s.cacheSources(ctx, s.fleet.Machines(), a, e.Digest)
+		ms = s.fleet.Machines()
+		out.Sources, local, err = s.cacheSources(ctx, ms, a, e.Digest)
 	}
 	if err == nil {
 		out.Entry = e
@@ -431,6 +448,19 @@ func (s *Server) cacheObjectGet(ctx context.Context, a *store.Agent, in *api.Obj
 		}
 		s.cache.count(project, 0, 1)
 		return out, nil
+	}
+	if !local && e.Size >= minSwarmBlobSize && peerBlobURL(a.Facts.PeerURL, e.Digest) != "" {
+		now := s.cache.now
+		if now == nil {
+			now = time.Now
+		}
+		ts := now()
+		exclude := make(map[string]bool, len(out.Sources))
+		for _, src := range out.Sources {
+			exclude[src.Agent] = true
+		}
+		out.Sources = append(out.Sources, s.cache.swarm.leechers(e.Digest, a.ID, a.Facts.PeerURL, ms, exclude, maxSwarmLeechers, ts)...)
+		s.cache.swarm.record(e.Digest, a.ID, ts)
 	}
 	s.cache.count(project, 1, 0)
 	return out, s.db.UseCache(ctx, e)
@@ -550,10 +580,14 @@ func (s *Server) cacheSources(ctx context.Context, machines []api.Machine, a *st
 // Images and job caches use the same peer endpoint. A holder can still have
 // a local copy when it has no address for other machines to use.
 func cacheReachable(machines []api.Machine, holders []store.BlobHolder, asking, digest string) ([]api.BlobSource, bool, error) {
-	peers := map[string]string{}
+	byID := map[string]api.Machine{}
+	var askingPeerURL string
 	for _, m := range machines {
+		if m.ID == asking {
+			askingPeerURL = m.Facts.PeerURL
+		}
 		if m.Online {
-			peers[m.ID] = m.Facts.PeerURL
+			byID[m.ID] = m
 		}
 	}
 	var out []api.BlobSource
@@ -561,13 +595,18 @@ func cacheReachable(machines []api.Machine, holders []store.BlobHolder, asking, 
 	for _, h := range holders {
 		if h.Agent == asking {
 			has = true
-		} else if u := peerBlobURL(peers[h.Agent], digest); u != "" {
-			out = append(out, api.BlobSource{Agent: h.Agent, URL: u, Tier: h.Tier})
+		} else if m, ok := byID[h.Agent]; ok {
+			if u := peerBlobURL(m.Facts.PeerURL, digest); u != "" {
+				src := api.BlobSource{Agent: h.Agent, URL: u, Tier: h.Tier}
+				enrichBlobSource(&src, askingPeerURL, m)
+				out = append(out, src)
+			}
 		}
 	}
 	if !has && out == nil {
 		return nil, false, store.ErrNotFound
 	}
+	sortBlobSources(out)
 	return out, has, nil
 }
 

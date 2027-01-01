@@ -131,6 +131,7 @@ func (p *imagesPart) diskGiB(name string) int64 {
 type imagesPlan struct {
 	active  *store.Image
 	sources []api.BlobSource // machines that have active
+	lacking []api.BlobSource // sorted peer-capable able machines lacking active (for ring relay)
 	build   *api.ImageBuild
 	builder string       // ID of the machine that makes build; empty for macOS images
 	built   *store.Image // what builder reported. Only builder hears of it so far
@@ -319,7 +320,15 @@ func (p *imagesPart) specs(s *Server, a *store.Agent) []api.ImageSpec {
 		}
 		// Who has the build needs no sources, and is not told when they change.
 		if use != nil && use == plan.active && imagesState(a.State, name).Digest != use.Digest {
-			spec.Sources = imagesNearest(plan.sources, a.ID)
+			full := imagesNearest(plan.sources, a.ID)
+			for i := range full {
+				full[i].SameSubnet = samePeerSubnet(a.Facts.PeerURL, full[i].URL)
+			}
+			sortBlobSources(full)
+			if use.Size >= minSwarmBlobSize && len(plan.lacking) > 1 {
+				full = append(full, imagesRingNeighbors(plan.lacking, a.ID, a.Facts.PeerURL, maxSwarmLeechers)...)
+			}
+			spec.Sources = full
 		}
 		out = append(out, spec)
 	}
@@ -405,6 +414,22 @@ func (p *imagesPart) update(ctx context.Context, s *Server) error {
 			if plan.sources, err = p.sources(ctx, s, plan.active, able, machines, now); err != nil {
 				return err
 			}
+			have := make(map[string]bool, len(plan.sources))
+			for _, src := range plan.sources {
+				have[src.Agent] = true
+			}
+			for _, m := range able {
+				if !m.Online || have[m.ID] || imagesState(m.State, plan.active.Name).Digest == plan.active.Digest {
+					continue
+				}
+				u := peerBlobURL(m.Facts.PeerURL, plan.active.Digest)
+				if u == "" {
+					continue
+				}
+				src := api.BlobSource{Agent: m.ID, URL: u, Mode: m.State.Mode, LoadPct: machineLoadPct(m), Partial: true}
+				plan.lacking = append(plan.lacking, src)
+			}
+			slices.SortFunc(plan.lacking, func(a, b api.BlobSource) int { return cmp.Compare(a.Agent, b.Agent) })
 		}
 		if w.ID == "" && imagesBuilds(img) {
 			if reason := p.reason(name, img, recipe, builds, now); reason != "" && !now.Before(w.next()) {
@@ -574,7 +599,13 @@ func (p *imagesPart) holders(ctx context.Context, s *Server, digest, name string
 		}
 		if m.Online && tiers[m.ID] != "" {
 			url := peerBlobURL(m.Facts.PeerURL, digest)
-			out = append(out, api.BlobSource{Agent: m.ID, URL: url, Tier: tiers[m.ID]})
+			out = append(out, api.BlobSource{
+				Agent:   m.ID,
+				URL:     url,
+				Tier:    tiers[m.ID],
+				Mode:    m.State.Mode,
+				LoadPct: machineLoadPct(m),
+			})
 		}
 	}
 	return out, nil
@@ -613,16 +644,17 @@ func (p *imagesPart) sources(ctx context.Context, s *Server, active *store.Image
 	var out []api.BlobSource
 	if v := p.view.Load(); v != nil && v.plans[active.Name].active != nil && v.plans[active.Name].active.ID == active.ID {
 		for _, old := range v.plans[active.Name].sources {
-			if slices.Contains(holders, old) {
-				out = append(out, old)
+			if i := slices.IndexFunc(holders, func(h api.BlobSource) bool { return h.Agent == old.Agent && h.URL == old.URL }); i >= 0 {
+				out = append(out, holders[i])
 			}
 		}
 	}
 	for _, h := range holders {
-		if len(out) < imagesSources && !slices.Contains(out, h) {
+		if len(out) < imagesSources && !slices.ContainsFunc(out, func(x api.BlobSource) bool { return x.Agent == h.Agent && x.URL == h.URL }) {
 			out = append(out, h)
 		}
 	}
+	sortBlobSources(out)
 	return out, nil
 }
 
