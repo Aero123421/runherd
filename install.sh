@@ -11,7 +11,10 @@ set -eu
 # recovery_dir is intentionally NOT removed by cleanup() so a failed or
 # interrupted service restart keeps the previous binary and pending state.
 tmp=
+dir=
 staged_dir=
+backup=
+restore_on_signal=no
 sudo=
 rm_bin=/bin/rm
 recovery_dir=
@@ -31,6 +34,10 @@ as_target() {
 }
 
 cleanup() {
+	if [ "$restore_on_signal" = yes ] && [ -n "$backup" ]; then
+		as_target "$mv_bin" -f -- "$backup" "$dir/runherd" 2>/dev/null || true
+		restore_on_signal=no
+	fi
 	if [ -n "$staged_dir" ]; then
 		as_target "$rm_bin" -rf -- "$staged_dir" 2>/dev/null || true
 		staged_dir=
@@ -547,9 +554,13 @@ EOF
 		prepared_recovery=yes
 	fi
 
+	if [ -n "$backup" ]; then
+		restore_on_signal=yes
+	fi
 	as_target "$mv_bin" -f -- "$staged" "$dir/runherd"
 
 	if ! "$dir/runherd" version; then
+		restore_on_signal=no
 		if [ -n "$backup" ]; then
 			as_target "$mv_bin" -f -- "$backup" "$dir/runherd" || fail "The downloaded binary failed to run and restoring the previous version failed."
 			if [ "$prepared_recovery" = yes ] && [ "$has_prev_pending" = no ]; then
@@ -563,6 +574,7 @@ EOF
 		fi
 		fail "The downloaded binary failed to run; it was removed."
 	fi
+	restore_on_signal=no
 
 	# Red Hat's sudo does not look into /usr/local/bin.
 	if [ "$os" = Linux ] && [ "$dir" = /usr/local/bin ]; then

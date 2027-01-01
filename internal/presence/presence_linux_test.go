@@ -52,6 +52,11 @@ func TestOnBattery(t *testing.T) {
 		"ac invalid online":       {map[string]supply{"AC": {"type": "Mains", "online": "maybe"}}, true, powerUnknown},
 		"supply missing type":     {map[string]supply{"WEIRD": {"online": "1"}}, true, powerUnknown},
 		"device battery unknown":  {map[string]supply{"hid": {"type": "Battery", "scope": "Device", "status": "Unknown"}}, false, powerAC},
+		"ups discharging":         {map[string]supply{"ups0": {"type": "UPS", "status": "Discharging"}}, true, powerBattery},
+		"ups charging":            {map[string]supply{"ups0": {"type": "UPS", "status": "Charging"}}, false, powerAC},
+		"ups missing status":      {map[string]supply{"ups0": {"type": "UPS"}}, true, powerUnknown},
+		"ups unknown status":      {map[string]supply{"ups0": {"type": "UPS", "status": "Unknown"}}, true, powerUnknown},
+		"ups discharging with ac": {map[string]supply{"AC": {"type": "Mains", "online": "1"}, "ups0": {"type": "UPS", "status": "Discharging"}}, false, powerAC},
 	} {
 		dir := t.TempDir()
 		for s, files := range tt.supplies {
@@ -148,6 +153,30 @@ func TestScanBlindAndRecovery(t *testing.T) {
 		w.mu.Unlock()
 		if blind {
 			t.Error("watcher remained blind after recovery")
+		}
+	})
+
+	t.Run("missing capability file for existing device blinds", func(t *testing.T) {
+		base := t.TempDir()
+		p := linuxPaths{
+			inputDir:    filepath.Join(base, "input"),
+			sysInputDir: filepath.Join(base, "sys"),
+			ptsDir:      filepath.Join(base, "pts"),
+			asoundDir:   filepath.Join(base, "asound"),
+		}
+		write(filepath.Join(p.inputDir, "event0"), "")
+		w := &Watcher{}
+		w.scan(t.Context(), p, map[string]bool{}, make(chan string))
+		if w.Idle() != 0 {
+			t.Errorf("missing ev caps for existing device idle = %v, want 0", w.Idle())
+		}
+	})
+
+	t.Run("missing capability file for vanished device stays healthy", func(t *testing.T) {
+		base := t.TempDir()
+		keys, err := hasKeysAt(filepath.Join(base, "sys"), filepath.Join(base, "input", "event0"))
+		if err != nil || keys {
+			t.Errorf("vanished device hasKeysAt = (%v, %v), want (false, nil)", keys, err)
 		}
 	})
 

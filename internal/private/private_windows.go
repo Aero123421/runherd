@@ -1088,27 +1088,40 @@ const (
 
 // hyperVAccessScopeFor classifies relative path segments under the Runherd
 // Admins root against the managed Hyper-V layouts created by internal/vm/hyperv:
-//   - agent/vms/hyperv/images/<disk>
-//   - agent/vms/hyperv/vms/<id>/<disk>
-//   - agent/vms/hyperv/vms/<id>/[runherd-<id>/]Virtual Machines/[<guid>/][<config|disk>]
+//   - [<prefix>/]hyperv/images/<disk>
+//   - [<prefix>/]hyperv/vms/<id>/<disk>
+//   - [<prefix>/]hyperv/vms/<id>/[runherd-<id>/]Virtual Machines/[<guid>/][<config|disk>]
+//
+// Paths under server/ are always excluded so server data cannot keep Hyper-V ACEs.
 func hyperVAccessScopeFor(rel []string, isDir bool) hyperVAccessScope {
-	if len(rel) < 5 ||
-		!strings.EqualFold(rel[0], "agent") ||
-		!strings.EqualFold(rel[1], "vms") ||
-		!strings.EqualFold(rel[2], "hyperv") {
+	if len(rel) < 3 || strings.EqualFold(rel[0], "server") {
 		return hyperVScopeNone
 	}
+	for i := 0; i+2 < len(rel); i++ {
+		if !strings.EqualFold(rel[i], "hyperv") {
+			continue
+		}
+		tail := rel[i+1:]
+		if !strings.EqualFold(tail[0], "images") && !strings.EqualFold(tail[0], "vms") {
+			continue
+		}
+		return hyperVAccessScopeFromTail(tail, isDir)
+	}
+	return hyperVScopeNone
+}
+
+func hyperVAccessScopeFromTail(tail []string, isDir bool) hyperVAccessScope {
 	switch {
-	case strings.EqualFold(rel[3], "images"):
-		if len(rel) == 5 && !isDir && isHyperVDiskFile(rel[4]) {
+	case strings.EqualFold(tail[0], "images"):
+		if len(tail) == 2 && !isDir && isHyperVDiskFile(tail[1]) {
 			return hyperVScopeSharedDisk
 		}
 		return hyperVScopeNone
-	case strings.EqualFold(rel[3], "vms"):
-		if len(rel) < 6 || !isHyperVVMID(rel[4]) {
+	case strings.EqualFold(tail[0], "vms"):
+		if len(tail) < 3 || !isHyperVVMID(tail[1]) {
 			return hyperVScopeNone
 		}
-		vmRel := rel[5:]
+		vmRel := tail[2:]
 		if len(vmRel) == 1 {
 			if !isDir && isHyperVDiskFile(vmRel[0]) {
 				return hyperVScopePerVMFile
@@ -1118,7 +1131,7 @@ func hyperVAccessScopeFor(rel []string, isDir bool) hyperVAccessScope {
 			}
 			return hyperVScopeNone
 		}
-		if strings.EqualFold(vmRel[0], "runherd-"+rel[4]) {
+		if strings.EqualFold(vmRel[0], "runherd-"+tail[1]) {
 			vmRel = vmRel[1:]
 		}
 		if len(vmRel) == 0 || !strings.EqualFold(vmRel[0], "Virtual Machines") {

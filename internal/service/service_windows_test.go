@@ -587,6 +587,23 @@ func TestCheckServiceSDAndUpgradeACL(t *testing.T) {
 	if !aclHasFullAdmin(newACL, true) {
 		t.Error("buildServiceACL dropped BA full inherited access")
 	}
+	// GENERIC_ALL is equivalent to full admin access; read/modify-only masks are not.
+	gaSD := mustSD("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;GA;;;BA)")
+	_, gaACL, _, err := checkServiceSD(gaSD, `C:\Runherd\data`, adminSID, svcSID, svcSID)
+	if err != nil {
+		t.Fatalf("checkServiceSD GENERIC_ALL: %v", err)
+	}
+	if !aclHasFullAdmin(gaACL, true) {
+		t.Error("expected aclHasFullAdmin(true) for BA GENERIC_ALL ACE")
+	}
+	modSD := mustSD("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;BA)")
+	_, modACL, _, err := checkServiceSD(modSD, `C:\Runherd\data`, adminSID, svcSID, svcSID)
+	if err != nil {
+		t.Fatalf("checkServiceSD modify: %v", err)
+	}
+	if aclHasFullAdmin(modACL, true) {
+		t.Error("expected aclHasFullAdmin(true) = false for modify-only BA ACE")
+	}
 }
 
 func TestGrantHandleWithFallbackWriteOwner(t *testing.T) {

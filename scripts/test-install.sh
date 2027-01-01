@@ -698,4 +698,31 @@ assert_eq "$("$case_dir/install/.runherd-recovery/runherd.old" version)" "runher
 assert_eq "$(cat "$case_dir/install/.runherd-recovery/pending")" "server" "term_both recorded only attempted server"
 ok "linux SIGTERM during server restart with both active keeps only server pending"
 
+# 25. SIGTERM during version check restores previous binary and keeps recovery copy when active
+for mode in active inactive; do
+	make_fixture "linux_term_version_$mode" Linux x86_64 0
+	seed_installed "$case_dir" v1.0.0
+	cat >"$case_dir/release/runherd-linux-x64" <<'EOF'
+#!/bin/sh
+kill -TERM "$PPID" 2>/dev/null || true
+sleep 2
+echo "runherd v2.0.0"
+exit 0
+EOF
+	chmod 0755 "$case_dir/release/runherd-linux-x64"
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha=$(sha256sum "$case_dir/release/runherd-linux-x64" | awk '{print $1}')
+	else
+		sha=$(shasum -a 256 "$case_dir/release/runherd-linux-x64" | awk '{print $1}')
+	fi
+	printf '%s  %s\n' "$sha" "runherd-linux-x64" >"$case_dir/release/SHA256SUMS"
+	[ "$mode" = inactive ] || : >"$case_dir/state/runherd-server.active"
+	if run_inst "$case_dir"; then fail_test "term_version_$mode should fail"; fi
+	assert_eq "$("$case_dir/install/runherd" version)" "runherd v1.0.0" "term_version_$mode restored v1 binary"
+	if [ "$mode" = active ]; then
+		assert_eq "$("$case_dir/install/.runherd-recovery/runherd.old" version)" "runherd v1.0.0" "term_version_active kept recovery copy"
+	fi
+done
+ok "linux SIGTERM during version check restores previous binary and preserves recovery copy"
+
 echo "PASS: $pass installer regression tests passed"

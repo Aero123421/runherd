@@ -647,7 +647,7 @@ func installLinuxWith(ctx context.Context, d Definition, deps linuxInstallDeps) 
 	if err != nil {
 		return err
 	}
-	if snap.existed && deps.status != nil && deps.settle != nil {
+	if snap.existed && deps.status != nil {
 		if st, stErr := deps.status(ctx, d.Role); stErr == nil {
 			wasActive = st.Running
 		}
@@ -681,6 +681,7 @@ func installLinuxWith(ctx context.Context, d Definition, deps linuxInstallDeps) 
 			skipRollback = true
 			return retainBackupNote(err)
 		}
+		settledFailed = true
 		return err
 	}
 	if deps.settle != nil {
@@ -731,12 +732,19 @@ const settingsDir = "/etc/runherd"
 // with others on purpose stay as they are.
 func letRead(dir string, group int, files []string) error {
 	for _, path := range append([]string{dir}, files...) {
-		info, err := os.Lstat(path)
-		if errors.Is(err, fs.ErrNotExist) || path != dir && filepath.Dir(path) != dir {
+		if path != dir && filepath.Dir(path) != dir {
+			continue
+		}
+		f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ELOOP) {
 			continue
 		}
 		if err != nil {
 			return err
+		}
+		info, err := f.Stat()
+		if err != nil {
+			return errors.Join(err, f.Close())
 		}
 		add := fs.FileMode(0o040)
 		if info.IsDir() {
@@ -744,9 +752,12 @@ func letRead(dir string, group int, files []string) error {
 		}
 		st, ok := info.Sys().(*syscall.Stat_t)
 		if !ok || st.Gid != 0 || info.Mode().Perm()&0o077 != 0 || !info.IsDir() && !info.Mode().IsRegular() {
+			if closeErr := f.Close(); closeErr != nil {
+				return closeErr
+			}
 			continue
 		}
-		if err := errors.Join(os.Chown(path, -1, group), os.Chmod(path, info.Mode().Perm()|add)); err != nil {
+		if err := errors.Join(f.Chown(-1, group), f.Chmod(info.Mode().Perm()|add), f.Close()); err != nil {
 			return err
 		}
 	}

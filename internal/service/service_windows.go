@@ -849,7 +849,7 @@ func aclHasFullAdmin(acl *windows.ACL, requireInherit bool) bool {
 		if requireInherit && ace.Header.AceFlags&wantFlags != wantFlags {
 			continue
 		}
-		if ace.Mask != fileAllAccess {
+		if ace.Mask&windows.GENERIC_ALL == 0 && ace.Mask&fileAllAccess != fileAllAccess {
 			continue
 		}
 		sid, ok := aceSID(ace)

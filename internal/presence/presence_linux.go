@@ -152,7 +152,9 @@ func hasKeysAt(sysInputDir, device string) (bool, error) {
 	b, err := os.ReadFile(filepath.Join(sysInputDir, filepath.Base(device), "device/capabilities/ev"))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
+			if _, statErr := os.Lstat(device); errors.Is(statErr, os.ErrNotExist) || errors.Is(statErr, syscall.ENODEV) {
+				return false, nil
+			}
 		}
 		return false, err
 	}
@@ -231,7 +233,7 @@ func powerStatus(dir string) powerState {
 			if online == "1" {
 				return powerAC
 			}
-		case "Battery":
+		case "Battery", "UPS":
 			// Mice and headsets have batteries too.
 			scope, err := read(s, "scope")
 			if err != nil && !errors.Is(err, os.ErrNotExist) {
