@@ -94,7 +94,7 @@ func (l *adminAudit) run(ctx context.Context, s *Server) {
 			wait = 30 * time.Second
 		case wait <= 0:
 			// Only now, so that no event is dropped before it is copied.
-			if err := l.tidy(ctx, s); err != nil && ctx.Err() == nil {
+			if err := l.tidy(ctx, s, time.Now()); err != nil && ctx.Err() == nil {
 				s.log.Error("could not tidy the audit log, trying again tomorrow", "error", err)
 			}
 			wait = 24 * time.Hour
@@ -247,7 +247,7 @@ func adminAppend(path string, events []*api.AuditEvent) error {
 }
 
 // tidy checks the log and then drops old events.
-func (l *adminAudit) tidy(ctx context.Context, s *Server) error {
+func (l *adminAudit) tidy(ctx context.Context, s *Server, now time.Time) error {
 	l.walk.Lock()
 	defer l.walk.Unlock()
 	m, damage, err := l.mark(ctx, s)
@@ -265,7 +265,7 @@ func (l *adminAudit) tidy(ctx context.Context, s *Server) error {
 	} else if err != nil {
 		return err
 	}
-	seq, hash, err := s.db.AuditBefore(ctx, time.Now().Add(-s.cfg.Audit.Retention.D()))
+	seq, hash, err := s.db.AuditBefore(ctx, now.Add(-s.cfg.Audit.Retention.D()))
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
