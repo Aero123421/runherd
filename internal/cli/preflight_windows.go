@@ -5,8 +5,14 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net"
+	"net/netip"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -45,6 +51,8 @@ $facts = @{
     hypervisor = [bool](Get-CimInstance -ClassName Win32_ComputerSystem).HypervisorPresent
     firmware = $false
     feature = ''
+    nats = @()
+    nat_error = ''
 }
 if (-not ($facts.service -eq 'Running' -and $facts.module -and $facts.hypervisor)) {
     try {
@@ -56,19 +64,74 @@ if (-not ($facts.service -eq 'Running' -and $facts.module -and $facts.hypervisor
         $facts.feature = ''
     }
 }
-$facts | ConvertTo-Json -Compress`
+if ($facts.administrator) {
+    try {
+        $facts.nats = @(Get-NetNat -ErrorAction Stop | ForEach-Object { @{ name = "$($_.Name)"; prefix = "$($_.InternalIPInterfaceAddressPrefix)" } })
+    } catch {
+        if ($_.Exception.Message -notlike '*No MSFT_NetNat objects found*') {
+            $facts.nat_error = "$($_.Exception.Message)"
+        }
+    }
+}
+$facts | ConvertTo-Json -Compress -Depth 4`
 
-func checkPreflightVirt(ctx context.Context, _ config.Agent, _ preflightEnv) ([]preflightCheck, []api.Platform) {
+func windowsPowerShellCmd(ctx context.Context, script string) *exec.Cmd {
+	system, err := windows.GetSystemDirectory()
+	cmd := exec.CommandContext(ctx, filepath.Join(system, `WindowsPowerShell\v1.0\powershell.exe`),
+		"-NoLogo", "-NoProfile", "-NonInteractive", "-InputFormat", "None", "-OutputFormat", "Text", "-ExecutionPolicy", "Bypass", "-Command", script)
+	cmd.Err = errors.Join(cmd.Err, err)
+	// Strip PSMODULEPATH so launching from PowerShell 7 doesn't break Windows PowerShell 5.1 modules.
+	cmd.Env = stripPSModulePath(os.Environ())
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
+	return cmd
+}
+
+func windowsSubnetOverlap(subnet string) string {
+	if subnet == "" {
+		return ""
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	var prefixes []netip.Prefix
+	for _, iface := range ifaces {
+		if strings.HasPrefix(iface.Name, "vEthernet (runherd)") {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			ipNet, ok := addr.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			if ip, ok := netip.AddrFromSlice(ipNet.IP.To4()); ok {
+				ones, _ := ipNet.Mask.Size()
+				prefixes = append(prefixes, netip.PrefixFrom(ip, ones).Masked())
+			}
+		}
+	}
+	return checkSubnetOverlap(subnet, prefixes)
+}
+
+func checkPreflightVirt(ctx context.Context, cfg config.Agent, env preflightEnv) ([]preflightCheck, []api.Platform) {
+	if env.arch != api.X64 {
+		return evaluateWindowsFacts(windowsFacts{}, env)
+	}
 	pCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(pCtx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", windowsProbeScript)
-	out, err := cmd.Output()
+	out, err := windowsPowerShellCmd(pCtx, windowsProbeScript).Output()
 	if err != nil {
-		return evaluateWindowsFacts(windowsFacts{ProbeErr: err.Error()})
+		return evaluateWindowsFacts(windowsFacts{ProbeErr: err.Error()}, env)
 	}
 	var f windowsFacts
 	if err := json.Unmarshal([]byte(strings.TrimSpace(string(out))), &f); err != nil {
-		return evaluateWindowsFacts(windowsFacts{ProbeErr: err.Error()})
+		return evaluateWindowsFacts(windowsFacts{ProbeErr: err.Error()}, env)
 	}
-	return evaluateWindowsFacts(f)
+	f.Subnet = cfg.Network.Subnet
+	f.OverlapAddr = windowsSubnetOverlap(cfg.Network.Subnet)
+	return evaluateWindowsFacts(f, env)
 }

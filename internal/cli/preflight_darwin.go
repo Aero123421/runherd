@@ -20,22 +20,16 @@ import (
 )
 
 func checkPreflightPrivilege(ctx context.Context, mode string) []preflightCheck {
-	domain := fmt.Sprintf("gui/%d", os.Getuid())
+	euid := os.Geteuid()
+	uid := os.Getuid()
+	if euid == 0 {
+		return []preflightCheck{evaluateMacOSPrivilege(euid, uid, nil, mode)}
+	}
+	domain := fmt.Sprintf("gui/%d", uid)
 	cCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if err := exec.CommandContext(cCtx, "launchctl", "print", domain).Run(); err != nil {
-		return []preflightCheck{{
-			Check:   "GUI session",
-			Status:  statusWarn,
-			Problem: "not logged in at the screen of this Mac (SSH alone is not enough)",
-			Hint:    hostPrivilegeHint("darwin", preflightCommandHint(mode)),
-		}}
-	}
-	return []preflightCheck{{
-		Check:  "GUI session",
-		Status: statusOK,
-		Detail: "logged in (" + domain + ")",
-	}}
+	err := exec.CommandContext(cCtx, "launchctl", "print", domain).Run()
+	return []preflightCheck{evaluateMacOSPrivilege(euid, uid, err, mode)}
 }
 
 func lookMacTool(name string) (string, bool) {
@@ -63,23 +57,27 @@ func macToolVersion(ctx context.Context, path string) string {
 }
 
 func macSoftnetRoot(ctx context.Context, path string) bool {
+	isSetuidRoot := false
 	if st, err := os.Stat(path); err == nil && st.Mode()&fs.ModeSetuid != 0 {
 		if owner, ok := st.Sys().(*syscall.Stat_t); ok && owner.Uid == 0 {
-			return true
+			isSetuidRoot = true
 		}
 	}
-	cCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	return exec.CommandContext(cCtx, "sudo", "--non-interactive", path, "--help").Run() == nil
+	return checkMacSoftnetRoot(os.Geteuid(), isSetuidRoot, func() bool {
+		cCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		return exec.CommandContext(cCtx, "sudo", "--non-interactive", path, "--help").Run() == nil
+	})
 }
 
 func checkPreflightVirt(ctx context.Context, cfg config.Agent, _ preflightEnv) ([]preflightCheck, []api.Platform) {
 	arm64, _ := unix.SysctlUint32("hw.optional.arm64")
 	macOSVer, _ := unix.Sysctl("kern.osproductversion")
 	f := macOSFacts{
-		appleSilicon: arm64 == 1,
-		macOS:        macOSVer,
-		unprotected:  cfg.Network.Unprotected,
+		appleSilicon:  arm64 == 1,
+		macOS:         macOSVer,
+		runningAsRoot: os.Geteuid() == 0,
+		unprotected:   cfg.Network.Unprotected,
 	}
 	if p, ok := lookMacTool("tart"); ok {
 		f.tart = macToolVersion(ctx, p)

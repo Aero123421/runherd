@@ -159,15 +159,41 @@ func checkPreflightVirt(ctx context.Context, cfg config.Agent, env preflightEnv)
 		for _, p := range linuxFirmwarePaths {
 			realPath, err := filepath.EvalSymlinks(p)
 			if err != nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					f.firmwareErr = err
+				}
 				continue
 			}
-			st, err := os.Stat(realPath)
-			if err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
+			realPath, err = filepath.Abs(realPath)
+			if err != nil {
+				f.firmwareErr = err
+				continue
+			}
+			file, err := os.Open(realPath)
+			if err != nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					f.firmwareErr = err
+				}
+				continue
+			}
+			st, err := file.Stat()
+			_ = file.Close()
+			if err != nil {
+				f.firmwareErr = err
+				continue
+			}
+			if !st.Mode().IsRegular() || st.Size() == 0 {
 				continue
 			}
 			if st.Mode().Perm()&0o004 == 0 {
 				f.firmwareErr = fmt.Errorf("%s is not world-readable (mode %04o)", realPath, st.Mode().Perm())
 				continue
+			}
+			if isRoot {
+				if err := checkFirmwareTraversal(realPath); err != nil {
+					f.firmwareErr = err
+					continue
+				}
 			}
 			f.firmwarePath = realPath
 			break
@@ -182,33 +208,15 @@ func checkPreflightVirt(ctx context.Context, cfg config.Agent, env preflightEnv)
 	}
 
 	// nftables binary and (when root) read-only rule obstacle check.
-	if p, err := exec.LookPath("nft"); err == nil {
+	if p := lookNFT(exec.LookPath, os.Stat); p != "" {
 		f.nftPath = p
 		if isRoot {
-			n, nerr := netiso.New(cfg.Network, filepath.Join(cfg.VMDir, "reach.json"), slog.New(slog.DiscardHandler))
-			if nerr == nil {
-				if cerr := n.Check(); cerr != nil {
-					// Keep only nft/firewall-related lines here; tun/ip_forward/arp_ignore/subnet
-					// are reported as their own checks below.
-					var nftLines []string
-					for line := range strings.Lines(cerr.Error()) {
-						line = strings.TrimSpace(line)
-						if line == "" {
-							continue
-						}
-						if strings.Contains(line, "/dev/net/tun") ||
-							strings.Contains(line, "ip_forward") ||
-							strings.Contains(line, "arp_ignore") ||
-							strings.Contains(line, "network.subnet") {
-							continue
-						}
-						if strings.Contains(line, "nft") || strings.Contains(line, "firewall") || strings.Contains(line, "chain") || strings.Contains(line, "table") {
-							nftLines = append(nftLines, line)
-						}
-					}
-					if len(nftLines) > 0 {
-						f.nftObstacleErr = errors.New(strings.Join(nftLines, "; "))
-					}
+			if _, err := exec.LookPath("nft"); err != nil {
+				f.nftNotInPath = true
+			} else {
+				n, nerr := netiso.New(cfg.Network, "", slog.New(slog.DiscardHandler))
+				if nerr == nil {
+					f.nftObstacleErr = filterNetisoNFTErrors(n.Check())
 				}
 			}
 		}

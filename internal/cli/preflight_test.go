@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Aero123421/runherd/internal/api"
 	"github.com/Aero123421/runherd/internal/config"
@@ -169,6 +170,105 @@ func TestEvaluateLinuxFacts(t *testing.T) {
 			t.Fatalf("checks = %+v", checks)
 		}
 	})
+
+	t.Run("root nft found outside PATH warns instead of ok", func(t *testing.T) {
+		f := goodLinux
+		f.nftNotInPath = true
+		checks, _ := evaluateLinuxFacts(f, ubuntuEnv)
+		if !findCheck(checks, "nftables", statusWarn, "/usr/sbin") {
+			t.Fatalf("checks = %+v", checks)
+		}
+	})
+}
+
+type fakeFileInfo struct {
+	mode fs.FileMode
+}
+
+func (f fakeFileInfo) Name() string       { return "nft" }
+func (f fakeFileInfo) Size() int64        { return 0 }
+func (f fakeFileInfo) Mode() fs.FileMode  { return f.mode }
+func (f fakeFileInfo) ModTime() time.Time { return time.Time{} }
+func (f fakeFileInfo) IsDir() bool        { return f.mode.IsDir() }
+func (f fakeFileInfo) Sys() any           { return nil }
+
+func TestLookNFTAndFilterNetisoErrors(t *testing.T) {
+	noPath := func(string) (string, error) { return "", errors.New("not found") }
+
+	t.Run("prefers PATH", func(t *testing.T) {
+		got := lookNFT(func(string) (string, error) { return "/custom/nft", nil }, func(string) (os.FileInfo, error) {
+			t.Fatal("stat should not be called when LookPath succeeds")
+			return nil, nil
+		})
+		if got != "/custom/nft" {
+			t.Fatalf("got %q", got)
+		}
+	})
+
+	t.Run("finds /usr/sbin/nft when missing from PATH", func(t *testing.T) {
+		got := lookNFT(noPath, func(p string) (os.FileInfo, error) {
+			if p == "/usr/sbin/nft" {
+				return fakeFileInfo{mode: 0o755}, nil
+			}
+			return nil, os.ErrNotExist
+		})
+		if got != "/usr/sbin/nft" {
+			t.Fatalf("got %q", got)
+		}
+	})
+
+	t.Run("skips directories and non-executable files then falls back to /sbin/nft", func(t *testing.T) {
+		got := lookNFT(noPath, func(p string) (os.FileInfo, error) {
+			switch p {
+			case "/usr/sbin/nft":
+				return fakeFileInfo{mode: 0o644}, nil
+			case "/sbin/nft":
+				return fakeFileInfo{mode: 0o755}, nil
+			default:
+				return nil, os.ErrNotExist
+			}
+		})
+		if got != "/sbin/nft" {
+			t.Fatalf("got %q", got)
+		}
+	})
+
+	t.Run("filterNetisoNFTErrors drops separate checks and keeps unexpected errors", func(t *testing.T) {
+		err := errors.New(strings.Join([]string{
+			"/dev/net/tun is missing, load the kernel module with: modprobe tun",
+			"this machine does not forward the traffic (ip_forward)",
+			"this machine does not answer guests (arp_ignore)",
+			"set network.subnet in agent.yaml",
+			"unexpected kernel netlink error",
+			"default drop policy in inet filter",
+		}, "\n"))
+		got := filterNetisoNFTErrors(err)
+		if got == nil {
+			t.Fatal("expected filtered error")
+		}
+		if got.Error() != "unexpected kernel netlink error; default drop policy in inet filter" {
+			t.Fatalf("got %q", got.Error())
+		}
+		if filterNetisoNFTErrors(errors.New("/dev/net/tun is missing")) != nil {
+			t.Fatal("expected nil when only separately reported lines exist")
+		}
+	})
+
+	t.Run("checkFirmwareTraversal catches non-traversable parent", func(t *testing.T) {
+		dir := t.TempDir()
+		sub := filepath.Join(dir, "restricted")
+		if err := os.Mkdir(sub, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		fw := filepath.Join(sub, "QEMU_EFI.fd")
+		if err := os.WriteFile(fw, []byte("fw"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		err := checkFirmwareTraversal(fw)
+		if err == nil || !strings.Contains(err.Error(), "not traversable") {
+			t.Fatalf("err = %v", err)
+		}
+	})
 }
 
 func TestEvaluateMacOSFacts(t *testing.T) {
@@ -201,6 +301,7 @@ func TestEvaluateMacOSFacts(t *testing.T) {
 		{"missing softnet unprotected", func(f *macOSFacts) { f.softnet = ""; f.unprotected = true }, "Softnet", statusWarn, "brew install openai/tools/softnet"},
 		{"old softnet", func(f *macOSFacts) { f.softnet = "0.24.0" }, "Softnet", statusFail, "brew upgrade openai/tools/softnet"},
 		{"non-root softnet", func(f *macOSFacts) { f.softnetRoot = false }, "Softnet", statusFail, "sudo chown root '/opt/homebrew/bin/softnet'"},
+		{"non-root softnet running as root", func(f *macOSFacts) { f.softnetRoot = false; f.runningAsRoot = true }, "Softnet", statusFail, "without sudo"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -212,9 +313,48 @@ func TestEvaluateMacOSFacts(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("macos privilege rejects sudo", func(t *testing.T) {
+		got := evaluateMacOSPrivilege(0, 0, errors.New("exit 113"), "setup")
+		if got.Status != statusFail || !strings.Contains(got.Problem, "call this without sudo") || !strings.Contains(got.Hint, "without sudo") {
+			t.Fatalf("got %+v", got)
+		}
+		warn := evaluateMacOSPrivilege(501, 501, errors.New("exit 113"), "setup")
+		if warn.Status != statusWarn || !strings.Contains(warn.Problem, "not logged in") {
+			t.Fatalf("got %+v", warn)
+		}
+		ok := evaluateMacOSPrivilege(501, 501, nil, "setup")
+		if ok.Status != statusOK || ok.Detail != "logged in (gui/501)" {
+			t.Fatalf("got %+v", ok)
+		}
+	})
+
+	t.Run("macos softnet skips sudo check under root", func(t *testing.T) {
+		if checkMacSoftnetRoot(0, false, func() bool {
+			t.Fatal("sudo fallback must not run as root")
+			return true
+		}) {
+			t.Fatal("expected false under root without setuid")
+		}
+		if !checkMacSoftnetRoot(0, true, func() bool {
+			t.Fatal("sudo fallback not needed for setuid root")
+			return false
+		}) {
+			t.Fatal("expected true for setuid root binary")
+		}
+		called := false
+		if !checkMacSoftnetRoot(501, false, func() bool {
+			called = true
+			return true
+		}) || !called {
+			t.Fatal("expected sudo fallback to run for non-root")
+		}
+	})
 }
 
 func TestEvaluateWindowsFacts(t *testing.T) {
+	winX64 := preflightEnv{goos: "windows", arch: api.X64}
+	winARM64 := preflightEnv{goos: "windows", arch: api.ARM64}
 	good := windowsFacts{
 		Administrator: true,
 		Service:       "Running",
@@ -223,10 +363,56 @@ func TestEvaluateWindowsFacts(t *testing.T) {
 		Firmware:      true,
 	}
 
-	checks, guests := evaluateWindowsFacts(good)
+	checks, guests := evaluateWindowsFacts(good, winX64)
 	if len(guests) != 2 || !findCheck(checks, "Hyper-V", statusOK, "") {
 		t.Fatalf("good windows failed: guests=%+v checks=%+v", guests, checks)
 	}
+
+	t.Run("arm64 fails cleanly", func(t *testing.T) {
+		got, g := evaluateWindowsFacts(good, winARM64)
+		if len(g) != 0 || !findCheck(got, "architecture", statusFail, "server-only") {
+			t.Fatalf("got checks=%+v guests=%+v", got, g)
+		}
+	})
+
+	t.Run("subnet overlap and NetNat checks", func(t *testing.T) {
+		f := good
+		f.Subnet = "10.213.0.0/16"
+		f.OverlapAddr = "10.213.1.0/24"
+		f.Nats = []windowsNAT{{Name: "other-nat", Prefix: "192.168.50.0/24"}}
+		got, _ := evaluateWindowsFacts(f, winX64)
+		if !findCheck(got, "guest subnet", statusFail, "network.subnet") || !findCheck(got, "NAT network", statusFail, "Remove-NetNat -Name \"other-nat\"") {
+			t.Fatalf("got %+v", got)
+		}
+
+		f.OverlapAddr = ""
+		f.Nats = []windowsNAT{{Name: "wide-nat", Prefix: "10.213.0.0/16"}}
+		got, _ = evaluateWindowsFacts(f, winX64)
+		if !findCheck(got, "guest subnet", statusOK, "") || findStatus(got, statusFail) {
+			t.Fatalf("expected covering NAT to pass, got %+v", got)
+		}
+
+		f.Nats = []windowsNAT{{Name: "runherd", Prefix: "192.168.100.0/24"}}
+		got, _ = evaluateWindowsFacts(f, winX64)
+		if findStatus(got, statusFail) {
+			t.Fatalf("expected runherd NAT not to conflict, got %+v", got)
+		}
+
+		f.Nats = nil
+		f.NatErr = "module unavailable"
+		got, _ = evaluateWindowsFacts(f, winX64)
+		if !findCheck(got, "NAT network", statusWarn, "") {
+			t.Fatalf("expected NAT warning, got %+v", got)
+		}
+	})
+
+	t.Run("stripPSModulePath removes case-insensitively", func(t *testing.T) {
+		in := []string{"PATH=C:\\Windows", "PSModulePath=C:\\pwsh\\Modules", "psmodulepath=other", "SYSTEMROOT=C:\\Windows"}
+		got := stripPSModulePath(in)
+		if !slices.Equal(got, []string{"PATH=C:\\Windows", "SYSTEMROOT=C:\\Windows"}) {
+			t.Fatalf("got %v", got)
+		}
+	})
 
 	cases := []struct {
 		name    string
@@ -247,7 +433,7 @@ func TestEvaluateWindowsFacts(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, _ := evaluateWindowsFacts(tc.f)
+			got, _ := evaluateWindowsFacts(tc.f, winX64)
 			if len(got) != 1 || got[0].Status != statusFail ||
 				!strings.Contains(strings.ToLower(got[0].Problem), strings.ToLower(tc.wantMsg)) ||
 				!strings.Contains(got[0].Hint, tc.hint) {
@@ -404,6 +590,130 @@ func TestSetupAndJoinPreflight(t *testing.T) {
 		}
 		if !rep.OK || rep.Warnings != 1 || !findCheck(rep.Checks, "configuration", statusWarn, "sudo") {
 			t.Fatalf("unexpected report: %+v", rep)
+		}
+	})
+
+	t.Run("service path permission denied is warning not fail", func(t *testing.T) {
+		deps := baseDeps(t)
+		deps.checkServicePath = func(string, config.Agent) error {
+			return fmt.Errorf("agent.yaml: %w", &os.PathError{Op: "open", Path: "/var/lib/runherd/agent", Err: fs.ErrPermission})
+		}
+		var out strings.Builder
+		c := &cli{out: &out, json: true}
+		if err := c.runJoinPreflight(t.Context(), share{}, deps); err != nil {
+			t.Fatalf("permission denied on service path should warn, not fail: %v", err)
+		}
+		var rep preflightReport
+		if err := json.Unmarshal([]byte(out.String()), &rep); err != nil {
+			t.Fatal(err)
+		}
+		if !rep.OK || rep.Problems != 0 || !findCheck(rep.Checks, "service paths", statusWarn, "sudo") {
+			t.Fatalf("unexpected report: %+v", rep)
+		}
+	})
+
+	t.Run("service path non-permission error still fails", func(t *testing.T) {
+		deps := baseDeps(t)
+		deps.checkServicePath = func(string, config.Agent) error {
+			return errors.New("data_dir must be an absolute path")
+		}
+		var out strings.Builder
+		c := &cli{out: &out, json: true}
+		err := c.runJoinPreflight(t.Context(), share{}, deps)
+		if err == nil {
+			t.Fatal("expected failure")
+		}
+		var rep preflightReport
+		if jerr := json.Unmarshal([]byte(out.String()), &rep); jerr != nil {
+			t.Fatal(jerr)
+		}
+		if rep.OK || !findCheck(rep.Checks, "service paths", statusFail, "agent.yaml") {
+			t.Fatalf("unexpected report: %+v", rep)
+		}
+	})
+
+	t.Run("unreadable agent.yaml uses defaults for disk and subnet checks", func(t *testing.T) {
+		deps := baseDeps(t)
+		var sawSubnet, sawVMDir string
+		deps.previewAgent = func(string) (config.Agent, bool, error) {
+			return config.Agent{}, true, fs.ErrPermission
+		}
+		deps.checkServicePath = func(string, config.Agent) error {
+			t.Fatal("checkServicePath must not run when agent.yaml cannot be read")
+			return nil
+		}
+		deps.checkVirt = func(_ context.Context, cfg config.Agent, _ preflightEnv) ([]preflightCheck, []api.Platform) {
+			sawSubnet = cfg.Network.Subnet
+			return []preflightCheck{{Check: "guest subnet", Status: statusOK, Detail: cfg.Network.Subnet + " does not overlap local interfaces"}},
+				[]api.Platform{{OS: api.Linux, Arch: api.X64}}
+		}
+		deps.space = func(dir string) (hostinfo.Disk, error) {
+			sawVMDir = dir
+			return hostinfo.Disk{Total: 500 << 30, Free: 200 << 30}, nil
+		}
+		var out strings.Builder
+		c := &cli{out: &out, json: true}
+		if err := c.runJoinPreflight(t.Context(), share{}, deps); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if sawSubnet == "" || sawVMDir == "" {
+			t.Fatalf("expected default subnet and vm_dir to be checked, got subnet=%q vmDir=%q", sawSubnet, sawVMDir)
+		}
+		var rep preflightReport
+		if err := json.Unmarshal([]byte(out.String()), &rep); err != nil {
+			t.Fatal(err)
+		}
+		if !rep.OK || !findCheck(rep.Checks, "configuration", statusWarn, "sudo") {
+			t.Fatalf("unexpected report: %+v", rep)
+		}
+		var sawDiskNote, sawSubnetNote bool
+		for _, ch := range rep.Checks {
+			if ch.Check == "disk space" && ch.Status == statusOK && strings.Contains(ch.Detail, "assumed default path") {
+				sawDiskNote = true
+			}
+			if ch.Check == "guest subnet" && ch.Status == statusOK && strings.Contains(ch.Detail, "assumed default subnet") {
+				sawSubnetNote = true
+			}
+		}
+		if !sawDiskNote || !sawSubnetNote {
+			t.Fatalf("expected assumed default notes in checks: %+v", rep.Checks)
+		}
+	})
+
+	t.Run("agent disk permission denied warns with sudo hint", func(t *testing.T) {
+		deps := baseDeps(t)
+		deps.space = func(string) (hostinfo.Disk, error) { return hostinfo.Disk{}, fs.ErrPermission }
+		var out strings.Builder
+		c := &cli{out: &out, json: true}
+		if err := c.runJoinPreflight(t.Context(), share{}, deps); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		var rep preflightReport
+		if err := json.Unmarshal([]byte(out.String()), &rep); err != nil {
+			t.Fatal(err)
+		}
+		if !rep.OK || !findCheck(rep.Checks, "disk space", statusWarn, "sudo") {
+			t.Fatalf("unexpected report: %+v", rep)
+		}
+	})
+
+	t.Run("invalid agent.yaml explicitly skips disk space", func(t *testing.T) {
+		deps := baseDeps(t)
+		deps.previewAgent = func(string) (config.Agent, bool, error) {
+			return config.Agent{}, true, errors.New("bad yaml")
+		}
+		var out strings.Builder
+		c := &cli{out: &out, json: true}
+		err := c.runJoinPreflight(t.Context(), share{}, deps)
+		if err == nil {
+			t.Fatal("expected failure")
+		}
+		var rep preflightReport
+		if jerr := json.Unmarshal([]byte(out.String()), &rep); jerr != nil {
+			t.Fatal(jerr)
+		}
+		if !findCheck(rep.Checks, "disk space", statusSkip, "") {
+			t.Fatalf("expected explicit disk skip check: %+v", rep.Checks)
 		}
 	})
 

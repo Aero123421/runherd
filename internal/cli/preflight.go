@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -309,12 +310,16 @@ func (c *cli) runPreflight(ctx context.Context, mode string, checkServer, checkA
 			}
 			rep.add(preflightCheck{Section: section, Check: "configuration", Status: statusOK, Detail: detail})
 			if disk, derr := deps.space(serverCfg.DataDir); derr != nil {
-				rep.add(preflightCheck{
+				pc := preflightCheck{
 					Section: section,
 					Check:   "disk space",
 					Status:  statusWarn,
 					Problem: fmt.Sprintf("cannot inspect free space for %s: %v", serverCfg.DataDir, derr),
-				})
+				}
+				if errors.Is(derr, fs.ErrPermission) {
+					pc.Hint = hostPrivilegeHint(deps.goos, preflightCommandHint(mode))
+				}
+				rep.add(pc)
 			} else {
 				if !checkAgent {
 					rep.DiskFree = disk.Free
@@ -355,13 +360,18 @@ func (c *cli) runPreflight(ctx context.Context, mode string, checkServer, checkA
 			}
 		}
 		agentCfg, exists, err := deps.previewAgent(deps.agentConfigFile)
+		assumedAgentDefaults := false
 		switch {
 		case errors.Is(err, fs.ErrPermission):
+			assumedAgentDefaults = true
+			if agentCfg.VMDir == "" || (deps.goos != "darwin" && agentCfg.Network.Subnet == "") {
+				agentCfg = defaultAgentForPreflight(agentCfg, deps.goos)
+			}
 			rep.add(preflightCheck{
 				Section: section,
 				Check:   "configuration",
 				Status:  statusWarn,
-				Problem: fmt.Sprintf("cannot read %s: permission denied", deps.agentConfigFile),
+				Problem: fmt.Sprintf("cannot read %s: permission denied (assuming defaults for disk and subnet checks)", deps.agentConfigFile),
 				Hint:    hostPrivilegeHint(deps.goos, preflightCommandHint(mode)),
 			})
 		case err != nil:
@@ -379,13 +389,23 @@ func (c *cli) runPreflight(ctx context.Context, mode string, checkServer, checkA
 			}
 			rep.add(preflightCheck{Section: section, Check: "configuration", Status: statusOK, Detail: detail})
 			if err := deps.checkServicePath(deps.agentConfigFile, agentCfg); err != nil {
-				rep.add(preflightCheck{
-					Section: section,
-					Check:   "service paths",
-					Status:  statusFail,
-					Problem: err.Error(),
-					Hint:    fmt.Sprintf("Set absolute, non-system paths for data_dir, vm_dir, cache.tiers and log.file in %s.", deps.agentConfigFile),
-				})
+				if errors.Is(err, fs.ErrPermission) {
+					rep.add(preflightCheck{
+						Section: section,
+						Check:   "service paths",
+						Status:  statusWarn,
+						Problem: fmt.Sprintf("cannot inspect existing service paths: %v", err),
+						Hint:    hostPrivilegeHint(deps.goos, preflightCommandHint(mode)),
+					})
+				} else {
+					rep.add(preflightCheck{
+						Section: section,
+						Check:   "service paths",
+						Status:  statusFail,
+						Problem: err.Error(),
+						Hint:    fmt.Sprintf("Set absolute, non-system paths for data_dir, vm_dir, cache.tiers and log.file in %s.", deps.agentConfigFile),
+					})
+				}
 			} else if deps.goos == "linux" {
 				rep.add(preflightCheck{
 					Section: section,
@@ -399,6 +419,13 @@ func (c *cli) runPreflight(ctx context.Context, mode string, checkServer, checkA
 		virtChecks, guests := deps.checkVirt(ctx, agentCfg, env)
 		for _, pc := range virtChecks {
 			pc.Section = section
+			if assumedAgentDefaults && pc.Check == "guest subnet" {
+				if pc.Status == statusOK {
+					pc.Detail += " (assumed default subnet)"
+				} else if pc.Problem != "" {
+					pc.Problem += " (assumed default subnet)"
+				}
+			}
 			rep.add(pc)
 		}
 
@@ -406,18 +433,37 @@ func (c *cli) runPreflight(ctx context.Context, mode string, checkServer, checkA
 		haveDisk := false
 		if agentCfg.VMDir != "" {
 			if d, derr := deps.space(agentCfg.VMDir); derr != nil {
-				rep.add(preflightCheck{
+				pc := preflightCheck{
 					Section: section,
 					Check:   "disk space",
 					Status:  statusWarn,
 					Problem: fmt.Sprintf("cannot inspect free space for %s: %v", agentCfg.VMDir, derr),
-				})
+				}
+				if errors.Is(derr, fs.ErrPermission) {
+					pc.Hint = hostPrivilegeHint(deps.goos, preflightCommandHint(mode))
+				}
+				rep.add(pc)
 			} else {
 				disk = d
 				haveDisk = true
 				rep.DiskFree = d.Free
-				rep.add(evaluateAgentDisk(section, deps.goos, agentCfg.VMDir, d))
+				dc := evaluateAgentDisk(section, deps.goos, agentCfg.VMDir, d)
+				if assumedAgentDefaults {
+					if dc.Status == statusOK {
+						dc.Detail += " (assumed default path)"
+					} else if dc.Problem != "" {
+						dc.Problem += " (assumed default path)"
+					}
+				}
+				rep.add(dc)
 			}
+		} else {
+			rep.add(preflightCheck{
+				Section: section,
+				Check:   "disk space",
+				Status:  statusSkip,
+				Detail:  "skipped (agent configuration could not be loaded)",
+			})
 		}
 
 		if infoErr != nil {
@@ -781,6 +827,7 @@ type linuxFacts struct {
 	firmwareErr      error
 	pidfdErr         error
 	nftPath          string
+	nftNotInPath     bool
 	nftObstacleErr   error
 	tunExists        bool
 	tunNeedRoot      bool
@@ -993,6 +1040,13 @@ func evaluateLinuxFacts(f linuxFacts, env preflightEnv) ([]preflightCheck, []api
 			Problem: f.nftObstacleErr.Error(),
 			Hint:    "Adjust conflicting firewall rules or ensure nft works as root.",
 		})
+	case f.nftNotInPath && f.isRoot:
+		checks = append(checks, preflightCheck{
+			Check:   "nftables",
+			Status:  statusWarn,
+			Problem: fmt.Sprintf("%s is installed, but not in PATH to inspect firewall rules", f.nftPath),
+			Hint:    fmt.Sprintf("Ensure %s is in PATH when inspecting firewall rules.", filepath.Dir(f.nftPath)),
+		})
 	case !f.isRoot:
 		checks = append(checks, preflightCheck{
 			Check:   "nftables",
@@ -1106,13 +1160,48 @@ func evaluateLinuxFacts(f linuxFacts, env preflightEnv) ([]preflightCheck, []api
 }
 
 type macOSFacts struct {
-	appleSilicon bool
-	macOS        string
-	tart         string
-	softnet      string
-	softnetPath  string
-	softnetRoot  bool
-	unprotected  bool
+	appleSilicon  bool
+	macOS         string
+	tart          string
+	softnet       string
+	softnetPath   string
+	softnetRoot   bool
+	runningAsRoot bool
+	unprotected   bool
+}
+
+func evaluateMacOSPrivilege(euid, uid int, sessionErr error, mode string) preflightCheck {
+	if euid == 0 {
+		return preflightCheck{
+			Check:   "GUI session",
+			Status:  statusFail,
+			Problem: "on a Mac, Runherd runs as the person who is logged in: call this without sudo",
+			Hint:    fmt.Sprintf("Run `%s` without sudo.", preflightCommandHint(mode)),
+		}
+	}
+	if sessionErr != nil {
+		return preflightCheck{
+			Check:   "GUI session",
+			Status:  statusWarn,
+			Problem: "not logged in at the screen of this Mac (SSH alone is not enough)",
+			Hint:    hostPrivilegeHint("darwin", preflightCommandHint(mode)),
+		}
+	}
+	return preflightCheck{
+		Check:  "GUI session",
+		Status: statusOK,
+		Detail: fmt.Sprintf("logged in (gui/%d)", uid),
+	}
+}
+
+func checkMacSoftnetRoot(euid int, isSetuidRoot bool, checkSudo func() bool) bool {
+	if isSetuidRoot {
+		return true
+	}
+	if euid == 0 {
+		return false
+	}
+	return checkSudo != nil && checkSudo()
 }
 
 func evaluateMacOSFacts(f macOSFacts) ([]preflightCheck, []api.Platform) {
@@ -1183,11 +1272,15 @@ func evaluateMacOSFacts(f macOSFacts) ([]preflightCheck, []api.Platform) {
 		})
 	case !f.softnetRoot:
 		path := cmp.Or(f.softnetPath, "$(brew --prefix)/bin/softnet")
+		hint := fmt.Sprintf("Run `sudo chown root '%[1]s' && sudo chmod u+s '%[1]s'` (and again after updating Softnet).", path)
+		if f.runningAsRoot {
+			hint = fmt.Sprintf("Re-run without sudo to check sudoers access, or run `sudo chown root '%[1]s' && sudo chmod u+s '%[1]s'`.", path)
+		}
 		checks = append(checks, preflightCheck{
 			Check:   "Softnet",
 			Status:  softnetStatus,
 			Problem: "Softnet cannot act as root yet",
-			Hint:    fmt.Sprintf("Run `sudo chown root '%[1]s' && sudo chmod u+s '%[1]s'` (and again after updating Softnet).", path),
+			Hint:    hint,
 		})
 	default:
 		checks = append(checks, preflightCheck{Check: "Softnet", Status: statusOK, Detail: f.softnet + " (privileged)"})
@@ -1195,19 +1288,36 @@ func evaluateMacOSFacts(f macOSFacts) ([]preflightCheck, []api.Platform) {
 	return checks, []api.Platform{{OS: api.MacOS, Arch: api.ARM64}, {OS: api.Linux, Arch: api.ARM64}}
 }
 
-type windowsFacts struct {
-	Administrator bool   `json:"administrator"`
-	Server        bool   `json:"server"`
-	Home          bool   `json:"home"`
-	Service       string `json:"service"`
-	Module        bool   `json:"module"`
-	Hypervisor    bool   `json:"hypervisor"`
-	Feature       string `json:"feature"`
-	Firmware      bool   `json:"firmware"`
-	ProbeErr      string `json:"-"`
+type windowsNAT struct {
+	Name   string `json:"name"`
+	Prefix string `json:"prefix"`
 }
 
-func evaluateWindowsFacts(f windowsFacts) ([]preflightCheck, []api.Platform) {
+type windowsFacts struct {
+	Administrator bool         `json:"administrator"`
+	Server        bool         `json:"server"`
+	Home          bool         `json:"home"`
+	Service       string       `json:"service"`
+	Module        bool         `json:"module"`
+	Hypervisor    bool         `json:"hypervisor"`
+	Feature       string       `json:"feature"`
+	Firmware      bool         `json:"firmware"`
+	Nats          []windowsNAT `json:"nats"`
+	NatErr        string       `json:"nat_error"`
+	Subnet        string       `json:"-"`
+	OverlapAddr   string       `json:"-"`
+	ProbeErr      string       `json:"-"`
+}
+
+func evaluateWindowsFacts(f windowsFacts, env preflightEnv) ([]preflightCheck, []api.Platform) {
+	if env.arch != api.X64 {
+		return []preflightCheck{{
+			Check:   "architecture",
+			Status:  statusFail,
+			Problem: fmt.Sprintf("Windows %s cannot run Runherd jobs yet (Windows x64 is required)", env.arch),
+			Hint:    "Use a Windows x64 machine to run jobs, or run `runherd setup --server-only`.",
+		}}, nil
+	}
 	guests := []api.Platform{{OS: api.Windows, Arch: api.X64}, {OS: api.Linux, Arch: api.X64}}
 	if f.ProbeErr != "" {
 		return []preflightCheck{{
@@ -1221,67 +1331,210 @@ func evaluateWindowsFacts(f windowsFacts) ([]preflightCheck, []api.Platform) {
 	if f.Server {
 		installCmd = "Install-WindowsFeature -Name Hyper-V -IncludeManagementTools"
 	}
+	var hyperV preflightCheck
 	switch {
 	case f.Service == "" && f.Home:
-		return []preflightCheck{{
+		hyperV = preflightCheck{
 			Check:   "Hyper-V",
 			Status:  statusFail,
 			Problem: "Windows Home does not include Hyper-V",
 			Hint:    "Use Windows Pro, Enterprise, Education or Windows Server to run jobs, or use `runherd setup --server-only`.",
-		}}, guests
+		}
 	case f.Feature == "EnablePending":
-		return []preflightCheck{{
+		hyperV = preflightCheck{
 			Check:   "Hyper-V",
 			Status:  statusFail,
 			Problem: "Hyper-V is enabled, but a restart is required before it becomes active",
 			Hint:    "Restart this machine, then run the check again.",
-		}}, guests
+		}
 	case f.Feature == "Disabled" || f.Feature == "DisabledWithPayloadRemoved":
-		return []preflightCheck{{
+		hyperV = preflightCheck{
 			Check:   "Hyper-V",
 			Status:  statusFail,
 			Problem: "Hyper-V is disabled on this machine",
 			Hint:    fmt.Sprintf("Run `%s` in an elevated PowerShell prompt, then restart this machine.", installCmd),
-		}}, guests
+		}
 	case f.Service == "" || !f.Module:
 		hint := fmt.Sprintf("Run `%s` in an elevated PowerShell prompt, then restart this machine.", installCmd)
 		if !f.Administrator && f.Feature == "" {
 			hint = fmt.Sprintf("Run this check in an elevated PowerShell prompt to check for a pending reboot, or install Hyper-V with `%s` and restart this machine.", installCmd)
 		}
-		return []preflightCheck{{
+		hyperV = preflightCheck{
 			Check:   "Hyper-V",
 			Status:  statusFail,
 			Problem: "Hyper-V is missing or not completely installed",
 			Hint:    hint,
-		}}, guests
+		}
 	case !f.Hypervisor && !f.Firmware:
-		return []preflightCheck{{
+		hyperV = preflightCheck{
 			Check:   "Hyper-V",
 			Status:  statusFail,
 			Problem: "hardware virtualization is turned off in firmware",
 			Hint:    "Enable Intel VT-x, AMD-V or SVM in BIOS/UEFI settings (or nested virtualization if this machine is a VM).",
-		}}, guests
+		}
 	case !f.Hypervisor:
-		return []preflightCheck{{
+		hyperV = preflightCheck{
 			Check:   "Hyper-V",
 			Status:  statusFail,
 			Problem: "Hyper-V is installed, but its hypervisor is not running",
 			Hint:    "Run `bcdedit /set hypervisorlaunchtype auto` in an elevated PowerShell prompt, then restart this machine.",
-		}}, guests
+		}
 	case f.Service != "Running":
-		return []preflightCheck{{
+		hyperV = preflightCheck{
 			Check:   "Hyper-V",
 			Status:  statusFail,
 			Problem: fmt.Sprintf("the Hyper-V service (vmms) is not running (state: %s)", cmp.Or(f.Service, "unknown")),
 			Hint:    "Run `Start-Service vmms` in an elevated PowerShell prompt.",
-		}}, guests
+		}
 	default:
-		return []preflightCheck{{
+		hyperV = preflightCheck{
 			Check:  "Hyper-V",
 			Status: statusOK,
 			Detail: "installed and running (vmms running)",
-		}}, guests
+		}
 	}
+	checks := []preflightCheck{hyperV}
+	if f.OverlapAddr != "" {
+		checks = append(checks, preflightCheck{
+			Check:   "guest subnet",
+			Status:  statusFail,
+			Problem: fmt.Sprintf("this machine has address %s, which overlaps guest subnet %s", f.OverlapAddr, f.Subnet),
+			Hint:    "Set network.subnet in agent.yaml to an unused private network, such as 192.168.213.0/24.",
+		})
+	} else if f.Subnet != "" {
+		checks = append(checks, preflightCheck{
+			Check:  "guest subnet",
+			Status: statusOK,
+			Detail: f.Subnet + " does not overlap local interfaces",
+		})
+	}
+	if f.NatErr != "" {
+		checks = append(checks, preflightCheck{
+			Check:   "NAT network",
+			Status:  statusWarn,
+			Problem: "could not inspect existing Windows NAT networks: " + f.NatErr,
+		})
+	} else if f.Subnet != "" && len(f.Nats) > 0 {
+		if c, ok := evaluateWindowsNAT(f.Subnet, f.Nats); ok {
+			checks = append(checks, c)
+		}
+	}
+	return checks, guests
+}
+
+func evaluateWindowsNAT(subnetStr string, nats []windowsNAT) (preflightCheck, bool) {
+	guests, err := netip.ParsePrefix(subnetStr)
+	if err != nil {
+		return preflightCheck{}, false
+	}
+	var other *windowsNAT
+	for i := range nats {
+		n := &nats[i]
+		p, perr := netip.ParsePrefix(n.Prefix)
+		if perr == nil && p.Masked().Contains(guests.Addr()) && p.Bits() <= guests.Bits() {
+			return preflightCheck{}, false
+		}
+		if n.Name != "runherd" {
+			other = n
+		}
+	}
+	if other == nil {
+		return preflightCheck{}, false
+	}
+	return preflightCheck{
+		Check:   "NAT network",
+		Status:  statusFail,
+		Problem: fmt.Sprintf("Windows supports one NAT network and %q (%s) exists already", other.Name, other.Prefix),
+		Hint:    fmt.Sprintf("Remove it with `Remove-NetNat -Name %q`, or set network.subnet in agent.yaml to an unused part of it.", other.Name),
+	}, true
+}
+
+func stripPSModulePath(environ []string) []string {
+	out := make([]string, 0, len(environ))
+	for _, v := range environ {
+		if strings.HasPrefix(strings.ToUpper(v), "PSMODULEPATH=") {
+			continue
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+func defaultAgentForPreflight(base config.Agent, goos string) config.Agent {
+	def := base
+	if def.Name == "" {
+		def.Name = "host"
+	}
+	if err := def.Finish(); err == nil {
+		return def
+	}
+	if def.DataDir == "" {
+		def.DataDir = config.DefaultDir("agent")
+	}
+	if def.VMDir == "" {
+		def.VMDir = filepath.Join(def.DataDir, "vms")
+	}
+	if def.Network.Subnet == "" && goos != "darwin" {
+		def.Network.Subnet = "10.213.0.0/16"
+	}
+	return def
+}
+
+func lookNFT(lookPath func(string) (string, error), stat func(string) (os.FileInfo, error)) string {
+	if p, err := lookPath("nft"); err == nil {
+		return p
+	}
+	for _, cand := range []string{"/usr/sbin/nft", "/sbin/nft"} {
+		if st, err := stat(cand); err == nil && !st.IsDir() && st.Mode().Perm()&0o111 != 0 {
+			return cand
+		}
+	}
+	return ""
+}
+
+func filterNetisoNFTErrors(err error) error {
+	if err == nil {
+		return nil
+	}
+	var lines []string
+	for line := range strings.Lines(err.Error()) {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		// tun, ip_forward, arp_ignore and subnet overlap are reported separately.
+		if strings.Contains(line, "/dev/net/tun") ||
+			strings.Contains(line, "ip_forward") ||
+			strings.Contains(line, "arp_ignore") ||
+			strings.Contains(line, "network.subnet") {
+			continue
+		}
+		lines = append(lines, line)
+	}
+	if len(lines) == 0 {
+		return nil
+	}
+	return errors.New(strings.Join(lines, "; "))
+}
+
+func checkFirmwareTraversal(path string) error {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	for dir := filepath.Dir(abs); ; dir = filepath.Dir(dir) {
+		st, err := os.Stat(dir)
+		if err != nil {
+			return err
+		}
+		if st.Mode().Perm()&0o001 == 0 {
+			return fmt.Errorf("directory %s is not traversable by QEMU VM users (mode %04o)", dir, st.Mode().Perm())
+		}
+		if dir == filepath.Dir(dir) {
+			break
+		}
+	}
+	return nil
 }
 
 // hintsForError returns OS/distro-specific actionable hints matching a runtime

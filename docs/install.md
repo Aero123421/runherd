@@ -133,6 +133,10 @@ access or GitHub login required; add `--json` for scripts):
 runherd setup --check
 ```
 
+On Linux, re-run with `sudo` to also verify KVM, `/dev/vhost-net`, `/dev/net/tun`, nftables rules, and root-only
+configuration or data directories (without root, those checks report warnings instead of failing). On a Mac, run
+`--check` without `sudo`.
+
 Add `--server-only` to skip virtualization checks on a machine that will only run the server.
 
 ```bash
