@@ -152,12 +152,14 @@ func TestReadOnlyDisk(t *testing.T) {
 	s, stop := open(t, logTo(&log), ssd(bad, 100*mib), ssd(t.TempDir(), 100*mib))
 	defer stop()
 	d := add(t, s, content(1, mib))
+	s.work.Wait() // Finish the initial flush and recipe scan before injecting the error.
+	log.Reset()
 	// The file system gives up, as it does after errors of the disk.
 	check(t, unix.Mount("", bad, "", unix.MS_REMOUNT, "abort"))
-	log.Reset()
 	for i := range 5 {
 		add(t, s, content(uint64(2+i), mib))
 	}
+	s.work.Wait()
 	if n := strings.Count(log.String(), "a disk does not work any more"); n != 1 {
 		t.Errorf("logged %d times: %s", n, &log)
 	}
