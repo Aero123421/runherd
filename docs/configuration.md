@@ -20,6 +20,9 @@ GitLab's SSH tunnel and ends running GitLab jobs (see [GitLab updates](gitlab.md
 Below, a value is the default unless its comment says *example*. Sizes are written like `64GiB`, times like `90s`, `6h`
 or `14d`.
 
+Quote names, labels and other text that YAML would interpret as a number, boolean, date or null.
+For example, write `name: "123"` and `machines: {gpu: "true"}`. Leave numeric limits and boolean settings unquoted.
+
 ## Server
 
 ### Basics

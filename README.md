@@ -21,7 +21,7 @@ Runherd pauses new jobs on `office-pc` while someone is using it.
 
 ## Quick start
 
-[Runherd v0.2.0](https://github.com/Aero123421/runherd/releases/tag/v0.2.0) is an evaluation release.
+[Runherd v0.2.1](https://github.com/Aero123421/runherd/releases/tag/v0.2.1) is an evaluation release.
 Start with one Linux machine that runs both the server and the jobs. See [what we've tested](#test-coverage).
 
 ### 1. Install Runherd
@@ -138,7 +138,7 @@ When you return, the workstation stops accepting new jobs. Running jobs continue
 
 | Task | Guides |
 |---|---|
-| Install and maintain Runherd | [Downloads and verification](docs/releases/v0.2.0.md) · [Installation](docs/install.md) · [Upgrades](docs/install.md#update) · [Backups](docs/install.md#back-up-and-restore) |
+| Install and maintain Runherd | [Downloads and verification](docs/releases/v0.2.1.md) · [Installation](docs/install.md) · [Upgrades](docs/install.md#update) · [Backups](docs/install.md#back-up-and-restore) |
 | Configure jobs | [GitHub Actions](docs/github.md) · [GitLab CI](docs/gitlab.md) · [VM images](docs/images.md) · [Cache volumes on Linux](actions/cache/README.md) |
 | Plan capacity | [CPU reservations and weights](docs/cpu.md) · [GPU passthrough](docs/gpu.md) · [Usage and reference costs](docs/usage.md) |
 | Transfer data | [Parallel and delta transfers](docs/peer-transfers.md) · [Background cache replication](docs/replication.md) |

@@ -33,6 +33,11 @@ one or only in part, and empty if nothing was found.
 
 ## Good to know
 
+- For a normal archive, restore checks the requested paths, including `!` exclusions. The limits are 500,000
+  distinct entries, 16 GiB of file data and 17 GiB of decompressed tar data. Above 64 MiB, the decompressed
+  stream must also fit within 100 times the archive size. Split a larger cache into separate keys.
+- After an upgrade, a cache that mixes volumes and normal files can miss once. Its key now works across
+  runners with different temporary directories.
 - Runherd compares cache keys byte-for-byte, unlike GitHub's hosted cache which is case-insensitive.
 - `lookup-only: true` uses a metadata-only lookup on Runherd without downloading or mounting blobs or starting peer
   transfers.

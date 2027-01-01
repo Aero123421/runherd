@@ -23,7 +23,7 @@
 
 ## クイックスタート
 
-[Runherd v0.2.0](https://github.com/Aero123421/runherd/releases/tag/v0.2.0) は評価版です。
+[Runherd v0.2.1](https://github.com/Aero123421/runherd/releases/tag/v0.2.1) は評価版です。
 ここでは Linux マシン 1 台でサーバーを起動し、同じマシンでジョブを実行します。導入前に[検証状況](#検証状況)をご確認ください。
 
 ### 1. Runherd をインストールする
@@ -141,7 +141,7 @@ sudo runherd join - --shared --cpu 4 --memory 8GiB
 
 | 目的 | ガイド（英語） |
 |---|---|
-| 導入・保守 | [配布物と検証方法](docs/releases/v0.2.0.md) · [インストール](docs/install.md) · [更新](docs/install.md#update) · [バックアップ](docs/install.md#back-up-and-restore) |
+| 導入・保守 | [配布物と検証方法](docs/releases/v0.2.1.md) · [インストール](docs/install.md) · [更新](docs/install.md#update) · [バックアップ](docs/install.md#back-up-and-restore) |
 | ジョブの設定 | [GitHub Actions](docs/github.md) · [GitLab CI](docs/gitlab.md) · [VM イメージ](docs/images.md) · [Linux のキャッシュボリューム](actions/cache/README.md) |
 | マシンの使い分け | [CPU 予約と優先度](docs/cpu.md) · [GPU の割り当て](docs/gpu.md) · [利用統計と参考料金](docs/usage.md) |
 | データ転送 | [差分転送と並列取得](docs/peer-transfers.md) · [キャッシュの自動複製](docs/replication.md) |
