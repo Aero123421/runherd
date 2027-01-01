@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -126,9 +127,15 @@ func TestApps(t *testing.T) {
 	if err := ask("DELETE", "/api/v1/apps/in-file", nil, nil); !httpjson.IsCode(err, api.CodeNotFound) {
 		t.Error(err)
 	}
-	// While GitHub is away the App stays around to clean up with later.
+	// Fail scale set removal, but allow the old listener to close its
+	// session. A held session deliberately backs off for up to 40 seconds.
+	failed := make(chan struct{}, 1)
 	g.Fail(func(r *http.Request) int {
-		if r.Method == http.MethodDelete {
+		if r.Method == http.MethodDelete && strings.HasSuffix(path.Dir(r.URL.Path), "/runnerscalesets") {
+			select {
+			case failed <- struct{}{}:
+			default:
+			}
 			return http.StatusBadGateway
 		}
 		return 0
@@ -145,6 +152,7 @@ func TestApps(t *testing.T) {
 	if err := ask("POST", "/api/v1/apps", good, nil); !httpjson.IsCode(err, api.CodeConflict) || !strings.Contains(err.Error(), "still being disconnected") {
 		t.Error(err)
 	}
+	eventually(t, "the failed scale set deletion", func() bool { return len(failed) != 0 })
 	g.Fail(nil)
 	eventually(t, "the App to go", func() bool {
 		stored, err := s.db.Apps(t.Context())
