@@ -24,7 +24,76 @@ export function toAbsolute(p) {
 }
 
 function isGlobPattern(p) {
-  return /[*?[\]\\#]/.test(p)
+  return /[*?[\]{}\\#]/.test(p)
+}
+
+const MAX_BRACE_EXPANSIONS = 256
+
+function expandBraces(pattern, max = MAX_BRACE_EXPANSIONS) {
+  const results = []
+  const work = [pattern]
+  while (work.length > 0) {
+    const cur = work.pop()
+    let open = -1
+    let close = -1
+    let depth = 0
+    let commas = []
+    let escaped = false
+    for (let i = 0; i < cur.length; i++) {
+      const ch = cur[i]
+      if (escaped) {
+        escaped = false
+        continue
+      }
+      if (ch === '\\') {
+        escaped = true
+        continue
+      }
+      if (ch === '{') {
+        if (depth === 0) {
+          open = i
+          commas = []
+        }
+        depth++
+      } else if (ch === '}') {
+        if (depth === 0) return null
+        depth--
+        if (depth === 0) {
+          close = i
+          break
+        }
+      } else if (ch === ',' && depth === 1) {
+        commas.push(i)
+      }
+    }
+    if (depth !== 0) return null
+    if (open === -1) {
+      results.push(cur)
+      if (results.length > max) return null
+      continue
+    }
+    if (commas.length === 0) {
+      work.push(
+        cur.slice(0, open) +
+          '\\' +
+          cur[open] +
+          cur.slice(open + 1, close) +
+          '\\' +
+          cur[close] +
+          cur.slice(close + 1),
+      )
+      continue
+    }
+    const prefix = cur.slice(0, open)
+    const suffix = cur.slice(close + 1)
+    const cuts = [open, ...commas, close]
+    if (results.length + work.length + (cuts.length - 1) > max) return null
+    for (let k = cuts.length - 2; k >= 0; k--) {
+      const part = cur.slice(cuts[k] + 1, cuts[k + 1])
+      work.push(prefix + part + suffix)
+    }
+  }
+  return results
 }
 
 function segmentToRegex(seg) {
@@ -65,9 +134,7 @@ function segmentToRegex(seg) {
   return new RegExp(re + '$')
 }
 
-// Checks whether a glob pattern can overlap a plain path (matching it, an
-// ancestor of it, or a descendant inside it).
-function globOverlaps(plainAbs, globPattern) {
+function singleGlobOverlaps(plainAbs, globPattern) {
   const globAbs = toAbsolute(globPattern)
   const plainParsed = path.parse(plainAbs)
   const globParsed = path.parse(globAbs)
@@ -81,6 +148,15 @@ function globOverlaps(plainAbs, globPattern) {
     if (!segmentToRegex(globSegs[i]).test(plainSegs[i])) return false
   }
   return true
+}
+
+// Checks whether a glob pattern can overlap a plain path (matching it, an
+// ancestor of it, or a descendant inside it).
+function globOverlaps(plainAbs, globPattern) {
+  if (!/[{}]/.test(globPattern)) return singleGlobOverlaps(plainAbs, globPattern)
+  const expanded = expandBraces(globPattern)
+  if (!expanded) return true // fail closed on malformed or overflowing braces
+  return expanded.some(pat => singleGlobOverlaps(plainAbs, pat))
 }
 
 // Checks that p resolves strictly inside the real workspace directory and that

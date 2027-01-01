@@ -1078,14 +1078,14 @@ var require_util = __commonJS({
         }
         const port = url2.port != null ? url2.port : url2.protocol === "https:" ? 443 : 80;
         let origin = url2.origin != null ? url2.origin : `${url2.protocol || ""}//${url2.hostname || ""}:${port}`;
-        let path12 = url2.path != null ? url2.path : `${url2.pathname || ""}${url2.search || ""}`;
+        let path13 = url2.path != null ? url2.path : `${url2.pathname || ""}${url2.search || ""}`;
         if (origin[origin.length - 1] === "/") {
           origin = origin.slice(0, origin.length - 1);
         }
-        if (path12 && path12[0] !== "/") {
-          path12 = `/${path12}`;
+        if (path13 && path13[0] !== "/") {
+          path13 = `/${path13}`;
         }
-        return new URL(`${origin}${path12}`);
+        return new URL(`${origin}${path13}`);
       }
       if (!isHttpOrHttpsPrefixed(url2.origin || url2.protocol)) {
         throw new InvalidArgumentError("Invalid URL protocol: the URL must start with `http:` or `https:`.");
@@ -1536,39 +1536,39 @@ var require_diagnostics = __commonJS({
       });
       diagnosticsChannel.channel("undici:client:sendHeaders").subscribe((evt) => {
         const {
-          request: { method, path: path12, origin }
+          request: { method, path: path13, origin }
         } = evt;
-        debuglog("sending request to %s %s/%s", method, origin, path12);
+        debuglog("sending request to %s %s/%s", method, origin, path13);
       });
       diagnosticsChannel.channel("undici:request:headers").subscribe((evt) => {
         const {
-          request: { method, path: path12, origin },
+          request: { method, path: path13, origin },
           response: { statusCode }
         } = evt;
         debuglog(
           "received response to %s %s/%s - HTTP %d",
           method,
           origin,
-          path12,
+          path13,
           statusCode
         );
       });
       diagnosticsChannel.channel("undici:request:trailers").subscribe((evt) => {
         const {
-          request: { method, path: path12, origin }
+          request: { method, path: path13, origin }
         } = evt;
-        debuglog("trailers received from %s %s/%s", method, origin, path12);
+        debuglog("trailers received from %s %s/%s", method, origin, path13);
       });
       diagnosticsChannel.channel("undici:request:error").subscribe((evt) => {
         const {
-          request: { method, path: path12, origin },
+          request: { method, path: path13, origin },
           error: error2
         } = evt;
         debuglog(
           "request to %s %s/%s errored - %s",
           method,
           origin,
-          path12,
+          path13,
           error2.message
         );
       });
@@ -1617,9 +1617,9 @@ var require_diagnostics = __commonJS({
         });
         diagnosticsChannel.channel("undici:client:sendHeaders").subscribe((evt) => {
           const {
-            request: { method, path: path12, origin }
+            request: { method, path: path13, origin }
           } = evt;
-          debuglog("sending request to %s %s/%s", method, origin, path12);
+          debuglog("sending request to %s %s/%s", method, origin, path13);
         });
       }
       diagnosticsChannel.channel("undici:websocket:open").subscribe((evt) => {
@@ -1682,7 +1682,7 @@ var require_request = __commonJS({
     var kHandler = /* @__PURE__ */ Symbol("handler");
     var Request = class {
       constructor(origin, {
-        path: path12,
+        path: path13,
         method,
         body: body2,
         headers,
@@ -1697,11 +1697,11 @@ var require_request = __commonJS({
         expectContinue,
         servername
       }, handler) {
-        if (typeof path12 !== "string") {
+        if (typeof path13 !== "string") {
           throw new InvalidArgumentError("path must be a string");
-        } else if (path12[0] !== "/" && !(path12.startsWith("http://") || path12.startsWith("https://")) && method !== "CONNECT") {
+        } else if (path13[0] !== "/" && !(path13.startsWith("http://") || path13.startsWith("https://")) && method !== "CONNECT") {
           throw new InvalidArgumentError("path must be an absolute URL or start with a slash");
-        } else if (invalidPathRegex.test(path12)) {
+        } else if (invalidPathRegex.test(path13)) {
           throw new InvalidArgumentError("invalid request path");
         }
         if (typeof method !== "string") {
@@ -1767,7 +1767,7 @@ var require_request = __commonJS({
         this.completed = false;
         this.aborted = false;
         this.upgrade = upgrade || null;
-        this.path = query ? buildURL(path12, query) : path12;
+        this.path = query ? buildURL(path13, query) : path13;
         this.origin = origin;
         this.idempotent = idempotent == null ? method === "HEAD" || method === "GET" : idempotent;
         this.blocking = blocking == null ? false : blocking;
@@ -6472,7 +6472,7 @@ var require_client_h1 = __commonJS({
       return method !== "GET" && method !== "HEAD" && method !== "OPTIONS" && method !== "TRACE" && method !== "CONNECT";
     }
     function writeH1(client, request) {
-      const { method, path: path12, host, upgrade, blocking, reset } = request;
+      const { method, path: path13, host, upgrade, blocking, reset } = request;
       let { body: body2, headers, contentLength: contentLength2 } = request;
       const expectsPayload = method === "PUT" || method === "POST" || method === "PATCH" || method === "QUERY" || method === "PROPFIND" || method === "PROPPATCH";
       if (util5.isFormDataLike(body2)) {
@@ -6553,7 +6553,7 @@ var require_client_h1 = __commonJS({
       if (blocking) {
         socket[kBlocking] = true;
       }
-      let header = `${method} ${path12} HTTP/1.1\r
+      let header = `${method} ${path13} HTTP/1.1\r
 `;
       if (typeof host === "string") {
         header += `host: ${host}\r
@@ -7082,7 +7082,7 @@ var require_client_h2 = __commonJS({
     }
     function writeH2(client, request) {
       const session = client[kHTTP2Session];
-      const { method, path: path12, host, upgrade, expectContinue, signal, headers: reqHeaders } = request;
+      const { method, path: path13, host, upgrade, expectContinue, signal, headers: reqHeaders } = request;
       let { body: body2 } = request;
       if (upgrade) {
         util5.errorRequest(client, request, new Error("Upgrade not supported for H2"));
@@ -7179,7 +7179,7 @@ var require_client_h2 = __commonJS({
         });
         return true;
       }
-      headers[HTTP2_HEADER_PATH] = path12;
+      headers[HTTP2_HEADER_PATH] = path13;
       headers[HTTP2_HEADER_SCHEME] = "https";
       const expectsPayload = method === "PUT" || method === "POST" || method === "PATCH";
       if (body2 && typeof body2.read === "function") {
@@ -7532,10 +7532,10 @@ var require_redirect_handler = __commonJS({
           return this.handler.onHeaders(statusCode, headers, resume, statusText);
         }
         const { origin, pathname, search } = util5.parseURL(new URL(this.location, this.opts.origin && new URL(this.opts.path, this.opts.origin)));
-        const path12 = search ? `${pathname}${search}` : pathname;
+        const path13 = search ? `${pathname}${search}` : pathname;
         const crossOrigin = !this.opts.origin || new URL(this.opts.origin).origin !== origin;
         this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, crossOrigin);
-        this.opts.path = path12;
+        this.opts.path = path13;
         if (crossOrigin && this.opts.servername != null) {
           this.opts.servername = null;
         }
@@ -8777,10 +8777,10 @@ var require_proxy_agent = __commonJS({
         };
         const {
           origin,
-          path: path12 = "/",
+          path: path13 = "/",
           headers = {}
         } = opts;
-        opts.path = origin + path12;
+        opts.path = origin + path13;
         if (!("host" in headers) && !("Host" in headers)) {
           const { host } = new URL3(origin);
           headers.host = host;
@@ -10762,20 +10762,20 @@ var require_mock_utils = __commonJS({
       }
       return true;
     }
-    function safeUrl(path12) {
-      if (typeof path12 !== "string") {
-        return path12;
+    function safeUrl(path13) {
+      if (typeof path13 !== "string") {
+        return path13;
       }
-      const pathSegments = path12.split("?");
+      const pathSegments = path13.split("?");
       if (pathSegments.length !== 2) {
-        return path12;
+        return path13;
       }
       const qp = new URLSearchParams(pathSegments.pop());
       qp.sort();
       return [...pathSegments, qp.toString()].join("?");
     }
-    function matchKey(mockDispatch2, { path: path12, method, body: body2, headers }) {
-      const pathMatch = matchValue(mockDispatch2.path, path12);
+    function matchKey(mockDispatch2, { path: path13, method, body: body2, headers }) {
+      const pathMatch = matchValue(mockDispatch2.path, path13);
       const methodMatch = matchValue(mockDispatch2.method, method);
       const bodyMatch = typeof mockDispatch2.body !== "undefined" ? matchValue(mockDispatch2.body, body2) : true;
       const headersMatch = matchHeaders(mockDispatch2, headers);
@@ -10797,7 +10797,7 @@ var require_mock_utils = __commonJS({
     function getMockDispatch(mockDispatches, key) {
       const basePath = key.query ? buildURL(key.path, key.query) : key.path;
       const resolvedPath = typeof basePath === "string" ? safeUrl(basePath) : basePath;
-      let matchedMockDispatches = mockDispatches.filter(({ consumed }) => !consumed).filter(({ path: path12 }) => matchValue(safeUrl(path12), resolvedPath));
+      let matchedMockDispatches = mockDispatches.filter(({ consumed }) => !consumed).filter(({ path: path13 }) => matchValue(safeUrl(path13), resolvedPath));
       if (matchedMockDispatches.length === 0) {
         throw new MockNotMatchedError(`Mock dispatch not matched for path '${resolvedPath}'`);
       }
@@ -10835,9 +10835,9 @@ var require_mock_utils = __commonJS({
       }
     }
     function buildKey(opts) {
-      const { path: path12, method, body: body2, headers, query } = opts;
+      const { path: path13, method, body: body2, headers, query } = opts;
       return {
-        path: path12,
+        path: path13,
         method,
         body: body2,
         headers,
@@ -11300,10 +11300,10 @@ var require_pending_interceptors_formatter = __commonJS({
       }
       format(pendingInterceptors) {
         const withPrettyHeaders = pendingInterceptors.map(
-          ({ method, path: path12, data: { statusCode }, persist, times, timesInvoked, origin }) => ({
+          ({ method, path: path13, data: { statusCode }, persist, times, timesInvoked, origin }) => ({
             Method: method,
             Origin: origin,
-            Path: path12,
+            Path: path13,
             "Status code": statusCode,
             Persistent: persist ? PERSISTENT : NOT_PERSISTENT,
             Invocations: timesInvoked,
@@ -16191,9 +16191,9 @@ var require_util6 = __commonJS({
         }
       }
     }
-    function validateCookiePath(path12) {
-      for (let i = 0; i < path12.length; ++i) {
-        const code = path12.charCodeAt(i);
+    function validateCookiePath(path13) {
+      for (let i = 0; i < path13.length; ++i) {
+        const code = path13.charCodeAt(i);
         if (code < 32 || // exclude CTLs (0-31)
         code > 126 || // exclude DEL and non-ascii
         code === 59) {
@@ -19125,11 +19125,11 @@ var require_undici = __commonJS({
           if (typeof opts.path !== "string") {
             throw new InvalidArgumentError("invalid opts.path");
           }
-          let path12 = opts.path;
+          let path13 = opts.path;
           if (!opts.path.startsWith("/")) {
-            path12 = `/${path12}`;
+            path13 = `/${path13}`;
           }
-          url2 = new URL(util5.parseOrigin(url2).origin + path12);
+          url2 = new URL(util5.parseOrigin(url2).origin + path13);
         } else {
           if (!opts) {
             opts = typeof url2 === "object" ? url2 : {};
@@ -28873,7 +28873,9 @@ function info(message) {
 
 // src/lookup.js
 import { AsyncLocalStorage } from "node:async_hooks";
+import path4 from "node:path";
 var LOOKUP_ONLY_HEADER = "X-Runherd-Lookup-Only";
+var MARKER_VERSION_TOKEN = "__runherd_cache_marker__";
 var lookupStore = new AsyncLocalStorage();
 function withLookup(meta, fn) {
   return lookupStore.run(meta, fn);
@@ -28887,9 +28889,22 @@ function recordLookupScope(scope) {
     meta.scope = scope;
   }
 }
+function normalizeCacheVersionPaths(paths) {
+  if (!Array.isArray(paths)) return paths;
+  const runnerTemp = process.env.RUNNER_TEMP;
+  if (!runnerTemp) return paths.slice();
+  const markerPath = path4.resolve(runnerTemp, "runherd-cache");
+  const markerCmp = process.platform === "win32" ? markerPath.toLowerCase() : markerPath;
+  return paths.map((p) => {
+    if (typeof p !== "string") return p;
+    const resolved = path4.resolve(p);
+    const cmp = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    return cmp === markerCmp ? MARKER_VERSION_TOKEN : p;
+  });
+}
 
 // node_modules/@actions/cache/lib/cache.js
-import * as path11 from "path";
+import * as path12 from "path";
 
 // node_modules/@actions/glob/lib/internal-globber.js
 import * as fs2 from "fs";
@@ -28929,10 +28944,10 @@ function getOptions(copy) {
 }
 
 // node_modules/@actions/glob/lib/internal-globber.js
-import * as path8 from "path";
+import * as path9 from "path";
 
 // node_modules/@actions/glob/lib/internal-path-helper.js
-import * as path4 from "path";
+import * as path5 from "path";
 import assert from "assert";
 var IS_WINDOWS3 = process.platform === "win32";
 function dirname4(p) {
@@ -28940,7 +28955,7 @@ function dirname4(p) {
   if (IS_WINDOWS3 && /^\\\\[^\\]+(\\[^\\]+)?$/.test(p)) {
     return p;
   }
-  let result = path4.dirname(p);
+  let result = path5.dirname(p);
   if (IS_WINDOWS3 && /^\\\\[^\\]+\\[^\\]+\\$/.test(result)) {
     result = safeTrimTrailingSeparator(result);
   }
@@ -28977,7 +28992,7 @@ function ensureAbsoluteRoot(root, itemPath) {
   assert(hasAbsoluteRoot(root), `ensureAbsoluteRoot parameter 'root' must have an absolute root`);
   if (root.endsWith("/") || IS_WINDOWS3 && root.endsWith("\\")) {
   } else {
-    root += path4.sep;
+    root += path5.sep;
   }
   return root + itemPath;
 }
@@ -29011,10 +29026,10 @@ function safeTrimTrailingSeparator(p) {
     return "";
   }
   p = normalizeSeparators2(p);
-  if (!p.endsWith(path4.sep)) {
+  if (!p.endsWith(path5.sep)) {
     return p;
   }
-  if (p === path4.sep) {
+  if (p === path5.sep) {
     return p;
   }
   if (IS_WINDOWS3 && /^[A-Z]:\\$/i.test(p)) {
@@ -29082,7 +29097,7 @@ function partialMatch(patterns, itemPath) {
 
 // node_modules/@actions/glob/lib/internal-pattern.js
 import * as os5 from "os";
-import * as path7 from "path";
+import * as path8 from "path";
 import assert3 from "assert";
 
 // node_modules/balanced-match/dist/esm/index.js
@@ -30482,11 +30497,11 @@ var qmarksTestNoExtDot = ([$0]) => {
   return (f) => f.length === len && f !== "." && f !== "..";
 };
 var defaultPlatform = typeof process === "object" && process ? typeof process.env === "object" && process.env && process.env.__MINIMATCH_TESTING_PLATFORM__ || process.platform : "posix";
-var path5 = {
+var path6 = {
   win32: { sep: "\\" },
   posix: { sep: "/" }
 };
-var sep3 = defaultPlatform === "win32" ? path5.win32.sep : path5.posix.sep;
+var sep3 = defaultPlatform === "win32" ? path6.win32.sep : path6.posix.sep;
 minimatch.sep = sep3;
 var GLOBSTAR = /* @__PURE__ */ Symbol("globstar **");
 minimatch.GLOBSTAR = GLOBSTAR;
@@ -31233,7 +31248,7 @@ minimatch.escape = escape;
 minimatch.unescape = unescape;
 
 // node_modules/@actions/glob/lib/internal-path.js
-import * as path6 from "path";
+import * as path7 from "path";
 import assert2 from "assert";
 var IS_WINDOWS5 = process.platform === "win32";
 var Path = class {
@@ -31247,12 +31262,12 @@ var Path = class {
       assert2(itemPath, `Parameter 'itemPath' must not be empty`);
       itemPath = safeTrimTrailingSeparator(itemPath);
       if (!hasRoot(itemPath)) {
-        this.segments = itemPath.split(path6.sep);
+        this.segments = itemPath.split(path7.sep);
       } else {
         let remaining = itemPath;
         let dir = dirname4(remaining);
         while (dir !== remaining) {
-          const basename5 = path6.basename(remaining);
+          const basename5 = path7.basename(remaining);
           this.segments.unshift(basename5);
           remaining = dir;
           dir = dirname4(remaining);
@@ -31270,7 +31285,7 @@ var Path = class {
           assert2(segment === dirname4(segment), `Parameter 'itemPath' root segment contains information for multiple segments`);
           this.segments.push(segment);
         } else {
-          assert2(!segment.includes(path6.sep), `Parameter 'itemPath' contains unexpected path separators`);
+          assert2(!segment.includes(path7.sep), `Parameter 'itemPath' contains unexpected path separators`);
           this.segments.push(segment);
         }
       }
@@ -31281,12 +31296,12 @@ var Path = class {
    */
   toString() {
     let result = this.segments[0];
-    let skipSlash = result.endsWith(path6.sep) || IS_WINDOWS5 && /^[A-Z]:$/i.test(result);
+    let skipSlash = result.endsWith(path7.sep) || IS_WINDOWS5 && /^[A-Z]:$/i.test(result);
     for (let i = 1; i < this.segments.length; i++) {
       if (skipSlash) {
         skipSlash = false;
       } else {
-        result += path6.sep;
+        result += path7.sep;
       }
       result += this.segments[i];
     }
@@ -31318,7 +31333,7 @@ var Pattern = class _Pattern {
     }
     pattern = _Pattern.fixupPattern(pattern, homedir2);
     this.segments = new Path(pattern).segments;
-    this.trailingSeparator = normalizeSeparators2(pattern).endsWith(path7.sep);
+    this.trailingSeparator = normalizeSeparators2(pattern).endsWith(path8.sep);
     pattern = safeTrimTrailingSeparator(pattern);
     let foundGlob = false;
     const searchSegments = this.segments.map((x) => _Pattern.getLiteral(x)).filter((x) => !foundGlob && !(foundGlob = x === ""));
@@ -31342,8 +31357,8 @@ var Pattern = class _Pattern {
   match(itemPath) {
     if (this.segments[this.segments.length - 1] === "**") {
       itemPath = normalizeSeparators2(itemPath);
-      if (!itemPath.endsWith(path7.sep) && this.isImplicitPattern === false) {
-        itemPath = `${itemPath}${path7.sep}`;
+      if (!itemPath.endsWith(path8.sep) && this.isImplicitPattern === false) {
+        itemPath = `${itemPath}${path8.sep}`;
       }
     } else {
       itemPath = safeTrimTrailingSeparator(itemPath);
@@ -31378,9 +31393,9 @@ var Pattern = class _Pattern {
     assert3(literalSegments.every((x, i) => (x !== "." || i === 0) && x !== ".."), `Invalid pattern '${pattern}'. Relative pathing '.' and '..' is not allowed.`);
     assert3(!hasRoot(pattern) || literalSegments[0], `Invalid pattern '${pattern}'. Root segment must not contain globs.`);
     pattern = normalizeSeparators2(pattern);
-    if (pattern === "." || pattern.startsWith(`.${path7.sep}`)) {
+    if (pattern === "." || pattern.startsWith(`.${path8.sep}`)) {
       pattern = _Pattern.globEscape(process.cwd()) + pattern.substr(1);
-    } else if (pattern === "~" || pattern.startsWith(`~${path7.sep}`)) {
+    } else if (pattern === "~" || pattern.startsWith(`~${path8.sep}`)) {
       homedir2 = homedir2 || os5.homedir();
       assert3(homedir2, "Unable to determine HOME directory");
       assert3(hasAbsoluteRoot(homedir2), `Expected HOME directory to be a rooted path. Actual '${homedir2}'`);
@@ -31456,8 +31471,8 @@ var Pattern = class _Pattern {
 
 // node_modules/@actions/glob/lib/internal-search-state.js
 var SearchState = class {
-  constructor(path12, level) {
-    this.path = path12;
+  constructor(path13, level) {
+    this.path = path13;
     this.level = level;
   }
 };
@@ -31624,7 +31639,7 @@ var DefaultGlobber = class _DefaultGlobber {
         if (!stats) {
           continue;
         }
-        if (options.excludeHiddenFiles && path8.basename(item.path).match(/^\./)) {
+        if (options.excludeHiddenFiles && path9.basename(item.path).match(/^\./)) {
           continue;
         }
         if (stats.isDirectory()) {
@@ -31634,7 +31649,7 @@ var DefaultGlobber = class _DefaultGlobber {
             continue;
           }
           const childLevel = item.level + 1;
-          const childItems = (yield __await(fs2.promises.readdir(item.path))).map((x) => new SearchState(path8.join(item.path, x), childLevel));
+          const childItems = (yield __await(fs2.promises.readdir(item.path))).map((x) => new SearchState(path9.join(item.path, x), childLevel));
           stack.push(...childItems.reverse());
         } else if (match3 & MatchKind.File) {
           yield yield __await(item.path);
@@ -31737,7 +31752,7 @@ function create(patterns, options) {
 var semver = __toESM(require_semver2(), 1);
 import * as crypto from "crypto";
 import * as fs3 from "fs";
-import * as path9 from "path";
+import * as path10 from "path";
 import * as util from "util";
 
 // node_modules/@actions/cache/lib/internal/constants.js
@@ -31828,9 +31843,9 @@ function createTempDirectory() {
           baseLocation = "/home";
         }
       }
-      tempDirectory = path9.join(baseLocation, "actions", "temp");
+      tempDirectory = path10.join(baseLocation, "actions", "temp");
     }
-    const dest = path9.join(tempDirectory, crypto.randomUUID());
+    const dest = path10.join(tempDirectory, crypto.randomUUID());
     yield mkdirP(dest);
     return dest;
   });
@@ -31852,7 +31867,7 @@ function resolvePaths(patterns) {
         _c = _g.value;
         _e = false;
         const file = _c;
-        const relativeFile = path9.relative(workspace, file).replace(new RegExp(`\\${path9.sep}`, "g"), "/");
+        const relativeFile = path10.relative(workspace, file).replace(new RegExp(`\\${path10.sep}`, "g"), "/");
         debug(`Matched: ${relativeFile}`);
         if (relativeFile === "") {
           paths.push(".");
@@ -31921,7 +31936,7 @@ function assertDefined(name, value) {
   return value;
 }
 function getCacheVersion(paths, compressionMethod, enableCrossOsArchive = false) {
-  const components = paths.slice();
+  const components = normalizeCacheVersionPaths(paths);
   if (compressionMethod) {
     components.push(compressionMethod);
   }
@@ -36546,15 +36561,15 @@ function getRequestUrl(baseUri, operationSpec, operationArguments, fallbackObjec
   let isAbsolutePath = false;
   let requestUrl = replaceAll(baseUri, urlReplacements);
   if (operationSpec.path) {
-    let path12 = replaceAll(operationSpec.path, urlReplacements);
-    if (operationSpec.path === "/{nextLink}" && path12.startsWith("/")) {
-      path12 = path12.substring(1);
+    let path13 = replaceAll(operationSpec.path, urlReplacements);
+    if (operationSpec.path === "/{nextLink}" && path13.startsWith("/")) {
+      path13 = path13.substring(1);
     }
-    if (isAbsoluteUrl(path12)) {
-      requestUrl = path12;
+    if (isAbsoluteUrl(path13)) {
+      requestUrl = path13;
       isAbsolutePath = true;
     } else {
-      requestUrl = appendPath(requestUrl, path12);
+      requestUrl = appendPath(requestUrl, path13);
     }
   }
   const { queryParams, sequenceParams } = calculateQueryParameters(operationSpec, operationArguments, fallbackObject);
@@ -36600,9 +36615,9 @@ function appendPath(url2, pathToAppend) {
   }
   const searchStart = pathToAppend.indexOf("?");
   if (searchStart !== -1) {
-    const path12 = pathToAppend.substring(0, searchStart);
+    const path13 = pathToAppend.substring(0, searchStart);
     const search = pathToAppend.substring(searchStart + 1);
-    newPath = newPath + path12;
+    newPath = newPath + path13;
     if (search) {
       parsedUrl.search = parsedUrl.search ? `${parsedUrl.search}&${search}` : search;
     }
@@ -39482,16 +39497,16 @@ var MatcherView = class {
    * @returns {string|undefined}
    */
   getCurrentTag() {
-    const path12 = this._matcher.path;
-    return path12.length > 0 ? path12[path12.length - 1].tag : void 0;
+    const path13 = this._matcher.path;
+    return path13.length > 0 ? path13[path13.length - 1].tag : void 0;
   }
   /**
    * Get current namespace.
    * @returns {string|undefined}
    */
   getCurrentNamespace() {
-    const path12 = this._matcher.path;
-    return path12.length > 0 ? path12[path12.length - 1].namespace : void 0;
+    const path13 = this._matcher.path;
+    return path13.length > 0 ? path13[path13.length - 1].namespace : void 0;
   }
   /**
    * Get current node's attribute value.
@@ -39499,9 +39514,9 @@ var MatcherView = class {
    * @returns {*}
    */
   getAttrValue(attrName) {
-    const path12 = this._matcher.path;
-    if (path12.length === 0) return void 0;
-    return path12[path12.length - 1].values?.[attrName];
+    const path13 = this._matcher.path;
+    if (path13.length === 0) return void 0;
+    return path13[path13.length - 1].values?.[attrName];
   }
   /**
    * Check if current node has an attribute.
@@ -39509,9 +39524,9 @@ var MatcherView = class {
    * @returns {boolean}
    */
   hasAttr(attrName) {
-    const path12 = this._matcher.path;
-    if (path12.length === 0) return false;
-    const current = path12[path12.length - 1];
+    const path13 = this._matcher.path;
+    if (path13.length === 0) return false;
+    const current = path13[path13.length - 1];
     return current.values !== void 0 && attrName in current.values;
   }
   /**
@@ -39537,18 +39552,18 @@ var MatcherView = class {
    * @returns {number}
    */
   getPosition() {
-    const path12 = this._matcher.path;
-    if (path12.length === 0) return -1;
-    return path12[path12.length - 1].position ?? 0;
+    const path13 = this._matcher.path;
+    if (path13.length === 0) return -1;
+    return path13[path13.length - 1].position ?? 0;
   }
   /**
    * Get current node's repeat counter (occurrence count of this tag name).
    * @returns {number}
    */
   getCounter() {
-    const path12 = this._matcher.path;
-    if (path12.length === 0) return -1;
-    return path12[path12.length - 1].counter ?? 0;
+    const path13 = this._matcher.path;
+    if (path13.length === 0) return -1;
+    return path13[path13.length - 1].counter ?? 0;
   }
   /**
    * Get current node's sibling index (alias for getPosition).
@@ -42812,11 +42827,11 @@ var NativeCRC64 = (() => {
       throw new Error("Module.ENVIRONMENT has been deprecated. To force the environment, use the ENVIRONMENT compile-time option (for example, -sENVIRONMENT=web or -sENVIRONMENT=node)");
     }
     var scriptDirectory = "";
-    function locateFile(path12) {
+    function locateFile(path13) {
       if (Module["locateFile"]) {
-        return Module["locateFile"](path12, scriptDirectory);
+        return Module["locateFile"](path13, scriptDirectory);
       }
-      return scriptDirectory + path12;
+      return scriptDirectory + path13;
     }
     var read_, readAsync, readBinary, setWindowTitle;
     function logExceptionOnExit(e) {
@@ -45869,9 +45884,9 @@ var StorageSharedKeyCredentialPolicy = class extends CredentialPolicy {
    * @param request -
    */
   getCanonicalizedResourceString(request) {
-    const path12 = getURLPath(request.url) || "/";
+    const path13 = getURLPath(request.url) || "/";
     let canonicalizedResourceString = "";
-    canonicalizedResourceString += `/${this.factory.accountName}${path12}`;
+    canonicalizedResourceString += `/${this.factory.accountName}${path13}`;
     const queries = getURLQueries(request.url);
     const lowercaseQueries = {};
     if (queries) {
@@ -46353,9 +46368,9 @@ function storageSharedKeyCredentialPolicy(options) {
     return canonicalizedHeadersStringToSign;
   }
   function getCanonicalizedResourceString(request) {
-    const path12 = getURLPath(request.url) || "/";
+    const path13 = getURLPath(request.url) || "/";
     let canonicalizedResourceString = "";
-    canonicalizedResourceString += `/${options.accountName}${path12}`;
+    canonicalizedResourceString += `/${options.accountName}${path13}`;
     const queries = getURLQueries(request.url);
     const lowercaseQueries = {};
     if (queries) {
@@ -60299,10 +60314,10 @@ var StorageContextClient = class extends StorageClient {
 // node_modules/@azure/storage-blob/dist/esm/utils/utils.common.js
 function escapeURLPath(url2) {
   const urlParsed = new URL(url2);
-  let path12 = urlParsed.pathname;
-  path12 = path12 || "/";
-  path12 = escape2(path12);
-  urlParsed.pathname = path12;
+  let path13 = urlParsed.pathname;
+  path13 = path13 || "/";
+  path13 = escape2(path13);
+  urlParsed.pathname = path13;
   return urlParsed.toString();
 }
 function getProxyUriFromDevConnString(connectionString) {
@@ -60387,9 +60402,9 @@ function escape2(text) {
 }
 function appendToURLPath(url2, name) {
   const urlParsed = new URL(url2);
-  let path12 = urlParsed.pathname;
-  path12 = path12 ? path12.endsWith("/") ? `${path12}${name}` : `${path12}/${name}` : name;
-  urlParsed.pathname = path12;
+  let path13 = urlParsed.pathname;
+  path13 = path13 ? path13.endsWith("/") ? `${path13}${name}` : `${path13}/${name}` : name;
+  urlParsed.pathname = path13;
   return urlParsed.toString();
 }
 function setURLParameter2(url2, name, value) {
@@ -68780,7 +68795,7 @@ import { AsyncLocalStorage as AsyncLocalStorage2 } from "node:async_hooks";
 import { spawn as spawn2 } from "node:child_process";
 import fs7 from "node:fs";
 import os7 from "node:os";
-import path10 from "node:path";
+import path11 from "node:path";
 import zlib2 from "node:zlib";
 var CompressionMethod2 = {
   Gzip: "gzip",
@@ -68794,8 +68809,52 @@ var GnuTarPathOnWindows2 = "C:\\Program Files\\Git\\usr\\bin\\tar.exe";
 var MAX_META_BYTES = 16 * 1024 * 1024;
 var MAX_SYMLINK_DEPTH = 40;
 var MAX_BRACE_EXPANSIONS = 256;
+var DEFAULT_EXTRACTION_LIMITS = Object.freeze({
+  maxExtractedBytes: 16 * 1024 * 1024 * 1024,
+  // 16 GiB of regular file data
+  maxStreamBytes: 17 * 1024 * 1024 * 1024,
+  // 17 GiB total decompressed stream
+  maxEntries: 5e5,
+  maxCompressionRatio: 100,
+  minRatioCheckBytes: 64 * 1024 * 1024
+  // apply ratio cap after 64 MiB
+});
 var O_NOFOLLOW = fs7.constants.O_NOFOLLOW ?? 0;
 var IS_WINDOWS8 = process.platform === "win32";
+function resolveExtractionLimits(overrides) {
+  if (!overrides) return DEFAULT_EXTRACTION_LIMITS;
+  const limits = { ...DEFAULT_EXTRACTION_LIMITS };
+  for (const key of Object.keys(DEFAULT_EXTRACTION_LIMITS)) {
+    if (overrides[key] === void 0) continue;
+    const v = overrides[key];
+    if (!Number.isSafeInteger(v) || v <= 0) {
+      throw new Error(`Invalid archive extraction limit ${key}: ${v}`);
+    }
+    limits[key] = v;
+  }
+  return limits;
+}
+function validateWindowsPath(slashPath, rawLabel, kind) {
+  if (slashPath.startsWith("//")) {
+    throw new Error(`${kind} uses unsupported UNC or device path on Windows: ${rawLabel}`);
+  }
+  let rest = slashPath;
+  if (/^[A-Za-z]:/.test(slashPath)) {
+    if (!/^[A-Za-z]:\//.test(slashPath)) {
+      throw new Error(`${kind} uses ambiguous drive-relative path on Windows: ${rawLabel}`);
+    }
+    rest = slashPath.slice(2);
+  }
+  for (const seg of rest.split("/")) {
+    if (!seg || seg === "." || seg === "..") continue;
+    if (seg.includes(":")) {
+      throw new Error(`${kind} contains NTFS alternate data stream separator on Windows: ${rawLabel}`);
+    }
+    if (/[.\s]$/.test(seg)) {
+      throw new Error(`${kind} contains trailing dot or whitespace segment on Windows: ${rawLabel}`);
+    }
+  }
+}
 function normCase(p) {
   return IS_WINDOWS8 ? p.toLowerCase() : p;
 }
@@ -68804,36 +68863,36 @@ function entryKey(rootIndex, rel) {
 }
 var restorePathsStore = new AsyncLocalStorage2();
 function withRestorePaths(paths, fn) {
-  return restorePathsStore.run(Array.isArray(paths) ? paths.slice() : [], fn);
+  return restorePathsStore.run(Array.isArray(paths) ? paths.slice() : void 0, fn);
 }
 function getWorkingDirectory() {
-  return path10.resolve(process.env.GITHUB_WORKSPACE || process.cwd());
+  return path11.resolve(process.env.GITHUB_WORKSPACE || process.cwd());
 }
 function getCacheFileName2(compressionMethod) {
   return compressionMethod === CompressionMethod2.Gzip ? "cache.tgz" : "cache.tzst";
 }
 function resolveMarkerPath() {
-  return process.env.RUNNER_TEMP ? path10.resolve(process.env.RUNNER_TEMP, "runherd-cache") : "";
+  return process.env.RUNNER_TEMP ? path11.resolve(process.env.RUNNER_TEMP, "runherd-cache") : "";
 }
 function isFilesystemRoot(p) {
-  const resolved = path10.resolve(p);
-  return normCase(resolved) === normCase(path10.parse(resolved).root);
+  const resolved = path11.resolve(p);
+  return normCase(resolved) === normCase(path11.parse(resolved).root);
 }
 function resolveRealPath(p) {
-  const target = path10.resolve(p);
+  const target = path11.resolve(p);
   const tail = [];
   let current = target;
   while (true) {
     try {
       const real = fs7.realpathSync(current);
-      return tail.length > 0 ? path10.join(real, ...tail.reverse()) : real;
+      return tail.length > 0 ? path11.join(real, ...tail.reverse()) : real;
     } catch (error2) {
       if (error2?.code !== "ENOENT" && error2?.code !== "ENOTDIR") {
         return target;
       }
-      const parent = path10.dirname(current);
+      const parent = path11.dirname(current);
       if (parent === current) return target;
-      tail.push(path10.basename(current));
+      tail.push(path11.basename(current));
       current = parent;
     }
   }
@@ -68842,18 +68901,18 @@ function isInsideOrEqual(candidate, base) {
   const c = normCase(candidate);
   const b = normCase(base);
   if (c === b) return true;
-  const baseWithSep = b.endsWith(path10.sep) ? b : b + path10.sep;
+  const baseWithSep = b.endsWith(path11.sep) ? b : b + path11.sep;
   return c.startsWith(baseWithSep);
 }
 function relativeIfInside(candidate, base) {
   if (!isInsideOrEqual(candidate, base)) return null;
   if (normCase(candidate) === normCase(base)) return "";
-  return candidate.slice(base.endsWith(path10.sep) ? base.length : base.length + 1);
+  return candidate.slice(base.endsWith(path11.sep) ? base.length : base.length + 1);
 }
 function expandHome(p, home) {
   if (p === "~") return home;
   if (p.startsWith("~/") || IS_WINDOWS8 && p.startsWith("~\\")) {
-    return path10.join(home, p.slice(2));
+    return path11.join(home, p.slice(2));
   }
   return p;
 }
@@ -68861,14 +68920,14 @@ function hasGlobMeta(p) {
   return /[*?[\]{}]/.test(p);
 }
 function splitGlobPrefix(absPattern) {
-  const parsed = path10.parse(absPattern);
+  const parsed = path11.parse(absPattern);
   const rest = absPattern.slice(parsed.root.length);
   const segments = rest.split(/[\\/]+/).filter(Boolean);
   let i = 0;
   while (i < segments.length && !hasGlobMeta(segments[i])) {
     i++;
   }
-  const prefix2 = i === 0 ? parsed.root : path10.join(parsed.root, ...segments.slice(0, i));
+  const prefix2 = i === 0 ? parsed.root : path11.join(parsed.root, ...segments.slice(0, i));
   const pattern = segments.slice(i).join("/");
   return { prefix: prefix2, pattern };
 }
@@ -68993,7 +69052,7 @@ function classifyGlobMatch(relPath, pattern, { isDir = false } = {}) {
   const expanded = expandBraces(pattern);
   if (!expanded) return null;
   if (relPath === "") return isDir ? "match" : null;
-  const pathSegs = relPath.split(path10.sep).filter(Boolean);
+  const pathSegs = relPath.split(path11.sep).filter(Boolean);
   const patSegLists = expanded.map((p) => p.split("/").filter(Boolean));
   if (patSegLists.some((ps) => ps.length === 0 || matchGlobSegments(pathSegs, ps, 0, 0))) {
     return "match";
@@ -69016,10 +69075,64 @@ function isPossibleGlobAncestor(pathSegs, patSegs, pi, gi) {
   if (!globSegmentToRegex(patSegs[gi]).test(pathSegs[pi])) return false;
   return isPossibleGlobAncestor(pathSegs, patSegs, pi + 1, gi + 1);
 }
+function resolveRootExternal(logical, real, ws, realWs, isAbsInput, raw) {
+  if (isAbsInput) {
+    const external = !isInsideOrEqual(logical, ws) && !isInsideOrEqual(real, realWs);
+    if (!external && !isInsideOrEqual(real, realWs)) {
+      throw new Error(`Declared cache path escapes workspace via symlink: ${raw}`);
+    }
+    return external;
+  }
+  if (!isInsideOrEqual(logical, ws)) {
+    const relFromWs = path11.relative(ws, logical);
+    const expectedReal = path11.resolve(realWs, relFromWs);
+    if (normCase(real) !== normCase(expectedReal) && !isInsideOrEqual(real, realWs)) {
+      throw new Error(`Declared cache path escapes workspace via symlink: ${raw}`);
+    }
+    return !isInsideOrEqual(real, realWs);
+  }
+  if (!isInsideOrEqual(real, realWs)) {
+    throw new Error(`Declared cache path escapes workspace via symlink: ${raw}`);
+  }
+  return false;
+}
+function isPatternAllStarStar(pattern) {
+  if (!pattern) return true;
+  const expanded = expandBraces(pattern);
+  if (!expanded) return true;
+  return expanded.some((p) => {
+    const segs = p.split("/").filter(Boolean);
+    return segs.length === 0 || segs.every((s) => s === "**");
+  });
+}
+function isPathExcluded(candidate, exclusions, { isDir = false } = {}) {
+  if (!exclusions || exclusions.length === 0) return false;
+  for (const excl of exclusions) {
+    const rel = relativeIfInside(candidate, excl.logical) ?? relativeIfInside(candidate, excl.real);
+    if (rel === null) continue;
+    if (rel.split(path11.sep).includes("..")) continue;
+    if (!excl.pattern) return true;
+    if (rel === "") {
+      if (isDir && isPatternAllStarStar(excl.pattern)) return true;
+      continue;
+    }
+    if (classifyGlobMatch(rel, excl.pattern, { isDir: false }) === "match") {
+      return true;
+    }
+  }
+  return false;
+}
+function isMatchExcluded(match3, exclusions, { isDir = false } = {}) {
+  if (!exclusions || exclusions.length === 0) return false;
+  if (match3.root.kind === "file" || match3.rel === "") {
+    return isPathExcluded(match3.root.logical, exclusions, { isDir }) || isPathExcluded(match3.root.real, exclusions, { isDir });
+  }
+  return isPathExcluded(path11.join(match3.root.logical, match3.rel), exclusions, { isDir }) || isPathExcluded(path11.join(match3.root.real, match3.rel), exclusions, { isDir });
+}
 function buildAllowedRoots(declaredPaths, opts = {}) {
-  const ws = path10.resolve(opts.workspace || getWorkingDirectory());
+  const ws = path11.resolve(opts.workspace || getWorkingDirectory());
   const realWs = resolveRealPath(ws);
-  const home = path10.resolve(opts.home || os7.homedir());
+  const home = path11.resolve(opts.home || os7.homedir());
   const realHome = resolveRealPath(home);
   const markerPath = opts.marker !== void 0 ? opts.marker : resolveMarkerPath();
   const realMarker = markerPath ? resolveRealPath(markerPath) : "";
@@ -69027,27 +69140,42 @@ function buildAllowedRoots(declaredPaths, opts = {}) {
     return {
       ws,
       realWs,
-      roots: [{ kind: "subtree", logical: ws, real: realWs, external: false, isMarker: false, homeRel: null, pattern: "" }]
+      roots: [{ kind: "subtree", logical: ws, real: realWs, external: false, isMarker: false, homeRel: null, pattern: "" }],
+      exclusions: []
     };
   }
   const roots = [];
+  const exclusions = [];
   for (const rawInput of declaredPaths) {
     const raw = String(rawInput ?? "").trim();
-    if (!raw || raw.startsWith("!") || raw.startsWith("#")) continue;
+    if (!raw || raw.startsWith("#")) continue;
+    if (raw.startsWith("!")) {
+      const exclRaw = raw.slice(1).trim();
+      if (!exclRaw) continue;
+      const expanded2 = expandHome(exclRaw, home);
+      const resolved2 = path11.resolve(ws, expanded2);
+      if (hasGlobMeta(expanded2)) {
+        const { prefix: prefix2, pattern } = splitGlobPrefix(resolved2);
+        if (!expandBraces(pattern)) {
+          throw new Error(`Unsafe or unsupported cache exclusion pattern: ${raw}`);
+        }
+        exclusions.push({ logical: prefix2, real: resolveRealPath(prefix2), pattern });
+      } else {
+        exclusions.push({ logical: resolved2, real: resolveRealPath(resolved2), pattern: "" });
+      }
+      continue;
+    }
     const isTilde = raw === "~" || raw.startsWith("~/") || IS_WINDOWS8 && raw.startsWith("~\\");
     const expanded = expandHome(raw, home);
-    const isAbsInput = path10.isAbsolute(raw) || isTilde;
-    const resolved = path10.resolve(ws, expanded);
+    const isAbsInput = path11.isAbsolute(raw) || isTilde;
+    const resolved = path11.resolve(ws, expanded);
     if (hasGlobMeta(expanded)) {
       const { prefix: prefix2, pattern } = splitGlobPrefix(resolved);
       const realPrefix = resolveRealPath(prefix2);
       if (isFilesystemRoot(prefix2) || isFilesystemRoot(realPrefix)) {
         throw new Error(`Unsafe cache path root: ${raw}`);
       }
-      const external2 = isAbsInput && !isInsideOrEqual(prefix2, ws) && !isInsideOrEqual(realPrefix, realWs);
-      if (!external2 && !isInsideOrEqual(realPrefix, realWs)) {
-        throw new Error(`Declared cache path escapes workspace via symlink: ${raw}`);
-      }
+      const external2 = resolveRootExternal(prefix2, realPrefix, ws, realWs, isAbsInput, raw);
       const homeRel2 = isTilde ? relativeIfInside(realPrefix, realHome) : null;
       roots.push({ kind: "subtree", logical: prefix2, real: realPrefix, external: external2, isMarker: false, homeRel: homeRel2, pattern });
       continue;
@@ -69059,10 +69187,7 @@ function buildAllowedRoots(declaredPaths, opts = {}) {
     const isMarker = Boolean(
       markerPath && (normCase(resolved) === normCase(markerPath) || normCase(real) === normCase(realMarker))
     );
-    const external = isMarker || isAbsInput && !isInsideOrEqual(resolved, ws) && !isInsideOrEqual(real, realWs);
-    if (!external && !isInsideOrEqual(real, realWs)) {
-      throw new Error(`Declared cache path escapes workspace via symlink: ${raw}`);
-    }
+    const external = isMarker ? true : resolveRootExternal(resolved, real, ws, realWs, isAbsInput, raw);
     const homeRel = isTilde && !isMarker ? relativeIfInside(real, realHome) : null;
     roots.push({
       kind: isMarker ? "file" : "subtree",
@@ -69078,7 +69203,7 @@ function buildAllowedRoots(declaredPaths, opts = {}) {
     if (a.kind !== b.kind) return a.kind === "file" ? -1 : 1;
     return b.logical.length - a.logical.length;
   });
-  return { ws, realWs, roots };
+  return { ws, realWs, roots, exclusions };
 }
 function normalizeArchiveName(rawName) {
   if (typeof rawName !== "string" || rawName.length === 0) {
@@ -69088,15 +69213,19 @@ function normalizeArchiveName(rawName) {
     throw new Error("Archive member name contains NUL byte");
   }
   const slash = rawName.replace(/\\/g, "/");
-  if (!IS_WINDOWS8) {
-    if (/^[A-Za-z]:/.test(slash) || slash.startsWith("//")) {
-      throw new Error(`Archive member uses unsupported drive or UNC path: ${rawName}`);
-    }
+  if (IS_WINDOWS8) {
+    validateWindowsPath(slash, rawName, "Archive member");
+  } else if (/^[A-Za-z]:/.test(slash) || slash.startsWith("//")) {
+    throw new Error(`Archive member uses unsupported drive or UNC path: ${rawName}`);
   }
   const isAbs = slash.startsWith("/") || IS_WINDOWS8 && /^[A-Za-z]:\//.test(slash);
-  const normalized = path10.posix.normalize(slash);
+  let normalized = path11.posix.normalize(slash);
   if (normalized === "." || normalized === "./") return { normalized: ".", isAbs: false };
-  return { normalized: normalized.replace(/\/+$/, ""), isAbs };
+  normalized = normalized.replace(/\/+$/, "");
+  if (isAbs && IS_WINDOWS8 && /^[A-Za-z]:$/.test(normalized)) {
+    normalized += "/";
+  }
+  return { normalized, isAbs };
 }
 function matchCandidateAgainstRoots(candidate, roots, { requireExternal = false, isDir = false } = {}) {
   let firstAncestor = null;
@@ -69105,13 +69234,13 @@ function matchCandidateAgainstRoots(candidate, roots, { requireExternal = false,
     if (requireExternal && !root.external) continue;
     if (root.kind === "file") {
       if (normCase(candidate) === normCase(root.logical) || normCase(candidate) === normCase(root.real)) {
-        return { rootIndex: i, root, rel: path10.basename(root.real), isRootSelf: true, ancestorOnly: false };
+        return { rootIndex: i, root, rel: path11.basename(root.real), isRootSelf: true, ancestorOnly: false };
       }
       continue;
     }
     const rel = relativeIfInside(candidate, root.logical) ?? relativeIfInside(candidate, root.real);
     if (rel === null) continue;
-    if (rel.split(path10.sep).includes("..")) continue;
+    if (rel.split(path11.sep).includes("..")) continue;
     const globMatch = root.pattern ? classifyGlobMatch(rel, root.pattern, { isDir }) : "match";
     if (!globMatch) continue;
     const match3 = { rootIndex: i, root, rel, isRootSelf: rel === "", ancestorOnly: globMatch === "ancestor" };
@@ -69148,7 +69277,7 @@ function matchHomeRelSuffix(tailPosix, roots, { isDir = false } = {}) {
     const prefixCmp = normCase(prefix2);
     if (tailCmp === prefixCmp || tailCmp.startsWith(prefixCmp + "/")) {
       const relPosix = tailCmp === prefixCmp ? "" : tailPosix.slice(prefix2.length + 1);
-      const rel = relPosix ? relPosix.split("/").join(path10.sep) : "";
+      const rel = relPosix ? relPosix.split("/").join(path11.sep) : "";
       const globMatch = root.pattern ? classifyGlobMatch(rel, root.pattern, { isDir }) : "match";
       if (globMatch) {
         const match3 = { rootIndex: i, root, rel, isRootSelf: rel === "", ancestorOnly: globMatch === "ancestor" };
@@ -69159,25 +69288,31 @@ function matchHomeRelSuffix(tailPosix, roots, { isDir = false } = {}) {
   }
   return firstAncestor;
 }
-function resolveArchiveMember(rawName, rootSet, { isDir = false } = {}) {
-  const { ws, roots } = rootSet;
+function resolveArchiveMember(rawName, rootSet, { isDir = false, emptyFile = false } = {}) {
+  const { ws, roots, exclusions } = rootSet;
   const { normalized, isAbs } = normalizeArchiveName(rawName);
+  const ensureAllowed = (match3) => {
+    if (isMatchExcluded(match3, exclusions, { isDir })) {
+      throw new Error(`Archive member matches excluded cache pattern: ${rawName}`);
+    }
+    return match3;
+  };
   if (normalized === ".") {
     const match3 = matchCandidateAgainstRoots(ws, roots, { isDir });
     if (!match3) throw new Error(`Archive member escapes declared cache paths: ${rawName}`);
-    return match3;
+    return ensureAllowed(match3);
   }
-  if (isAbs) {
-    const candidate2 = path10.resolve(normalized);
-    const match3 = matchCandidateAgainstRoots(candidate2, roots, { requireExternal: true, isDir });
-    if (!match3) {
-      throw new Error(`Archive member uses absolute path outside declared locations: ${rawName}`);
+  const candidate = path11.resolve(ws, normalized);
+  const direct = matchCandidateAgainstRoots(candidate, roots, { requireExternal: isAbs, isDir });
+  if (direct) return ensureAllowed(direct);
+  if (emptyFile && (isAbs || normalized.startsWith("../")) && path11.posix.basename(normalized) === "runherd-cache") {
+    const rootIndex = roots.findIndex((root) => root.isMarker);
+    if (rootIndex !== -1) {
+      const root = roots[rootIndex];
+      return ensureAllowed({ rootIndex, root, rel: path11.basename(root.real), isRootSelf: true, ancestorOnly: false });
     }
-    return match3;
   }
-  const candidate = path10.resolve(ws, normalized);
-  const direct = matchCandidateAgainstRoots(candidate, roots, { isDir });
-  if (direct) return direct;
+  if (isAbs) throw new Error(`Archive member uses absolute path outside declared locations: ${rawName}`);
   const segs = normalized.split("/");
   let leadUp = 0;
   while (leadUp < segs.length && segs[leadUp] === "..") leadUp++;
@@ -69188,10 +69323,10 @@ function resolveArchiveMember(rawName, rootSet, { isDir = false } = {}) {
       for (const suffix of homeSuffixCandidates(tail)) {
         const homeMatch = matchHomeRelSuffix(suffix.join("/"), roots, { isDir });
         if (!homeMatch) continue;
-        if (!homeMatch.ancestorOnly) return homeMatch;
+        if (!homeMatch.ancestorOnly) return ensureAllowed(homeMatch);
         if (!firstHomeAncestor) firstHomeAncestor = homeMatch;
       }
-      if (firstHomeAncestor) return firstHomeAncestor;
+      if (firstHomeAncestor) return ensureAllowed(firstHomeAncestor);
     }
   }
   throw new Error(`Archive member escapes declared cache paths: ${rawName}`);
@@ -69268,18 +69403,18 @@ function parsePaxRecords(buf) {
 }
 function ancestorKeys(rootIndex, rel) {
   const keys = [];
-  const parts = rel.split(path10.sep).filter(Boolean);
+  const parts = rel.split(path11.sep).filter(Boolean);
   if (parts.length > 0) {
     keys.push(entryKey(rootIndex, ""));
   }
   for (let i = 1; i < parts.length; i++) {
-    keys.push(entryKey(rootIndex, parts.slice(0, i).join(path10.sep)));
+    keys.push(entryKey(rootIndex, parts.slice(0, i).join(path11.sep)));
   }
   return keys;
 }
 function stagePathFor(stageDir, rootIndex, rel) {
-  const base = path10.join(stageDir, String(rootIndex));
-  const full = rel ? path10.join(base, rel) : base;
+  const base = path11.join(stageDir, String(rootIndex));
+  const full = rel ? path11.join(base, rel) : base;
   if (!isInsideOrEqual(full, base)) {
     throw new Error(`Staged path escapes staging directory: ${rel}`);
   }
@@ -69339,7 +69474,7 @@ function findCrossRootTarget(resolved, currentRootIndex, rootSet) {
     if (isPreExistingSymlinkAtRoot(root, rootSet)) continue;
     const rel = relativeIfInside(resolved, root.logical) ?? relativeIfInside(resolved, root.real);
     if (rel === null) continue;
-    if (rel.split(path10.sep).includes("..")) continue;
+    if (rel.split(path11.sep).includes("..")) continue;
     if (root.pattern && !matchGlobExactOrDescendant(rel, root.pattern)) continue;
     matches.push({ rootIndex: i, root, rel });
   }
@@ -69369,7 +69504,7 @@ function findRootContainingPath(absPath, currentRootIndex, rootSet, { mustCrossR
       continue;
     }
     const rel = relativeIfInside(absPath, root.logical) ?? relativeIfInside(absPath, root.real);
-    if (rel === null || rel.split(path10.sep).includes("..")) continue;
+    if (rel === null || rel.split(path11.sep).includes("..")) continue;
     return { rootIndex: i, root, rel };
   }
   return null;
@@ -69397,7 +69532,7 @@ function findArchivedEntryAt(entries, rootSet, absPath, walkRootIndex, prefixRel
     const root = rootSet.roots[i];
     if (root.kind === "file") continue;
     const rel = relativeIfInside(absPath, root.logical) ?? relativeIfInside(absPath, root.real);
-    if (rel === null || rel.split(path10.sep).includes("..")) continue;
+    if (rel === null || rel.split(path11.sep).includes("..")) continue;
     const entry = entries.get(entryKey(i, rel));
     if (entry) return { entry, rootIndex: i, rel };
   }
@@ -69408,7 +69543,9 @@ function checkSymlinkTarget(origin, currentRootIndex, entries, rootSet, currentR
     throw new Error(`Archive symlink chain too deep: ${origin.rel}`);
   }
   const slashTarget = linkname.replace(/\\/g, "/");
-  if (!IS_WINDOWS8 && (/^[A-Za-z]:/.test(slashTarget) || slashTarget.startsWith("//"))) {
+  if (IS_WINDOWS8) {
+    validateWindowsPath(slashTarget, `${origin.rel} -> ${linkname}`, "Archive symlink target");
+  } else if (/^[A-Za-z]:/.test(slashTarget) || slashTarget.startsWith("//")) {
     throw new Error(`Archive symlink uses unsupported target: ${origin.rel} -> ${linkname}`);
   }
   const currentRoot = rootSet.roots[currentRootIndex];
@@ -69425,18 +69562,18 @@ function checkSymlinkTarget(origin, currentRootIndex, entries, rootSet, currentR
   let nonDirDepth = Infinity;
   let descendedOutside = false;
   if (isAbsTarget) {
-    const parsed = path10.parse(slashTarget.replace(/\//g, path10.sep));
+    const parsed = path11.parse(slashTarget.replace(/\//g, path11.sep));
     curPath = parsed.root;
     parts = slashTarget.slice(parsed.root.length).split("/").filter((s) => s && s !== ".");
   } else {
     if (currentRel === "") {
-      curPath = path10.dirname(currentRoot.logical);
+      curPath = path11.dirname(currentRoot.logical);
       walkRootIndex = -1;
       relParts = [];
     } else {
-      const initDir = path10.dirname(currentRel);
-      relParts = initDir === "." || initDir === "" ? [] : initDir.split(path10.sep).filter(Boolean);
-      curPath = relParts.length ? path10.join(currentRoot.logical, ...relParts) : currentRoot.logical;
+      const initDir = path11.dirname(currentRel);
+      relParts = initDir === "." || initDir === "" ? [] : initDir.split(path11.sep).filter(Boolean);
+      curPath = relParts.length ? path11.join(currentRoot.logical, ...relParts) : currentRoot.logical;
       walkRootIndex = currentRootIndex;
     }
     parts = slashTarget.split("/").filter((s) => s && s !== ".");
@@ -69465,7 +69602,7 @@ function checkSymlinkTarget(origin, currentRootIndex, entries, rootSet, currentR
     }
     if (relDepth <= nonDirDepth) {
       const walkRoot = rootSet.roots[walkRootIndex];
-      const diskPath = path10.join(walkRoot.real, prefixRel);
+      const diskPath = path11.join(walkRoot.real, prefixRel);
       let st;
       try {
         st = fs7.lstatSync(diskPath, { throwIfNoEntry: false });
@@ -69493,7 +69630,7 @@ function checkSymlinkTarget(origin, currentRootIndex, entries, rootSet, currentR
         if (isAbsTarget || descendedOutside) {
           throw new Error(`Archive symlink escapes declared cache root: ${label} -> ${linkname}`);
         }
-        const parent = path10.dirname(curPath);
+        const parent = path11.dirname(curPath);
         if (parent === curPath) {
           throw new Error(`Archive symlink escapes declared cache root: ${label} -> ${linkname}`);
         }
@@ -69502,7 +69639,7 @@ function checkSymlinkTarget(origin, currentRootIndex, entries, rootSet, currentR
       }
       if (relParts.length > 0) {
         relParts.pop();
-        curPath = path10.dirname(curPath);
+        curPath = path11.dirname(curPath);
         if (relParts.length < nonDirDepth) {
           nonDirDepth = Infinity;
         }
@@ -69513,18 +69650,18 @@ function checkSymlinkTarget(origin, currentRootIndex, entries, rootSet, currentR
       }
       walkRootIndex = -1;
       nonDirDepth = Infinity;
-      curPath = path10.dirname(curPath);
+      curPath = path11.dirname(curPath);
       continue;
     }
     if (walkRootIndex === -1) {
-      curPath = path10.join(curPath, seg);
+      curPath = path11.join(curPath, seg);
       const entered = isAbsTarget ? (() => {
         const rel = relativeIfInside(curPath, currentRoot.logical) ?? relativeIfInside(curPath, currentRoot.real);
-        return rel !== null && !rel.split(path10.sep).includes("..") ? { rootIndex: currentRootIndex, root: currentRoot, rel } : null;
+        return rel !== null && !rel.split(path11.sep).includes("..") ? { rootIndex: currentRootIndex, root: currentRoot, rel } : null;
       })() : findRootContainingPath(curPath, currentRootIndex, rootSet, { mustCrossRoot });
       if (entered) {
         walkRootIndex = entered.rootIndex;
-        const enteredParts = entered.rel ? entered.rel.split(path10.sep).filter(Boolean) : [];
+        const enteredParts = entered.rel ? entered.rel.split(path11.sep).filter(Boolean) : [];
         const restParts = parts.slice(idx + 1);
         relParts = [];
         nonDirDepth = Infinity;
@@ -69534,8 +69671,8 @@ function checkSymlinkTarget(origin, currentRootIndex, entries, rootSet, currentR
         const enteredBase = isInsideOrEqual(curPath, entered.root.real) && !isInsideOrEqual(curPath, entered.root.logical) ? entered.root.real : entered.root.logical;
         for (let j = 0; j < enteredParts.length; j++) {
           relParts.push(enteredParts[j]);
-          const prefixRel = relParts.join(path10.sep);
-          const componentPath = path10.join(enteredBase, prefixRel);
+          const prefixRel = relParts.join(path11.sep);
+          const componentPath = path11.join(enteredBase, prefixRel);
           if (checkComponent(componentPath, prefixRel, relParts.length, [...enteredParts.slice(j + 1), ...restParts])) {
             return;
           }
@@ -69549,9 +69686,9 @@ function checkSymlinkTarget(origin, currentRootIndex, entries, rootSet, currentR
       descendedOutside = true;
       continue;
     }
-    curPath = path10.join(curPath, seg);
+    curPath = path11.join(curPath, seg);
     relParts.push(seg);
-    if (checkComponent(curPath, relParts.join(path10.sep), relParts.length, parts.slice(idx + 1))) {
+    if (checkComponent(curPath, relParts.join(path11.sep), relParts.length, parts.slice(idx + 1))) {
       return;
     }
   }
@@ -69559,7 +69696,7 @@ function checkSymlinkTarget(origin, currentRootIndex, entries, rootSet, currentR
     throw new Error(`Archive symlink escapes declared cache root: ${label} -> ${linkname}`);
   }
   const finalRelInCurrent = mustCrossRoot ? null : relativeIfInside(curPath, currentRoot.logical) ?? relativeIfInside(curPath, currentRoot.real);
-  if (finalRelInCurrent === null || finalRelInCurrent.split(path10.sep).includes("..")) {
+  if (finalRelInCurrent === null || finalRelInCurrent.split(path11.sep).includes("..")) {
     if (isAbsTarget) {
       throw new Error(`Archive symlink escapes declared cache root: ${label} -> ${linkname}`);
     }
@@ -69567,6 +69704,9 @@ function checkSymlinkTarget(origin, currentRootIndex, entries, rootSet, currentR
     if (!cross) {
       throw new Error(`Archive symlink escapes declared cache root: ${label} -> ${linkname}`);
     }
+  }
+  if (rootSet.exclusions?.length > 0 && isPathExcluded(curPath, rootSet.exclusions, { isDir: true })) {
+    throw new Error(`Archive symlink targets excluded cache pattern: ${label} -> ${linkname}`);
   }
 }
 function ensureDirNoSymlink(targetDir, safeBase) {
@@ -69583,8 +69723,8 @@ function ensureDirNoSymlink(targetDir, safeBase) {
   }
   if (!rel) return;
   let cur = safeBase;
-  for (const part of rel.split(path10.sep).filter(Boolean)) {
-    cur = path10.join(cur, part);
+  for (const part of rel.split(path11.sep).filter(Boolean)) {
+    cur = path11.join(cur, part);
     const st = fs7.lstatSync(cur, { throwIfNoEntry: false });
     if (!st) {
       fs7.mkdirSync(cur, { mode: 493 });
@@ -69605,14 +69745,14 @@ function isPreExistingSymlinkAtRoot(root, rootSet) {
   if (!root.external) {
     const rel = relativeIfInside(root.logical, rootSet.ws);
     if (rel !== null && rel !== "") {
-      const logicalUnderRealWs = path10.join(rootSet.realWs, rel);
+      const logicalUnderRealWs = path11.join(rootSet.realWs, rel);
       if (normCase(logicalUnderRealWs) !== normCase(root.real)) return true;
       const st2 = fs7.lstatSync(logicalUnderRealWs, { throwIfNoEntry: false });
       return Boolean(st2 && st2.isSymbolicLink());
     }
   }
-  const realParent = resolveRealPath(path10.dirname(root.logical));
-  const logicalUnderRealParent = path10.join(realParent, path10.basename(root.logical));
+  const realParent = resolveRealPath(path11.dirname(root.logical));
+  const logicalUnderRealParent = path11.join(realParent, path11.basename(root.logical));
   if (normCase(logicalUnderRealParent) !== normCase(root.real)) return true;
   const st = fs7.lstatSync(logicalUnderRealParent, { throwIfNoEntry: false });
   return Boolean(st && st.isSymbolicLink());
@@ -69621,14 +69761,14 @@ function safeBaseForRootFile(root, rootSet) {
   if (!root.external && isInsideOrEqual(root.real, rootSet.realWs)) {
     return rootSet.realWs;
   }
-  return path10.dirname(root.real);
+  return path11.dirname(root.real);
 }
 function safeBaseForRoot(root, rootSet) {
   if (!root.external && isInsideOrEqual(root.real, rootSet.realWs)) {
     return rootSet.realWs;
   }
   if (root.kind === "file") {
-    return path10.dirname(root.real);
+    return path11.dirname(root.real);
   }
   return root.real;
 }
@@ -69668,13 +69808,16 @@ function copyFileNoFollow(src, dst, mode, mtime) {
 }
 function destPathForEntry(root, rel) {
   if (root.kind === "file" || rel === "") return root.real;
-  return path10.join(root.real, rel);
+  if (IS_WINDOWS8) {
+    validateWindowsPath(rel.replace(/\\/g, "/"), rel, "Destination path");
+  }
+  return path11.join(root.real, rel);
 }
 function ancestorDestKeys(root, rel) {
   const keys = [];
   let cur = destPathForEntry(root, rel);
   while (true) {
-    const parent = path10.dirname(cur);
+    const parent = path11.dirname(cur);
     if (parent === cur) break;
     keys.push(normCase(parent));
     cur = parent;
@@ -69702,10 +69845,10 @@ function commitStaged(stageDir, entries, rootSet) {
           throw new Error(`Refusing symlink replacing pre-existing symlink at cache root: ${root.real}`);
         }
       }
-      ensureDirNoSymlink(path10.dirname(root.real), safeBaseForRootFile(root, rootSet));
+      ensureDirNoSymlink(path11.dirname(root.real), safeBaseForRootFile(root, rootSet));
     } else {
       const safeBase = safeBaseForRoot(root, rootSet);
-      ensureDirNoSymlink(root.kind === "file" ? path10.dirname(root.real) : root.real, safeBase);
+      ensureDirNoSymlink(root.kind === "file" ? path11.dirname(root.real) : root.real, safeBase);
     }
   }
   const matchedParents = /* @__PURE__ */ new Set();
@@ -69736,7 +69879,7 @@ function commitStaged(stageDir, entries, rootSet) {
   for (const d of dirs) {
     const root = rootSet.roots[d.rootIndex];
     if (!d.rel) continue;
-    const dest = path10.join(root.real, d.rel);
+    const dest = path11.join(root.real, d.rel);
     ensureDirNoSymlink(dest, root.real);
     if (!IS_WINDOWS8) {
       try {
@@ -69748,18 +69891,18 @@ function commitStaged(stageDir, entries, rootSet) {
   for (const f of files) {
     const root = rootSet.roots[f.rootIndex];
     const isRootFile = root.kind === "file" || f.rel === "";
-    const dest = isRootFile ? root.real : path10.join(root.real, f.rel);
+    const dest = isRootFile ? root.real : path11.join(root.real, f.rel);
     const safeBase = isRootFile ? safeBaseForRootFile(root, rootSet) : root.real;
-    ensureDirNoSymlink(path10.dirname(dest), safeBase);
+    ensureDirNoSymlink(path11.dirname(dest), safeBase);
     const src = stagePathFor(stageDir, f.rootIndex, f.rel);
     copyFileNoFollow(src, dest, f.mode, f.mtime);
   }
   for (const h of hardlinks) {
     const root = rootSet.roots[h.rootIndex];
-    const dest = path10.join(root.real, h.rel);
-    const target = path10.join(root.real, h.targetRel);
-    ensureDirNoSymlink(path10.dirname(dest), root.real);
-    ensureDirNoSymlink(path10.dirname(target), root.real);
+    const dest = path11.join(root.real, h.rel);
+    const target = path11.join(root.real, h.targetRel);
+    ensureDirNoSymlink(path11.dirname(dest), root.real);
+    ensureDirNoSymlink(path11.dirname(target), root.real);
     const targetStat = fs7.lstatSync(target);
     if (!targetStat.isFile()) {
       throw new Error(`Hardlink target is not a regular file: ${target}`);
@@ -69778,9 +69921,9 @@ function commitStaged(stageDir, entries, rootSet) {
   for (const s of symlinks) {
     const root = rootSet.roots[s.rootIndex];
     const isRootSymlink = s.rel === "";
-    const dest = isRootSymlink ? root.real : path10.join(root.real, s.rel);
+    const dest = isRootSymlink ? root.real : path11.join(root.real, s.rel);
     const safeBase = isRootSymlink ? safeBaseForRootFile(root, rootSet) : root.real;
-    ensureDirNoSymlink(path10.dirname(dest), safeBase);
+    ensureDirNoSymlink(path11.dirname(dest), safeBase);
     const existing = fs7.lstatSync(dest, { throwIfNoEntry: false });
     if (existing) {
       if (existing.isDirectory()) throw new Error(`Refusing to overwrite directory with symlink: ${dest}`);
@@ -69796,7 +69939,7 @@ function commitStaged(stageDir, entries, rootSet) {
     for (const d of dirs) {
       if (!d.rel) continue;
       const root = rootSet.roots[d.rootIndex];
-      const dest = path10.join(root.real, d.rel);
+      const dest = path11.join(root.real, d.rel);
       try {
         fs7.chmodSync(dest, d.mode & 511);
         if (Number.isFinite(d.mtime) && d.mtime > 0) {
@@ -69808,12 +69951,32 @@ function commitStaged(stageDir, entries, rootSet) {
     }
   }
 }
-async function unpackAndValidateTarStream(stream2, stageDir, rootSet) {
+async function unpackAndValidateTarStream(stream2, stageDir, rootSet, opts = {}) {
+  const limits = resolveExtractionLimits(opts.limits);
+  const compressedBytes = Number.isFinite(opts.compressedBytes) && opts.compressedBytes > 0 ? opts.compressedBytes : 0;
   const entries = /* @__PURE__ */ new Map();
   const dirSet = /* @__PURE__ */ new Set();
   let paxNext = /* @__PURE__ */ Object.create(null);
   let gnuLongName = null;
   let gnuLongLink = null;
+  let totalStreamBytes = 0;
+  let totalFileBytes = 0;
+  const checkStreamBounds = (byteCount) => {
+    totalStreamBytes += byteCount;
+    if (totalStreamBytes > limits.maxStreamBytes) {
+      throw new Error(`Archive decompressed size exceeds limit (${limits.maxStreamBytes} bytes)`);
+    }
+    if (compressedBytes > 0 && totalStreamBytes > limits.minRatioCheckBytes && totalStreamBytes > compressedBytes * limits.maxCompressionRatio) {
+      throw new Error(
+        `Archive decompressed size (${totalStreamBytes} bytes) exceeds compression ratio limit (${limits.maxCompressionRatio}x of ${compressedBytes} bytes)`
+      );
+    }
+  };
+  const ensureEntryCapacity = (key) => {
+    if (!entries.has(key) && entries.size >= limits.maxEntries) {
+      throw new Error(`Archive entry count exceeds limit (${limits.maxEntries})`);
+    }
+  };
   let state3 = "header";
   let pending = Buffer.alloc(0);
   let remaining = 0;
@@ -69824,6 +69987,7 @@ async function unpackAndValidateTarStream(stream2, stageDir, rootSet) {
   let sawZeroBlock = false;
   let currentMeta = null;
   const consume = async (chunk) => {
+    checkStreamBounds(chunk.length);
     let off = 0;
     while (off < chunk.length && state3 !== "done") {
       if (state3 === "header") {
@@ -69880,7 +70044,10 @@ async function unpackAndValidateTarStream(stream2, stageDir, rootSet) {
         paxNext = /* @__PURE__ */ Object.create(null);
         gnuLongName = null;
         gnuLongLink = null;
-        const mapped = resolveArchiveMember(fullName, rootSet, { isDir: typeChar === "5" });
+        const mapped = resolveArchiveMember(fullName, rootSet, {
+          isDir: typeChar === "5",
+          emptyFile: typeChar === "0" && size === 0
+        });
         const key = entryKey(mapped.rootIndex, mapped.rel);
         if (typeChar === "5") {
           if (size !== 0) throw new Error(`Directory entry has non-zero size: ${fullName}`);
@@ -69890,6 +70057,7 @@ async function unpackAndValidateTarStream(stream2, stageDir, rootSet) {
             throw new Error(`Archive directory collides with existing entry: ${fullName}`);
           }
           if (!existing) {
+            ensureEntryCapacity(key);
             entries.set(key, {
               type: "dir",
               rootIndex: mapped.rootIndex,
@@ -69934,6 +70102,7 @@ async function unpackAndValidateTarStream(stream2, stageDir, rootSet) {
           if (existing && existing.type === "file") {
             fs7.rmSync(stagePathFor(stageDir, mapped.rootIndex, mapped.rel), { force: true });
           }
+          ensureEntryCapacity(key);
           entries.set(key, { type: "symlink", rootIndex: mapped.rootIndex, rel: mapped.rel, mode, mtime, linkname: fullLink });
           recordParentDirs(dirSet, mapped.rootIndex, mapped.rel);
           remaining = padBytes;
@@ -69957,6 +70126,7 @@ async function unpackAndValidateTarStream(stream2, stageDir, rootSet) {
           if (existing && existing.type === "file") {
             fs7.rmSync(stagePathFor(stageDir, mapped.rootIndex, mapped.rel), { force: true });
           }
+          ensureEntryCapacity(key);
           entries.set(key, { type: "hardlink", rootIndex: mapped.rootIndex, rel: mapped.rel, mode, mtime, linkname: fullLink });
           recordParentDirs(dirSet, mapped.rootIndex, mapped.rel);
           remaining = padBytes;
@@ -69965,6 +70135,9 @@ async function unpackAndValidateTarStream(stream2, stageDir, rootSet) {
           continue;
         }
         if (typeChar === "0") {
+          if (totalFileBytes + size > limits.maxExtractedBytes) {
+            throw new Error(`Archive extracted file size exceeds limit (${limits.maxExtractedBytes} bytes)`);
+          }
           if (mapped.isRootSelf && mapped.root.kind === "subtree") {
             if (!canBeRootFile(mapped.root, rootSet)) {
               throw new Error(`Refusing regular file replacing cache root directory: ${fullName}`);
@@ -69981,8 +70154,10 @@ async function unpackAndValidateTarStream(stream2, stageDir, rootSet) {
           if (existing && existing.type === "dir") {
             throw new Error(`Archive file collides with directory: ${fullName}`);
           }
+          ensureEntryCapacity(key);
+          totalFileBytes += size;
           const stagedFile = stagePathFor(stageDir, mapped.rootIndex, mapped.rel);
-          fs7.mkdirSync(path10.dirname(stagedFile), { recursive: true });
+          fs7.mkdirSync(path11.dirname(stagedFile), { recursive: true });
           if (existing && existing.type === "file") {
             fs7.rmSync(stagedFile, { force: true });
           }
@@ -70060,8 +70235,12 @@ async function unpackAndValidateTarStream(stream2, stageDir, rootSet) {
   };
   try {
     for await (const chunk of stream2) {
-      if (state3 === "done") continue;
-      await consume(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (state3 === "done") {
+        checkStreamBounds(buf.length);
+        continue;
+      }
+      await consume(buf);
     }
     if (state3 !== "done" && (state3 !== "header" || pending.length !== 0)) {
       throw new Error("Unexpected end of tar archive");
@@ -70171,13 +70350,24 @@ function needsAbsoluteFlag(sourceDirectories) {
     return slash.split("/").includes("..");
   });
 }
-async function decompressAndUnpack(archivePath, compressionMethod, stageDir, rootSet) {
+async function decompressAndUnpack(archivePath, compressionMethod, stageDir, rootSet, limits) {
+  let compressedBytes = 0;
+  try {
+    compressedBytes = fs7.statSync(archivePath).size;
+  } catch {
+  }
+  const unpackOpts = { limits, compressedBytes };
   if (compressionMethod === CompressionMethod2.Gzip) {
     const source = fs7.createReadStream(archivePath);
     const gunzip = zlib2.createGunzip();
     source.on("error", (err) => gunzip.destroy(err));
     source.pipe(gunzip);
-    return unpackAndValidateTarStream(gunzip, stageDir, rootSet);
+    try {
+      return await unpackAndValidateTarStream(gunzip, stageDir, rootSet, unpackOpts);
+    } finally {
+      source.destroy();
+      gunzip.destroy();
+    }
   }
   const zstdArgs = compressionMethod === CompressionMethod2.Zstd ? ["-d", "--long=30", "-c", archivePath] : ["-d", "-c", archivePath];
   const child2 = spawn2("zstd", zstdArgs, { stdio: ["ignore", "pipe", "pipe"] });
@@ -70197,7 +70387,7 @@ async function decompressAndUnpack(archivePath, compressionMethod, stageDir, roo
   });
   let entries;
   try {
-    entries = await unpackAndValidateTarStream(child2.stdout, stageDir, rootSet);
+    entries = await unpackAndValidateTarStream(child2.stdout, stageDir, rootSet, unpackOpts);
   } catch (error2) {
     child2.stdout.destroy();
     child2.stderr.destroy();
@@ -70220,7 +70410,7 @@ async function listTar(archivePath, compressionMethod) {
   const tarInfo = await getTarInfo();
   const BSD_TAR_ZSTD = tarInfo.type === "bsd" && compressionMethod !== CompressionMethod2.Gzip && IS_WINDOWS8;
   if (BSD_TAR_ZSTD) {
-    const tmp = fs7.mkdtempSync(path10.join(process.env.RUNNER_TEMP || os7.tmpdir(), "runherd-list-"));
+    const tmp = fs7.mkdtempSync(path11.join(process.env.RUNNER_TEMP || os7.tmpdir(), "runherd-list-"));
     try {
       const zArgs = compressionMethod === CompressionMethod2.Zstd ? ["-d", "--long=30", "--force", "-o", TarFilename, archivePath] : ["-d", "--force", "-o", TarFilename, archivePath];
       await runProcess("zstd", zArgs, { cwd: tmp });
@@ -70234,14 +70424,17 @@ async function listTar(archivePath, compressionMethod) {
   if (tarInfo.type === "gnu" && IS_WINDOWS8) args.push("--force-local");
   await runProcess(tarInfo.path, args, { onStdout: (d) => info(d.toString().trimEnd()) });
 }
-async function extractTar(archivePath, compressionMethod, declaredPathsOverride) {
+async function extractTar(archivePath, compressionMethod, declaredPathsOverride, limits) {
   const declaredPaths = declaredPathsOverride !== void 0 ? declaredPathsOverride : restorePathsStore.getStore();
+  if (!Array.isArray(declaredPaths) || declaredPaths.length === 0) {
+    throw new Error("Refusing tar extraction without declared restore paths context");
+  }
   const rootSet = buildAllowedRoots(declaredPaths);
   const tempBase = process.env.RUNNER_TEMP || os7.tmpdir();
   fs7.mkdirSync(tempBase, { recursive: true });
-  const stageDir = fs7.mkdtempSync(path10.join(tempBase, "runherd-extract-"));
+  const stageDir = fs7.mkdtempSync(path11.join(tempBase, "runherd-extract-"));
   try {
-    const entries = await decompressAndUnpack(archivePath, compressionMethod, stageDir, rootSet);
+    const entries = await decompressAndUnpack(archivePath, compressionMethod, stageDir, rootSet, limits);
     validateLinks(entries, rootSet);
     commitStaged(stageDir, entries, rootSet);
   } finally {
@@ -70296,7 +70489,7 @@ async function createTar(archiveFolder, sourceDirectories, compressionMethod) {
   const workingDirectory = getWorkingDirectory();
   const cacheFileName = getCacheFileName2(compressionMethod);
   const plan = buildCreateTarPlan(tarInfo, compressionMethod, sourceDirectories, workingDirectory, cacheFileName);
-  fs7.writeFileSync(path10.join(archiveFolder, ManifestFilename), plan.manifest);
+  fs7.writeFileSync(path11.join(archiveFolder, ManifestFilename), plan.manifest);
   if (plan.bsdTarZstd) {
     await runProcess(tarInfo.path, plan.args, { cwd: archiveFolder });
     const zArgs = compressionMethod === CompressionMethod2.Zstd ? ["-T0", "--long=30", "--force", "-o", cacheFileName, TarFilename] : ["-T0", "--force", "-o", cacheFileName, TarFilename];
@@ -70457,7 +70650,7 @@ function restoreCacheV1(paths_1, primaryKey_1, restoreKeys_1, options_1) {
       if (!(cacheEntry === null || cacheEntry === void 0 ? void 0 : cacheEntry.archiveLocation)) {
         return void 0;
       }
-      archivePath = path11.join(yield createTempDirectory(), getCacheFileName(compressionMethod));
+      archivePath = path12.join(yield createTempDirectory(), getCacheFileName(compressionMethod));
       debug(`Archive Path: ${archivePath}`);
       yield downloadCache(cacheEntry.archiveLocation, archivePath, options);
       if (isDebug()) {
@@ -70536,7 +70729,7 @@ function restoreCacheV2(paths_1, primaryKey_1, restoreKeys_1, options_1) {
         info("Lookup only - skipping download");
         return response.matchedKey;
       }
-      archivePath = path11.join(yield createTempDirectory(), getCacheFileName(compressionMethod));
+      archivePath = path12.join(yield createTempDirectory(), getCacheFileName(compressionMethod));
       debug(`Archive path: ${archivePath}`);
       debug(`Starting download of archive to: ${archivePath}`);
       yield downloadCache(response.signedDownloadUrl, archivePath, options);
@@ -70604,7 +70797,7 @@ function saveCacheV1(paths_1, key_1, options_1) {
       throw new Error(`Path Validation Error: Path(s) specified in the action for caching do(es) not exist, hence no cache is being saved.`);
     }
     const archiveFolder = yield createTempDirectory();
-    const archivePath = path11.join(archiveFolder, getCacheFileName(compressionMethod));
+    const archivePath = path12.join(archiveFolder, getCacheFileName(compressionMethod));
     debug(`Archive Path: ${archivePath}`);
     try {
       yield createTar(archiveFolder, cachePaths, compressionMethod);
@@ -70674,7 +70867,7 @@ function saveCacheV2(paths_1, key_1, options_1) {
       throw new Error(`Path Validation Error: Path(s) specified in the action for caching do(es) not exist, hence no cache is being saved.`);
     }
     const archiveFolder = yield createTempDirectory();
-    const archivePath = path11.join(archiveFolder, getCacheFileName(compressionMethod));
+    const archivePath = path12.join(archiveFolder, getCacheFileName(compressionMethod));
     debug(`Archive Path: ${archivePath}`);
     try {
       yield createTar(archiveFolder, cachePaths, compressionMethod);

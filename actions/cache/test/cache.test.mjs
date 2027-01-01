@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import {spawn, spawnSync} from 'node:child_process'
+import {execFile, spawn, spawnSync} from 'node:child_process'
+import {promisify} from 'node:util'
 import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
@@ -2744,8 +2745,11 @@ exec ${JSON.stringify(realTar)} "$@"
           const state2 = path.join(tmp, 'state2')
           fs.writeFileSync(out2, '')
           fs.writeFileSync(state2, '')
+          const nextTemp = path.join(root, 'runner-2', 'tmp')
+          fs.mkdirSync(nextTemp, {recursive: true})
           const r2 = await runAction('dist/restore.js', {
             ...commonEnv,
+            RUNNER_TEMP: nextTemp,
             GITHUB_WORKSPACE: ws2,
             GITHUB_OUTPUT: out2,
             GITHUB_STATE: state2,
@@ -2848,5 +2852,366 @@ exec ${JSON.stringify(realTar)} "$@"
       expectSavedPaths: ['A'],
       expectNextHit: 'true',
     })
+  })
+
+  it('rejects ambiguous Windows segments and ADS in all entry and link targets while keeping valid paths', async () => {
+    const root = makeTemp()
+    const ws = path.join(root, 'ws')
+    const home = path.join(root, 'home')
+    const tmp = path.join(root, 'tmp')
+    fs.mkdirSync(path.join(ws, 'node_modules'), {recursive: true})
+    fs.mkdirSync(home, {recursive: true})
+    fs.mkdirSync(tmp, {recursive: true})
+
+    // POSIX control: colons and trailing dots/spaces are allowed on non-Windows.
+    const posixArchive = path.join(root, 'posix.tgz')
+    fs.writeFileSync(posixArchive, buildTarGzBytes([
+      {name: 'node_modules/file:1', content: 'colon'},
+      {name: 'node_modules/trail.', content: 'dot'},
+    ]))
+    await withEnv({GITHUB_WORKSPACE: ws, RUNNER_TEMP: tmp}, () =>
+      extractTar(posixArchive, 'gzip', ['node_modules']))
+    assert.equal(fs.readFileSync(path.join(ws, 'node_modules/file:1'), 'utf8'), 'colon')
+    assert.equal(fs.readFileSync(path.join(ws, 'node_modules/trail.'), 'utf8'), 'dot')
+
+    const symCases = [
+      {label: 'symlink trailing space dotdot', entries: [{name: 'node_modules/s', type: '2', linkname: '.. /evil.txt'}]},
+      {label: 'symlink dot-space-dot', entries: [{name: 'node_modules/s', type: '2', linkname: '.. ./evil.txt'}]},
+      {label: 'symlink trailing dot dir', entries: [{name: 'node_modules/s', type: '2', linkname: 'dir./file.txt'}]},
+      {label: 'symlink ADS target', entries: [{name: 'node_modules/s', type: '2', linkname: 'ok.txt:stream'}]},
+      {label: 'symlink UNC target', entries: [{name: 'node_modules/s', type: '2', linkname: '\\\\server\\share\\x'}]},
+      {label: 'symlink drive-relative target', entries: [{name: 'node_modules/s', type: '2', linkname: 'C:evil.txt'}]},
+    ]
+    const symPaths = symCases.map((c, i) => {
+      const p = path.join(root, `sym-${i}.tgz`)
+      fs.writeFileSync(p, buildTarGzBytes(c.entries))
+      return {label: c.label, path: p}
+    })
+    const hlBad = path.join(root, 'hl-bad.tgz')
+    fs.writeFileSync(hlBad, buildTarGzBytes([
+      {name: 'node_modules/ok.txt', content: 'ok'},
+      {name: 'node_modules/h', type: '1', linkname: 'node_modules/ok.txt:stream'},
+    ]))
+    const memberBad = path.join(root, 'member-bad.tgz')
+    fs.writeFileSync(memberBad, buildTarGzBytes([
+      {name: 'node_modules/.. /.. /evil.txt', content: 'nope'},
+    ]))
+
+    const safeTarUrl = new URL('../src/safe-tar.js', import.meta.url).href
+    const script = `
+      import assert from 'node:assert/strict';
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      const { buildAllowedRoots, resolveArchiveMember, extractTar } = await import(${JSON.stringify(safeTarUrl)});
+      const roots = buildAllowedRoots(['node_modules', '~/.npm'], {
+        workspace: ${JSON.stringify(ws)},
+        home: ${JSON.stringify(home)},
+        marker: '',
+      });
+      // Legitimate Windows-compatible controls
+      assert.equal(resolveArchiveMember('NODE_MODULES/.cache/my file.tar.gz', roots).rel, '.cache/my file.tar.gz');
+      assert.equal(resolveArchiveMember('node_modules/./a.b', roots).rel, 'a.b');
+      assert.equal(resolveArchiveMember('../../../users/runner/.NPM/pkg.tgz', roots).rel, 'pkg.tgz');
+      // Ambiguous member names
+      const badMembers = [
+        'node_modules/.. /.. /evil.txt',
+        'node_modules/.. ./evil.txt',
+        'node_modules/.../evil.txt',
+        'node_modules/. /evil.txt',
+        'node_modules/dir./file.txt',
+        'node_modules/dir /file.txt',
+        'node_modules/file.txt.',
+        'node_modules/file.txt ',
+        'node_modules/file.txt\\t',
+        'node_modules/file.txt:stream',
+        'node_modules/file.txt::$DATA',
+        'node_modules/:stream',
+        'C:relative.txt',
+        'C:',
+        '//server/share/evil.txt',
+        '\\\\\\\\?\\\\C:\\\\evil.txt',
+      ];
+      for (const name of badMembers) {
+        assert.throws(() => resolveArchiveMember(name, roots), /Windows/, name);
+      }
+      await assert.rejects(() => extractTar(${JSON.stringify(memberBad)}, 'gzip', ['node_modules']), /Windows/);
+      await assert.rejects(() => extractTar(${JSON.stringify(hlBad)}, 'gzip', ['node_modules']), /Windows/);
+      for (const s of ${JSON.stringify(symPaths)}) {
+        await assert.rejects(() => extractTar(s.path, 'gzip', ['node_modules']), /Windows/, s.label);
+      }
+      console.log('ok');
+    `
+    const res = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+      env: {...process.env, GITHUB_WORKSPACE: ws, RUNNER_TEMP: tmp, HOME: home},
+      encoding: 'utf8',
+    })
+    assert.equal(res.status, 0, res.stderr + res.stdout)
+    assert.equal(res.stdout.trim(), 'ok')
+  })
+
+  it('bounds extracted bytes, stream bytes, entry count, and compression ratio', async () => {
+    const root = makeTemp()
+    const ws = path.join(root, 'ws')
+    const tmp = path.join(root, 'tmp')
+    fs.mkdirSync(ws)
+    fs.mkdirSync(tmp)
+
+    const smallArchive = path.join(root, 'small.tgz')
+    fs.writeFileSync(smallArchive, buildTarGzBytes([
+      {name: 'node_modules/a.txt', content: 'A'.repeat(2048)},
+      {name: 'node_modules/b.txt', content: 'B'.repeat(2048)},
+      {name: 'node_modules/c.txt', content: 'C'.repeat(2048)},
+    ]))
+    const prevWs = process.env.GITHUB_WORKSPACE
+    const prevTmp = process.env.RUNNER_TEMP
+    process.env.GITHUB_WORKSPACE = ws
+    process.env.RUNNER_TEMP = tmp
+    try {
+      await assert.rejects(
+        () => extractTar(smallArchive, 'gzip', ['node_modules'], {maxExtractedBytes: 3000}),
+        /extracted file size exceeds limit/,
+      )
+      await assert.rejects(
+        () => extractTar(smallArchive, 'gzip', ['node_modules'], {maxEntries: 2}),
+        /entry count exceeds limit/,
+      )
+      await assert.rejects(
+        () => extractTar(smallArchive, 'gzip', ['node_modules'], {maxStreamBytes: 1024}),
+        /decompressed size exceeds limit/,
+      )
+      assert.equal(fs.existsSync(path.join(ws, 'node_modules/a.txt')), false)
+
+      // Default limits: legitimate small archive succeeds.
+      await extractTar(smallArchive, 'gzip', ['node_modules'])
+      assert.equal(fs.readFileSync(path.join(ws, 'node_modules/a.txt'), 'utf8').length, 2048)
+
+      // Default compression ratio limit stops a >64 MiB zero-filled gzip bomb (~70 KB compressed).
+      const bombPath = path.join(root, 'bomb.tgz')
+      const bombData = buildTarBytes([{name: 'node_modules/bomb.bin', content: Buffer.alloc(66 * 1024 * 1024)}])
+      fs.writeFileSync(bombPath, zlib.gzipSync(bombData))
+      await assert.rejects(
+        () => extractTar(bombPath, 'gzip', ['node_modules']),
+        /compression ratio limit/,
+      )
+      assert.equal(fs.existsSync(path.join(ws, 'node_modules/bomb.bin')), false)
+    } finally {
+      if (prevWs === undefined) delete process.env.GITHUB_WORKSPACE
+      else process.env.GITHUB_WORKSPACE = prevWs
+      if (prevTmp === undefined) delete process.env.RUNNER_TEMP
+      else process.env.RUNNER_TEMP = prevTmp
+    }
+  })
+
+  it('honors ! exclusion patterns on restore (including globs, dirs, marker, and links)', async () => {
+    const root = makeTemp()
+    const ws = path.join(root, 'ws')
+    const home = path.join(root, 'home')
+    const tmp = path.join(root, 'tmp')
+    const markerFile = path.join(tmp, 'runherd-cache')
+    fs.mkdirSync(ws)
+    fs.mkdirSync(home)
+    fs.mkdirSync(tmp)
+
+    const roots = buildAllowedRoots(
+      ['dist', '!dist/*.map', '!dist/secret/**', '~/.npm', '!~/.npm/_secret', markerFile, `!${markerFile}`],
+      {workspace: ws, home, marker: markerFile},
+    )
+    // Legitimate controls
+    assert.equal(resolveArchiveMember('dist/app.js', roots).rel, 'app.js')
+    assert.equal(resolveArchiveMember('dist/', roots, {isDir: true}).rel, '')
+    assert.equal(resolveArchiveMember('dist/sub/', roots, {isDir: true}).rel, 'sub')
+    assert.equal(resolveArchiveMember('../../../home/runner/.npm/ok.tgz', roots).rel, 'ok.tgz')
+
+    // Exclusions always win over positive roots and marker
+    assert.throws(() => resolveArchiveMember('dist/app.js.map', roots), /excluded/)
+    assert.throws(() => resolveArchiveMember('dist/secret/', roots, {isDir: true}), /excluded/)
+    assert.throws(() => resolveArchiveMember('dist/secret/key.txt', roots), /excluded/)
+    assert.throws(() => resolveArchiveMember('../../../home/runner/.npm/_secret/tok', roots), /excluded/)
+    assert.throws(() => resolveArchiveMember(markerFile, roots), /excluded/)
+
+    // Sub-directory matching non-** exclusion prefix must NOT be wrongly excluded
+    const subRoots = buildAllowedRoots(['dist', '!dist/sub/*.map'], {workspace: ws, home, marker: ''})
+    assert.equal(resolveArchiveMember('dist/sub/', subRoots, {isDir: true}).rel, 'sub')
+    assert.equal(resolveArchiveMember('dist/sub/ok.js', subRoots).rel, 'sub/ok.js')
+    assert.throws(() => resolveArchiveMember('dist/sub/bad.map', subRoots), /excluded/)
+
+    // Malformed exclusion fails closed
+    assert.throws(
+      () => buildAllowedRoots(['dist', '!dist/{a,b'], {workspace: ws, home, marker: ''}),
+      /exclusion/,
+    )
+
+    // Symlink targeting an excluded path is rejected during extraction
+    const prevWs = process.env.GITHUB_WORKSPACE
+    const prevTmp = process.env.RUNNER_TEMP
+    process.env.GITHUB_WORKSPACE = ws
+    process.env.RUNNER_TEMP = tmp
+    try {
+      const exclLink = path.join(root, 'excl-link.tgz')
+      fs.writeFileSync(exclLink, buildTarGzBytes([
+        {name: 'dist/link', type: '2', linkname: 'secret/key.txt'},
+      ]))
+      await assert.rejects(
+        () => extractTar(exclLink, 'gzip', ['dist', '!dist/secret/**']),
+        /excluded/,
+      )
+      fs.writeFileSync(exclLink, buildTarGzBytes([{name: 'dist/link', type: '2', linkname: 'secret'}]))
+      await assert.rejects(() => extractTar(exclLink, 'gzip', ['dist', '!dist/secret/**']), /excluded/)
+      const exclHardlink = path.join(root, 'excl-hl.tgz')
+      fs.writeFileSync(exclHardlink, buildTarGzBytes([
+        {name: 'dist/hl', type: '1', linkname: 'dist/app.js.map'},
+      ]))
+      await assert.rejects(
+        () => extractTar(exclHardlink, 'gzip', ['dist', '!dist/*.map']),
+        /excluded/,
+      )
+    } finally {
+      if (prevWs === undefined) delete process.env.GITHUB_WORKSPACE
+      else process.env.GITHUB_WORKSPACE = prevWs
+      if (prevTmp === undefined) delete process.env.RUNNER_TEMP
+      else process.env.RUNNER_TEMP = prevTmp
+    }
+  })
+
+  it('supports relative declared paths outside workspace without allowing symlink escapes', async () => {
+    const root = makeTemp()
+    const ws = path.join(root, 'ws')
+    const shared = path.join(root, 'shared')
+    const elsewhere = path.join(root, 'elsewhere')
+    const tmp = path.join(root, 'tmp')
+    fs.mkdirSync(ws)
+    fs.mkdirSync(shared)
+    fs.mkdirSync(elsewhere)
+    fs.mkdirSync(tmp)
+    fs.symlinkSync(elsewhere, path.join(ws, 'escape-link'))
+    fs.symlinkSync(elsewhere, path.join(root, 'sym-shared'))
+
+    // Legitimate ../shared and ../shared/**/*.json
+    const roots = buildAllowedRoots(['../shared', '../shared/**/*.json'], {workspace: ws, home: root, marker: ''})
+    assert.equal(resolveArchiveMember('../shared/data.txt', roots).rel, 'data.txt')
+    assert.throws(() => resolveArchiveMember('../other/data.txt', roots), /escapes/)
+
+    // Symlink escape from inside workspace or symlink divergence on ../sym-shared still throw
+    assert.throws(
+      () => buildAllowedRoots(['escape-link'], {workspace: ws, home: root, marker: ''}),
+      /symlink/,
+    )
+    assert.throws(
+      () => buildAllowedRoots(['../sym-shared'], {workspace: ws, home: root, marker: ''}),
+      /symlink/,
+    )
+
+    const prevWs = process.env.GITHUB_WORKSPACE
+    const prevTmp = process.env.RUNNER_TEMP
+    process.env.GITHUB_WORKSPACE = ws
+    process.env.RUNNER_TEMP = tmp
+    try {
+      const archive = path.join(root, 'shared.tgz')
+      fs.writeFileSync(archive, buildTarGzBytes([
+        {name: '../shared/ok.txt', content: 'shared-ok'},
+      ]))
+      await extractTar(archive, 'gzip', ['../shared'])
+      assert.equal(fs.readFileSync(path.join(shared, 'ok.txt'), 'utf8'), 'shared-ok')
+    } finally {
+      if (prevWs === undefined) delete process.env.GITHUB_WORKSPACE
+      else process.env.GITHUB_WORKSPACE = prevWs
+      if (prevTmp === undefined) delete process.env.RUNNER_TEMP
+      else process.env.RUNNER_TEMP = prevTmp
+    }
+  })
+
+  it('volumes.js recognizes brace globs and fails closed on malformed braces', () => {
+    const root = makeTemp()
+    const ws = path.join(root, 'ws')
+    fs.mkdirSync(ws)
+    withEnv({RUNHERD_URL: 'http://127.0.0.1:1', GITHUB_WORKSPACE: ws}, () => {
+      assert.deepEqual(volumePaths(['deps/{a,b}']), [])
+      assert.deepEqual(volumePaths(['deps/a', 'deps/{a,b}']), [])
+      assert.deepEqual(volumePaths(['deps/c', 'deps/{a,b}']), ['deps/c'])
+      assert.deepEqual(volumePaths(['deps', 'deps/{a,b}']), [])
+      assert.deepEqual(volumePaths(['deps/a', 'deps/{a,b']), [])
+      assert.deepEqual(volumePaths(['deps/a', 'deps/' + '{x,y}'.repeat(9)]), [])
+    })
+  })
+
+  it('normalizes RUNNER_TEMP marker path in cache version hash across runners', async () => {
+    const root = makeTemp()
+    const ws = path.join(root, 'ws')
+    const tmp1 = path.join(root, 'runner-temp-1')
+    const tmp2 = path.join(root, 'runner-temp-2')
+    fs.mkdirSync(ws)
+    fs.mkdirSync(tmp1)
+    fs.mkdirSync(tmp2)
+    const versions = []
+    const server = http.createServer((req, res) => {
+      const u = new URL(req.url, 'http://127.0.0.1')
+      versions.push(u.searchParams.get('version'))
+      res.writeHead(204)
+      res.end()
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const {port} = server.address()
+      const cacheUrl = new URL('../dist/cache.js', import.meta.url).href
+      const bin = noZstdPath(root)
+      const lookup = async (tmpDir, paths) => {
+        const script = `
+          const { restoreCache } = await import(${JSON.stringify(cacheUrl)});
+          await restoreCache(${JSON.stringify(paths)}, 'k-1', [], { lookupOnly: true });
+        `
+        await promisify(execFile)(process.execPath, ['--input-type=module', '-e', script], {
+          cwd: ws,
+          env: {
+            ...process.env,
+            GITHUB_WORKSPACE: ws,
+            RUNNER_TEMP: tmpDir,
+            ACTIONS_CACHE_URL: `http://127.0.0.1:${port}/`,
+            ACTIONS_RUNTIME_TOKEN: 'tok',
+            PATH: bin,
+          },
+          timeout: 15000,
+        })
+      }
+      await lookup(tmp1, ['B', path.join(tmp1, 'runherd-cache')])
+      await lookup(tmp2, ['B', path.join(tmp2, 'runherd-cache')])
+      await lookup(tmp1, ['B'])
+      assert.equal(versions.length, 3)
+      assert.ok(versions[0])
+      assert.equal(versions[0], versions[1], 'marker with different RUNNER_TEMP must produce identical version hash')
+      assert.notEqual(versions[0], versions[2], 'with marker and without marker must still differ')
+    } finally {
+      server.closeAllConnections?.()
+      await new Promise(resolve => server.close(resolve))
+    }
+  })
+
+  it('extractTar fails closed when restore paths context is missing', async () => {
+    const root = makeTemp()
+    const ws = path.join(root, 'ws')
+    const tmp = path.join(root, 'tmp')
+    fs.mkdirSync(ws)
+    fs.mkdirSync(tmp)
+    const archive = path.join(root, 'unscoped.tgz')
+    fs.writeFileSync(archive, buildTarGzBytes([{name: 'unrequested.txt', content: 'nope'}]))
+    const prevWs = process.env.GITHUB_WORKSPACE
+    const prevTmp = process.env.RUNNER_TEMP
+    process.env.GITHUB_WORKSPACE = ws
+    process.env.RUNNER_TEMP = tmp
+    try {
+      await assert.rejects(
+        () => extractTar(archive, 'gzip'),
+        /without declared restore paths context/,
+      )
+      await assert.rejects(
+        () => extractTar(archive, 'gzip', null),
+        /without declared restore paths context/,
+      )
+      await assert.rejects(() => extractTar(archive, 'gzip', []), /without declared restore paths context/)
+      assert.equal(fs.existsSync(path.join(ws, 'unrequested.txt')), false)
+    } finally {
+      if (prevWs === undefined) delete process.env.GITHUB_WORKSPACE
+      else process.env.GITHUB_WORKSPACE = prevWs
+      if (prevTmp === undefined) delete process.env.RUNNER_TEMP
+      else process.env.RUNNER_TEMP = prevTmp
+    }
   })
 })

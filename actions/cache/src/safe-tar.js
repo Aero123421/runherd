@@ -20,8 +20,55 @@ const GnuTarPathOnWindows = 'C:\\Program Files\\Git\\usr\\bin\\tar.exe'
 const MAX_META_BYTES = 16 * 1024 * 1024
 const MAX_SYMLINK_DEPTH = 40
 const MAX_BRACE_EXPANSIONS = 256
+export const DEFAULT_EXTRACTION_LIMITS = Object.freeze({
+  maxExtractedBytes: 16 * 1024 * 1024 * 1024, // 16 GiB of regular file data
+  maxStreamBytes: 17 * 1024 * 1024 * 1024, // 17 GiB total decompressed stream
+  maxEntries: 500_000,
+  maxCompressionRatio: 100,
+  minRatioCheckBytes: 64 * 1024 * 1024, // apply ratio cap after 64 MiB
+})
 const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0
 const IS_WINDOWS = process.platform === 'win32'
+
+function resolveExtractionLimits(overrides) {
+  if (!overrides) return DEFAULT_EXTRACTION_LIMITS
+  const limits = {...DEFAULT_EXTRACTION_LIMITS}
+  for (const key of Object.keys(DEFAULT_EXTRACTION_LIMITS)) {
+    if (overrides[key] === undefined) continue
+    const v = overrides[key]
+    if (!Number.isSafeInteger(v) || v <= 0) {
+      throw new Error(`Invalid archive extraction limit ${key}: ${v}`)
+    }
+    limits[key] = v
+  }
+  return limits
+}
+
+// Rejects ambiguous Windows/NTFS path forms before any lexical normalization:
+// UNC/device prefixes (//, \\?\), drive-relative paths (C:foo, C:), NTFS ADS
+// separators (:), and segments ending in dots or whitespace (e.g. ".. ", ".. .",
+// "foo.", "foo ") which Win32 silently strips.
+function validateWindowsPath(slashPath, rawLabel, kind) {
+  if (slashPath.startsWith('//')) {
+    throw new Error(`${kind} uses unsupported UNC or device path on Windows: ${rawLabel}`)
+  }
+  let rest = slashPath
+  if (/^[A-Za-z]:/.test(slashPath)) {
+    if (!/^[A-Za-z]:\//.test(slashPath)) {
+      throw new Error(`${kind} uses ambiguous drive-relative path on Windows: ${rawLabel}`)
+    }
+    rest = slashPath.slice(2)
+  }
+  for (const seg of rest.split('/')) {
+    if (!seg || seg === '.' || seg === '..') continue
+    if (seg.includes(':')) {
+      throw new Error(`${kind} contains NTFS alternate data stream separator on Windows: ${rawLabel}`)
+    }
+    if (/[.\s]$/.test(seg)) {
+      throw new Error(`${kind} contains trailing dot or whitespace segment on Windows: ${rawLabel}`)
+    }
+  }
+}
 
 function normCase(p) {
   return IS_WINDOWS ? p.toLowerCase() : p
@@ -36,7 +83,7 @@ function entryKey(rootIndex, rel) {
 const restorePathsStore = new AsyncLocalStorage()
 
 export function withRestorePaths(paths, fn) {
-  return restorePathsStore.run(Array.isArray(paths) ? paths.slice() : [], fn)
+  return restorePathsStore.run(Array.isArray(paths) ? paths.slice() : undefined, fn)
 }
 
 function getWorkingDirectory() {
@@ -288,6 +335,70 @@ function isPossibleGlobAncestor(pathSegs, patSegs, pi, gi) {
   return isPossibleGlobAncestor(pathSegs, patSegs, pi + 1, gi + 1)
 }
 
+function resolveRootExternal(logical, real, ws, realWs, isAbsInput, raw) {
+  if (isAbsInput) {
+    const external = !isInsideOrEqual(logical, ws) && !isInsideOrEqual(real, realWs)
+    if (!external && !isInsideOrEqual(real, realWs)) {
+      throw new Error(`Declared cache path escapes workspace via symlink: ${raw}`)
+    }
+    return external
+  }
+  if (!isInsideOrEqual(logical, ws)) {
+    const relFromWs = path.relative(ws, logical)
+    const expectedReal = path.resolve(realWs, relFromWs)
+    if (normCase(real) !== normCase(expectedReal) && !isInsideOrEqual(real, realWs)) {
+      throw new Error(`Declared cache path escapes workspace via symlink: ${raw}`)
+    }
+    return !isInsideOrEqual(real, realWs)
+  }
+  if (!isInsideOrEqual(real, realWs)) {
+    throw new Error(`Declared cache path escapes workspace via symlink: ${raw}`)
+  }
+  return false
+}
+
+function isPatternAllStarStar(pattern) {
+  if (!pattern) return true
+  const expanded = expandBraces(pattern)
+  if (!expanded) return true // fail closed
+  return expanded.some(p => {
+    const segs = p.split('/').filter(Boolean)
+    return segs.length === 0 || segs.every(s => s === '**')
+  })
+}
+
+function isPathExcluded(candidate, exclusions, {isDir = false} = {}) {
+  if (!exclusions || exclusions.length === 0) return false
+  for (const excl of exclusions) {
+    const rel = relativeIfInside(candidate, excl.logical) ?? relativeIfInside(candidate, excl.real)
+    if (rel === null) continue
+    if (rel.split(path.sep).includes('..')) continue
+    if (!excl.pattern) return true
+    if (rel === '') {
+      if (isDir && isPatternAllStarStar(excl.pattern)) return true
+      continue
+    }
+    if (classifyGlobMatch(rel, excl.pattern, {isDir: false}) === 'match') {
+      return true
+    }
+  }
+  return false
+}
+
+function isMatchExcluded(match, exclusions, {isDir = false} = {}) {
+  if (!exclusions || exclusions.length === 0) return false
+  if (match.root.kind === 'file' || match.rel === '') {
+    return (
+      isPathExcluded(match.root.logical, exclusions, {isDir}) ||
+      isPathExcluded(match.root.real, exclusions, {isDir})
+    )
+  }
+  return (
+    isPathExcluded(path.join(match.root.logical, match.rel), exclusions, {isDir}) ||
+    isPathExcluded(path.join(match.root.real, match.rel), exclusions, {isDir})
+  )
+}
+
 export function buildAllowedRoots(declaredPaths, opts = {}) {
   const ws = path.resolve(opts.workspace || getWorkingDirectory())
   const realWs = resolveRealPath(ws)
@@ -301,13 +412,32 @@ export function buildAllowedRoots(declaredPaths, opts = {}) {
       ws,
       realWs,
       roots: [{kind: 'subtree', logical: ws, real: realWs, external: false, isMarker: false, homeRel: null, pattern: ''}],
+      exclusions: [],
     }
   }
 
   const roots = []
+  const exclusions = []
   for (const rawInput of declaredPaths) {
     const raw = String(rawInput ?? '').trim()
-    if (!raw || raw.startsWith('!') || raw.startsWith('#')) continue
+    if (!raw || raw.startsWith('#')) continue
+
+    if (raw.startsWith('!')) {
+      const exclRaw = raw.slice(1).trim()
+      if (!exclRaw) continue
+      const expanded = expandHome(exclRaw, home)
+      const resolved = path.resolve(ws, expanded)
+      if (hasGlobMeta(expanded)) {
+        const {prefix, pattern} = splitGlobPrefix(resolved)
+        if (!expandBraces(pattern)) {
+          throw new Error(`Unsafe or unsupported cache exclusion pattern: ${raw}`)
+        }
+        exclusions.push({logical: prefix, real: resolveRealPath(prefix), pattern})
+      } else {
+        exclusions.push({logical: resolved, real: resolveRealPath(resolved), pattern: ''})
+      }
+      continue
+    }
 
     const isTilde = raw === '~' || raw.startsWith('~/') || (IS_WINDOWS && raw.startsWith('~\\'))
     const expanded = expandHome(raw, home)
@@ -320,10 +450,7 @@ export function buildAllowedRoots(declaredPaths, opts = {}) {
       if (isFilesystemRoot(prefix) || isFilesystemRoot(realPrefix)) {
         throw new Error(`Unsafe cache path root: ${raw}`)
       }
-      const external = isAbsInput && !isInsideOrEqual(prefix, ws) && !isInsideOrEqual(realPrefix, realWs)
-      if (!external && !isInsideOrEqual(realPrefix, realWs)) {
-        throw new Error(`Declared cache path escapes workspace via symlink: ${raw}`)
-      }
+      const external = resolveRootExternal(prefix, realPrefix, ws, realWs, isAbsInput, raw)
       const homeRel = isTilde ? relativeIfInside(realPrefix, realHome) : null
       roots.push({kind: 'subtree', logical: prefix, real: realPrefix, external, isMarker: false, homeRel, pattern})
       continue
@@ -336,10 +463,7 @@ export function buildAllowedRoots(declaredPaths, opts = {}) {
     const isMarker = Boolean(
       markerPath && (normCase(resolved) === normCase(markerPath) || normCase(real) === normCase(realMarker)),
     )
-    const external = isMarker || (isAbsInput && !isInsideOrEqual(resolved, ws) && !isInsideOrEqual(real, realWs))
-    if (!external && !isInsideOrEqual(real, realWs)) {
-      throw new Error(`Declared cache path escapes workspace via symlink: ${raw}`)
-    }
+    const external = isMarker ? true : resolveRootExternal(resolved, real, ws, realWs, isAbsInput, raw)
     const homeRel = isTilde && !isMarker ? relativeIfInside(real, realHome) : null
     roots.push({
       kind: isMarker ? 'file' : 'subtree',
@@ -357,7 +481,7 @@ export function buildAllowedRoots(declaredPaths, opts = {}) {
     if (a.kind !== b.kind) return a.kind === 'file' ? -1 : 1
     return b.logical.length - a.logical.length
   })
-  return {ws, realWs, roots}
+  return {ws, realWs, roots, exclusions}
 }
 
 function normalizeArchiveName(rawName) {
@@ -369,15 +493,19 @@ function normalizeArchiveName(rawName) {
   }
   // Normalize backslashes for traversal detection on every platform.
   const slash = rawName.replace(/\\/g, '/')
-  if (!IS_WINDOWS) {
-    if (/^[A-Za-z]:/.test(slash) || slash.startsWith('//')) {
-      throw new Error(`Archive member uses unsupported drive or UNC path: ${rawName}`)
-    }
+  if (IS_WINDOWS) {
+    validateWindowsPath(slash, rawName, 'Archive member')
+  } else if (/^[A-Za-z]:/.test(slash) || slash.startsWith('//')) {
+    throw new Error(`Archive member uses unsupported drive or UNC path: ${rawName}`)
   }
   const isAbs = slash.startsWith('/') || (IS_WINDOWS && /^[A-Za-z]:\//.test(slash))
-  const normalized = path.posix.normalize(slash)
+  let normalized = path.posix.normalize(slash)
   if (normalized === '.' || normalized === './') return {normalized: '.', isAbs: false}
-  return {normalized: normalized.replace(/\/+$/, ''), isAbs}
+  normalized = normalized.replace(/\/+$/, '')
+  if (isAbs && IS_WINDOWS && /^[A-Za-z]:$/.test(normalized)) {
+    normalized += '/'
+  }
+  return {normalized, isAbs}
 }
 
 function matchCandidateAgainstRoots(candidate, roots, {requireExternal = false, isDir = false} = {}) {
@@ -448,31 +576,37 @@ function matchHomeRelSuffix(tailPosix, roots, {isDir = false} = {}) {
 }
 
 // Safely maps an archive member name to a declared destination root.
-export function resolveArchiveMember(rawName, rootSet, {isDir = false} = {}) {
-  const {ws, roots} = rootSet
+export function resolveArchiveMember(rawName, rootSet, {isDir = false, emptyFile = false} = {}) {
+  const {ws, roots, exclusions} = rootSet
   const {normalized, isAbs} = normalizeArchiveName(rawName)
-  if (normalized === '.') {
-    const match = matchCandidateAgainstRoots(ws, roots, {isDir})
-    if (!match) throw new Error(`Archive member escapes declared cache paths: ${rawName}`)
-    return match
-  }
-
-  if (isAbs) {
-    // Only allow absolute archive members when they land inside an explicitly
-    // declared external root (e.g. ~/.npm or /opt/cache) or exact marker file.
-    const candidate = path.resolve(normalized)
-    const match = matchCandidateAgainstRoots(candidate, roots, {requireExternal: true, isDir})
-    if (!match) {
-      throw new Error(`Archive member uses absolute path outside declared locations: ${rawName}`)
+  const ensureAllowed = match => {
+    if (isMatchExcluded(match, exclusions, {isDir})) {
+      throw new Error(`Archive member matches excluded cache pattern: ${rawName}`)
     }
     return match
   }
+  if (normalized === '.') {
+    const match = matchCandidateAgainstRoots(ws, roots, {isDir})
+    if (!match) throw new Error(`Archive member escapes declared cache paths: ${rawName}`)
+    return ensureAllowed(match)
+  }
 
-  // Relative member resolved against the workspace (handles normal relative paths,
-  // same-depth ../../.npm home paths, and exact marker paths).
   const candidate = path.resolve(ws, normalized)
-  const direct = matchCandidateAgainstRoots(candidate, roots, {isDir})
-  if (direct) return direct
+  const direct = matchCandidateAgainstRoots(candidate, roots, {requireExternal: isAbs, isDir})
+  if (direct) return ensureAllowed(direct)
+
+  // A mixed volume/normal cache contains an empty sentinel saved under the
+  // previous runner's temp directory. Only remap that regular file to the
+  // explicitly requested marker. Never create its original parent directories.
+  if (emptyFile && (isAbs || normalized.startsWith('../')) &&
+      path.posix.basename(normalized) === 'runherd-cache') {
+    const rootIndex = roots.findIndex(root => root.isMarker)
+    if (rootIndex !== -1) {
+      const root = roots[rootIndex]
+      return ensureAllowed({rootIndex, root, rel: path.basename(root.real), isRootSelf: true, ancestorOnly: false})
+    }
+  }
+  if (isAbs) throw new Error(`Archive member uses absolute path outside declared locations: ${rawName}`)
 
   // Safe cross-depth mapping for explicitly declared home (~/) roots: if the
   // archive member consists of leading ../ segments followed strictly by the
@@ -489,10 +623,10 @@ export function resolveArchiveMember(rawName, rootSet, {isDir = false} = {}) {
       for (const suffix of homeSuffixCandidates(tail)) {
         const homeMatch = matchHomeRelSuffix(suffix.join('/'), roots, {isDir})
         if (!homeMatch) continue
-        if (!homeMatch.ancestorOnly) return homeMatch
+        if (!homeMatch.ancestorOnly) return ensureAllowed(homeMatch)
         if (!firstHomeAncestor) firstHomeAncestor = homeMatch
       }
-      if (firstHomeAncestor) return firstHomeAncestor
+      if (firstHomeAncestor) return ensureAllowed(firstHomeAncestor)
     }
   }
 
@@ -740,7 +874,9 @@ function checkSymlinkTarget(origin, currentRootIndex, entries, rootSet, currentR
     throw new Error(`Archive symlink chain too deep: ${origin.rel}`)
   }
   const slashTarget = linkname.replace(/\\/g, '/')
-  if (!IS_WINDOWS && (/^[A-Za-z]:/.test(slashTarget) || slashTarget.startsWith('//'))) {
+  if (IS_WINDOWS) {
+    validateWindowsPath(slashTarget, `${origin.rel} -> ${linkname}`, 'Archive symlink target')
+  } else if (/^[A-Za-z]:/.test(slashTarget) || slashTarget.startsWith('//')) {
     throw new Error(`Archive symlink uses unsupported target: ${origin.rel} -> ${linkname}`)
   }
   const currentRoot = rootSet.roots[currentRootIndex]
@@ -927,6 +1063,10 @@ function checkSymlinkTarget(origin, currentRootIndex, entries, rootSet, currentR
       throw new Error(`Archive symlink escapes declared cache root: ${label} -> ${linkname}`)
     }
   }
+
+  if (rootSet.exclusions?.length > 0 && isPathExcluded(curPath, rootSet.exclusions, {isDir: true})) {
+    throw new Error(`Archive symlink targets excluded cache pattern: ${label} -> ${linkname}`)
+  }
 }
 
 // Ensures targetDir exists without traversing any symlink below safeBase.
@@ -1036,6 +1176,9 @@ function copyFileNoFollow(src, dst, mode, mtime) {
 
 function destPathForEntry(root, rel) {
   if (root.kind === 'file' || rel === '') return root.real
+  if (IS_WINDOWS) {
+    validateWindowsPath(rel.replace(/\\/g, '/'), rel, 'Destination path')
+  }
   return path.join(root.real, rel)
 }
 
@@ -1192,12 +1335,39 @@ function commitStaged(stageDir, entries, rootSet) {
 
 // Streams a decompressed tar archive into stageDir while validating every header
 // and member path against rootSet.
-async function unpackAndValidateTarStream(stream, stageDir, rootSet) {
+async function unpackAndValidateTarStream(stream, stageDir, rootSet, opts = {}) {
+  const limits = resolveExtractionLimits(opts.limits)
+  const compressedBytes =
+    Number.isFinite(opts.compressedBytes) && opts.compressedBytes > 0 ? opts.compressedBytes : 0
   const entries = new Map()
   const dirSet = new Set()
   let paxNext = Object.create(null)
   let gnuLongName = null
   let gnuLongLink = null
+  let totalStreamBytes = 0
+  let totalFileBytes = 0
+
+  const checkStreamBounds = byteCount => {
+    totalStreamBytes += byteCount
+    if (totalStreamBytes > limits.maxStreamBytes) {
+      throw new Error(`Archive decompressed size exceeds limit (${limits.maxStreamBytes} bytes)`)
+    }
+    if (
+      compressedBytes > 0 &&
+      totalStreamBytes > limits.minRatioCheckBytes &&
+      totalStreamBytes > compressedBytes * limits.maxCompressionRatio
+    ) {
+      throw new Error(
+        `Archive decompressed size (${totalStreamBytes} bytes) exceeds compression ratio limit (${limits.maxCompressionRatio}x of ${compressedBytes} bytes)`,
+      )
+    }
+  }
+
+  const ensureEntryCapacity = key => {
+    if (!entries.has(key) && entries.size >= limits.maxEntries) {
+      throw new Error(`Archive entry count exceeds limit (${limits.maxEntries})`)
+    }
+  }
 
   let state = 'header' // 'header' | 'file' | 'meta' | 'skip' | 'done'
   let pending = Buffer.alloc(0)
@@ -1210,6 +1380,7 @@ async function unpackAndValidateTarStream(stream, stageDir, rootSet) {
   let currentMeta = null
 
   const consume = async chunk => {
+    checkStreamBounds(chunk.length)
     let off = 0
     while (off < chunk.length && state !== 'done') {
       if (state === 'header') {
@@ -1286,7 +1457,10 @@ async function unpackAndValidateTarStream(stream, stageDir, rootSet) {
         gnuLongName = null
         gnuLongLink = null
 
-        const mapped = resolveArchiveMember(fullName, rootSet, {isDir: typeChar === '5'})
+        const mapped = resolveArchiveMember(fullName, rootSet, {
+          isDir: typeChar === '5',
+          emptyFile: typeChar === '0' && size === 0,
+        })
         const key = entryKey(mapped.rootIndex, mapped.rel)
 
         if (typeChar === '5') {
@@ -1297,6 +1471,7 @@ async function unpackAndValidateTarStream(stream, stageDir, rootSet) {
             throw new Error(`Archive directory collides with existing entry: ${fullName}`)
           }
           if (!existing) {
+            ensureEntryCapacity(key)
             entries.set(key, {
               type: 'dir',
               rootIndex: mapped.rootIndex,
@@ -1342,6 +1517,7 @@ async function unpackAndValidateTarStream(stream, stageDir, rootSet) {
           if (existing && existing.type === 'file') {
             fs.rmSync(stagePathFor(stageDir, mapped.rootIndex, mapped.rel), {force: true})
           }
+          ensureEntryCapacity(key)
           entries.set(key, {type: 'symlink', rootIndex: mapped.rootIndex, rel: mapped.rel, mode, mtime, linkname: fullLink})
           recordParentDirs(dirSet, mapped.rootIndex, mapped.rel)
           remaining = padBytes
@@ -1366,6 +1542,7 @@ async function unpackAndValidateTarStream(stream, stageDir, rootSet) {
           if (existing && existing.type === 'file') {
             fs.rmSync(stagePathFor(stageDir, mapped.rootIndex, mapped.rel), {force: true})
           }
+          ensureEntryCapacity(key)
           entries.set(key, {type: 'hardlink', rootIndex: mapped.rootIndex, rel: mapped.rel, mode, mtime, linkname: fullLink})
           recordParentDirs(dirSet, mapped.rootIndex, mapped.rel)
           remaining = padBytes
@@ -1375,6 +1552,9 @@ async function unpackAndValidateTarStream(stream, stageDir, rootSet) {
         }
 
         if (typeChar === '0') {
+          if (totalFileBytes + size > limits.maxExtractedBytes) {
+            throw new Error(`Archive extracted file size exceeds limit (${limits.maxExtractedBytes} bytes)`)
+          }
           if (mapped.isRootSelf && mapped.root.kind === 'subtree') {
             if (!canBeRootFile(mapped.root, rootSet)) {
               throw new Error(`Refusing regular file replacing cache root directory: ${fullName}`)
@@ -1391,6 +1571,8 @@ async function unpackAndValidateTarStream(stream, stageDir, rootSet) {
           if (existing && existing.type === 'dir') {
             throw new Error(`Archive file collides with directory: ${fullName}`)
           }
+          ensureEntryCapacity(key)
+          totalFileBytes += size
           const stagedFile = stagePathFor(stageDir, mapped.rootIndex, mapped.rel)
           fs.mkdirSync(path.dirname(stagedFile), {recursive: true})
           if (existing && existing.type === 'file') {
@@ -1478,8 +1660,12 @@ async function unpackAndValidateTarStream(stream, stageDir, rootSet) {
 
   try {
     for await (const chunk of stream) {
-      if (state === 'done') continue
-      await consume(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      if (state === 'done') {
+        checkStreamBounds(buf.length)
+        continue
+      }
+      await consume(buf)
     }
     if (state !== 'done' && (state !== 'header' || pending.length !== 0)) {
       throw new Error('Unexpected end of tar archive')
@@ -1597,13 +1783,24 @@ function needsAbsoluteFlag(sourceDirectories) {
   })
 }
 
-async function decompressAndUnpack(archivePath, compressionMethod, stageDir, rootSet) {
+async function decompressAndUnpack(archivePath, compressionMethod, stageDir, rootSet, limits) {
+  let compressedBytes = 0
+  try {
+    compressedBytes = fs.statSync(archivePath).size
+  } catch {}
+  const unpackOpts = {limits, compressedBytes}
+
   if (compressionMethod === CompressionMethod.Gzip) {
     const source = fs.createReadStream(archivePath)
     const gunzip = zlib.createGunzip()
     source.on('error', err => gunzip.destroy(err))
     source.pipe(gunzip)
-    return unpackAndValidateTarStream(gunzip, stageDir, rootSet)
+    try {
+      return await unpackAndValidateTarStream(gunzip, stageDir, rootSet, unpackOpts)
+    } finally {
+      source.destroy()
+      gunzip.destroy()
+    }
   }
 
   const zstdArgs = compressionMethod === CompressionMethod.Zstd
@@ -1626,7 +1823,7 @@ async function decompressAndUnpack(archivePath, compressionMethod, stageDir, roo
   })
   let entries
   try {
-    entries = await unpackAndValidateTarStream(child.stdout, stageDir, rootSet)
+    entries = await unpackAndValidateTarStream(child.stdout, stageDir, rootSet, unpackOpts)
   } catch (error) {
     child.stdout.destroy()
     child.stderr.destroy()
@@ -1670,16 +1867,19 @@ export async function listTar(archivePath, compressionMethod) {
 // Safely extracts archivePath into declared cache paths without using `tar -P`.
 // All archive members are validated and staged into a private temp directory
 // before anything is written to the declared destinations.
-export async function extractTar(archivePath, compressionMethod, declaredPathsOverride) {
+export async function extractTar(archivePath, compressionMethod, declaredPathsOverride, limits) {
   const declaredPaths = declaredPathsOverride !== undefined
     ? declaredPathsOverride
     : restorePathsStore.getStore()
+  if (!Array.isArray(declaredPaths) || declaredPaths.length === 0) {
+    throw new Error('Refusing tar extraction without declared restore paths context')
+  }
   const rootSet = buildAllowedRoots(declaredPaths)
   const tempBase = process.env.RUNNER_TEMP || os.tmpdir()
   fs.mkdirSync(tempBase, {recursive: true})
   const stageDir = fs.mkdtempSync(path.join(tempBase, 'runherd-extract-'))
   try {
-    const entries = await decompressAndUnpack(archivePath, compressionMethod, stageDir, rootSet)
+    const entries = await decompressAndUnpack(archivePath, compressionMethod, stageDir, rootSet, limits)
     validateLinks(entries, rootSet)
     commitStaged(stageDir, entries, rootSet)
   } finally {

@@ -492,7 +492,68 @@ function toAbsolute(p) {
   return path2.resolve(workspace(), p);
 }
 function isGlobPattern(p) {
-  return /[*?[\]\\#]/.test(p);
+  return /[*?[\]{}\\#]/.test(p);
+}
+var MAX_BRACE_EXPANSIONS = 256;
+function expandBraces(pattern, max = MAX_BRACE_EXPANSIONS) {
+  const results = [];
+  const work = [pattern];
+  while (work.length > 0) {
+    const cur = work.pop();
+    let open2 = -1;
+    let close = -1;
+    let depth = 0;
+    let commas = [];
+    let escaped = false;
+    for (let i = 0; i < cur.length; i++) {
+      const ch = cur[i];
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        escaped = true;
+        continue;
+      }
+      if (ch === "{") {
+        if (depth === 0) {
+          open2 = i;
+          commas = [];
+        }
+        depth++;
+      } else if (ch === "}") {
+        if (depth === 0) return null;
+        depth--;
+        if (depth === 0) {
+          close = i;
+          break;
+        }
+      } else if (ch === "," && depth === 1) {
+        commas.push(i);
+      }
+    }
+    if (depth !== 0) return null;
+    if (open2 === -1) {
+      results.push(cur);
+      if (results.length > max) return null;
+      continue;
+    }
+    if (commas.length === 0) {
+      work.push(
+        cur.slice(0, open2) + "\\" + cur[open2] + cur.slice(open2 + 1, close) + "\\" + cur[close] + cur.slice(close + 1)
+      );
+      continue;
+    }
+    const prefix = cur.slice(0, open2);
+    const suffix = cur.slice(close + 1);
+    const cuts = [open2, ...commas, close];
+    if (results.length + work.length + (cuts.length - 1) > max) return null;
+    for (let k = cuts.length - 2; k >= 0; k--) {
+      const part = cur.slice(cuts[k] + 1, cuts[k + 1]);
+      work.push(prefix + part + suffix);
+    }
+  }
+  return results;
 }
 function segmentToRegex(seg) {
   let re = "^";
@@ -531,7 +592,7 @@ function segmentToRegex(seg) {
   }
   return new RegExp(re + "$");
 }
-function globOverlaps(plainAbs, globPattern) {
+function singleGlobOverlaps(plainAbs, globPattern) {
   const globAbs = toAbsolute(globPattern);
   const plainParsed = path2.parse(plainAbs);
   const globParsed = path2.parse(globAbs);
@@ -545,6 +606,12 @@ function globOverlaps(plainAbs, globPattern) {
     if (!segmentToRegex(globSegs[i]).test(plainSegs[i])) return false;
   }
   return true;
+}
+function globOverlaps(plainAbs, globPattern) {
+  if (!/[{}]/.test(globPattern)) return singleGlobOverlaps(plainAbs, globPattern);
+  const expanded = expandBraces(globPattern);
+  if (!expanded) return true;
+  return expanded.some((pat) => singleGlobOverlaps(plainAbs, pat));
 }
 function volumeWorkspaceProblem(p) {
   const ws = path2.resolve(workspace());

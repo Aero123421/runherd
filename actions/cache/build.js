@@ -131,6 +131,24 @@ const safeCacheOverrides = {
       )
       return {contents: source, loader: 'js'}
     })
+    onLoad({filter: /@actions\/cache[\\/]+lib[\\/]+internal[\\/]+cacheUtils\.js$/}, args => {
+      let source = readFileSync(args.path, 'utf8')
+      source = replaceOnce(
+        source,
+        /(import \* as core from '@actions\/core';)/,
+        `$1\nimport { normalizeCacheVersionPaths } from ${JSON.stringify(lookupModule)};`,
+        'cacheUtils import anchor',
+        args.path,
+      )
+      source = replaceOnce(
+        source,
+        /(export function getCacheVersion\(paths, compressionMethod, enableCrossOsArchive = false\) \{\r?\n\s*\/\/ don't pass changes upstream\r?\n\s*const components = )paths\.slice\(\);/,
+        `$1normalizeCacheVersionPaths(paths);`,
+        'getCacheVersion components',
+        args.path,
+      )
+      return {contents: source, loader: 'js'}
+    })
   },
 }
 
