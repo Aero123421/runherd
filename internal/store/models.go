@@ -99,7 +99,7 @@ type Job struct {
 	AssignedAt     time.Time
 	StartedAt      time.Time
 	FinishedAt     time.Time
-	StartLocal     bool      `json:",omitempty"` // StartedAt came from our clock, not GitHub
+	StartLocal     bool      `json:",omitempty"` // current assignment or start time came from our clock
 	AcquireMiss    bool      `json:",omitempty"` // a missing Acquire response ID is provisional
 	LastFinishedAt time.Time // latest GitHub completion timestamp seen across attempts
 	LastMsgID      int       `json:",omitempty"` // GitHub message ID last applied to this job
