@@ -293,7 +293,11 @@ func (w *Web) signInWithBinding(rw http.ResponseWriter, r *http.Request, s store
 		return
 	}
 	secret, now := id.Secret(), time.Now().UTC()
-	s.ID, s.CreatedAt, s.SeenAt, s.ExpiresAt = secrets.Hash(secret), now, now, now.Add(w.Auth.Session.D())
+	created := now
+	if s.Link && !s.CreatedAt.IsZero() {
+		created = s.CreatedAt
+	}
+	s.ID, s.CreatedAt, s.SeenAt, s.ExpiresAt = secrets.Hash(secret), created, now, now.Add(w.Auth.Session.D())
 	if binding != nil && w.Auth.OIDC != nil {
 		if every := w.Auth.OIDC.RevalidateEvery.D(); every > 0 {
 			binding.nextCheck = now.Add(every)
@@ -336,8 +340,7 @@ func (w *Web) logout(rw http.ResponseWriter, r *http.Request) {
 	s, err := w.session(r)
 	if err == nil {
 		if err = w.Audit(r.Context(), Identity{Name: s.Name}, "signout", "", nil); err == nil {
-			err = w.DB.DeleteSession(r.Context(), s.ID)
-			w.sessions.remove(s.ID)
+			err = w.revokeSession(r.Context(), s.ID, s.ExpiresAt)
 		}
 	}
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
@@ -364,8 +367,7 @@ func (w *Web) session(r *http.Request) (*store.Session, error) {
 	}
 	idle := time.Since(s.SeenAt)
 	if idle >= idleFor {
-		w.sessions.remove(s.ID)
-		return nil, errors.Join(store.ErrNotFound, w.DB.DeleteSession(r.Context(), s.ID))
+		return nil, errors.Join(store.ErrNotFound, w.revokeSession(r.Context(), s.ID, s.ExpiresAt))
 	}
 	if idle >= seenEvery && r.Header.Get(Background) == "" {
 		if err := w.DB.TouchSession(r.Context(), s.ID); err != nil {
@@ -379,18 +381,14 @@ func (w *Web) session(r *http.Request) (*store.Session, error) {
 }
 
 // revokeSession removes a session from the database and in-memory registry.
-// If deletion fails, any in-memory binding is kept marked revoked so the
-// session stays denied even if roles are re-granted before deletion succeeds.
-func (w *Web) revokeSession(ctx context.Context, sessionID string) error {
+// If deletion fails, a revoked marker is kept in memory until expiresAt so the
+// session stays denied even for persisted-only or link sessions.
+func (w *Web) revokeSession(ctx context.Context, sessionID string, expiresAt time.Time) error {
 	if w.DB != nil {
 		delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), callTimeout)
 		defer cancel()
 		if err := w.DB.DeleteSession(delCtx, sessionID); err != nil {
-			if b := w.sessions.get(sessionID); b != nil {
-				b.checkMu.Lock()
-				b.revoked = true
-				b.checkMu.Unlock()
-			}
+			w.sessions.markRevoked(sessionID, expiresAt)
 			return err
 		}
 	}
@@ -413,12 +411,26 @@ func (w *Web) signedIn(next http.Handler) http.Handler {
 		}
 		who, ok := Identity{Name: s.Name, Role: api.RoleAdmin}, false
 		if s.Link {
+			if w.sessions.isRevoked(s.ID) {
+				if derr := w.revokeSession(r.Context(), s.ID, s.ExpiresAt); derr != nil {
+					httpjson.WriteError(w.Log, rw, r, derr)
+					return
+				}
+				httpjson.WriteError(w.Log, rw, r, httpjson.Errorf(api.CodeUnauthorized, "sign in first"))
+				return
+			}
 			ok, err = w.stands(r.Context(), s)
+			if err == nil && !ok {
+				if derr := w.revokeSession(r.Context(), s.ID, s.ExpiresAt); derr != nil {
+					httpjson.WriteError(w.Log, rw, r, derr)
+					return
+				}
+			}
 		} else {
 			email, groups, valid, rerr := w.checkOIDCSession(r.Context(), s)
 			err = rerr
 			if err == nil && !valid {
-				if derr := w.revokeSession(r.Context(), s.ID); derr != nil {
+				if derr := w.revokeSession(r.Context(), s.ID, s.ExpiresAt); derr != nil {
 					httpjson.WriteError(w.Log, rw, r, derr)
 					return
 				}
@@ -428,7 +440,7 @@ func (w *Web) signedIn(next http.Handler) http.Handler {
 			if err == nil {
 				who.Role, who.Targets, ok = assign(w.Auth.Roles, email, groups)
 				if !ok {
-					if derr := w.revokeSession(r.Context(), s.ID); derr != nil {
+					if derr := w.revokeSession(r.Context(), s.ID, s.ExpiresAt); derr != nil {
 						httpjson.WriteError(w.Log, rw, r, derr)
 						return
 					}

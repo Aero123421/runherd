@@ -30,8 +30,9 @@ type links struct {
 }
 
 type link struct {
-	by    string
-	until time.Time
+	by       string
+	issuedAt time.Time
+	until    time.Time
 }
 
 // Link makes a link that signs in whoever opens it first, as an administrator and
@@ -45,7 +46,7 @@ func (w *Web) Link(by string) (address string, until time.Time, err error) {
 		return "", time.Time{}, errors.New("there are too many links that nobody used yet; wait a few minutes")
 	}
 	token := id.Secret()
-	l := link{by: by, until: now.Add(linkFor)}
+	l := link{by: by, issuedAt: now, until: now.Add(linkFor)}
 	w.links.open[secrets.Hash(token)] = l
 	return w.URL + "/auth/link?" + url.Values{"token": {token}}.Encode(), l.until, nil
 }
@@ -107,5 +108,13 @@ func (w *Web) useLink(rw http.ResponseWriter, r *http.Request) {
 		w.refuse(rw, r, Identity{Name: "unknown"}, http.StatusForbidden, "a sign-in link that is not valid", deadLink)
 		return
 	}
-	w.signIn(rw, r, store.Session{Name: l.by, Link: true}, map[string]any{"with": "link"})
+	s := store.Session{Name: l.by, Link: true, CreatedAt: l.issuedAt}
+	if ok, err := w.stands(r.Context(), &s); err != nil {
+		w.fail(rw, r, err)
+		return
+	} else if !ok {
+		w.refuse(rw, r, Identity{Name: "unknown"}, http.StatusForbidden, "a sign-in link that is not valid", deadLink)
+		return
+	}
+	w.signIn(rw, r, s, map[string]any{"with": "link"})
 }

@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -223,6 +224,9 @@ func (w *Web) checkOIDCSession(ctx context.Context, s *store.Session) (email str
 		return "", nil, false, nil
 	}
 	if b := w.sessions.get(s.ID); b != nil {
+		if b.revoked.Load() {
+			return "", nil, false, nil
+		}
 		return w.revalidateSession(ctx, s, b)
 	}
 	if w.Auth.OIDC != nil {
@@ -243,12 +247,15 @@ type sessionBinding struct {
 	email        string
 	groups       []string
 	hasGroups    bool
+	uiHasGroups  bool // whether UserInfo has emitted the groups claim for this session
+	uiHasEmail   bool // whether UserInfo has emitted the email claim for this session
 	accessToken  string
 	refreshToken string
 	tokenExpiry  time.Time
 	nextCheck    time.Time
 	expiresAt    time.Time
-	revoked      bool
+	saveErr      error // last failed DB persistence of revalidated claims; fail closed until saved
+	revoked      atomic.Bool
 	checkMu      sync.Mutex
 }
 
@@ -294,17 +301,7 @@ func (sr *sessionRegistry) put(b *sessionBinding) {
 		sr.removeLocked(b.sessionID)
 	}
 	if len(sr.byID) >= maxBindings {
-		// Evict the entry expiring soonest to keep memory strictly bounded.
-		var oldestID string
-		var oldestExp time.Time
-		for id, cur := range sr.byID {
-			if oldestID == "" || cur.expiresAt.Before(oldestExp) {
-				oldestID, oldestExp = id, cur.expiresAt
-			}
-		}
-		if oldestID != "" {
-			sr.removeLocked(oldestID)
-		}
+		sr.evictOneLocked()
 	}
 	sr.byID[b.sessionID] = b
 	if b.subject != "" {
@@ -319,6 +316,63 @@ func (sr *sessionRegistry) put(b *sessionBinding) {
 		}
 		sr.bySID[b.sid][b.sessionID] = struct{}{}
 	}
+}
+
+func (sr *sessionRegistry) evictOneLocked() {
+	// Prefer evicting the soonest-expiring active binding so churn cannot drop
+	// revoked tombstones kept after a failed database delete.
+	var oldestID string
+	var oldestExp time.Time
+	oldestRevoked := true
+	for id, cur := range sr.byID {
+		rev := cur.revoked.Load()
+		if oldestID == "" ||
+			(oldestRevoked && !rev) ||
+			(rev == oldestRevoked && cur.expiresAt.Before(oldestExp)) {
+			oldestID, oldestExp, oldestRevoked = id, cur.expiresAt, rev
+		}
+	}
+	if oldestID != "" {
+		sr.removeLocked(oldestID)
+	}
+}
+
+func (sr *sessionRegistry) markRevoked(sessionID string, expiresAt time.Time) {
+	if sessionID == "" {
+		return
+	}
+	now := time.Now()
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	if b := sr.byID[sessionID]; b != nil {
+		b.revoked.Store(true)
+		if expiresAt.After(b.expiresAt) {
+			b.expiresAt = expiresAt
+		}
+		return
+	}
+	if expiresAt.IsZero() || !now.Before(expiresAt) {
+		return
+	}
+	if sr.byID == nil {
+		sr.byID = map[string]*sessionBinding{}
+		sr.bySubject = map[string]map[string]struct{}{}
+		sr.bySID = map[string]map[string]struct{}{}
+	}
+	if len(sr.byID) >= maxBindings || now.Sub(sr.lastSweep) >= time.Minute {
+		sr.expireLocked(now)
+	}
+	if len(sr.byID) >= maxBindings {
+		sr.evictOneLocked()
+	}
+	b := &sessionBinding{sessionID: sessionID, expiresAt: expiresAt}
+	b.revoked.Store(true)
+	sr.byID[sessionID] = b
+}
+
+func (sr *sessionRegistry) isRevoked(sessionID string) bool {
+	b := sr.get(sessionID)
+	return b != nil && b.revoked.Load()
 }
 
 func (sr *sessionRegistry) get(sessionID string) *sessionBinding {
@@ -788,6 +842,8 @@ func (w *Web) callback(rw http.ResponseWriter, r *http.Request) {
 			email:        who.email,
 			groups:       slices.Clone(who.groups),
 			hasGroups:    who.hasGroups,
+			uiHasGroups:  who.uiHasGroups,
+			uiHasEmail:   who.uiHasEmail,
 			accessToken:  tokens.AccessToken,
 			refreshToken: tokens.RefreshToken,
 			tokenExpiry:  tokens.Expiry,
@@ -807,6 +863,8 @@ type person struct {
 	groups          []string
 	hasGroups       bool // whether the groups claim key was present
 	hasEmail        bool // whether the email claim key was present
+	uiHasGroups     bool // whether UserInfo emitted the groups claim key
+	uiHasEmail      bool // whether UserInfo emitted the email claim key
 }
 
 // name is what the audit log calls a person. Something they chose themselves is
@@ -884,6 +942,12 @@ func (w *Web) exchange(ctx context.Context, f flow, code string) (p person, toke
 		if err != nil {
 			return p, nil, err
 		}
+		if more.hasGroups {
+			p.uiHasGroups = true
+		}
+		if more.hasEmail {
+			p.uiHasEmail = true
+		}
 		if p.email == "" {
 			if more.email != "" && (!p.unverified || sameEmail(p.unverifiedEmail, more.email)) {
 				p.email, p.unverified, p.unverifiedEmail, p.hasEmail = more.email, false, "", true
@@ -910,11 +974,14 @@ func (w *Web) revalidateSession(ctx context.Context, s *store.Session, b *sessio
 	}
 	b.checkMu.Lock()
 	defer b.checkMu.Unlock()
-	if b.revoked {
+	if b.revoked.Load() {
 		return "", nil, false, nil
 	}
 	email, groups = b.email, b.groups
 	if every <= 0 || time.Now().Before(b.nextCheck) {
+		if b.saveErr != nil {
+			return "", nil, false, b.saveErr
+		}
 		return email, groups, true, nil
 	}
 	if b.accessToken == "" {
@@ -923,6 +990,13 @@ func (w *Web) revalidateSession(ctx context.Context, s *store.Session, b *sessio
 	if err := ctx.Err(); err != nil {
 		return "", nil, false, err
 	}
+	retryLater := func() (string, []string, bool, error) {
+		b.nextCheck = time.Now().Add(min(every, time.Minute))
+		if b.saveErr != nil {
+			return "", nil, false, b.saveErr
+		}
+		return email, groups, true, nil
+	}
 	// Detach from caller cancellation so a disconnecting client cannot abort
 	// revalidation or push nextCheck forward to evade revocation.
 	bgCtx := context.WithoutCancel(ctx)
@@ -930,14 +1004,13 @@ func (w *Web) revalidateSession(ctx context.Context, s *store.Session, b *sessio
 	defer cancel()
 	remote, oauth, err := w.oauth(reqCtx)
 	if err != nil {
-		b.nextCheck = time.Now().Add(min(every, time.Minute))
 		w.warnThrottled("could not revalidate session with identity provider", "subject", printable(b.subject, 255), "error", printable(err.Error(), 300))
-		return email, groups, true, nil
+		return retryLater()
 	}
 	// The next leader can use these claims until the next check, even though
 	// only this process has the provider tokens. Never recreate a signed-out
-	// session or advance the in-memory deadline before the database update.
-	save := func(email string, groups []string, hasGroups bool) (string, []string, bool, error) {
+	// session or advance the persisted deadline before the database update.
+	save := func(email string, groups []string, hasGroups, uiHasGroups, uiHasEmail bool) (string, []string, bool, error) {
 		next := time.Now().UTC().Add(every)
 		if w.DB != nil {
 			dbCtx, dbCancel := context.WithTimeout(bgCtx, callTimeout)
@@ -950,15 +1023,24 @@ func (w *Web) revalidateSession(ctx context.Context, s *store.Session, b *sessio
 				return "", nil, false, nil
 			}
 			if err != nil {
+				// Back off in memory so a DB outage does not amplify UserInfo/refresh
+				// requests, while staying fail-closed until persistence succeeds.
+				b.saveErr = err
+				b.nextCheck = time.Now().Add(min(every, time.Minute))
 				return "", nil, false, err
 			}
 		}
+		b.saveErr = nil
 		b.email, b.groups, b.hasGroups, b.nextCheck = email, groups, hasGroups, next
+		b.uiHasGroups, b.uiHasEmail = uiHasGroups, uiHasEmail
+		if b.revoked.Load() {
+			return "", nil, false, nil
+		}
 		return email, groups, true, nil
 	}
 	if remote.UserInfoEndpoint() == "" {
 		// Provider does not advertise UserInfo. Back-channel logout still applies.
-		return save(b.email, b.groups, b.hasGroups)
+		return save(b.email, b.groups, b.hasGroups, b.uiHasGroups, b.uiHasEmail)
 	}
 	tok := &oauth2.Token{
 		AccessToken:  b.accessToken,
@@ -973,9 +1055,8 @@ func (w *Web) revalidateSession(ctx context.Context, s *store.Session, b *sessio
 			if isAuthRejected(rerr) {
 				return "", nil, false, nil
 			}
-			b.nextCheck = time.Now().Add(min(every, time.Minute))
 			w.warnThrottled("could not refresh token to revalidate session", "subject", printable(b.subject, 255), "error", printable(rerr.Error(), 300))
-			return email, groups, true, nil
+			return retryLater()
 		}
 		tok = fresh
 		b.accessToken, b.tokenExpiry = fresh.AccessToken, fresh.Expiry
@@ -992,8 +1073,7 @@ func (w *Web) revalidateSession(ctx context.Context, s *store.Session, b *sessio
 			if isAuthRejected(rerr) {
 				return "", nil, false, nil
 			}
-			b.nextCheck = time.Now().Add(min(every, time.Minute))
-			return email, groups, true, nil
+			return retryLater()
 		}
 		tok = fresh
 		b.accessToken, b.tokenExpiry = fresh.AccessToken, fresh.Expiry
@@ -1006,25 +1086,32 @@ func (w *Web) revalidateSession(ctx context.Context, s *store.Session, b *sessio
 		if isAuthRejected(err) {
 			return "", nil, false, nil
 		}
-		b.nextCheck = time.Now().Add(min(every, time.Minute))
 		w.warnThrottled("could not revalidate session with identity provider", "subject", printable(b.subject, 255), "error", printable(err.Error(), 300))
-		return email, groups, true, nil
+		return retryLater()
 	}
 	if info.Subject != b.subject {
 		return "", nil, false, nil
 	}
 	more, err := w.person(info.Subject, info.Claims)
 	if err != nil {
-		b.nextCheck = time.Now().Add(min(every, time.Minute))
-		return email, groups, true, nil
+		return retryLater()
 	}
+	uiHasGroups, uiHasEmail := b.uiHasGroups, b.uiHasEmail
 	if more.hasGroups {
 		groups = slices.Clone(more.groups)
+		uiHasGroups = true
+	} else if b.uiHasGroups {
+		// This session's UserInfo previously emitted groups; omission now means none.
+		groups = nil
 	}
 	if more.hasEmail {
 		email = more.email
+		uiHasEmail = true
+	} else if b.uiHasEmail {
+		// This session's UserInfo previously emitted email; omission now clears it.
+		email = ""
 	}
-	return save(email, groups, b.hasGroups || more.hasGroups)
+	return save(email, groups, b.hasGroups || more.hasGroups, uiHasGroups, uiHasEmail)
 }
 
 func isAuthRejected(err error) bool {
@@ -1122,9 +1209,9 @@ func (w *Web) backchannelLogout(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	providerKey := w.oidcProviderKey()
-	idSet := map[string]struct{}{}
+	idExpiries := map[string]time.Time{}
 	for _, sessionID := range w.sessions.match(t.Subject, sid) {
-		idSet[sessionID] = struct{}{}
+		idExpiries[sessionID] = time.Time{}
 	}
 	if w.DB != nil {
 		var subKey, sidKey string
@@ -1142,24 +1229,26 @@ func (w *Web) backchannelLogout(rw http.ResponseWriter, r *http.Request) {
 		}
 		for _, s := range persisted {
 			if matchPersistedSession(s, providerKey, subKey, sidKey) {
-				idSet[s.ID] = struct{}{}
+				idExpiries[s.ID] = s.ExpiresAt
 			}
 		}
 	}
-	ids := make([]string, 0, len(idSet))
-	for sessionID := range idSet {
+	ids := make([]string, 0, len(idExpiries))
+	for sessionID := range idExpiries {
 		ids = append(ids, sessionID)
 	}
 	slices.Sort(ids)
+	// Mark all matched sessions revoked before deleting so partial backend
+	// failures cannot leave untouched or persisted-only sessions usable.
 	for _, sessionID := range ids {
-		if w.DB != nil {
-			if err := w.DB.DeleteSession(r.Context(), sessionID); err != nil {
-				w.logoutJTIs.unmark(jti)
-				httpjson.WriteError(w.Log, rw, r, err)
-				return
-			}
+		w.sessions.markRevoked(sessionID, idExpiries[sessionID])
+	}
+	for _, sessionID := range ids {
+		if err := w.revokeSession(r.Context(), sessionID, idExpiries[sessionID]); err != nil {
+			w.logoutJTIs.unmark(jti)
+			httpjson.WriteError(w.Log, rw, r, err)
+			return
 		}
-		w.sessions.remove(sessionID)
 	}
 	detail := map[string]any{"with": printable(w.issuer(), 255), "subject": printable(t.Subject, 255), "revoked": len(ids)}
 	if sid != "" {
