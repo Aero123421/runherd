@@ -13,6 +13,8 @@ import (
 	"github.com/Aero123421/runherd/internal/private"
 )
 
+var sqliteSidecars = [...]string{"-wal", "-shm", "-journal"}
+
 const sqliteHeader = "SQLite format 3\x00"
 
 func copySnapshot(ctx context.Context, dir, path string, validate, check func(ctx context.Context, snapshotPath string) error) (err error) {
@@ -49,6 +51,24 @@ func copySnapshot(ctx context.Context, dir, path string, validate, check func(ct
 		return &os.PathError{Op: "copy", Path: path, Err: os.ErrExist}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
+	}
+	// Even when SQLite has closed and removed its companion files, it
+	// will reuse these names the next time the source is opened.
+	for _, suffix := range sqliteSidecars {
+		if !strings.EqualFold(dstBase, filepath.Base(from)+suffix) {
+			continue
+		}
+		srcParent, err := os.Stat(filepath.Dir(from))
+		if err != nil {
+			return err
+		}
+		dstParent, err := os.Stat(dstDir)
+		if err != nil {
+			return err
+		}
+		if os.SameFile(srcParent, dstParent) {
+			return fmt.Errorf("backup destination %s is reserved by SQLite for %s: %w", path, from, os.ErrInvalid)
+		}
 	}
 	if err := checkNoDestSidecars(path, dstPath); err != nil {
 		return err
@@ -161,7 +181,7 @@ func resolveExistingPath(path string) (string, error) {
 }
 
 func checkNoDestSidecars(displayPath, dstPath string) error {
-	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+	for _, suffix := range sqliteSidecars {
 		side := dstPath + suffix
 		if _, err := os.Lstat(side); err == nil {
 			return fmt.Errorf("backup destination %s has conflicting companion file %s: %w", displayPath, side, os.ErrExist)
@@ -271,7 +291,7 @@ func VerifySnapshot(ctx context.Context, path string, check func(ctx context.Con
 }
 
 func checkNoSidecars(path string) error {
-	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+	for _, suffix := range sqliteSidecars {
 		side := path + suffix
 		if _, err := os.Lstat(side); err == nil {
 			return fmt.Errorf("snapshot %s is not standalone: companion file %s exists", path, side)

@@ -23,6 +23,32 @@ func seedRunherdStore(t *testing.T, dir string, key, val string) {
 	check(t, s.Close())
 }
 
+func TestCopyReservesSourceSidecars(t *testing.T) {
+	src := t.TempDir()
+	seedRunherdStore(t, src, "k", "value")
+	other := t.TempDir()
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		name := store.File + suffix
+		dst := filepath.Join(src, name)
+		if err := store.Copy(t.Context(), src, dst); !errors.Is(err, os.ErrInvalid) {
+			t.Fatalf("reserved %s: %v", dst, err)
+		}
+		if _, err := os.Stat(dst); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unexpected %s: %v", dst, err)
+		}
+		check(t, store.Copy(t.Context(), src, filepath.Join(other, name)))
+	}
+	check(t, store.Copy(t.Context(), src, filepath.Join(src, store.File+".bak")))
+	if runtime.GOOS != "windows" {
+		alias := filepath.Join(other, "alias")
+		check(t, os.Symlink(src, alias))
+		if err := store.Copy(t.Context(), src, filepath.Join(alias, store.File+"-wal")); !errors.Is(err, os.ErrInvalid) {
+			t.Fatalf("reserved name through symlink: %v", err)
+		}
+	}
+	assertNoStagingDirs(t, src)
+}
+
 func TestCopyRejectsConflictingSidecars(t *testing.T) {
 	ctx := t.Context()
 	srcDir := t.TempDir()
